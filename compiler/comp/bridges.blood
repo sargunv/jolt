@@ -60,7 +60,7 @@ priv fn bridge_body(mut trees: Trees, mut names: Names, pos: Position, owner: Na
 
 // Visit a superclass and its interfaces before continuing up the chain.
 // Only after that do we visit the interfaces of the current class.
-priv fn bridge_order(mut symbols: Symbols, mut path: classpath.ClassPath, owner: Name) -> Vec<u64>
+priv fn hierarchy_order(mut symbols: Symbols, mut path: classpath.ClassPath, owner: Name) -> Vec<u64>
     needs { std.sys.Fs } fails { classpath.Error } {
     let order: Vec<u64> = []
     let pending: Vec<Name> = [owner]
@@ -87,7 +87,7 @@ priv fn override_key(mut types: Types, mut names: Names, method: MethodSymbol, b
 
 priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, decl: ClassDecl)
     needs { std.sys.Fs } fails { classpath.Error } {
-    let order = bridge_order(mut symbols, mut path, decl.binary)?
+    let order = hierarchy_order(mut symbols, mut path, decl.binary)?
     if order.is_empty() { return }
     // Compute the receiver substitution once per declaring class. In
     // Source<String>.copy(T) the override key is copy(String), while the

@@ -213,6 +213,14 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
             require_non_null(mut code, mut pool, mut names, expr.ty)?
             drop_value(mut code, expr.ty)?
         }
+        .InstanceOf(operand, target) => {
+            emit_expr(mut code, mut pool, mut names, trees, operand)?
+            let name = if target.rank > 0 { field_descriptor(mut names, target) }
+                else if target.base is .Class(binary) { binary } else { fail .Code }
+            let index = pool.put(names, .Class(name))?
+            emit(mut code, 0xc1, 1, BOOLEAN)?
+            code.instructions.push_u16_be(index)
+        }
         .ErasedRead(operand) => {
             emit_expr(mut code, mut pool, mut names, trees, operand)?
             let erased = expression(trees, operand).ty

@@ -318,6 +318,30 @@ priv fn operand_type(trees: Trees, id: ExprId) -> Type {
     Type { base: expr.ty.base, rank: expr.ty.rank }
 }
 
+// For a join with several common interfaces javac erases to the one
+// with the longest path to Object, breaking ties by qualified name.
+// The hierarchy is complete. A provisional zero also bounds cycles in
+// malformed declarations.
+priv fn interface_rank(symbols: Symbols, mut ranks: Map<Name, u32>, root: Name) -> u32 {
+    let pending: Vec<(Name, bool)> = [(root, false)]
+    while (try pending.pop()).ok() is .Some((name, visited)) {
+        let .Some(class) = symbols.classes.get_view(name) else { continue }
+        if !visited {
+            if ranks.lookup(name).is_some() { continue }
+            ranks.insert(name, 0)
+            pending.push((name, true))
+            for base in class.interfaces { pending.push((base, false)) }
+        } else {
+            let depth: u32 = 1
+            for base in class.interfaces {
+                if ranks.lookup(base) is .Some(rank) { depth = std.num.max(depth, rank + 1) }
+            }
+            ranks.insert(name, depth)
+        }
+    }
+    if ranks.lookup(root) is .Some(rank) { rank } else { 0 }
+}
+
 priv fn reference_join(mut symbols: Symbols, mut path: classpath.ClassPath, a: Type, b: Type) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     if a == b || b.base == .Null { return a }
@@ -332,10 +356,12 @@ priv fn reference_join(mut symbols: Symbols, mut path: classpath.ClassPath, a: T
     if a.rank != b.rank { return Type { base: .Class(object), rank } }
     let .Class(left) = a.base else { return ERROR }
     let .Class(right) = b.base else { return ERROR }
-    let first = bridge_order(mut symbols, mut path, left)?
-    let second = bridge_order(mut symbols, mut path, right)?
+    let first = hierarchy_order(mut symbols, mut path, left)?
+    let second = hierarchy_order(mut symbols, mut path, right)?
     let common: Set<u64> = Set.new()
     for index in second { let _ = common.insert(index) }
+    let ranks: Map<Name, u32> = Map.new()
+    let depth: u32 = 0
     let best = object
     for index in first {
         if !common.contains(index) { continue }
@@ -343,7 +369,11 @@ priv fn reference_join(mut symbols: Symbols, mut path: classpath.ClassPath, a: T
         let name = class.name
         if name == object { continue }
         if class.flags & INTERFACE == 0 { return Type { base: .Class(name), rank } }
-        if best == object || symbols.names.text(name) < symbols.names.text(best) { best = name }
+        let candidate = interface_rank(symbols, mut ranks, name)
+        if candidate > depth || candidate == depth && symbols.names.text(name) < symbols.names.text(best) {
+            best = name
+            depth = candidate
+        }
     }
     Type { base: .Class(best), rank }
 }

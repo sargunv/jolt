@@ -213,6 +213,7 @@ priv fn binary(mut trees: Trees, mut log: Diagnostics, mut names: Names, mut exp
     }
     if reference(a) && reference(b) && op is .EqEq | .BangEq {
         expr.ty = BOOLEAN
+        expr.kind = .Binary(op, erased_operand(trees, left), erased_operand(trees, right))
         if is_string(names, a) && is_string(names, b) &&
             expression(trees, left).kind is .Literal(x) && expression(trees, right).kind is .Literal(y) {
             expr.kind = .Literal(bool_constant((x == y) == (op == .EqEq)))

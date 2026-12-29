@@ -148,6 +148,14 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         .Length(_) => return INT
         .Concat(_, _) => return expr.ty
         .Literal(_) | .QualifiedConstant(_, _, _) | .CheckCast(_, _) | .ErasedRead(_) | .RequireNonNull(_) | .Convert(_) | .Null | .Error | .Package(_) | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) | .CaptureParam(_) => return expr.ty
+        .InstanceOf(operand, target) => {
+            let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
+            let ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, target, expr.pos)?
+            let value = expression(trees, operand)
+            check_instanceof(mut symbols, mut path, mut log, value.pos, source, ty)?
+            expr.ty = BOOLEAN
+            expr.kind = .InstanceOf(erased_operand(trees, operand), ty)
+        }
         .Cast(target, operand) => {
             let to = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, target, expr.pos)?
             let target_type = if deferred(expression(trees, operand).kind) { to } else { ERROR }
@@ -157,8 +165,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 let name = if to.rank > 0 { field_descriptor(mut symbols.names, to) }
                     else if to.base is .Class(name) { name } else { return ERROR }
                 expr.ty = to
-                let original = expression(trees, operand)
-                let erased = if original.kind is .ErasedRead(id) { id } else { operand }
+                let erased = erased_operand(trees, operand)
                 let raw = expression(trees, erased).ty
                 let from_ty = Type { base: raw.base, rank: raw.rank }
                 let to_ty = Type { base: to.base, rank: to.rank }
@@ -189,10 +196,10 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let a = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, yes)?
             let b = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, no)?
             if a == ERROR || b == ERROR { return ERROR }
-            if a != b {
+            if a != b || reference(a) && reference(expected) && a != expected {
                 let x = unboxed(symbols.names, a)
                 let y = unboxed(symbols.names, b)
-                if (numeric(x) && numeric(y)) || (x == BOOLEAN && y == BOOLEAN) {
+                if a != b && ((numeric(x) && numeric(y)) || (x == BOOLEAN && y == BOOLEAN)) {
                     a = unbox(mut trees, mut symbols.names, yes)
                     b = unbox(mut trees, mut symbols.names, no)
                 } else if reference(expected) {
@@ -550,7 +557,15 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 } else { method.owner }
                 expr.kind = .Invoke(receiver, Member { owner: dispatch, name, descriptor: method.descriptor, flags: method.flags, interface: method.interface }, method.args)
                 expr.ty = method_at(symbols.classes.values_view(), method.id).result
-                if usage != .Discard { expr = specialized_read(mut trees, expr, method.result) }
+                if usage != .Discard {
+                    let result = method.result
+                    if args.start == args.end && symbols.names.text(name) == "getClass" && symbols.names.text(declaring.name) == "java/lang/Object" {
+                        let bound = Type { base: site.base, rank: site.rank }
+                        let wildcard = intern_form(mut symbols.types, .Wildcard(.Extends, bound))
+                        result.form = intern_form(mut symbols.types, .Applied([Type { base: .Class(declaring.name), form: wildcard }]))
+                    }
+                    expr = specialized_read(mut trees, expr, result)
+                }
             }
         }
     }

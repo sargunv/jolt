@@ -179,6 +179,7 @@ priv enum ExprKind {
     CheckCast(ExprId, Name)
     RequireNonNull(ExprId)
     Cast(Type, ExprId)
+    InstanceOf(ExprId, Type)
     Conditional(ExprId, ExprId, ExprId, bool, Type)
     Unary(jolt.Kind, ExprId)
     Binary(jolt.Kind, ExprId, ExprId)

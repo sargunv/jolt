@@ -58,7 +58,7 @@ priv fn function_method(mut symbols: Symbols, mut path: classpath.ClassPath, tar
     if target.rank != 0 || !complete(mut symbols, mut path, site)? { return .None }
     let .Some(class) = symbols.classes.get_view(site) else { return .None }
     if class.flags & INTERFACE == 0 { return .None }
-    let order = bridge_order(mut symbols, mut path, site)?
+    let order = hierarchy_order(mut symbols, mut path, site)?
     let classes = symbols.classes.values_view()
     let seen: Set<(Name, Name)> = Set.new()
     let found: Option<MethodId> = .None

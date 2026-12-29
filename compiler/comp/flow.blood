@@ -171,7 +171,7 @@ priv fn Flow.expr(mut f: Flow, mut log: Diagnostics, id: ExprId) {
             f.expr(mut log, array)
             f.expr(mut log, index)
         }
-        .QualifiedConstant(value, _, _) | .CheckCast(value, _) | .ErasedRead(value) | .Length(value) | .Convert(value) | .Unary(_, value) => f.expr(mut log, value)
+        .InstanceOf(value, _) | .QualifiedConstant(value, _, _) | .CheckCast(value, _) | .ErasedRead(value) | .Length(value) | .Convert(value) | .Unary(_, value) => f.expr(mut log, value)
         .Binary(op, left, right) => {
             f.expr(mut log, left)
             if op is .AndAnd | .OrOr {

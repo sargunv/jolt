@@ -45,6 +45,7 @@ public class Main {
     System.out.println(Arrays.total(10));
     System.out.println(Arrays.nested());
     System.out.println(Overloads.sum(Overloads.select("hello"), 2));
+    System.out.println(Patterns.matches(java.util.List.of("ok"), new int[0]));
     System.out.println(Blank.test(true));
     Counter counter = new Counter();
     System.out.println(counter.add(2));

@@ -1,0 +1,112 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2003, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Check.java, comp/Attr.java, code/Types.java
+
+namespace jolt_compiler
+
+// JLS 5.5. Two classes on unrelated superclass chains cannot share
+// an instance. An interface can still be implemented by a subclass.
+priv fn possible_cast(mut symbols: Symbols, mut path: classpath.ClassPath, from_ty: Type, to: Type) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if from_ty.base == .Null { return true }
+    let source = Type { base: from_ty.base, rank: from_ty.rank }
+    let target = Type { base: to.base, rank: to.rank }
+    if convertible(mut symbols, mut path, source, target)? || convertible(mut symbols, mut path, target, source)? { return true }
+    if source.rank != target.rank { return false }
+    let .Class(left) = source.base else { return false }
+    let .Class(right) = target.base else { return false }
+    if !complete(mut symbols, mut path, left)? || !complete(mut symbols, mut path, right)? { return true }
+    let .Some(a) = symbols.classes.get_view(left) else { return false }
+    let .Some(b) = symbols.classes.get_view(right) else { return false }
+    (a.flags | b.flags) & (FINAL | INTERFACE) == INTERFACE
+}
+
+priv fn reifiable(symbols: Symbols, ty: Type) -> bool {
+    if ty.form == 0 { return true }
+    let .Some(args) = type_arguments(symbols.types, ty) else { return false }
+    for arg in args {
+        if arg.form == 0 { return false }
+        let .Wildcard(variance, bound) = generic(symbols.types, arg) else { return false }
+        if variance == .Any { continue }
+        if variance != .Extends || bound.form != 0 || bound.rank != 0 || !(bound.base is .Class(name) && symbols.names.text(name) == "java/lang/Object") { return false }
+    }
+    true
+}
+
+// For a non-reifiable downcast all target arguments must be determined
+// by the static type of the operand, e.g. List<String> to ArrayList<String>.
+priv fn checked_test(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, target: Type) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if reifiable(symbols, target) { return true }
+    if type_variable(symbols.types, target).is_some() { return convertible(mut symbols, mut path, source, target)? }
+    let .Class(parent) = source.base else { return false }
+    let .Class(child) = target.base else { return false }
+    if source.rank != target.rank || source.form == 0 { return false }
+    if convertible(mut symbols, mut path, source, target)? { return true }
+    let params = applied_parameters(symbols, child)
+    let declared = self_type(mut symbols, child)
+    let base = as_super(mut symbols, mut path, declared, parent)?
+    let bindings = Bindings {}
+    infer_arguments(symbols.types, params, base, source, mut bindings)
+    if bindings.values.len() != (params.end - params.start).to_u64() { return false }
+    let inferred = substitute(mut symbols.types, bindings, declared)
+    convertible(mut symbols, mut path, inferred, Type { base: target.base, form: target.form })?
+}
+
+priv fn check_instanceof(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, pos: Position, source: Type, target: Type)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if source == ERROR || target == ERROR { return }
+    if !reference(source) || !possible_cast(mut symbols, mut path, source, target)? {
+        report_conversion(mut log, symbols, ConversionFailure { pos, source, target })
+    } else if !checked_test(mut symbols, mut path, source, target)? {
+        let a = type_text(symbols, source)
+        let b = type_text(symbols, target)
+        log.error(pos, "instanceof.reifiable.not.safe", "$a cannot be safely cast to $b", "$a, $b")
+    }
+}

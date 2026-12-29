@@ -510,6 +510,14 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             let b = p.expr(mut ctx, t.child(item, .ElseExpression))
             .Conditional(cond, a, b, false, ERROR)
         }
+        .InstanceofExpression => {
+            let target = t.child(item, .Target)
+            let value = p.expr(mut ctx, t.child(item, .Expression))
+            let ty = if t.kind(target) == .TypePattern && t.kind(t.child(target, .Name)) == .UnderscoreKw {
+                p.ty(mut ctx, t.child(target, .Type))
+            } else { p.ty(mut ctx, target) }
+            return add_expr(mut ctx.trees, Expr { pos: p.type_position(target), kind: .InstanceOf(value, ty) })
+        }
         .CastExpression => {
             let ty = p.ty(mut ctx, t.child(item, .Type), .Some(pos))
             .Cast(ty, p.expr(mut ctx, t.child(item, .Expression)))
