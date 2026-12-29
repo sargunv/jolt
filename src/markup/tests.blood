@@ -28,7 +28,14 @@ test "literal tag spellings do not hide later Markdown HTML elements" {
     let element = "<code>literal    spaces inside a long element and   more words</code>"
     for prefix in ["`<code>`", "\\<code>", "[link](<code>)", "[link](ref \"<code>\")"] {
         let source = "class C {\n  /// Start with $prefix and then $element after.\n  void m() {}\n}"
-        let actual = formatted(source, FormatOptions { line_width: 45 })
+        let actual = render_tree(parse(source), FormatOptions { line_width: 45 })
         assert actual.contains("Start with $prefix and\n  /// then $element\n  /// after.")
+    }
+}
+
+test "a Markdown hard break survives splitting an inline link into words" {
+    for next in ["ordinary text", "x | y\n/// --- | ---"] {
+        let source = "/// See {@link A}  \n/// $next\nclass A {}\n"
+        assert render_tree(parse(source), FormatOptions {}) == source
     }
 }

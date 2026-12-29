@@ -179,7 +179,7 @@ priv fn label_words(source: str, lines: [DocLine], nodes: [Mark]) -> Option<Vec<
     .Some(move words)
 }
 
-priv fn emit_label(mut f: Flow, mut d: Docs, name: MarkSpan, rich: RichTag, join: Join, sticky: bool) -> bool {
+priv fn emit_label(mut f: Flow, mut d: Docs, name: MarkSpan, rich: RichTag, end: Pos, join: Join, sticky: bool) -> bool {
     let .Some(close) = rich.close else { return false }
     let .Some(words) = label_words(d.source, f.lines, rich.content) else { return false }
     f.word(mut d, name, join, sticky)
@@ -196,6 +196,8 @@ priv fn emit_label(mut f: Flow, mut d: Docs, name: MarkSpan, rich: RichTag, join
         f.word(mut d, span, .Wrap, keep)
         last = span.end
     }
+    // The paragraph can extend a word through a Markdown hard break.
+    close.end = end
     f.word(mut d, close, if close.start == last { .None } else { .Space }, false)
     true
 }
@@ -263,7 +265,7 @@ priv fn paragraph(mut d: Docs, mut f: Flow, tree: DocTree, m: MdText, para: Para
         }
         let label = false
         if word == PLACEHOLDER && m.inline_at(start) is .Some(pair) {
-            label = emit_label(mut f, mut d, pair.0, tree.rich[pair.1], join, sticky)
+            label = emit_label(mut f, mut d, pair.0, tree.rich[pair.1], span.end, join, sticky)
         }
         if !label { f.word(mut d, span, join, sticky) }
         after_error = m.erroneous_before(at)

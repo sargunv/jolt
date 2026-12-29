@@ -76,10 +76,7 @@ pub fn Flow.blank(mut f: Flow, mut d: Docs) {
 }
 
 priv fn Flow.frame(f: Flow, mut d: Docs, indent: u64) -> Doc {
-    let .Some(span) = f.prefix else {
-        return d.literal(" *                         "[0..3 + indent], 0)
-    }
-    let prefix = d.text(span)
+    let prefix = if f.prefix is .Some(span) { d.text(span) } else { d.literal(" * ", 0) }
     if indent == 0 { return prefix }
     d.concat([prefix, d.literal(" ".repeat(indent), 0)])
 }

@@ -56,19 +56,19 @@ priv fn starts_switch_label(p: Parser) -> bool {
     p.current() is .CaseKw | .DefaultKw
 }
 
-/// Whether the switch label at the current token ends with `->` rather
-/// than `:`.
+/// A run of colon labels forms one group up to the first arrow rule.
 priv fn switch_label_is_rule(p: Parser) -> bool {
-    first_top_level_colon_or(p, p.pos, token_set([.Arrow, .RBrace, .RParen, .RBracket])) == .Arrow
+    let ends = token_set([.Arrow, .RBrace, .RParen, .RBracket])
+    first_top_level_colon_or(p, p.pos + 1, ends) == .Arrow
 }
 
-/// The first token from `index` on, outside brackets and type arguments,
-/// that is in `ends` or is a `:` that closes no conditional `?`; EOF if
-/// there is none. Bracketed groups are skipped through the lookahead
-/// table, so a scan is linear in the tokens outside them.
+/// Skip bracketed groups and conditional colons. A wildcard is followed
+/// by a bound, comma or closing angle. Counting opening angles instead
+/// would mistake a comparison for a type argument list.
 priv fn first_top_level_colon_or(p: Parser, start: u64, ends: TokenSet) -> Kind {
     let index = start
-    let (conditionals, angles) = (0u64, 0u64)
+    let conditionals = 0u64
+    let following_label = false
     loop {
         let kind = p.kind_at(index)
         match kind {
@@ -78,9 +78,17 @@ priv fn first_top_level_colon_or(p: Parser, start: u64, ends: TokenSet) -> Kind 
                 continue
             }
             _ if ends.contains(kind) => return kind,
-            .Lt => angles += 1,
-            _ if angles > 0 => angles = angles.saturating_sub(gt_count(kind)),
-            .Question => conditionals += 1,
+            // Recovery can consume the next label if its predecessor
+            // lost a delimiter. Never scan through a second one.
+            .DefaultKw if p.kind_at(index - 1) == .Comma => {} // case null, default
+            .CaseKw | .DefaultKw => {
+                if following_label { return kind }
+                following_label = true
+            }
+            .Question => {
+                let next = p.kind_at(index + 1)
+                if !(next is .ExtendsKw | .SuperKw | .Comma) && !is_gt_family(next) { conditionals += 1 }
+            }
             .Colon if conditionals > 0 => conditionals -= 1,
             .Colon => return kind,
             _ => {}

@@ -44,6 +44,7 @@ priv fn open_fence(block: str) -> bool {
 /// reverse pass. An unmatched opener never rescans the rest of a paragraph.
 priv fn tick_pairs(text: str) -> Map<u64, u64> {
     let pairs = Map.new<u64, u64>()
+    if !text.contains("`") { return move pairs }
     let next = Map.new<u64, u64>()
     let i = text.len()
     while i > 0 {
