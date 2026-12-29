@@ -109,6 +109,7 @@ priv struct Member {
     priv name: Name
     priv descriptor: Name
     priv flags: u16
+    priv interface: bool = false
 }
 
 @derive(Copy)

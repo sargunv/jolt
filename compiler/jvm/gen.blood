@@ -193,9 +193,17 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, names: Names, trees: Trees, id
             emit_receiver(mut code, mut pool, names, trees, target, is_static)?
             let consumed = emit_arguments(mut code, mut pool, names, trees, args)?
             if !is_static { consumed += 1 }
-            let index = pool.put(names, .Method(method.owner, method.name, method.descriptor))?
-            emit(mut code, if is_static { 0xb8 } else { 0xb6 }, consumed, expr.ty)?
+            let reference: Constant = if method.interface {
+                .InterfaceMethod(method.owner, method.name, method.descriptor)
+            } else { .Method(method.owner, method.name, method.descriptor) }
+            let index = pool.put(names, reference)?
+            let opcode: u8 = if is_static { 0xb8 } else if method.interface { 0xb9 } else { 0xb6 }
+            emit(mut code, opcode, consumed, expr.ty)?
             code.instructions.push_u16_be(index)
+            if opcode == 0xb9 {
+                code.instructions.push_byte(consumed.to_u8())
+                code.instructions.push_byte(0)
+            }
         }
         .Error | .This | .Constructor(_, _) | .Ident(_) | .Select(_, _) | .Call(_, _, _) | .Type(_) => fail .Code
     }

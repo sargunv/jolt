@@ -321,7 +321,9 @@ priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element, negated: bo
             let receiver = t.child(form, .Receiver)
             let target: Option<ExprId> = if receiver == .Empty { .None } else { .Some(p.expr(mut ctx, receiver)) }
             let name = p.identifier(t.child(form, .Name), mut ctx.symbols.names)
-            .Call(target, name, p.args(mut ctx, form))
+            let at = if receiver == .Empty { pos } else { p.position(t.child(form, .Dot)) }
+            let args = p.args(mut ctx, form)
+            return add_expr(mut ctx.trees, Expr { pos: at, kind: .Call(target, name, args) })
         }
         _ => {
             p.unsupported(mut ctx.log, item)

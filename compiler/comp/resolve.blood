@@ -59,25 +59,188 @@ priv fn find_field(mut symbols: Symbols, mut path: classpath.ClassPath, owner: N
 
 @derive(Copy)
 priv struct Selected {
+    priv interface: bool
     priv descriptor: Name
     priv flags: u16
     priv result: Type
 }
 
-priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, owner: Name, name: Name, params: [Type]) -> Option<Selected>
+// Occupied indices are stable during attribution. A reference to a method
+// must survive completion of other classes mentioned in its signature.
+@derive(Copy)
+priv struct MethodId {
+    priv class: u64
+    priv index: u64
+}
+
+priv fn method_at(classes: [ClassSymbol], id: MethodId) -> view MethodSymbol from { classes } {
+    let class: view ClassSymbol = classes[id.class]
+    let method: view MethodSymbol = class.methods[id.index]
+    method
+}
+
+priv fn accessible(names: Names, caller: Name, owner: Name, flags: u16) -> bool {
+    if caller == owner || flags & PUBLIC != 0 { return true }
+    if flags & PRIVATE != 0 { return false }
+    let a = names.text(caller)
+    let b = names.text(owner)
+    a[0..a.rfind("/") ?? 0] == b[0..b.rfind("/") ?? 0]
+}
+
+priv fn methods_named(mut symbols: Symbols, mut path: classpath.ClassPath, owner: Name, name: Name) -> Vec<MethodId>
     needs { std.sys.Fs } fails { classpath.Error } {
-    let current = owner
+    let result: Vec<MethodId> = []
+    let constructor = symbols.names.text(name) == "<init>"
+    let pending: Vec<Name> = [owner]
     let seen: Set<Name> = Set.new()
-    while seen.insert(current) && complete(mut symbols, mut path, current)? {
-        let .Some(symbol) = symbols.classes.get_view(current) else { break }
-        for method in symbol.methods {
-            if method.name == name && method.params.view_of() == params {
-                return .Some(Selected { descriptor: method.descriptor, flags: method.flags, result: method.result })
+    while (try pending.pop()).ok() is .Some(current) {
+        if !seen.insert(current) || !complete(mut symbols, mut path, current)? { continue }
+        let .Some(class) = symbols.classes.index_of_opt(current) else { continue }
+        let symbol = symbols.classes.values_view()[class]
+        for index in 0..symbol.methods.len() {
+            let method = symbol.methods[index]
+            if method.name != name || method.flags & BRIDGE != 0 { continue }
+            if current != owner {
+                if method.flags & PRIVATE != 0 { continue }
+                if symbol.flags & INTERFACE != 0 && method.flags & STATIC != 0 { continue }
+            }
+            result.push(MethodId { class, index })
+        }
+        if constructor { break }
+        for interface in symbol.interfaces { pending.push(interface) }
+        if symbol.parent is .Some(parent) { pending.push(parent) }
+    }
+    result
+}
+
+@derive(Copy)
+priv enum Applicability {
+    Applicable
+    Arity
+    Mismatch(Type, Type)
+    Hidden
+}
+
+priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, caller: Name, id: MethodId, actual: [Type]) -> Applicability
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if method_at(symbols.classes.values_view(), id).params.len() != actual.len() { return .Arity }
+    for i in 0..actual.len() {
+        let formal = method_at(symbols.classes.values_view(), id).params[i]
+        if !convertible(mut symbols, mut path, actual[i], formal)? { return .Mismatch(actual[i], formal) }
+    }
+    let owner = symbols.classes.keys_view()[id.class]
+    if !accessible(symbols.names, caller, owner, method_at(symbols.classes.values_view(), id).flags) { return .Hidden }
+    .Applicable
+}
+
+priv fn more_specific(mut symbols: Symbols, mut path: classpath.ClassPath, a: MethodId, b: MethodId) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let n = method_at(symbols.classes.values_view(), a).params.len()
+    for i in 0..n {
+        let left = method_at(symbols.classes.values_view(), a).params[i]
+        let right = method_at(symbols.classes.values_view(), b).params[i]
+        if !convertible(mut symbols, mut path, left, right)? { return false }
+    }
+    true
+}
+
+priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    caller: Name, owner: Name, name: Name, args: Arguments, pos: Position, actual: [Type]) -> Option<Selected>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    for arg in actual { if arg == ERROR { return .None } }
+    let candidates = methods_named(mut symbols, mut path, owner, name)?
+    let failures: Vec<Applicability> = []
+    let best: Option<MethodId> = .None
+    for id in candidates {
+        let result = applicable(mut symbols, mut path, caller, id, actual)?
+        failures.push(result)
+        if !(result is .Applicable) { continue }
+        if best is .Some(previous) {
+            if more_specific(mut symbols, mut path, previous, id)? { continue }
+            if !more_specific(mut symbols, mut path, id, previous)? { continue }
+        }
+        best = .Some(id)
+    }
+    let .Some(chosen) = best else {
+        report_no_method(mut log, symbols, pos, owner, name, actual, candidates, failures)
+        return .None
+    }
+    // A later overload can dominate several earlier incomparable choices.
+    // A unique winner must dominate every other applicable signature.
+    for i in 0..candidates.len() {
+        if !(failures[i] is .Applicable) { continue }
+        let other = candidates[i]
+        if more_specific(mut symbols, mut path, chosen, other)? { continue }
+        let a = method_text(symbols.names, method_at(symbols.classes.values_view(), chosen))
+        let b = method_text(symbols.names, method_at(symbols.classes.values_view(), other))
+        let what = symbols.names.text(name)
+        let where = symbols.names.text(owner).to_owned().replace("/", ".")
+        log.error(pos, "ref.ambiguous", "reference to $what is ambiguous",
+            "$what, kindname.method, $a, $where, kindname.method, $b, $where")
+        return .None
+    }
+    let method = method_at(symbols.classes.values_view(), chosen)
+    for i in 0..actual.len() {
+        let arg = trees.arguments[args.start.to_u64() + i]
+        convert(mut trees, arg, method.params[i])
+    }
+    let .Some(site) = symbols.classes.get_view(owner) else { return .None }
+    .Some(Selected { descriptor: method.descriptor, flags: method.flags, result: method.result, interface: site.flags & INTERFACE != 0 })
+}
+
+priv fn type_list(names: Names, types: [Type]) -> str {
+    if types.is_empty() { return "compiler.misc.no.args" }
+    let text = ""
+    for ty in types {
+        if !text.is_empty() { text.push(",") }
+        text.push(type_text(names, ty))
+    }
+    text
+}
+
+priv fn report_no_method(mut log: Diagnostics, symbols: Symbols, pos: Position, owner: Name, name: Name,
+    actual: [Type], candidates: [MethodId], failures: [Applicability]) {
+    let names = symbols.names
+    let ctor = names.text(name) == "<init>"
+    let kind = if ctor { "kindname.constructor" } else { "kindname.method" }
+    let where = names.text(owner).to_owned().replace("/", ".")
+    let what = if ctor { where.clone() } else { names.text(name).to_owned() }
+    let args = type_list(names, actual)
+    if candidates.is_empty() {
+        let list = if actual.is_empty() { "" } else { args.clone() }
+        log.error(pos, "cant.resolve.location.args", "cannot find method $what($list)",
+            "$kind, $what, , $list, (compiler.misc.location: kindname.class, $where, null)")
+        return
+    }
+    let reasons = ""
+    for i in 0..candidates.len() {
+        let method = method_at(symbols.classes.values_view(), candidates[i])
+        let signature = method_text(names, method).replace("<init>", where)
+        let reason = match failures[i] {
+            .Applicable => continue
+            .Arity => "(compiler.misc.arg.length.mismatch)"
+            .Mismatch(source, target) => {
+                let a = type_text(names, source)
+                let b = type_text(names, target)
+                let key = if numeric(source) && numeric(target) { "possible.loss.of.precision" } else { "inconvertible.types" }
+                "(compiler.misc.no.conforming.assignment.exists: (compiler.misc.$key: $a, $b))"
+            }
+            .Hidden => {
+                let access = modifiers_text(method.flags & ACCESS)
+                if candidates.len() == 1 {
+                    log.error(pos, "report.access", "$signature has $access access in $where", "$signature, $access, $where")
+                    return
+                }
+                "(compiler.misc.report.access: $signature, $access, $where)"
             }
         }
-        if symbols.names.text(name) == "<init>" { break }
-        let .Some(parent) = symbol.parent else { break }
-        current = parent
+        if candidates.len() == 1 {
+            let formal = type_list(names, method.params)
+            log.error(pos, "cant.apply.symbol", "cannot apply $signature to $args", "$kind, $what, $formal, $args, kindname.class, $where, $reason")
+            return
+        }
+        if i != 0 { reasons.push(",") }
+        reasons.push("(compiler.misc.inapplicable.method: $kind, $where, $signature, $reason)")
     }
-    .None
+    log.error(pos, "cant.apply.symbols", "no suitable method found for $what($args)", "$kind, $what, $args,{${reasons}}")
 }

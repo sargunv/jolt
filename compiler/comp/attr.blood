@@ -95,7 +95,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 value = add_expr(mut trees, operation)
                 expr.kind = .Assign(.Assign, left, value)
             }
-            assign(mut trees, mut log, symbols.names, value, ty)
+            assign(mut trees, mut log, mut symbols, mut path, value, ty)?
             expr.ty = ty
         }
         .Update(operand, _, _) => {
@@ -130,6 +130,12 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 return ERROR
             }
             if find_field(mut symbols, mut path, owner, name)? is .Some(field) {
+                if !accessible(symbols.names, env.owner, owner, field.flags) {
+                    let what = symbols.names.text(name)
+                    let access = modifiers_text(field.flags & ACCESS)
+                    let where = symbols.names.text(owner).to_owned().replace("/", ".")
+                    log.error(expr.pos, "report.access", "$what has $access access in $where", "$what, $access, $where")
+                }
                 if field.flags & STATIC == 0 && expression(trees, receiver).kind is .Type(_) {
                     log.error(expr.pos, "non-static.cant.be.ref", "non-static field referenced from a static context")
                 }
@@ -162,11 +168,9 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             }
             let name = symbols.names.intern("<init>")
             let params = attr_arguments(mut symbols, mut path, mut trees, mut log, env, args)?
-            if find_method(mut symbols, mut path, owner, name, params)? is .Some(method) {
+            if find_method(mut symbols, mut path, mut trees, mut log, env.owner, owner, name, args, expr.pos, params)? is .Some(method) {
                 expr.kind = .Construct(Member { owner, name, descriptor: method.descriptor, flags: method.flags }, args)
                 expr.ty = if target is .New(_) { Type { base: .Class(owner) } } else { VOID }
-            } else {
-                missing_member(mut log, symbols.names, expr.pos, "constructor", name, owner)
             }
         }
         .Call(target, name, args) => {
@@ -183,14 +187,12 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 static_only = expression(trees, receiver).kind is .Type(_)
             }
             let params = attr_arguments(mut symbols, mut path, mut trees, mut log, env, args)?
-            if find_method(mut symbols, mut path, owner, name, params)? is .Some(method) {
+            if find_method(mut symbols, mut path, mut trees, mut log, env.owner, owner, name, args, expr.pos, params)? is .Some(method) {
                 if static_only && method.flags & STATIC == 0 {
                     log.error(expr.pos, "non-static.cant.be.ref", "non-static method referenced from a static context")
                 }
-                expr.kind = .Invoke(target, Member { owner, name, descriptor: method.descriptor, flags: method.flags }, args)
+                expr.kind = .Invoke(target, Member { owner, name, descriptor: method.descriptor, flags: method.flags, interface: method.interface }, args)
                 expr.ty = method.result
-            } else {
-                missing_member(mut log, symbols.names, expr.pos, "method", name, owner)
             }
         }
     }
@@ -209,8 +211,10 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 let field = symbols.classes.values_view()[index].fields[i]
                 let env = Env { owner: decl.binary, package: decl.package, result: field.ty, is_static: field.flags & STATIC != 0 }
                 let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)?
-                assign(mut trees, mut log, symbols.names, id, field.ty)
-                if field.flags & FINAL != 0 && expression(trees, id).kind is .Literal(value) {
+                assign(mut trees, mut log, mut symbols, mut path, id, field.ty)?
+                let constant_type = numeric(field.ty) || field.ty == BOOLEAN ||
+                    (field.ty.rank == 0 && field.ty.base is .Class(name) && symbols.names.text(name) == "java/lang/String")
+                if constant_type && field.flags & FINAL != 0 && expression(trees, id).kind is .Literal(value) {
                     let classes = symbols.classes.values_view_mut()
                     classes[index].fields[i].constant = .Some(value)
                 }
@@ -247,7 +251,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
 priv fn attr_condition(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, env: Env, id: ExprId)
     needs { std.sys.Fs } fails { classpath.Error } {
     let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)?
-    assign(mut trees, mut log, symbols.names, id, BOOLEAN)
+    assign(mut trees, mut log, mut symbols, mut path, id, BOOLEAN)?
 }
 
 // A lexical block owns the tail of the local scope and its JVM slots.
@@ -276,7 +280,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 env.locals.insert(v.name, Local { ty, index: env.slot, constant: v.flags & FINAL != 0 && var.init.is_some() })
                 if var.init is .Some(init) {
                     let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, init)?
-                    assign(mut trees, mut log, symbols.names, init, ty)
+                    assign(mut trees, mut log, mut symbols, mut path, init, ty)?
                 }
                 let decl = var
                 decl.variable.ty = ty
@@ -305,7 +309,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 if value is .Some(id) {
                     let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)?
                     if env.result == VOID { log.error(stmt.pos, "unexpected.ret.val", "unexpected return value") }
-                    else { assign(mut trees, mut log, symbols.names, id, env.result) }
+                    else { assign(mut trees, mut log, mut symbols, mut path, id, env.result)? }
                 } else if env.result != VOID {
                     log.error(stmt.pos, "missing.ret.val", "missing return value")
                 }

@@ -106,18 +106,43 @@ priv fn convert(mut trees: Trees, id: ExprId, to: Type) {
     trees.expressions[id.index.to_u64()] = Expr { pos: expr.pos, ty: to, kind }
 }
 
-priv fn assign(mut trees: Trees, mut log: Diagnostics, names: Names, id: ExprId, to: Type) {
+priv fn assign(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols, mut path: classpath.ClassPath, id: ExprId, to: Type)
+    needs { std.sys.Fs } fails { classpath.Error } {
     let expr = expression(trees, id)
     if expr.ty == ERROR || to == ERROR { return }
     if expr.kind is .Type(_) {
         log.error(expr.pos, "cant.resolve.location", "expected a value")
-    } else if widens(expr.ty, to) || fits(expr, to) {
+    } else if convertible(mut symbols, mut path, expr.ty, to)? || fits(expr, to) {
         convert(mut trees, id, to)
     } else {
-        let source = type_text(names, expr.ty)
-        let target = type_text(names, to)
+        let source = type_text(symbols.names, expr.ty)
+        let target = type_text(symbols.names, to)
         let key = if numeric(expr.ty) && numeric(to) { "possible.loss.of.precision" } else { "inconvertible.types" }
         log.error(expr.pos, "prob.found.req", "incompatible types: $source cannot be converted to $target",
             "(compiler.misc.$key: $source, $target)")
     }
+}
+
+// JLS 4.10 and 5.1.5. Array covariance applies only to reference
+// components. A primitive array itself still implements both marker interfaces.
+priv fn convertible(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, target: Type) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if widens(source, target) { return true }
+    if source.rank < target.rank { return false }
+    let .Class(to) = target.base else { return false }
+    if source.rank > target.rank {
+        return symbols.names.text(to) is "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable"
+    }
+    let .Class(start) = source.base else { return false }
+    if symbols.names.text(to) == "java/lang/Object" { return true }
+    let seen: Set<Name> = Set.new()
+    let pending: Vec<Name> = [start]
+    while (try pending.pop()).ok() is .Some(current) {
+        if current == to { return true }
+        if !seen.insert(current) || !complete(mut symbols, mut path, current)? { continue }
+        let .Some(class) = symbols.classes.get_view(current) else { continue }
+        if class.parent is .Some(parent) { pending.push(parent) }
+        for item in class.interfaces { pending.push(item) }
+    }
+    false
 }
