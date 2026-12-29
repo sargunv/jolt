@@ -1,0 +1,15 @@
+namespace jolt_compiler
+
+test "diagnostic columns count UTF-16 units, expand tabs and treat CRLF as one break" {
+    let source = Source { path: "p/Example.java", text: "a\rb\r\n\t𝄞λ?\n" }
+    let lines = Lines.of(source.text)
+    let offset = source.text.find("?")?
+    let here = lines.location(source.text, offset)
+    assert here.byte_column == 7
+    assert here.text == "\t𝄞λ?"
+    let log = Diagnostics {}
+    let pos = Position { file: 0, offset }
+    log.error(pos, "expected", "';' expected", "';'")
+    log.error(pos, "illegal.start.of.expr", "illegal start of expression")
+    assert log.draw([source], [lines]) == "Example.java:3:12: compiler.err.expected: ';'\n1 error\n"
+}

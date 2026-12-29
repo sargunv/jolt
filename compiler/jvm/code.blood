@@ -1,0 +1,63 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: jvm/Code.java
+
+namespace jolt_compiler
+
+@derive(Copy)
+pub struct Line {
+    pub pc: u16
+    pub number: u16
+}
+
+pub struct Code {
+    pub instructions: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub max_locals: u16
+    pub max_stack: u16 = 0
+    pub lines: Vec<Line> = []
+    priv stack: u16 = 0
+}
+
+/// Keep the last line assigned to a given instruction, suppressing
+/// consecutive entries that point to the same source line.
+pub fn Code.line(mut code: Code, number: u64) {
+    let pc = code.instructions.len()
+    if pc > 65535 || number == 0 || number > 65535 { return }
+    let n = code.lines.len()
+    if n != 0 && code.lines[n - 1].pc.to_u64() == pc { let _ = try code.lines.pop() }
+    let count = code.lines.len()
+    if count != 0 && code.lines[count - 1].number.to_u64() == number { return }
+    code.lines.push(Line { pc: pc.to_u16(), number: number.to_u16() })
+}
+
+pub fn Code.emit(mut code: Code, opcode: u8, consumed: u16, produced: u16) fails { Limit } {
+    if code.instructions.len() >= 65535 { fail .Code }
+    assert code.stack >= consumed
+    code.stack -= consumed
+    if produced > std.u16.MAX - code.stack { fail .Stack }
+    code.stack += produced
+    code.max_stack = std.num.max(code.max_stack, code.stack)
+    code.instructions.push_byte(opcode)
+}

@@ -1,0 +1,161 @@
+// /*
+//  * Copyright (c) 2019, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2019, 2021, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: jvm/PoolWriter.java, jvm/PoolConstant.java
+
+namespace jolt_compiler
+
+/// Symbolic references are interned before their dependencies. The key
+/// contains just the information needed to serialize the entry (JVMS 4.4).
+@derive(Copy, Eq, Hash)
+pub enum Constant {
+    Utf8(Name)
+    Integer(u32)
+    Float(u32)
+    Long(u64)
+    Double(u64)
+    Class(Name)
+    String(Name)
+    Field(Name, Name, Name)
+    Method(Name, Name, Name)
+    InterfaceMethod(Name, Name, Name)
+    NameAndType(Name, Name)
+    MethodType(Name)
+    InvokeDynamic(u16, Name, Name)
+    Module(Name)
+    Package(Name)
+}
+
+@derive(Copy, Eq)
+pub enum Limit { Pool, Utf8, Code, Stack, Members }
+
+pub struct Pool {
+    priv indices: Map<Constant, u16> = Map.new()
+    priv next: u32 = 1
+    priv data: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn Pool.reserve(mut pool: Pool, key: Constant) -> u16 fails { Limit } {
+    if pool.indices.lookup(key) is .Some(index) { return index }
+    let index = pool.next
+    pool.next += if key is .Long(_) | .Double(_) { 2 } else { 1 }
+    if pool.next > 65535 { fail .Pool }
+    pool.indices.insert(key, index.to_u16())
+    index.to_u16()
+}
+
+/// javac assigns siblings before their dependencies. Insertion order gives
+/// us the work queue for free, including references discovered while writing.
+pub fn Pool.put(mut pool: Pool, names: Names, key: Constant) -> u16 fails { Limit } {
+    let at = pool.indices.len()
+    let index = pool.reserve(key)?
+    while at < pool.indices.len() {
+        let entry = pool.indices.keys_view()[at]
+        pool.write(names, entry)?
+        at += 1
+    }
+    index
+}
+
+priv fn Pool.reference(mut pool: Pool, tag: u8, key: Constant) fails { Limit } {
+    let index = pool.reserve(key)?
+    pool.data.push_byte(tag)
+    pool.data.push_u16_be(index)
+}
+
+priv fn Pool.member(mut pool: Pool, tag: u8, owner: Name, name: Name, descriptor: Name) fails { Limit } {
+    pool.reference(tag, .Class(owner))?
+    let index = pool.reserve(.NameAndType(name, descriptor))?
+    pool.data.push_u16_be(index)
+}
+
+priv fn Pool.write(mut pool: Pool, names: Names, key: Constant) fails { Limit } {
+    match key {
+        .Utf8(name) => {
+            pool.data.push_byte(1)
+            let at = pool.data.len()
+            pool.data.push_u16_be(0)
+            classpath.put_text(mut pool.data, names.text(name))
+            let size = pool.data.len() - at - 2
+            if size > 65535 { fail .Utf8 }
+            pool.data.put_u16_be(at, size.to_u16())
+        }
+        .Integer(bits) | .Float(bits) => {
+            pool.data.push_byte(if key is .Integer(_) { 3 } else { 4 })
+            pool.data.push_u32_be(bits)
+        }
+        .Long(bits) | .Double(bits) => {
+            pool.data.push_byte(if key is .Long(_) { 5 } else { 6 })
+            pool.data.push_u64_be(bits)
+        }
+        .Class(name) => pool.reference(7, .Utf8(name))?
+        .String(name) => pool.reference(8, .Utf8(name))?
+        .Field(owner, name, desc) => pool.member(9, owner, name, desc)?
+        .Method(owner, name, desc) => pool.member(10, owner, name, desc)?
+        .InterfaceMethod(owner, name, desc) => pool.member(11, owner, name, desc)?
+        .NameAndType(name, desc) => {
+            pool.reference(12, .Utf8(name))?
+            let index = pool.reserve(.Utf8(desc))?
+            pool.data.push_u16_be(index)
+        }
+        .MethodType(desc) => pool.reference(16, .Utf8(desc))?
+        .InvokeDynamic(bootstrap, name, desc) => {
+            let index = pool.reserve(.NameAndType(name, desc))?
+            pool.data.push_byte(18)
+            pool.data.push_u16_be(bootstrap)
+            pool.data.push_u16_be(index)
+        }
+        .Module(name) => pool.reference(19, .Utf8(name))?
+        .Package(name) => pool.reference(20, .Utf8(name))?
+    }
+}
+
+pub fn Pool.emit(pool: Pool, mut out: std.bytes.Bytes) {
+    out.push_u16_be(pool.next.to_u16())
+    out.push_bytes(pool.data)
+}
