@@ -135,6 +135,9 @@ priv enum ArrayKind { Dimensions, Elements }
 @derive(Copy)
 priv enum ExprKind {
     Literal(Constant)
+    Inlined(Name, Constant)
+    Cast(Type, ExprId)
+    Conditional(ExprId, ExprId, ExprId, bool)
     Unary(jolt.Kind, ExprId)
     Binary(jolt.Kind, ExprId, ExprId)
     Concat(ExprId, ExprId)

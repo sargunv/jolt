@@ -165,7 +165,12 @@ priv fn binary(mut trees: Trees, mut log: Diagnostics, mut names: Names, mut exp
     } else if integral(a) && integral(b) && op is .LShift | .RShift | .UnsignedRShift {
         expr.ty = promote(a, INT)
         convert(mut trees, left, expr.ty)
-        convert(mut trees, right, promote(b, INT))
+        // Javac 25 omits the long-count variant of lushr from ConstFold.
+        if op == .UnsignedRShift && a == LONG && b == LONG {
+            convert(mut trees, right, INT)
+            return
+        }
+        convert(mut trees, right, INT)
     } else if numeric(a) && numeric(b) &&
         (comparison(op) || op is .Plus | .Minus | .Star | .Slash | .Percent ||
             (integral(a) && integral(b) && op is .Amp | .Bar | .Caret)) {
@@ -179,7 +184,12 @@ priv fn binary(mut trees: Trees, mut log: Diagnostics, mut names: Names, mut exp
     }
     let .Literal(x) = expression(trees, left).kind else { return }
     let .Literal(y) = expression(trees, right).kind else { return }
-    if x is .Integer(_) | .Long(_) && fold_integer(op, x, y) is .Some(value) { expr.kind = .Literal(value) }
+    let folded = match (x, y) {
+        (.Float(m), .Float(n)) => fold_float(op, std.f32.from_bits(m).to_f64(), std.f32.from_bits(n).to_f64(), true)
+        (.Double(m), .Double(n)) => fold_float(op, std.f64.from_bits(m), std.f64.from_bits(n), false)
+        _ => fold_integer(op, x, y)
+    }
+    if folded is .Some(value) { expr.kind = .Literal(value) }
 }
 
 priv fn is_string(names: Names, ty: Type) -> bool {
@@ -200,4 +210,40 @@ priv fn append_constant(mut units: Vec<u16>, names: Names, expr: Expr) -> bool {
         _ => return false
     }
     true
+}
+
+priv fn fold_float(op: jolt.Kind, x: f64, y: f64, single: bool) -> Option<Constant> {
+    if comparison(op) {
+        let result = match op {
+            .EqEq => x == y
+            .BangEq => x != y
+            .Lt => x < y
+            .Gt => x > y
+            .LtEq => x <= y
+            _ => x >= y
+        }
+        return .Some(bool_constant(result))
+    }
+    if single {
+        let a = x.to_f32()
+        let b = y.to_f32()
+        let result = match op {
+            .Plus => a + b
+            .Minus => a - b
+            .Star => a * b
+            .Slash => a / b
+            .Percent => a % b
+            _ => return .None
+        }
+        return .Some(.Float(if result.is_nan() { 0x7fc00000 } else { result.to_bits() }))
+    }
+    let result = match op {
+        .Plus => x + y
+        .Minus => x - y
+        .Star => x * y
+        .Slash => x / y
+        .Percent => x % y
+        _ => return .None
+    }
+    .Some(.Double(if result.is_nan() { 0x7ff8000000000000 } else { result.to_bits() }))
 }

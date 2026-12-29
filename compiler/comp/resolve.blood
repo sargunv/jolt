@@ -183,7 +183,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let method = method_at(symbols.classes.values_view(), chosen)
     for i in 0..actual.len() {
         let arg = trees.arguments[args.start.to_u64() + i]
-        convert(mut trees, arg, method.params[i])
+        convert(mut trees, arg, method.params[i], true)
     }
     let .Some(site) = symbols.classes.get_view(chosen.site) else { return .None }
     .Some(Selected { owner: chosen.site, descriptor: method.descriptor, flags: method.flags, result: method.result, interface: site.flags & INTERFACE != 0 })

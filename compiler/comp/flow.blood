@@ -116,6 +116,14 @@ priv fn Flow.variable(f: Flow, expr: Expr) -> Option<u64> {
 priv fn Flow.expr(mut f: Flow, mut log: Diagnostics, id: ExprId) {
     let e = expression(f.trees, id)
     match e.kind {
+        .Conditional(cond, yes, no, _) => {
+            f.expr(mut log, cond)
+            let entry = f.state.clone()
+            f.expr(mut log, yes)
+            let left = std.mem.replace(mut f.state, move entry)
+            f.expr(mut log, no)
+            f.join(left)
+        }
         .Array(_, args, _) => {
             for i in args.start..args.end {
                 let arg = f.trees.arguments[i.to_u64()]

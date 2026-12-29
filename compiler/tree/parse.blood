@@ -333,7 +333,23 @@ priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element, negated: bo
             return add_expr(mut ctx.trees, Expr { pos: p.position(operator), kind: .Binary(t.kind(operator), left, right) })
         }
         .NameExpression => .Ident(p.identifier(t.child(item, .Identifier), mut ctx.symbols.names))
-        .ParenthesizedExpression => return p.expr(mut ctx, t.child(item, .Expression))
+        .ParenthesizedExpression => {
+            let id = p.expr(mut ctx, t.child(item, .Expression))
+            if expression(ctx.trees, id).kind is .Conditional(cond, a, b, _) {
+                ctx.trees.expressions[id.index.to_u64()].kind = .Conditional(cond, a, b, true)
+            }
+            return id
+        }
+        .ConditionalExpression => {
+            let cond = p.expr(mut ctx, t.child(item, .Condition))
+            let a = p.expr(mut ctx, t.child(item, .ThenExpression))
+            let b = p.expr(mut ctx, t.child(item, .ElseExpression))
+            .Conditional(cond, a, b, false)
+        }
+        .CastExpression => {
+            let ty = p.ty(mut ctx, t.child(item, .Type))
+            .Cast(ty, p.expr(mut ctx, t.child(item, .Expression)))
+        }
         .FieldAccessExpression => {
             let receiver = p.expr(mut ctx, t.child(item, .Receiver))
             let name = p.identifier(t.child(item, .Name), mut ctx.symbols.names)

@@ -105,3 +105,26 @@ pub fn ClassFile.symbol(file: ClassFile, index: u16, tag: u8) -> str fails { Mal
     let at = file.offset(index, tag)?
     file.text(std.bytes.load_u16_be(file.bytes, at))?
 }
+
+/// Read the literal in a ConstantValue attribute (JVMS 4.7.2). Keep
+/// floating-point bit patterns and the UTF-16 contents of Java strings.
+pub enum Literal {
+    Integer(u32)
+    Float(u32)
+    Long(u64)
+    Double(u64)
+    String(Vec<u16>)
+}
+
+pub fn ClassFile.literal(file: ClassFile, index: u16) -> Literal fails { Malformed } {
+    let at = (file.offsets.get(index.to_u64()) ?? 0).to_u64()
+    if at == 0 { fail Malformed { at } }
+    match file.bytes[at] {
+        3 => .Integer(std.bytes.load_u32_be(file.bytes, at + 1))
+        4 => .Float(std.bytes.load_u32_be(file.bytes, at + 1))
+        5 => .Long(std.bytes.load_u64_be(file.bytes, at + 1))
+        6 => .Double(std.bytes.load_u64_be(file.bytes, at + 1))
+        8 => .String(decode_units(file.utf8(std.bytes.load_u16_be(file.bytes, at + 1))?)?)
+        _ => fail Malformed { at }
+    }
+}

@@ -153,3 +153,10 @@ priv fn merge_locals(mut code: Code, other: [Type]) {
         if code.locals[i] != other[i] { code.locals[i] = ERROR }
     }
 }
+
+// All jumps to an unconditional forward branch share its destination.
+priv fn forward(mut code: Code) -> Vec<u64> fails { Limit } {
+    let exits = std.mem.replace(mut code.pending, [])
+    exits.push(jump(mut code, 0xa7, 0)?)
+    exits
+}
