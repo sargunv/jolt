@@ -1,0 +1,200 @@
+namespace jolt
+
+/// A run of /// lines waits for the next printed token. A normalization
+/// can change which declaration follows it.
+@derive(Copy)
+priv struct PendingRun {
+    priv slot: Doc
+    priv head: u64
+    priv end: u64
+    priv before: Option<u32>
+}
+
+/// Rules emit syntax through node, token and fmt. Only these entry points,
+/// removed, verbatim and the comment helpers decide where comments print.
+pub struct Formatter {
+    priv t: view Tree
+    priv d: Docs
+    priv comments: Comments
+    priv regions: Vec<Span>
+    priv emitted: Vec<u8>
+    priv by_verbatim: std.BitSet = std.BitSet.new()
+    priv last_token: Option<u32> = .None
+    priv pending: Option<PendingRun> = .None
+    priv members: Vec<Member> = []
+    // Each nested list borrows the tail and releases it after concatenation.
+    priv parts: Vec<Doc> = []
+    priv has_types: bool
+}
+
+priv fn special_trivia(t: Tree, token: u32, kind: TriviaKind) -> view str from { t } {
+    for piece in t.leading(token) {
+        if piece.kind == kind { return piece.span.text(t.source) }
+    }
+    ""
+}
+
+/// Format all represented syntax, including recovered pieces. The sink
+/// returns false to stop printing as soon as a difference is found.
+pub fn format_parsed(t: Tree, options: FormatOptions, write: view str -> bool) -> bool {
+    let comments = place_comments(t)
+    let f = Formatter {
+        t
+        d: Docs.new(t.source, t.tokens.len())
+        regions: ignore_regions(t, comments)
+        emitted: Vec.filled(comments.list.len(), 0)
+        comments: move comments
+        has_types: declares_type(t)
+    }
+    let root = f.node(t.root())
+    f.settle(.None)
+    for count in f.emitted { assert count == 1 }
+    let bom = special_trivia(t, 0, .ByteOrderMark)
+    if !bom.is_empty() && !write(bom) { return false }
+    let eof = (t.tokens.len() - 1).to_u32()
+    let open = eof > 0 && t.token(eof - 1).span.end == t.source.len() && is_open_literal(t, eof - 1)
+    if !render(f.d, root, options, !open, write) { return false }
+    let sub = special_trivia(t, eof, .TrailingSubstitute)
+    sub.is_empty() || write(sub)
+}
+
+pub fn Formatter.node(mut f: Formatter, id: u32) -> Doc {
+    if f.t.node(id).malformed { return f.verbatim_with_comments(id) }
+    if !f.comments.has(.Node(id)) { return format_node(mut f, id) }
+    let before = f.leading_comments(id)
+    let body = format_node(mut f, id)
+    let after = f.trailing_comments(id)
+    f.d.concat([before, body, after])
+}
+
+pub fn Formatter.token(mut f: Formatter, id: u32) -> Doc {
+    let element = Element.Token(id)
+    let attached = f.comments.has(element)
+    let before = if attached { f.comments_on(element, .Leading) } else { NIL }
+    if f.pending.is_some() { f.settle(.Some(id)) }
+    f.last_token = .Some(id)
+    let text = f.d.text(f.t.token(id).span)
+    if !attached { return text }
+    let after = f.comments_on(element, .Trailing)
+    f.d.concat([before, text, after])
+}
+
+pub fn Formatter.fmt(mut f: Formatter, element: Element) -> Doc {
+    match element {
+        .Node(n) => f.node(n)
+        .Token(i) => f.token(i)
+        .Empty => NIL
+    }
+}
+
+pub fn Formatter.field(mut f: Formatter, node: u32, name: Field) -> Doc {
+    f.fmt(f.t.field(node, name))
+}
+
+pub fn Formatter.leading_comments(mut f: Formatter, node: u32) -> Doc {
+    f.comments_on(.Node(node), .Leading)
+}
+
+pub fn Formatter.trailing_comments(mut f: Formatter, node: u32) -> Doc {
+    f.comments_on(.Node(node), .Trailing)
+}
+
+priv fn has_side(c: Comments, element: Element, side: Side) -> bool {
+    let (start, end) = positions(c, element, side)
+    start < end
+}
+
+priv fn comments_break(c: Comments, element: Element, side: Side) -> bool {
+    let (start, end) = positions(c, element, side)
+    for pos in start..end {
+        if c.list[c.attachments[pos].index].placement.layout != .Inline { return true }
+    }
+    false
+}
+
+pub fn Formatter.has_comments_within(f: Formatter, node: u32) -> bool {
+    if f.comments.has(.Node(node)) { return true }
+    let (start, end) = within(f.comments, f.t.span(node))
+    start < end
+}
+
+pub fn Formatter.blank_line_before(f: Formatter, element: Element) -> bool {
+    let (start, end) = positions(f.comments, element, .Leading)
+    if start < end {
+        return f.comments.list[f.comments.attachments[start].index].lines_before >= 2
+    }
+    let .Some(first) = f.t.first(element) else { return false }
+    let newlines = 0u64
+    for piece in f.t.leading(first) {
+        let kind = piece.kind
+        if kind == .Newline { newlines += 1 }
+        else if is_comment(kind) { newlines = 0 }
+    }
+    newlines >= 2
+}
+
+pub fn Formatter.in_region(f: Formatter, offset: u64) -> bool {
+    let i = f.regions.view_of().partition_point { span => span.end <= offset }
+    i < f.regions.len() && f.regions[i].start <= offset
+}
+
+pub fn Formatter.ignored(f: Formatter, node: u32) -> bool {
+    f.t.first(.Node(node)) is .Some(i) && f.in_region(f.t.token(i).span.start)
+}
+
+@derive(Copy)
+pub struct ListItem {
+    priv node: u32
+    priv elide: bool = false
+}
+
+@derive(Copy)
+pub struct Separator {
+    priv prev: u32
+    priv next: u32
+    priv prev_index: u64
+    priv next_index: u64
+    priv blank: bool
+}
+
+/// The separator sees only items that actually printed. An ignored item
+/// keeps the source spacing after it, even when the usual separator differs.
+pub fn Formatter.item_list(mut f: Formatter, items: [ListItem], separator: (Tree, Separator) -> Doc) -> Doc {
+    let base = f.parts.len()
+    defer f.parts.truncate(base)
+    let previous: Option<u64> = .None
+    let prev_ignored = false
+    let blank_after = false
+    for i in 0..items.len() {
+        let item = items[i]
+        let node = item.node
+        let ignored = f.ignored(node)
+        let (doc, blank) = if ignored {
+            (f.verbatim_with_comments(node), false)
+        } else if item.elide {
+            f.removed_comments(.Node(node))
+        } else {
+            (f.node(node), false)
+        }
+        if !ignored && item.elide && doc == NIL { continue }
+        if previous is .Some(j) {
+            let gap = blank_after || f.blank_line_before(.Node(node))
+            let sep = Separator {
+                prev: items[j].node, next: node, prev_index: j, next_index: i, blank: gap
+            }
+            f.parts.push(if prev_ignored { line_break(gap) } else { separator(f.t, sep) })
+        }
+        f.parts.push(doc)
+        previous = .Some(i)
+        prev_ignored = ignored
+        blank_after = blank
+    }
+    concat_parts(mut f, base)
+}
+
+priv fn concat_parts(mut f: Formatter, base: u64) -> Doc {
+    let parts = std.mem.take(mut f.parts)
+    let doc = f.d.concat(parts.view_of()[base..])
+    f.parts = move parts
+    doc
+}

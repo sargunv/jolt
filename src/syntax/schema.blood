@@ -1,0 +1,1143 @@
+namespace jolt
+
+/// Named children of fixed-shape nodes. Lists have unnamed items and separators.
+@derive(Copy, Eq)
+pub enum Field {
+    Unnamed
+    Annotations
+    Arguments
+    Array
+    Arrow
+    AssertKeyword
+    Assign
+    At
+    Body
+    BodySeparator
+    Bound
+    BoundKeyword
+    Bounds
+    BreakKeyword
+    CatchKeyword
+    Catches
+    ClassKeyword
+    CloseAngle
+    CloseBrace
+    CloseBracket
+    CloseParen
+    Colon
+    Components
+    Condition
+    Constants
+    ConstructorTypeArguments
+    ContinueKeyword
+    Declaration
+    Declarators
+    Default
+    DefaultKeyword
+    DimensionExpressions
+    Dimensions
+    Directives
+    DoKeyword
+    Dot
+    DoubleColon
+    ElementType
+    Elements
+    Ellipsis
+    ElseBranch
+    ElseExpression
+    ElseKeyword
+    Entries
+    EnumKeyword
+    Eof
+    Exceptions
+    ExportsKeyword
+    Expression
+    Expressions
+    Extends
+    ExtendsKeyword
+    Finally
+    FinallyKeyword
+    FirstAmp
+    FirstBar
+    FirstDot
+    FirstSegment
+    FirstSemicolon
+    FirstType
+    ForKeyword
+    Form
+    Guard
+    Identifier
+    IfKeyword
+    Implementation
+    Implementations
+    Implements
+    ImplementsKeyword
+    ImportKeyword
+    Index
+    Initializer
+    InstanceofKeyword
+    InterfaceKeyword
+    Item
+    Items
+    Iterable
+    Keyword
+    Label
+    Labels
+    Left
+    Literal
+    LocalDeclarationSemicolon
+    Members
+    Message
+    Minus
+    MissingBodySemicolon
+    Modifiers
+    Module
+    ModuleKeyword
+    Name
+    Names
+    NewKeyword
+    NonKeyword
+    OnDemandDot
+    OpenAngle
+    OpenBrace
+    OpenBracket
+    OpenKeyword
+    OpenParen
+    OpensKeyword
+    Operand
+    Operator
+    Package
+    PackageKeyword
+    Parameter
+    Parameters
+    Pattern
+    Permits
+    PermitsKeyword
+    ProvidesKeyword
+    Qualifier
+    Question
+    Receiver
+    ReceiverTypeArguments
+    RecordKeyword
+    RemainingSegments
+    RemainingTypes
+    RequiresKeyword
+    Resources
+    ReturnAnnotations
+    ReturnKeyword
+    ReturnType
+    Right
+    SealedKeyword
+    SecondSemicolon
+    Segments
+    Selector
+    Semicolon
+    Service
+    Star
+    Statements
+    StaticKeyword
+    Suffix
+    SuperKeyword
+    SwitchKeyword
+    SynchronizedKeyword
+    Target
+    TargetTypeArguments
+    Targets
+    ThenBranch
+    ThenExpression
+    ThisKeyword
+    ThrowKeyword
+    Throws
+    ThrowsKeyword
+    ToKeyword
+    TrailingSemicolon
+    TryKeyword
+    Type
+    TypeArguments
+    TypeParameters
+    Types
+    Underscore
+    Update
+    UsesKeyword
+    Value
+    Values
+    VarargsAnnotations
+    Variable
+    VoidKeyword
+    WhenKeyword
+    WhileKeyword
+    WithKeyword
+    YieldKeyword
+}
+
+priv fn is_type_declaration(kind: Kind) -> bool {
+    kind is .ClassDeclaration | .RecordDeclaration | .EnumDeclaration | .InterfaceDeclaration |
+        .AnnotationInterfaceDeclaration | .Bogus
+}
+
+priv fn is_compilation_unit_item(kind: Kind) -> bool {
+    is_interface_body_member(kind)
+        || (kind is .PackageDeclaration | .ImportDeclaration | .ModuleDeclaration)
+}
+
+priv fn is_statement(kind: Kind) -> bool {
+    kind is .Block | .EmptyStatement | .LabeledStatement | .ExpressionStatement | .IfStatement |
+        .AssertStatement | .SwitchStatement | .WhileStatement | .DoStatement | .ForStatement |
+        .BreakStatement | .YieldStatement | .ContinueStatement | .ReturnStatement |
+        .ThrowStatement | .SynchronizedStatement | .TryStatement | .TryWithResourcesStatement |
+        .Bogus
+}
+
+priv fn is_enhanced_for_variable_syntax(kind: Kind) -> bool {
+    kind is .EnhancedForVariable | .Bogus
+}
+
+priv fn is_resource_value_syntax(kind: Kind) -> bool {
+    kind is .ResourceVariableDeclaration | .VariableAccess | .Bogus
+}
+
+priv fn is_switch_entry_syntax(kind: Kind) -> bool {
+    kind is .SwitchBlockStatementGroup | .SwitchRule | .Bogus
+}
+
+priv fn is_switch_guard_syntax(kind: Kind) -> bool {
+    kind is .Guard | .Bogus
+}
+
+priv fn is_expression(kind: Kind) -> bool {
+    kind is .LiteralExpression | .NameExpression | .ThisExpression | .SuperExpression |
+        .ParenthesizedExpression | .ClassLiteralExpression | .FieldAccessExpression |
+        .ArrayAccessExpression | .MethodInvocationExpression | .MethodReferenceExpression |
+        .ObjectCreationExpression | .ArrayCreationExpression | .AssignmentExpression |
+        .ConditionalExpression | .InstanceofExpression | .BinaryExpression | .UnaryExpression |
+        .PostfixExpression | .CastExpression | .LambdaExpression | .SwitchExpression | .Bogus
+}
+
+priv fn is_assignment_target_syntax(kind: Kind) -> bool {
+    kind is .NameExpression | .FieldAccessExpression | .ArrayAccessExpression | .Bogus
+}
+
+priv fn is_method_invocation_form_syntax(kind: Kind) -> bool {
+    kind is .QualifiedMethodInvocation | .UnqualifiedMethodInvocation | .Bogus
+}
+
+priv fn is_class_literal_target_syntax(kind: Kind) -> bool {
+    kind is .PrimitiveType | .VoidType | .NameExpression | .FieldAccessExpression | .Bogus
+}
+
+priv fn is_method_reference_receiver_syntax(kind: Kind) -> bool {
+    kind is .LiteralExpression | .NameExpression | .ThisExpression | .SuperExpression |
+        .ParenthesizedExpression | .ClassLiteralExpression | .FieldAccessExpression |
+        .ArrayAccessExpression | .MethodInvocationExpression | .ObjectCreationExpression |
+        .ArrayCreationExpression | .SwitchExpression | .ClassType | .ArrayType | .Bogus
+}
+
+priv fn is_lambda_body_syntax(kind: Kind) -> bool {
+    kind == .Block || is_expression(kind)
+}
+
+priv fn is_array_creation_type_syntax(kind: Kind) -> bool {
+    kind is .PrimitiveType | .ClassType | .ArrayType | .Bogus
+}
+
+priv fn is_object_creation_type_syntax(kind: Kind) -> bool {
+    kind is .ClassType | .Bogus
+}
+
+priv fn is_instanceof_target_syntax(kind: Kind) -> bool {
+    kind is .ClassType | .ArrayType | .TypePattern | .RecordPattern | .Bogus
+}
+
+priv fn is_type(kind: Kind) -> bool {
+    kind is .PrimitiveType | .VoidType | .ClassType | .ArrayType | .IntersectionType | .UnionType |
+        .WildcardType | .Bogus
+}
+
+priv fn is_pattern(kind: Kind) -> bool {
+    kind is .TypePattern | .RecordPattern | .MatchAllPattern | .Bogus
+}
+
+priv fn is_name_syntax(kind: Kind) -> bool {
+    kind is .Name | .QualifiedName | .Bogus
+}
+
+priv fn is_formal_parameter_syntax(kind: Kind) -> bool {
+    kind is .FormalParameter | .ReceiverParameter | .Bogus
+}
+
+priv fn is_annotation_argument_syntax(kind: Kind) -> bool {
+    kind is .AnnotationElementValue | .AnnotationElementValuePair | .Bogus
+}
+
+priv fn is_module_directive(kind: Kind) -> bool {
+    kind is .RequiresDirective | .ExportsDirective | .OpensDirective | .UsesDirective |
+        .ProvidesDirective | .Bogus
+}
+
+priv fn is_block_item(kind: Kind) -> bool {
+    is_statement(kind) || (kind is .LocalVariableDeclaration | .LocalClassOrInterfaceDeclaration)
+}
+
+priv fn is_class_body_member(kind: Kind) -> bool {
+    is_interface_body_member(kind)
+        || (kind is .ConstructorDeclaration | .CompactConstructorDeclaration |
+            .StaticInitializer | .InstanceInitializer)
+}
+
+priv fn is_interface_body_member(kind: Kind) -> bool {
+    is_type_declaration(kind)
+        || (kind is .EmptyDeclaration | .FieldDeclaration | .MethodDeclaration)
+}
+
+priv fn is_annotation_interface_body_member(kind: Kind) -> bool {
+    kind == .AnnotationElementDeclaration || is_interface_body_member(kind)
+}
+
+priv fn is_constructor_body_entry(kind: Kind) -> bool {
+    kind is .ConstructorInvocation | .BlockStatement | .Bogus
+}
+
+priv fn is_variable_initializer_value(kind: Kind) -> bool {
+    kind == .ArrayInitializer || is_expression(kind)
+}
+
+// Fields consume children in grammar order. A missing field leaves the next
+// child available for the following field.
+pub fn Builder.fixed(mut b: Builder, kind: Kind) {
+    match kind {
+        .CompilationUnit => {
+            b.require(.Items, b.current() == .CompilationUnitItemList)
+            b.require(.Eof, b.current() == .Eof)
+        }
+        .PackageDeclaration => {
+            b.require(.Annotations, b.current() == .AnnotationList)
+            b.require(.PackageKeyword, b.current() == .PackageKw)
+            b.require(.Name, is_name_syntax(b.current()))
+            b.require(.Semicolon, b.current() == .Semicolon)
+        }
+        .ImportDeclaration => {
+            b.require(.ImportKeyword, b.current() == .ImportKw)
+            b.optional(.ModuleKeyword, b.contextual("module"))
+            b.optional(.StaticKeyword, b.current() == .StaticKw)
+            b.require(.Name, is_name_syntax(b.current()))
+            b.optional(.OnDemandDot, b.current() == .Dot)
+            b.optional(.Star, b.current() == .Star)
+            b.optional(.Suffix, b.current() == .Bogus)
+            b.require(.Semicolon, b.current() == .Semicolon)
+        }
+        .ModuleDeclaration => {
+            b.require(.Annotations, b.current() == .AnnotationList)
+            b.optional(.OpenKeyword, b.contextual("open"))
+            b.require(.ModuleKeyword, b.contextual("module"))
+            b.require(.Name, is_name_syntax(b.current()))
+            b.require(.OpenBrace, b.current() == .LBrace)
+            b.require(.Directives, b.current() == .ModuleDirectiveList)
+            b.require(.CloseBrace, b.current() == .RBrace)
+        }
+        .RequiresDirective => {
+            b.require(.RequiresKeyword, b.contextual("requires"))
+            b.require(.Modifiers, b.current() == .RequiresModifierList)
+            b.require(.Module, is_name_syntax(b.current()))
+            b.require(.Semicolon, b.current() == .Semicolon)
+        }
+        .ExportsDirective => {
+            b.require(.ExportsKeyword, b.contextual("exports"))
+            b.require(.Package, is_name_syntax(b.current()))
+            b.optional(.Targets, b.current() == .ModuleTargetClause)
+            b.require(.Semicolon, b.current() == .Semicolon)
+        }
+        .OpensDirective => {
+            b.require(.OpensKeyword, b.contextual("opens"))
+            b.require(.Package, is_name_syntax(b.current()))
+            b.optional(.Targets, b.current() == .ModuleTargetClause)
+            b.require(.Semicolon, b.current() == .Semicolon)
+        }
+        .UsesDirective => {
+            b.require(.UsesKeyword, b.contextual("uses"))
+            b.require(.Service, is_name_syntax(b.current()))
+            b.require(.Semicolon, b.current() == .Semicolon)
+        }
+        .ProvidesDirective => {
+            b.require(.ProvidesKeyword, b.contextual("provides"))
+            b.require(.Service, is_name_syntax(b.current()))
+            b.require(.Implementation, b.current() == .ModuleImplementationClause)
+            b.require(.Semicolon, b.current() == .Semicolon)
+        }
+        .ModuleTargetClause => {
+            b.require(.ToKeyword, b.contextual("to"))
+            b.require(.Targets, b.current() == .ModuleNameList)
+        }
+        .ModuleImplementationClause => {
+            b.require(.WithKeyword, b.contextual("with"))
+            b.require(.Implementations, b.current() == .ModuleNameList)
+        }
+        .Annotation => {
+            b.require(.At, b.current() == .At)
+            b.require(.Name, is_name_syntax(b.current()))
+            b.optional(.Arguments, b.current() == .AnnotationArgumentList)
+        }
+        .AnnotationArgumentList => {
+            b.require(.OpenParen, b.current() == .LParen)
+            b.require(.Elements, b.current() == .AnnotationElementArgumentList)
+            b.require(.CloseParen, b.current() == .RParen)
+        }
+        .AnnotationElementDeclaration => {
+            b.optional(.Modifiers, b.current() == .ModifierList)
+            b.require(.Type, is_type(b.current()))
+            b.require(.Name, b.current() == .Identifier)
+            b.require(.OpenParen, b.current() == .LParen)
+            b.require(.CloseParen, b.current() == .RParen)
+            b.optional(.Dimensions, b.current() == .ArrayDimensions)
+            b.optional(.Default, b.current() == .DefaultValue)
+            b.require(.Semicolon, b.current() == .Semicolon)
+        }
+        .AnnotationElementValue => {
+            b.require(.Value, is_expression(b.current()) || (b.current() is .Annotation | .AnnotationArrayInitializer))
+        }
+        .AnnotationElementValuePair => {
+            b.require(.Name, b.current() == .Identifier)
+            b.require(.Assign, b.current() == .Assign)
+            b.require(.Value, b.current() == .AnnotationElementValue)
+        }
+        .AnnotationArrayInitializer => {
+            b.require(.OpenBrace, b.current() == .LBrace)
+            b.require(.Values, b.current() == .AnnotationElementValueList)
+            b.require(.CloseBrace, b.current() == .RBrace)
+        }
+        .DefaultValue => {
+            b.require(.DefaultKeyword, b.current() == .DefaultKw)
+            b.require(.Value, b.current() == .AnnotationElementValue)
+        }
+        .ClassDeclaration => {
+            b.optional(.Modifiers, b.current() == .ModifierList)
+            b.require(.ClassKeyword, b.current() == .ClassKw)
+            b.require(.Name, b.current() == .Identifier)
+            b.optional(.TypeParameters, b.current() == .TypeParameterList)
+            b.optional(.Extends, b.current() == .ExtendsClause)
+            b.optional(.Implements, b.current() == .ImplementsClause)
+            b.optional(.Permits, b.current() == .PermitsClause)
+            b.require(.Body, b.current() == .ClassBody)
+            b.optional(.MissingBodySemicolon, b.current() == .Semicolon)
+        }
+        .RecordDeclaration => {
+            b.optional(.Modifiers, b.current() == .ModifierList)
+            b.require(.RecordKeyword, b.contextual("record"))
+            b.require(.Name, b.current() == .Identifier)
+            b.optional(.TypeParameters, b.current() == .TypeParameterList)
+            b.require(.OpenParen, b.current() == .LParen)
+            b.optional(.Components, b.current() == .RecordComponentList)
+            b.require(.CloseParen, b.current() == .RParen)
+            b.optional(.Implements, b.current() == .ImplementsClause)
+            b.require(.Body, b.current() == .RecordBody)
+            b.optional(.MissingBodySemicolon, b.current() == .Semicolon)
+        }
+        .EnumDeclaration => {
+            b.optional(.Modifiers, b.current() == .ModifierList)
+            b.require(.EnumKeyword, b.current() == .EnumKw)
+            b.require(.Name, b.current() == .Identifier)
+            b.optional(.Implements, b.current() == .ImplementsClause)
+            b.require(.Body, b.current() == .EnumBody)
+            b.optional(.MissingBodySemicolon, b.current() == .Semicolon)
+        }
+        .InterfaceDeclaration => {
+            b.optional(.Modifiers, b.current() == .ModifierList)
+            b.require(.InterfaceKeyword, b.current() == .InterfaceKw)
+            b.require(.Name, b.current() == .Identifier)
+            b.optional(.TypeParameters, b.current() == .TypeParameterList)
+            b.optional(.Extends, b.current() == .ExtendsClause)
+            b.optional(.Permits, b.current() == .PermitsClause)
+            b.require(.Body, b.current() == .InterfaceBody)
+            b.optional(.MissingBodySemicolon, b.current() == .Semicolon)
+        }
+        .AnnotationInterfaceDeclaration => {
+            b.optional(.Modifiers, b.current() == .ModifierList)
+            b.require(.At, b.current() == .At)
+            b.require(.InterfaceKeyword, b.current() == .InterfaceKw)
+            b.require(.Name, b.current() == .Identifier)
+            b.require(.Body, b.current() == .AnnotationInterfaceBody)
+            b.optional(.MissingBodySemicolon, b.current() == .Semicolon)
+        }
+        .TypeParameterList => {
+            b.require(.OpenAngle, b.current() == .Lt)
+            b.require(.Parameters, b.current() == .TypeParameterSeparatedList)
+            b.require(.CloseAngle, b.current() == .Gt)
+        }
+        .TypeParameter => {
+            b.require(.Annotations, b.current() == .AnnotationList)
+            b.require(.Name, b.current() == .Identifier)
+            b.optional(.Bounds, b.current() == .TypeBoundList)
+        }
+        .TypeBoundList => {
+            b.require(.ExtendsKeyword, b.current() == .ExtendsKw)
+            b.require(.Bounds, b.current() is .ClassType | .IntersectionType | .Bogus)
+        }
+        .ExtendsClause => {
+            b.require(.ExtendsKeyword, b.current() == .ExtendsKw)
+            b.require(.Types, b.current() == .TypeList)
+        }
+        .ImplementsClause => {
+            b.require(.ImplementsKeyword, b.current() == .ImplementsKw)
+            b.require(.Types, b.current() == .TypeList)
+        }
+        .PermitsClause => {
+            b.require(.PermitsKeyword, b.contextual("permits"))
+            b.require(.Names, b.current() == .NameList)
+        }
+        .ClassBody => {
+            b.require(.OpenBrace, b.current() == .LBrace)
+            b.require(.Members, b.current() == .ClassBodyMemberList)
+            b.require(.CloseBrace, b.current() == .RBrace)
+        }
+        .EmptyDeclaration => {
+            b.require(.Semicolon, b.current() == .Semicolon)
+        }
+        .RecordBody => {
+            b.require(.OpenBrace, b.current() == .LBrace)
+            b.require(.Members, b.current() == .RecordBodyMemberList)
+            b.require(.CloseBrace, b.current() == .RBrace)
+        }
+        .InterfaceBody => {
+            b.require(.OpenBrace, b.current() == .LBrace)
+            b.require(.Members, b.current() == .InterfaceBodyMemberList)
+            b.require(.CloseBrace, b.current() == .RBrace)
+        }
+        .AnnotationInterfaceBody => {
+            b.require(.OpenBrace, b.current() == .LBrace)
+            b.require(.Members, b.current() == .AnnotationInterfaceBodyMemberList)
+            b.require(.CloseBrace, b.current() == .RBrace)
+        }
+        .EnumBody => {
+            b.require(.OpenBrace, b.current() == .LBrace)
+            b.optional(.Constants, b.current() == .EnumConstantList)
+            b.optional(.BodySeparator, b.current() == .Semicolon)
+            b.require(.Members, b.current() == .ClassBodyMemberList)
+            b.require(.CloseBrace, b.current() == .RBrace)
+        }
+        .EnumConstant => {
+            b.require(.Annotations, b.current() == .AnnotationList)
+            b.require(.Name, b.current() == .Identifier)
+            b.optional(.Arguments, b.current() == .ArgumentList)
+            b.optional(.Body, b.current() == .ClassBody)
+        }
+        .RecordComponent => {
+            b.require(.Modifiers, b.current() == .ParameterModifierList)
+            b.require(.Type, is_type(b.current()))
+            b.require(.VarargsAnnotations, b.current() == .AnnotationList)
+            b.optional(.Ellipsis, b.current() == .Ellipsis)
+            b.require(.Name, b.current() is .Identifier | .UnderscoreKw)
+        }
+        .FieldDeclaration => {
+            b.optional(.Modifiers, b.current() == .ModifierList)
+            b.require(.Type, is_type(b.current()))
+            b.require(.Declarators, b.current() == .VariableDeclaratorList)
+            b.require(.Semicolon, b.current() == .Semicolon)
+        }
+        .MethodDeclaration => {
+            b.optional(.Modifiers, b.current() == .ModifierList)
+            b.optional(.TypeParameters, b.current() == .TypeParameterList)
+            b.optional(.ReturnAnnotations, b.current() == .AnnotationList)
+            b.require(.ReturnType, is_type(b.current()))
+            b.require(.Name, b.current() == .Identifier)
+            b.require(.OpenParen, b.current() == .LParen)
+            b.optional(.Parameters, b.current() == .FormalParameterList)
+            b.require(.CloseParen, b.current() == .RParen)
+            b.optional(.Dimensions, b.current() == .ArrayDimensions)
+            b.optional(.Throws, b.current() == .ThrowsClause)
+            b.require(.Body, b.current() == .Block || b.current() == .Semicolon)
+        }
+        .ConstructorDeclaration => {
+            b.optional(.Modifiers, b.current() == .ModifierList)
+            b.optional(.TypeParameters, b.current() == .TypeParameterList)
+            b.require(.Name, b.current() == .Identifier)
+            b.require(.OpenParen, b.current() == .LParen)
+            b.optional(.Parameters, b.current() == .FormalParameterList)
+            b.require(.CloseParen, b.current() == .RParen)
+            b.optional(.Throws, b.current() == .ThrowsClause)
+            b.require(.Body, b.current() == .ConstructorBody)
+        }
+        .ConstructorBody => {
+            b.require(.OpenBrace, b.current() == .LBrace)
+            b.require(.Entries, b.current() == .ConstructorBodyEntryList)
+            b.require(.CloseBrace, b.current() == .RBrace)
+        }
+        .ConstructorInvocation => {
+            b.optional(.Qualifier, is_expression(b.current()) || (b.current() is .Name | .QualifiedName))
+            b.optional(.Dot, b.current() == .Dot)
+            b.optional(.TypeArguments, b.current() == .TypeArgumentList)
+            b.require(.Target, b.current() is .ThisKw | .SuperKw)
+            b.require(.Arguments, b.current() == .ArgumentList)
+            b.require(.Semicolon, b.current() == .Semicolon)
+        }
+        .CompactConstructorDeclaration => {
+            b.optional(.Modifiers, b.current() == .ModifierList)
+            b.require(.Name, b.current() == .Identifier)
+            b.require(.Body, b.current() == .ConstructorBody)
+        }
+        .StaticInitializer => {
+            b.require(.StaticKeyword, b.current() == .StaticKw)
+            b.require(.Body, b.current() == .Block)
+        }
+        .InstanceInitializer => {
+            b.require(.Body, b.current() == .Block)
+        }
+        .FormalParameter => {
+            b.require(.Modifiers, b.current() == .ParameterModifierList)
+            b.require(.Type, is_type(b.current()))
+            b.require(.VarargsAnnotations, b.current() == .AnnotationList)
+            b.optional(.Ellipsis, b.current() == .Ellipsis)
+            b.require(.Name, b.current() is .Identifier | .UnderscoreKw)
+            b.optional(.Dimensions, b.current() == .ArrayDimensions)
+        }
+        .ReceiverParameter => {
+            b.require(.Annotations, b.current() == .AnnotationList)
+            b.require(.Type, is_type(b.current()))
+            b.optional(.Qualifier, b.current() == .Identifier)
+            b.optional(.Dot, b.current() == .Dot)
+            b.require(.ThisKeyword, b.current() == .ThisKw)
+        }
+        .ThrowsClause => {
+            b.require(.ThrowsKeyword, b.current() == .ThrowsKw)
+            b.require(.Exceptions, b.current() == .TypeList)
+        }
+        .VariableDeclarator => {
+            b.require(.Name, b.current() is .Identifier | .UnderscoreKw)
+            b.optional(.Dimensions, b.current() == .ArrayDimensions)
+            b.optional(.Assign, b.current() == .Assign)
+            b.optional(.Initializer, b.current() == .VariableInitializer)
+        }
+        .VariableInitializer => {
+            b.require(.Value, is_variable_initializer_value(b.current()))
+        }
+        .Block => {
+            b.require(.OpenBrace, b.current() == .LBrace)
+            b.require(.Statements, b.current() == .BlockStatementList)
+            b.require(.CloseBrace, b.current() == .RBrace)
+        }
+        .BlockStatement => {
+            b.require(.Item, is_block_item(b.current()))
+            b.optional(.LocalDeclarationSemicolon, b.current() == .Semicolon)
+        }
+        .LocalVariableDeclaration => {
+            b.require(.Modifiers, b.current() == .ParameterModifierList)
+            b.require(.Type, is_type(b.current()) || b.contextual("var"))
+            b.require(.Declarators, b.current() == .VariableDeclaratorList)
+        }
+        .LocalClassOrInterfaceDeclaration => {
+            b.require(.Declaration, is_type_declaration(b.current()))
+        }
+        .EmptyStatement => {
+            b.require(.Semicolon, b.current() == .Semicolon)
+        }
+        .LabeledStatement => {
+            b.require(.Label, b.current() == .Identifier)
+            b.require(.Colon, b.current() == .Colon)
+            b.require(.Body, is_statement(b.current()))
+        }
+        .ExpressionStatement => {
+            b.require(.Expression, is_expression(b.current()))
+            b.require(.Semicolon, b.current() == .Semicolon)
+        }
+        .IfStatement => {
+            b.require(.IfKeyword, b.current() == .IfKw)
+            b.require(.OpenParen, b.current() == .LParen)
+            b.require(.Condition, is_expression(b.current()))
+            b.require(.CloseParen, b.current() == .RParen)
+            b.require(.ThenBranch, is_statement(b.current()))
+            b.optional(.ElseKeyword, b.current() == .ElseKw)
+            b.optional(.ElseBranch, is_statement(b.current()))
+        }
+        .AssertStatement => {
+            b.require(.AssertKeyword, b.current() == .AssertKw)
+            b.require(.Condition, is_expression(b.current()))
+            b.optional(.Colon, b.current() == .Colon)
+            b.optional(.Message, is_expression(b.current()))
+            b.require(.Semicolon, b.current() == .Semicolon)
+        }
+        .SwitchStatement => {
+            b.require(.SwitchKeyword, b.current() == .SwitchKw)
+            b.require(.OpenParen, b.current() == .LParen)
+            b.require(.Selector, is_expression(b.current()))
+            b.require(.CloseParen, b.current() == .RParen)
+            b.require(.Body, b.current() == .SwitchBlock)
+        }
+        .SwitchBlock => {
+            b.require(.OpenBrace, b.current() == .LBrace)
+            b.require(.Entries, b.current() == .SwitchEntryList)
+            b.require(.CloseBrace, b.current() == .RBrace)
+        }
+        .SwitchBlockStatementGroup => {
+            b.require(.Labels, b.current() == .SwitchLabelColonList)
+            b.optional(.Statements, b.current() == .BlockStatementList)
+        }
+        .SwitchRule => {
+            b.require(.Label, b.current() == .SwitchLabel)
+            b.require(.Arrow, b.current() == .Arrow)
+            b.require(.Body, is_expression(b.current()) || (b.current() is .Block | .ThrowStatement))
+            b.optional(.Semicolon, b.current() == .Semicolon)
+        }
+        .SwitchLabel => {
+            b.require(.Keyword, b.current() is .CaseKw | .DefaultKw)
+            b.require(.Items, b.current() == .SwitchLabelItemList)
+            b.optional(.Guard, is_switch_guard_syntax(b.current()))
+        }
+        .CaseConstant => {
+            b.require(.Expression, is_expression(b.current()))
+        }
+        .CasePattern => {
+            b.require(.Pattern, is_pattern(b.current()))
+        }
+        .Guard => {
+            b.require(.WhenKeyword, b.contextual("when"))
+            b.optional(.OpenParen, b.current() == .LParen)
+            b.require(.Condition, is_expression(b.current()))
+            b.optional(.CloseParen, b.current() == .RParen)
+        }
+        .WhileStatement => {
+            b.require(.WhileKeyword, b.current() == .WhileKw)
+            b.require(.OpenParen, b.current() == .LParen)
+            b.require(.Condition, is_expression(b.current()))
+            b.require(.CloseParen, b.current() == .RParen)
+            b.require(.Body, is_statement(b.current()))
+        }
+        .DoStatement => {
+            b.require(.DoKeyword, b.current() == .DoKw)
+            b.require(.Body, is_statement(b.current()))
+            b.require(.WhileKeyword, b.current() == .WhileKw)
+            b.require(.OpenParen, b.current() == .LParen)
+            b.require(.Condition, is_expression(b.current()))
+            b.require(.CloseParen, b.current() == .RParen)
+            b.require(.Semicolon, b.current() == .Semicolon)
+        }
+        .ForStatement => {
+            b.require(.Form, b.current() is .BasicForStatement | .EnhancedForStatement)
+        }
+        .BasicForStatement => {
+            b.require(.ForKeyword, b.current() == .ForKw)
+            b.require(.OpenParen, b.current() == .LParen)
+            b.optional(.Initializer, b.current() == .ForInitializer)
+            b.require(.FirstSemicolon, b.current() == .Semicolon)
+            b.optional(.Condition, is_expression(b.current()))
+            b.require(.SecondSemicolon, b.current() == .Semicolon)
+            b.optional(.Update, b.current() == .ForUpdate)
+            b.require(.CloseParen, b.current() == .RParen)
+            b.require(.Body, is_statement(b.current()))
+        }
+        .EnhancedForStatement => {
+            b.require(.ForKeyword, b.current() == .ForKw)
+            b.require(.OpenParen, b.current() == .LParen)
+            b.require(.Variable, is_enhanced_for_variable_syntax(b.current()))
+            b.require(.Colon, b.current() == .Colon)
+            b.require(.Iterable, is_expression(b.current()))
+            b.require(.CloseParen, b.current() == .RParen)
+            b.require(.Body, is_statement(b.current()))
+        }
+        .EnhancedForVariable => {
+            b.require(.Modifiers, b.current() == .ParameterModifierList)
+            b.require(.Type, is_type(b.current()) || b.contextual("var"))
+            b.require(.Name, b.current() is .Identifier | .UnderscoreKw)
+            b.optional(.Dimensions, b.current() == .ArrayDimensions)
+        }
+        .ForInitializer => {
+            b.require(.Value, b.current() == .LocalVariableDeclaration || b.current() == .StatementExpressionList)
+        }
+        .ForUpdate => {
+            b.require(.Expressions, b.current() == .StatementExpressionList)
+        }
+        .BreakStatement => {
+            b.require(.BreakKeyword, b.current() == .BreakKw)
+            b.optional(.Label, b.current() == .Identifier)
+            b.require(.Semicolon, b.current() == .Semicolon)
+        }
+        .YieldStatement => {
+            b.require(.YieldKeyword, b.contextual("yield"))
+            b.require(.Expression, is_expression(b.current()))
+            b.require(.Semicolon, b.current() == .Semicolon)
+        }
+        .ContinueStatement => {
+            b.require(.ContinueKeyword, b.current() == .ContinueKw)
+            b.optional(.Label, b.current() == .Identifier)
+            b.require(.Semicolon, b.current() == .Semicolon)
+        }
+        .ReturnStatement => {
+            b.require(.ReturnKeyword, b.current() == .ReturnKw)
+            b.optional(.Expression, is_expression(b.current()))
+            b.require(.Semicolon, b.current() == .Semicolon)
+        }
+        .ThrowStatement => {
+            b.require(.ThrowKeyword, b.current() == .ThrowKw)
+            b.require(.Expression, is_expression(b.current()))
+            b.require(.Semicolon, b.current() == .Semicolon)
+        }
+        .SynchronizedStatement => {
+            b.require(.SynchronizedKeyword, b.current() == .SynchronizedKw)
+            b.require(.OpenParen, b.current() == .LParen)
+            b.require(.Expression, is_expression(b.current()))
+            b.require(.CloseParen, b.current() == .RParen)
+            b.require(.Body, b.current() == .Block)
+        }
+        .TryStatement => {
+            b.require(.TryKeyword, b.current() == .TryKw)
+            b.require(.Body, b.current() == .Block)
+            b.require(.Catches, b.current() == .CatchClauseList)
+            b.optional(.Finally, b.current() == .FinallyClause)
+        }
+        .TryWithResourcesStatement => {
+            b.require(.TryKeyword, b.current() == .TryKw)
+            b.require(.Resources, b.current() == .ResourceSpecification)
+            b.require(.Body, b.current() == .Block)
+            b.require(.Catches, b.current() == .CatchClauseList)
+            b.optional(.Finally, b.current() == .FinallyClause)
+        }
+        .CatchClause => {
+            b.require(.CatchKeyword, b.current() == .CatchKw)
+            b.require(.OpenParen, b.current() == .LParen)
+            b.require(.Parameter, b.current() == .CatchParameter)
+            b.require(.CloseParen, b.current() == .RParen)
+            b.require(.Body, b.current() == .Block)
+        }
+        .CatchParameter => {
+            b.require(.Modifiers, b.current() == .ParameterModifierList)
+            b.require(.Types, b.current() == .CatchTypeList)
+            b.require(.Name, b.current() is .Identifier | .UnderscoreKw)
+            b.optional(.Dimensions, b.current() == .ArrayDimensions)
+        }
+        .CatchTypeList => {
+            b.require(.Types, b.current() is .ClassType | .UnionType | .Bogus)
+        }
+        .FinallyClause => {
+            b.require(.FinallyKeyword, b.current() == .FinallyKw)
+            b.require(.Body, b.current() == .Block)
+        }
+        .ResourceSpecification => {
+            b.require(.OpenParen, b.current() == .LParen)
+            b.require(.Resources, b.current() == .ResourceList)
+            b.optional(.TrailingSemicolon, b.current() == .Semicolon)
+            b.require(.CloseParen, b.current() == .RParen)
+        }
+        .Resource => {
+            b.require(.Value, is_resource_value_syntax(b.current()))
+        }
+        .ResourceVariableDeclaration => {
+            b.require(.Modifiers, b.current() == .ParameterModifierList)
+            b.require(.Type, is_type(b.current()) || b.contextual("var"))
+            b.require(.Name, b.current() is .Identifier | .UnderscoreKw)
+            b.optional(.Dimensions, b.current() == .ArrayDimensions)
+            b.require(.Assign, b.current() == .Assign)
+            b.require(.Initializer, b.current() == .VariableInitializer)
+        }
+        .VariableAccess => {
+            b.require(.Expression, b.current() is .NameExpression | .FieldAccessExpression)
+        }
+        .PrimitiveType => {
+            b.optional(.Annotations, b.current() == .AnnotationList)
+            b.require(.Keyword, is_primitive_type_start(b.current()))
+        }
+        .VoidType => {
+            b.require(.VoidKeyword, b.current() == .VoidKw)
+        }
+        .ClassType => {
+            b.require(.Segments, b.current() == .ClassTypeSegmentList)
+        }
+        .ArrayType => {
+            b.require(.ElementType, b.current() is .PrimitiveType | .ClassType)
+            b.require(.Dimensions, b.current() == .ArrayDimensions)
+        }
+        .IntersectionType => {
+            b.require(.FirstType, is_type(b.current()))
+            b.require(.FirstAmp, b.current() == .Amp)
+            b.require(.RemainingTypes, b.current() == .TypeAmpList)
+        }
+        .UnionType => {
+            b.require(.FirstType, is_type(b.current()))
+            b.require(.FirstBar, b.current() == .Bar)
+            b.require(.RemainingTypes, b.current() == .TypeBarList)
+        }
+        .TypeArgumentList => {
+            b.require(.OpenAngle, b.current() == .Lt)
+            b.require(.Arguments, b.current() == .TypeArgumentSeparatedList)
+            b.require(.CloseAngle, b.current() == .Gt)
+        }
+        .TypeArgument => {
+            b.require(.Annotations, b.current() == .AnnotationList)
+            b.require(.Type, is_type(b.current()))
+        }
+        .WildcardType => {
+            b.require(.Question, b.current() == .Question)
+            b.optional(.BoundKeyword, b.current() is .ExtendsKw | .SuperKw)
+            b.optional(.Bound, is_type(b.current()))
+        }
+        .ArrayDimension => {
+            b.require(.Annotations, b.current() == .AnnotationList)
+            b.require(.OpenBracket, b.current() == .LBracket)
+            b.require(.CloseBracket, b.current() == .RBracket)
+        }
+        .Name => {
+            b.require(.Identifier, b.current() == .Identifier)
+        }
+        .QualifiedName => {
+            b.require(.FirstSegment, b.current() == .QualifiedNameSegmentNode)
+            b.require(.FirstDot, b.current() == .Dot)
+            b.require(.RemainingSegments, b.current() == .NameSegmentDotList)
+        }
+        .LiteralExpression => {
+            b.require(.Literal, is_literal_expression_start(b.current()))
+        }
+        .NameExpression => {
+            b.optional(.Annotations, b.current() == .AnnotationList)
+            b.require(.Identifier, b.current() == .Identifier)
+        }
+        .ThisExpression => {
+            b.optional(.Qualifier, is_expression(b.current()))
+            b.optional(.Dot, b.current() == .Dot)
+            b.require(.ThisKeyword, b.current() == .ThisKw)
+        }
+        .SuperExpression => {
+            b.optional(.Qualifier, is_expression(b.current()))
+            b.optional(.Dot, b.current() == .Dot)
+            b.require(.SuperKeyword, b.current() == .SuperKw)
+        }
+        .ParenthesizedExpression => {
+            b.require(.OpenParen, b.current() == .LParen)
+            b.require(.Expression, is_expression(b.current()))
+            b.require(.CloseParen, b.current() == .RParen)
+        }
+        .ClassLiteralExpression => {
+            b.require(.Target, is_class_literal_target_syntax(b.current()))
+            b.optional(.Dimensions, b.current() == .ArrayDimensions)
+            b.require(.Dot, b.current() == .Dot)
+            b.require(.ClassKeyword, b.current() == .ClassKw)
+        }
+        .FieldAccessExpression => {
+            b.require(.Receiver, is_expression(b.current()))
+            b.require(.Dot, b.current() == .Dot)
+            b.require(.Name, b.current() == .Identifier)
+            b.optional(.TypeArguments, b.current() == .TypeArgumentList)
+        }
+        .ArrayAccessExpression => {
+            b.require(.Array, is_expression(b.current()))
+            b.require(.OpenBracket, b.current() == .LBracket)
+            b.require(.Index, is_expression(b.current()))
+            b.require(.CloseBracket, b.current() == .RBracket)
+        }
+        .MethodInvocationExpression => {
+            b.require(.Form, is_method_invocation_form_syntax(b.current()))
+        }
+        .MethodReferenceExpression => {
+            b.require(.Receiver, is_method_reference_receiver_syntax(b.current()))
+            b.optional(.ReceiverTypeArguments, b.current() == .TypeArgumentList)
+            b.require(.DoubleColon, b.current() == .DoubleColon)
+            b.optional(.TargetTypeArguments, b.current() == .TypeArgumentList)
+            b.require(.Target, b.current() is .Identifier | .NewKw)
+        }
+        .ObjectCreationExpression => {
+            b.optional(.Qualifier, is_expression(b.current()))
+            b.optional(.Dot, b.current() == .Dot)
+            b.require(.NewKeyword, b.current() == .NewKw)
+            b.optional(.ConstructorTypeArguments, b.current() == .TypeArgumentList)
+            b.require(.Type, is_object_creation_type_syntax(b.current()))
+            b.require(.Arguments, b.current() == .ArgumentList)
+            b.optional(.Body, b.current() == .ClassBody)
+        }
+        .ArrayCreationExpression => {
+            b.require(.NewKeyword, b.current() == .NewKw)
+            b.require(.Type, is_array_creation_type_syntax(b.current()))
+            b.require(.DimensionExpressions, b.current() == .DimExpressionList)
+            b.optional(.Dimensions, b.current() == .ArrayDimensions)
+            b.optional(.Initializer, b.current() == .ArrayInitializer)
+        }
+        .DimExpression => {
+            b.require(.Annotations, b.current() == .AnnotationList)
+            b.require(.OpenBracket, b.current() == .LBracket)
+            b.require(.Expression, is_expression(b.current()))
+            b.require(.CloseBracket, b.current() == .RBracket)
+        }
+        .ArrayInitializer => {
+            b.require(.OpenBrace, b.current() == .LBrace)
+            b.require(.Values, b.current() == .VariableInitializerList)
+            b.require(.CloseBrace, b.current() == .RBrace)
+        }
+        .AssignmentExpression => {
+            b.require(.Left, is_assignment_target_syntax(b.current()))
+            b.require(.Operator, is_assignment_operator(b.current()))
+            b.require(.Right, is_expression(b.current()))
+        }
+        .ConditionalExpression => {
+            b.require(.Condition, is_expression(b.current()))
+            b.require(.Question, b.current() == .Question)
+            b.require(.ThenExpression, is_expression(b.current()))
+            b.require(.Colon, b.current() == .Colon)
+            b.require(.ElseExpression, is_expression(b.current()))
+        }
+        .InstanceofExpression => {
+            b.require(.Expression, is_expression(b.current()))
+            b.require(.InstanceofKeyword, b.current() == .InstanceofKw)
+            b.require(.Target, is_instanceof_target_syntax(b.current()))
+        }
+        .BinaryExpression => {
+            b.require(.Left, is_expression(b.current()))
+            b.require(.Operator,
+                b.current() != .InstanceofKw && binary_precedence(b.current()).is_some())
+            b.require(.Right, is_expression(b.current()))
+        }
+        .UnaryExpression => {
+            b.require(.Operator, is_unary_operator(b.current()))
+            b.require(.Operand, is_expression(b.current()))
+        }
+        .PostfixExpression => {
+            b.require(.Operand, is_expression(b.current()))
+            b.require(.Operator, b.current() is .PlusPlus | .MinusMinus)
+        }
+        .CastExpression => {
+            b.require(.OpenParen, b.current() == .LParen)
+            b.require(.Type, is_type(b.current()))
+            b.require(.CloseParen, b.current() == .RParen)
+            b.require(.Expression, is_expression(b.current()))
+        }
+        .LambdaExpression => {
+            b.optional(.OpenParen, b.current() == .LParen)
+            b.require(.Parameters, b.current() == .LambdaParameterList)
+            b.optional(.CloseParen, b.current() == .RParen)
+            b.require(.Arrow, b.current() == .Arrow)
+            b.require(.Body, is_lambda_body_syntax(b.current()))
+        }
+        .LambdaParameter => {
+            b.require(.Modifiers, b.current() == .LambdaModifierList)
+            b.optional(.Type, is_type(b.current()))
+            b.require(.VarargsAnnotations, b.current() == .AnnotationList)
+            b.optional(.Ellipsis, b.current() == .Ellipsis)
+            b.require(.Name, b.current() is .Identifier | .UnderscoreKw)
+            b.optional(.Dimensions, b.current() == .ArrayDimensions)
+        }
+        .SwitchExpression => {
+            b.require(.SwitchKeyword, b.current() == .SwitchKw)
+            b.require(.OpenParen, b.current() == .LParen)
+            b.require(.Selector, is_expression(b.current()))
+            b.require(.CloseParen, b.current() == .RParen)
+            b.require(.Body, b.current() == .SwitchBlock)
+        }
+        .ArgumentList => {
+            b.require(.OpenParen, b.current() == .LParen)
+            b.require(.Arguments, b.current() == .ExpressionList)
+            b.require(.CloseParen, b.current() == .RParen)
+        }
+        .TypePattern => {
+            b.require(.Modifiers, b.current() == .ParameterModifierList)
+            b.require(.Type, is_array_creation_type_syntax(b.current()))
+            b.require(.Name, b.current() is .Identifier | .UnderscoreKw)
+            b.optional(.Dimensions, b.current() == .ArrayDimensions)
+        }
+        .RecordPattern => {
+            b.require(.Type, is_object_creation_type_syntax(b.current()))
+            b.require(.OpenParen, b.current() == .LParen)
+            b.require(.Components, b.current() == .ComponentPatternList)
+            b.require(.CloseParen, b.current() == .RParen)
+        }
+        .ComponentPattern => {
+            b.require(.Pattern, is_pattern(b.current()))
+        }
+        .MatchAllPattern => {
+            b.require(.Underscore, b.current() == .UnderscoreKw)
+        }
+        .NonSealedModifier => {
+            b.require(.NonKeyword, b.contextual("non"))
+            b.require(.Minus, b.current() == .Minus)
+            b.require(.SealedKeyword, b.contextual("sealed"))
+        }
+        .ClassTypeSegmentNode => {
+            b.require(.Annotations, b.current() == .AnnotationList)
+            b.require(.Name, is_name_syntax(b.current()))
+            b.optional(.TypeArguments, b.current() == .TypeArgumentList)
+        }
+        .QualifiedNameSegmentNode => {
+            b.require(.Annotations, b.current() == .AnnotationList)
+            b.require(.Identifier, b.current() == .Identifier)
+        }
+        .QualifiedMethodInvocation => {
+            b.require(.Receiver, is_expression(b.current()))
+            b.require(.Dot, b.current() == .Dot)
+            b.optional(.TypeArguments, b.current() == .TypeArgumentList)
+            b.require(.Name, b.current() == .NameExpression || b.current() == .Identifier)
+            b.require(.Arguments, b.current() == .ArgumentList)
+        }
+        .UnqualifiedMethodInvocation => {
+            b.optional(.TypeArguments, b.current() == .TypeArgumentList)
+            b.require(.Name, b.current() == .NameExpression || b.current() == .Identifier)
+            b.require(.Arguments, b.current() == .ArgumentList)
+        }
+        _ => {}
+    }
+}
+
+priv fn list_shape(kind: Kind) -> Option<ListShape> {
+    match kind {
+        .ModifierList | .ArrayDimensions =>
+            .Some(ListShape { nonempty: true })
+        .EnumConstantList => .Some(ListShape { nonempty: true, separator: .Some(.Comma), trailing: .Optional })
+        .RecordComponentList | .FormalParameterList | .VariableDeclaratorList |
+        .StatementExpressionList | .ModuleNameList =>
+            .Some(ListShape { nonempty: true, separator: .Some(.Comma) })
+        .ResourceList => .Some(ListShape { nonempty: true, separator: .Some(.Semicolon) })
+        .LambdaParameterList | .NameList | .AnnotationElementArgumentList |
+        .TypeParameterSeparatedList | .TypeList | .SwitchLabelItemList |
+        .TypeArgumentSeparatedList | .ExpressionList | .ComponentPatternList =>
+            .Some(ListShape { separator: .Some(.Comma) })
+        .CompilationUnitItemList | .AnnotationList | .ModuleDirectiveList | .RequiresModifierList |
+        .AnnotationInterfaceBodyMemberList | .ClassBodyMemberList | .RecordBodyMemberList |
+        .InterfaceBodyMemberList | .ParameterModifierList | .ConstructorBodyEntryList |
+        .BlockStatementList | .SwitchEntryList | .CatchClauseList | .DimExpressionList |
+        .LambdaModifierList =>
+            .Some(ListShape {})
+        .AnnotationElementValueList | .VariableInitializerList =>
+            .Some(ListShape { separator: .Some(.Comma), trailing: .Optional })
+        .SwitchLabelColonList => .Some(ListShape { separator: .Some(.Colon), trailing: .Required })
+        .ClassTypeSegmentList | .NameSegmentDotList =>
+            .Some(ListShape { separator: .Some(.Dot) })
+        .TypeAmpList => .Some(ListShape { separator: .Some(.Amp) })
+        .TypeBarList => .Some(ListShape { separator: .Some(.Bar) })
+        _ => .None
+    }
+}
+
+pub fn Builder.accepts_item(b: Builder, list: Kind) -> bool {
+    let kind = b.current()
+    if kind == .Bogus { return true }
+    match list {
+        .ModifierList => (kind is .Annotation | .NonSealedModifier)
+            || is_modifier_keyword(kind) || b.contextual("sealed")
+        .EnumConstantList => kind == .EnumConstant
+        .RecordComponentList => kind == .RecordComponent
+        .FormalParameterList => is_formal_parameter_syntax(kind)
+        .VariableDeclaratorList => kind == .VariableDeclarator
+        .StatementExpressionList | .ExpressionList => is_expression(kind)
+        .ResourceList => kind == .Resource
+        .ArrayDimensions => kind == .ArrayDimension
+        .LambdaParameterList => kind == .LambdaParameter
+        .CompilationUnitItemList => is_compilation_unit_item(kind)
+        .AnnotationList => kind == .Annotation
+        .ModuleDirectiveList => is_module_directive(kind)
+        .RequiresModifierList => kind == .StaticKw || b.contextual("transitive")
+        .NameList | .ModuleNameList => is_name_syntax(kind)
+        .AnnotationElementArgumentList => is_annotation_argument_syntax(kind)
+        .AnnotationInterfaceBodyMemberList => is_annotation_interface_body_member(kind)
+        .AnnotationElementValueList => kind == .AnnotationElementValue
+        .TypeParameterSeparatedList => kind == .TypeParameter
+        .TypeList | .TypeAmpList | .TypeBarList => is_type(kind)
+        .ClassBodyMemberList | .RecordBodyMemberList => is_class_body_member(kind)
+        .InterfaceBodyMemberList => is_interface_body_member(kind)
+        .ParameterModifierList => (kind is .Annotation | .FinalKw)
+        .ConstructorBodyEntryList => is_constructor_body_entry(kind)
+        .BlockStatementList => kind == .BlockStatement
+        .SwitchEntryList => is_switch_entry_syntax(kind)
+        .SwitchLabelColonList => kind == .SwitchLabel
+        .SwitchLabelItemList => (kind is .CaseConstant | .CasePattern | .DefaultKw)
+        .CatchClauseList => kind == .CatchClause
+        .ClassTypeSegmentList => kind == .ClassTypeSegmentNode
+        .TypeArgumentSeparatedList => kind == .TypeArgument
+        .NameSegmentDotList => kind == .QualifiedNameSegmentNode
+        .DimExpressionList => kind == .DimExpression
+        .VariableInitializerList => is_variable_initializer_value(kind)
+        .LambdaModifierList => kind == .Annotation || kind == .FinalKw || b.contextual("var")
+        .ComponentPatternList => kind == .ComponentPattern
+        _ => false
+    }
+}

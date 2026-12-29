@@ -1,0 +1,7 @@
+formatted:
+class Example {
+  void run() {}
+}
+
+diagnostics:
+(none)

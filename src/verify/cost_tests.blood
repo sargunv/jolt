@@ -1,0 +1,92 @@
+namespace jolt
+
+priv fn with_comment(comment: str) -> str {
+    render_tree(parse("class C {\n    $comment\n    void m() {}\n}\n"), FormatOptions {})
+}
+
+test "Markdown list markers at EOF and repeated quote and item markers terminate" {
+    for markers in ["+ + ", "* * ", "1. 1. ", "- - - "] {
+        let actual = with_comment("/// $markers")
+        assert actual.contains("/// ${markers.trim_end()}")
+    }
+    for marker in [">", "> ", "- ", "1. "] {
+        let actual = with_comment("/// ${marker.repeat(100000)} text")
+        assert actual.contains("text")
+    }
+}
+
+test "a long Markdown paragraph wraps each word once" {
+    let actual = with_comment("/// ${"word ".repeat(400000)}")
+    assert actual.count("\n") > 10000
+}
+
+test "deep HTML lists produce bounded indentation" {
+    let comment = "/** ${"<ul><li>".repeat(11000)}item${"</li></ul>".repeat(11000)} */"
+    let actual = with_comment(comment)
+    assert actual.len() < comment.len() * 30
+}
+
+test "inline tags on one line share indentation scans" {
+    let margin = " ".repeat(80000)
+    let body = "a {@code x} ".repeat(80000)
+    let actual = with_comment("/**\n     * heading\n     *$margin$body\n     */")
+    assert actual.contains("{@code x}")
+}
+
+test "tables containing unclosed pre elements stay bounded" {
+    let actual = with_comment("/** ${"<table><pre></table> ".repeat(80000)} */")
+    assert actual.contains("<table><pre></table>")
+}
+
+test "malformed HTML cannot consume the text scan budget repeatedly" {
+    let n = 256000u64
+    let comment = "/** ${"a".repeat(n / 14)}${"<!--".repeat(8)}${"b".repeat(n)} */"
+    assert with_comment(comment).contains("<!--")
+}
+
+test "headers share the declaration scan across the file" {
+    let headers = "/** Header. */\n".repeat(20000)
+    let imports = "import a.B;\n".repeat(20000)
+    let actual = render_tree(parse("${headers}package p;\n${imports}class C {}\n"), FormatOptions {})
+    assert actual.count("/** Header. */") == 20000
+}
+
+test "many doc comments on a long expression share ancestor lookups" {
+    let terms = "\n/// text\n+ 1".repeat(40000)
+    let actual = render_tree(parse("class C {\n    int m() {\n        return 1$terms;\n    }\n}\n"), FormatOptions {})
+    assert actual.count("/// text") == 40000
+}
+
+test "comments in one gap share the walk up a long receiver chain" {
+    let comments = "/* a */ /** b */ ".repeat(12000)
+    let chain = ".field".repeat(24000)
+    let actual = render_tree(parse("class C { Object o = ${comments}root$chain; }"), FormatOptions {})
+    assert actual.count("/* a */") == 12000
+    assert actual.count("/** b */") == 12000
+    assert actual.contains(chain)
+}
+
+test "Javadoc reference nesting is bounded" {
+    let comment = "/** @see ${"X<".repeat(100000)}X${">".repeat(100000)} */"
+    assert with_comment(comment).contains("@see X<X<")
+}
+
+test "Markdown indentation saturates at the column limit" {
+    let tabs = "\t".repeat(16384)
+    assert with_comment("///text\n    ///${tabs}more").contains("more")
+}
+
+test "trailing nonbreaking spaces are measured once per paragraph" {
+    let words = "word ".repeat(50000)
+    let spaces = "\u{a0}".repeat(50000)
+    assert with_comment("///$words$spaces").contains("word")
+}
+
+test "comparisons in switch labels do not scan into a later lambda" {
+    let labels = ""
+    for i in 0..8000 { labels.push("case 1 < 2 ? $i : -1: ") }
+    let source = "class A { void m(int x) { switch (x) { ${labels}Runnable r = () -> {}; } } }"
+    let tree = parse(source)
+    assert tree.diagnostics.is_empty()
+    assert render_tree(tree, FormatOptions {}).contains("case 1 < 2 ? 7999 : -1:")
+}

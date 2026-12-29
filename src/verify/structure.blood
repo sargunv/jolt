@@ -1,0 +1,91 @@
+namespace jolt
+
+// Intern normalized subtrees in postorder. The two trees share the
+// dictionary, so equal IDs mean exact equality, including token spelling.
+// This also handles long chains without recursion or copying subtrees.
+priv struct Shapes {
+    priv texts: Map<str, bool> = Map.new()
+    priv shapes: Map<Vec<u64>, bool> = Map.new()
+}
+
+priv fn punctuation(k: Kind) -> bool { k is .Comma | .Semicolon | .LBrace | .RBrace | .LParen | .RParen }
+
+priv fn transparent(tree: Tree, node: Node) -> bool {
+    if node.kind is .BlockStatementList | .BlockStatement | .ParenthesizedExpression { return true }
+    node.kind == .Block && node.parent != NO_PARENT && tree.node(node.parent).kind is
+        .IfStatement | .WhileStatement | .DoStatement | .BasicForStatement | .EnhancedForStatement
+}
+
+priv fn Shapes.intern(mut s: Shapes, key: [u64]) -> u64 {
+    if s.shapes.index_of_slice_opt(key) is .Some(id) { return id + 1 }
+    s.shapes.ensure([value for value in key], true) + 1
+}
+
+priv fn Shapes.token(mut s: Shapes, t: Tree, id: u32) -> u64 {
+    let token = t.token(id)
+    if punctuation(token.kind) { return 0 }
+    let text = s.texts.ensure_str(token.span.text(t.source), true)
+    s.intern([token.kind.tag(), text])
+}
+
+priv fn Shapes.root(mut s: Shapes, t: Tree) -> u64 {
+    let ids = Vec.with_capacity<u64>(t.nodes.len())
+    let key: Vec<u64> = []
+    let positions: Vec<u64> = []
+    let movable: Vec<u64> = []
+    let annotations: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for i in 0..t.nodes.len() {
+        let node = t.nodes[i]
+        let kind = node.kind
+        if kind is .EmptyStatement | .EmptyDeclaration { ids.push(0); continue }
+        let unordered = kind is .ModuleDirectiveList | .RequiresModifierList
+        key.clear()
+        positions.clear()
+        movable.clear()
+        annotations.clear()
+        rest.clear()
+        key.push(kind.tag())
+        for slot in t.children(i.to_u32()) {
+            let e = slot.child
+            let id = match e {
+                .Empty => 0
+                .Token(token) => s.token(t, token)
+                .Node(n) => ids[n.to_u64()]
+            }
+            if id == 0 { continue }
+            if kind == .ModifierList {
+                if e is .Token(_) { movable.push(id) }
+                else if e is .Node(n) && !t.node(n).recovery && t.node(n).kind == .Annotation { annotations.push(id) }
+                else { rest.push(id) }
+                continue
+            }
+            let moves = match e {
+                .Node(n) => !t.node(n).recovery && (unordered || t.node(n).kind == .ImportDeclaration)
+                _ => unordered
+            }
+            if moves { positions.push(key.len()); movable.push(id) }
+            key.push(id)
+        }
+        if key.len() <= 2 && transparent(t, node) {
+            ids.push(if key.len() == 2 { key[1] } else { 0 })
+            continue
+        }
+        movable.sort()
+        if kind == .ModifierList {
+            key.append_copy(movable)
+            key.append_copy(annotations)
+            key.append_copy(rest)
+        } else {
+            for j in 0..positions.len() { key[positions[j]] = movable[j] }
+        }
+        ids.push(s.intern(key))
+    }
+    ids[t.root().to_u64()]
+}
+
+priv fn same_structure(before: Tree, after: Tree) -> bool {
+    let shapes = Shapes {}
+    let left = shapes.root(before)
+    left == shapes.root(after)
+}

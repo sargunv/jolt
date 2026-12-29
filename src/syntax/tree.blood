@@ -1,0 +1,91 @@
+namespace jolt
+
+/// Every node and token is stored once. A slot addresses an arena entry
+/// or records a gap in the fixed layout or separated list.
+@derive(Copy, Eq)
+pub enum Element {
+    Node(u32)
+    Token(u32)
+    Empty
+}
+
+@derive(Copy)
+pub struct Slot {
+    pub field: Field = .Unnamed
+    pub child: Element = .Empty
+}
+
+@derive(Copy)
+pub struct Node {
+    pub kind: Kind
+    pub malformed: bool
+    pub recovery: bool
+    priv start: u32
+    priv end: u32
+    priv first: u32
+    priv after: u32
+    priv parent: u32 = std.u32.MAX
+    priv index: u32 = 0
+}
+
+pub struct Tree {
+    pub source: view str
+    pub nodes: Vec<Node>
+    pub slots: Vec<Slot>
+    pub tokens: Vec<Token>
+    pub trivia: Vec<Trivia>
+    pub diagnostics: Vec<Diagnostic>
+}
+
+pub fn Tree.root(tree: Tree) -> u32 { (tree.nodes.len() - 1).to_u32() }
+
+pub fn Tree.children(tree: Tree, id: u32) -> [Slot] from { tree } {
+    let node = tree.nodes[id.to_u64()]
+    tree.slots.view_of()[node.start.to_u64()..node.end.to_u64()]
+}
+
+/// Only fixed shapes have named fields. Their arity is bounded by the schema.
+pub fn Tree.field(tree: Tree, id: u32, field: Field) -> Element {
+    if field != .Unnamed {
+        for slot in tree.children(id) {
+            if slot.field == field { return slot.child }
+        }
+    }
+    .Empty
+}
+
+/// Parse against the translated spelling, then map all coordinates to the
+/// original source. Files without Unicode escapes need no second text buffer.
+pub fn parse(source: str) -> Tree from { source } {
+    let translation = translate(source)
+    let b = if translation.replacements.is_empty() {
+        build_tree(source)
+    } else {
+        build_tree(translation.text)
+    }
+    if !translation.replacements.is_empty() {
+        for token in mut b.input.tokens {
+            token.span = raw_span(translation.replacements, token.span)
+        }
+        for piece in mut b.input.trivia {
+            piece.span = raw_span(translation.replacements, piece.span)
+        }
+        for diagnostic in mut b.input.diagnostics {
+            diagnostic.span = raw_span(translation.replacements, diagnostic.span)
+        }
+        for mismatch in mut b.unexpected {
+            mismatch.span = raw_span(translation.replacements, mismatch.span)
+        }
+    }
+    if !b.unexpected.is_empty() { report_mismatches(mut b.input.diagnostics, move b.unexpected) }
+    let diagnostics = move translation.diagnostics
+    diagnostics.append_move(move b.input.diagnostics)
+    Tree {
+        source
+        nodes: move b.nodes
+        slots: move b.slots
+        tokens: move b.input.tokens
+        trivia: move b.input.trivia
+        diagnostics: move diagnostics
+    }
+}

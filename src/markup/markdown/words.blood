@@ -1,0 +1,277 @@
+namespace jolt
+
+priv fn md_space(b: u8) -> bool { tab_space(b) || newline(b) }
+
+@derive(Copy, Eq)
+priv enum Destination { None, Angle, Plain, Title(u8) }
+
+/// Do not wrap inside a possible link, including unresolved reference
+/// links, or after an unmatched opening delimiter.
+@derive(Copy)
+priv struct LinkScan {
+    priv brackets: u64 = 0
+    priv destination: Destination = .None
+    priv parens: u64 = 0
+    priv tag: bool = false
+    priv code: u64 = 0
+}
+
+priv fn LinkScan.open(p: LinkScan) -> bool {
+    p.brackets > 0 || p.destination != .None || p.tag || p.code > 0
+}
+
+priv fn LinkScan.begin_destination(mut p: LinkScan, text: str, at: u64) -> u64 {
+    if at < text.len() && text.byte(at) == '<' {
+        p.destination = .Angle
+        return at + 1
+    }
+    p.destination = .Plain
+    at
+}
+
+/// A title starts after whitespace and may itself contain spaces or a
+/// closing parenthesis. A word passed by the wrapper starts after whitespace.
+priv fn LinkScan.skip_destination(mut p: LinkScan, text: str, start: u64) -> u64 {
+    let at = start
+    while at < text.len() {
+        let b = text.byte(at)
+        at += 1
+        if b == '\\' && at < text.len() { at += 1; continue }
+        match p.destination {
+            .None => break
+            .Angle => if b == '>' { p.destination = .Plain }
+            .Title(delimiter) => if b == delimiter { p.destination = .Plain }
+            .Plain => {
+                if p.parens == 0 && b is '"' | '\'' | '(' && (at == 1 || md_space(text.byte(at - 2))) {
+                    p.destination = .Title(if b == '(' { ')' } else { b })
+                } else if b == '(' { p.parens += 1 }
+                else if b == ')' {
+                    if p.parens == 0 { p.destination = .None; break }
+                    p.parens -= 1
+                }
+            }
+        }
+    }
+    at
+}
+
+priv fn after_destination(text: str, at: u64) -> u64 {
+    let links = LinkScan {}
+    let start = links.begin_destination(text, at)
+    links.skip_destination(text, start)
+}
+
+priv fn LinkScan.scan(mut p: LinkScan, word: str) {
+    let at = 0u64
+    while at < word.len() {
+        if p.destination != .None {
+            at = p.skip_destination(word, at)
+            continue
+        }
+        let b = word.byte(at)
+        if b == '`' && !p.tag {
+            let end = word.skip_bytes(at, { c => c == '`' })
+            if p.code == 0 { p.code = end - at } else if p.code == end - at { p.code = 0 }
+            at = end
+            continue
+        }
+        at += 1
+        if p.code > 0 { continue }
+        if p.tag { p.tag = b != '>'; continue }
+        match b {
+            '\\' => at += 1
+            '<' if at < word.len() => {
+                let next = word.byte(at)
+                p.tag = std.text.is_ascii_alpha(next) || next is '/' | '!' | '?'
+            }
+            '[' => p.brackets += 1
+            ']' => {
+                if p.brackets > 0 { p.brackets -= 1 }
+                if at < word.len() && word.byte(at) == '(' {
+                    at = p.begin_destination(word, at + 1)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn end_of_word(text: str, start: u64, para: Paragraph, mut index: u64, mut links: LinkScan) -> u64 {
+    let at = start
+    let end = para.range.end
+    loop {
+        let run = at
+        while at < end {
+            while index < para.atoms.len() && para.atoms[index].end <= at { index += 1 }
+            if index < para.atoms.len() && para.atoms[index].start <= at {
+                at = para.atoms[index].end
+            } else if md_space(text.byte(at)) { break }
+            else { at += 1 }
+        }
+        links.scan(text[run..at])
+        if !links.open() { return at }
+        let next = text.skip_bytes(at, md_space)
+        if next >= end { return at }
+        at = next
+    }
+}
+
+priv fn first_word(text: str) -> view str from { text } {
+    let left = trim_left(text)
+    let at = 0u64
+    while at < left.len() {
+        let ch = std.text.decode_char(left, at)
+        if std.text.is_whitespace(ch.c) { break }
+        at += ch.len
+    }
+    left[0..at]
+}
+
+priv fn fills(m: MdText, para: Paragraph) -> bool {
+    let body = para.range.text(m.text)
+    let first = first_word(body)
+    if (trim_left(body).starts_with("[") && body.contains("]:")) ||
+        (!para.breaks.is_empty() && body.contains("&")) ||
+        first.skip_bytes(0, { b => b is '*' | '-' | '_' }) == first.len() { return false }
+    let at = 0u64
+    while at < body.len() {
+        let end = std.text.find_byte_in(body, at, body.len(), '\n')
+        if at > 0 && delimiter_row(first_word(body[at..end])) { return false }
+        at = end + 1
+    }
+    for offset in para.breaks {
+        if m.newline_after(offset) is .Some(n) && n < para.range.end {
+            let rest = trim_left(m.text[n + 1..para.range.end])
+            let end = rest.skip_bytes(0, { b => !md_space(b) })
+            if starts_structure(rest[0..end], true) { return false }
+        }
+    }
+    true
+}
+
+/// Only simple prose labels can be wrapped. Nested tags, Markdown syntax
+/// and meaningful line breaks keep the entire inline tag together.
+priv fn label_words(source: str, lines: [DocLine], nodes: [Mark]) -> Option<Vec<MarkSpan>> {
+    let words: Vec<MarkSpan> = []
+    for node in nodes {
+        if !(node.kind is .Text) { return .None }
+        let span = node.span
+        for line in span.start.line..=span.end.line {
+            let piece = line_piece(lines, span, line)
+            let text = piece.text(source)
+            let offset = piece.start - lines[line].text.start
+            let first = line > span.start.line
+            if line < span.end.line && (text.ends_with("  ") ||
+                (first && text.skip_bytes(0, horizontal) == text.len())) { return .None }
+            let at = 0u64
+            while at < text.len() {
+                let start = text.skip_bytes(at, tab_space)
+                if start == text.len() { break }
+                at = text.skip_bytes(start, { b => !tab_space(b) })
+                let word = text[start..at]
+                if word.find_byte_from(0, { b => b is '`' | '<' | '[' | '\\' | '{' | '&' | '*' | '_' }).is_some() ||
+                    (first && (starts_structure(word, true) || ends_first_paragraph(word))) { return .None }
+                words.push(word_span(line, offset + start, offset + at))
+                first = false
+            }
+        }
+    }
+    .Some(move words)
+}
+
+priv fn emit_label(mut f: Flow, mut d: Docs, name: MarkSpan, rich: RichTag, end: Pos, join: Join, sticky: bool) -> bool {
+    let .Some(close) = rich.close else { return false }
+    let .Some(words) = label_words(d.source, f.lines, rich.content) else { return false }
+    f.word(mut d, name, join, sticky)
+    let last = name.end
+    if rich.head is .Some(head) {
+        let parts: Vec<MarkSpan> = if text_at(d.source, f.lines, name.start).starts_with("{@index") {
+            [head]
+        } else { joined_pieces(d.source, f.lines, head) }
+        for part in parts { f.word(mut d, part, .Space, false) }
+        last = head.end
+    }
+    for span in words {
+        let keep = starts_structure(line_piece(f.lines, span, span.start.line).text(d.source), true)
+        f.word(mut d, span, .Wrap, keep)
+        last = span.end
+    }
+    // The paragraph can extend a word through a Markdown hard break.
+    close.end = end
+    f.word(mut d, close, if close.start == last { .None } else { .Space }, false)
+    true
+}
+
+priv fn hard_break_at_end(source: str, f: Flow, line: u64) -> bool {
+    if line + 1 >= f.lines.len() || f.tag_lines.get(line + 1) { return false }
+    let text = f.lines[line].text.text(source)
+    let end = text.rskip_bytes(text.len(), tab_space)
+    text[end..text.len()].starts_with("  ") && !blank_doc_line(f.lines[line + 1].text.text(source))
+}
+
+priv fn paragraph(mut d: Docs, mut f: Flow, tree: DocTree, m: MdText, para: Paragraph, on_tag: bool, sentence: bool) {
+    let at = para.range.start
+    let end = para.range.end
+    let text_end = para.range.start + trim_right(para.range.text(m.text)).len()
+    let atom = 0u64
+    let first = true
+    let previous_backslash = false
+    let next_break = 0u64
+    let pending = false
+    let after_error = false
+    let links = LinkScan {}
+    let after_structure = false
+    let word_end = 0u64
+    while at < end {
+        at = m.text.skip_bytes(at, md_space)
+        if at >= end { break }
+        let start = at
+        at = end_of_word(m.text, at, para, mut atom, mut links)
+        let word = m.text[start..at]
+        let span = MarkSpan { start: m.pos(start), end: m.end(at) }
+        while next_break < para.breaks.len() && para.breaks[next_break] < start { next_break += 1 }
+        let line_end = m.newline_after(at) ?? end
+        let last_on_line = m.text.skip_bytes(at, tab_space) >= line_end
+        let hard = last_on_line && next_break < para.breaks.len() && para.breaks[next_break] <= line_end
+        if hard { next_break += 1 }
+        let last = at >= text_end
+        if last_on_line && (hard || word.ends_with("\\") || links.open() ||
+            (last && ((sentence && (word.ends_with(PLACEHOLDER) || word.ends_with("]"))) ||
+            hard_break_at_end(d.source, f, span.end.line)))) {
+            span.end.off = f.lines[span.end.line].text.text(d.source).len()
+        }
+        let line_start = start == para.range.start
+        let indent = 0u64
+        if m.newline_before(start) is .Some(n) {
+            line_start = word_end <= n && m.text.skip_bytes(n + 1, tab_space) >= start
+            indent = start - n - 1
+        }
+        let at_sign = text_at(d.source, f.lines, span.start).starts_with("@")
+        let ends_sentence = sentence && (ends_first_paragraph(word) || word.starts_with("."))
+        let margin = m.text[start - indent..start]
+        let keep = line_start && ((!first && ((ends_sentence && indent <= 3 && !margin.contains("\t")) ||
+            at_sign || previous_backslash || keeps_line_start(word))) || after_error || after_structure)
+        let structure = starts_structure(word, true)
+        let sticky = previous_backslash || at_sign || ends_sentence || structure || after_error || after_structure
+        let join = Join.Wrap
+        if first || pending || keep {
+            let columns = if line_start { std.num.min(doc_indent(margin), 65535) } else { 0 }
+            sticky = false
+            if first && on_tag { join = .Space }
+            else if first {
+                f.line(false, if columns > 3 && (ends_sentence || structure) { columns } else { 0 }, 0)
+            } else { f.line(false, columns, 0) }
+            after_structure = line_start && structure
+        }
+        let label = false
+        if word == PLACEHOLDER && m.inline_at(start) is .Some(pair) {
+            label = emit_label(mut f, mut d, pair.0, tree.rich[pair.1], span.end, join, sticky)
+        }
+        if !label { f.word(mut d, span, join, sticky) }
+        after_error = m.erroneous_before(at)
+        word_end = at
+        pending = hard
+        first = false
+        previous_backslash = word.ends_with("\\")
+    }
+}

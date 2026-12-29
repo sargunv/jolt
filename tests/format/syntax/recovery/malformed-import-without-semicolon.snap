@@ -1,0 +1,9 @@
+input:
+import /* JOLT-TRIVIA:import-pieces */
+
+formatted:
+import /* JOLT-TRIVIA:import-pieces */
+
+diagnostics:
+code=java.parse.expected_syntax range=39..39 message=expected identifier
+code=java.parse.expected_syntax range=39..39 message=expected `;` after import declaration

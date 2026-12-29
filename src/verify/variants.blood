@@ -1,0 +1,160 @@
+namespace jolt
+
+priv struct ProbeShape {
+    priv name: str
+    priv insert: str
+    priv seed: u64
+}
+
+// A leading newline puts the probe in the next token's leading trivia.
+// The other forms stay in the previous token's trailing trivia.
+priv const PROBE_SHAPES: [ProbeShape; 6] = [
+    ProbeShape { name: "comment", insert: " /*hunt*/ ", seed: 2654435761 },
+    ProbeShape { name: "linecomment", insert: " //hunt\n", seed: 2246822519 },
+    ProbeShape { name: "ownline", insert: "\n/*hunt*/\n", seed: 40503 },
+    ProbeShape { name: "ownlinecomment", insert: "\n//hunt\n", seed: 374761393 },
+    ProbeShape {
+        name: "ownlinedoc"
+        insert: "\n/** Hunt probe: a doc comment with enough words in it to wrap at each probe position and width. */\n"
+        seed: 668265263
+    },
+    ProbeShape { name: "ownlinemarkdown", insert: "\n/// Hunt probe: a `///` doc comment line.\n", seed: 3266489917 },
+]
+
+priv fn edited(source: str, span: Span, insert: str) -> str {
+    let out = std.text.Builder.with_capacity(source.len() + insert.len())
+    out.push_str_range(source, 0, span.start)
+    out.push_str(insert)
+    out.push_str_range(source, span.end, source.len() - span.end)
+    std.text.Builder.finish(move out)
+}
+
+priv fn probed_source(source: str, at: u64, shape: ProbeShape) -> str {
+    edited(source, Span { start: at, end: at }, shape.insert)
+}
+
+priv const JAVADOC_FRAGMENTS: [str; 64] = [
+    "{", "}", "@", "<", ">", "{@", "{@code ", "{@link ",
+    "{@link #m(", "{@inheritDoc}", "{@value ", "{@snippet :", "{@index ", "{@return ", "{@summary ", "@param ",
+    "@return ", "@throws ", "@see ", "@serialField ", "@@", "@*", "@/", "<p>",
+    "</p>", "<pre>", "</pre>", "<table>", "</table>", "<ul>", "<li>", "</li>",
+    "<!--", "-->", "<a href=\"", "<b ", "&amp;", "&", "&#", "#",
+    "(", ")", ",", "\"", "'", "=", ".", ". ",
+    " ", "  ", "\t", "\u{2003}", "\u{a0}", "\n", "\n * ", "\n *\n * ",
+    "\n * @param x ", "\n *   ", "\n * {@", "*", "**", "\\", "`", "x",
+]
+
+priv const MARKDOWN_FRAGMENTS: [str; 48] = [
+    "`", "``", "```", "~~~", "[", "]", "](", "[x]",
+    "[x]: ", "*", "_", "- ", "+ ", "1. ", "1) ", "> ",
+    "# ", "|", "---", "<", ">", "<p>", "<pre>", "</pre>",
+    "<!--", "-->", "&amp;", "{@", "{@code ", "{@link ", "{@inheritDoc}", "@param ",
+    "@return ", "@throws ", "\\", " ", "  ", "\t", "\u{2003}", "\n///",
+    "\n/// ", "\n///\n/// ", "\n/// - ", "\n///     ", "\n/// @param x ", "\n/// ```", "\n/// > ", "x",
+]
+
+@derive(Copy)
+priv struct DocEdit {
+    priv span: Span
+    priv markdown: bool
+    priv fragment: u64
+}
+
+priv fn fragment_count(markdown: bool) -> u64 {
+    if markdown { MARKDOWN_FRAGMENTS.len() } else { JAVADOC_FRAGMENTS.len() }
+}
+
+priv fn apply_edit(source: str, edit: DocEdit) -> str {
+    if edit.fragment == fragment_count(edit.markdown) { return edited(source, edit.span, "") }
+    let insert = if edit.markdown { MARKDOWN_FRAGMENTS[edit.fragment] } else { JAVADOC_FRAGMENTS[edit.fragment] }
+    edited(source, edit.span, insert)
+}
+
+// Stable sampling keeps replay labels independent of the order of files.
+@overflow(wrap)
+priv fn mix(seed: u64) -> u64 {
+    let x = (seed ^ (seed >> 30)) * 0xbf58476d1ce4e5b9
+    x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+    x ^ (x >> 31)
+}
+
+priv fn doc_edits(t: Tree, exhaustive: bool) -> Vec<DocEdit> {
+    let interiors: Vec<(u64, Span, bool)> = []
+    let total = 0u64
+    for piece in t.trivia {
+        let span = piece.span
+        let text = span.text(t.source)
+        let markdown = piece.kind == .LineComment && text.starts_with("///")
+        if !markdown {
+            if piece.kind != .DocComment || text.len() < 5 || !text.ends_with("*/") { continue }
+            span.end -= 2
+        }
+        span.start += 3
+        total += span.end - span.start + 1
+        interiors.push((total, span, markdown))
+    }
+    if total == 0 { return [] }
+    let count = if exhaustive { 2048u64 } else { 8u64 }
+    let edits = Vec.with_capacity<DocEdit>(count)
+    for index in 0..count {
+        let hash = mix((index << 32) ^ t.source.len())
+        let pick = hash % total
+        let i = std.slice.partition_point(interiors.view_of(), { part => part.0 <= pick })
+        let (limit, span, markdown) = interiors[i]
+        let at = span.end + 1 - (limit - pick)
+        while !t.source.is_char_boundary(at) { at += 1 }
+        let n = fragment_count(markdown)
+        let fragment = (hash >> 40) % (n + 1)
+        let end = at
+        if fragment == n {
+            if at == span.end { continue }
+            end += std.text.decode_char(t.source, at).len
+        }
+        edits.push(DocEdit { span: Span { start: at, end }, markdown, fragment })
+    }
+    move edits
+}
+
+priv fn boundaries(t: Tree) -> Vec<Span> {
+    [token.span for token in t.tokens if token.span.start < token.span.end]
+}
+
+priv fn probe_count(n: u64, exhaustive: bool) -> u64 {
+    if exhaustive || n <= 120 { n } else { 8 }
+}
+
+@overflow(wrap)
+priv fn probe_index(shape: ProbeShape, size: u64, n: u64, exhaustive: bool, i: u64) -> u64 {
+    if exhaustive || n <= 120 { i } else { (i + 1) * (shape.seed * (size + 17)) % n }
+}
+
+priv fn variant_label(name: str, index: u64, width: u32) -> str {
+    if width == 80 { "$name$index" } else { "$name$index@$width" }
+}
+
+priv fn replay(t: Tree, exhaustive: bool, label: str) -> Option<(str, u32)> {
+    let split = label.find("@") ?? label.len()
+    let width = if split == label.len() { 80u64 } else { std.num.parse_u64(label[split + 1..]) ?? 65536 }
+    if width == 0 || width > 65535 { return .None }
+    let marker = label.rskip_bytes(split, std.text.is_ascii_digit)
+    let .Some(index) = (try std.num.parse_u64(label[marker..split])).ok() else { return .None }
+    let name = label[0..marker]
+    if name == "docedit" {
+        let edits = doc_edits(t, exhaustive)
+        if index >= edits.len() { return .None }
+        return .Some((apply_edit(t.source, edits[index]), width.to_u32()))
+    }
+    let spans = boundaries(t)
+    if name == "delete" && index < spans.len() && split == label.len() {
+        return .Some((edited(t.source, spans[index], ""), 80))
+    }
+    if index < probe_count(spans.len(), exhaustive) {
+        for shape in PROBE_SHAPES {
+            if shape.name == name {
+                let i = probe_index(shape, t.source.len(), spans.len(), exhaustive, index)
+                return .Some((probed_source(t.source, spans[i].end, shape), width.to_u32()))
+            }
+        }
+    }
+    .None
+}

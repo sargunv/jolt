@@ -1,0 +1,10 @@
+formatted:
+class VarargsLambdaParameter {
+  void method() {
+    java.util.function.Function<String[], Integer> lengths =
+      (String... values) -> values.length;
+  }
+}
+
+diagnostics:
+(none)

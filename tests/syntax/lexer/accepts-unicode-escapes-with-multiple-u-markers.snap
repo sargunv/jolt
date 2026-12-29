@@ -1,0 +1,12 @@
+input:
+\uu0069\uu0066
+
+syntax:
+CompilationUnit
+  CompilationUnitItemList
+    Bogus
+      IfKw "\\uu0069\\uu0066" @ 0..14
+  Eof "" @ 14..14
+
+diagnostics:
+code=java.parse.unexpected_syntax range=0..14 message=unexpected token at top level

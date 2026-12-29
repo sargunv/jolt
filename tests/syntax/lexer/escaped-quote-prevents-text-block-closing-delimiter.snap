@@ -1,0 +1,14 @@
+input:
+"""
+\"""
+"""
+
+syntax:
+CompilationUnit
+  CompilationUnitItemList
+    Bogus
+      TextBlockLiteral "\"\"\"\n\\\"\"\"\n\"\"\"" @ 0..12
+  Eof "" @ 12..12
+
+diagnostics:
+code=java.parse.unexpected_syntax range=0..12 message=unexpected token at top level

@@ -1,0 +1,4 @@
+$ jolt config init
+status: 2
+--- stderr
+$TEMP/jolt.toml: config already exists

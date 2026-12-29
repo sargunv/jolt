@@ -1,0 +1,259 @@
+namespace jolt
+
+priv fn javadoc(mut d: Docs, span: Span) -> Option<Doc> {
+    let .Some(frame) = javadoc_frame(d.source, span) else { return .None }
+    let .Some(tree) = parse_comment(d.source, frame.lines, false) else { return .None }
+    let tokens = html_tokens(d.source, frame.lines, tree)
+    let p = Html { flow: flow(frame) }
+    for s in tokens.kept { p.flow.keep_ends(s.start.line, s.end.line) }
+    if tokens.after_error && tokens.last_end is .Some(end) && end.line + 1 < frame.lines.len() {
+        p.flow.multiline = true
+    }
+    verbatim_paragraphs(d.source, frame, mut tokens.list)
+    if !tokens.list.is_empty() && tokens.list[0].kind == .Word {
+        let text = text_at(d.source, frame.lines, tokens.list[0].span.start)
+        if !text.is_empty() && (text.starts_with("*") || java_whitespace(std.text.decode_char(text, 0).c)) {
+            p.flow.multiline = true
+        }
+    }
+    for token in tokens.list { p.token(mut d, token) }
+    .Some(p.flow.finish(mut d))
+}
+
+// The strongest request wins when several blocks meet at a word.
+@derive(Copy, Eq, Ord)
+priv enum Why { Break, Text, Block }
+
+@derive(Copy, Eq, Ord)
+priv enum Gap { None, Block, Blank }
+
+@derive(Copy)
+priv enum HtmlFrame { Tag, List(u64, u64), Item(u64, u64) }
+
+// Bound indentation so arbitrarily nested lists still print in linear time.
+priv const MAX_HTML_INDENT: u64 = 24
+
+priv struct Html {
+    priv flow: Flow
+    priv frames: Vec<HtmlFrame> = []
+    priv in_tags: bool = false
+    priv next_line: Option<Why> = .None
+    priv gap: Gap = .None
+    priv attach: bool = false
+    priv ends_sentence: bool = false
+    priv lone_first: Option<Pos> = .None
+}
+
+priv fn Html.top(p: Html) -> Option<HtmlFrame> {
+    if p.frames.is_empty() { .None } else { .Some(p.frames[p.frames.len() - 1]) }
+}
+
+priv fn Html.column(p: Html) -> u64 {
+    match p.top() {
+        .None => 0
+        .Some(.Tag) => 4
+        .Some(.List(_, col)) | .Some(.Item(_, col)) => col
+    }
+}
+
+priv fn Html.request(mut p: Html, why: Why) {
+    p.next_line = .Some(std.num.max(p.next_line ?? why, why))
+}
+
+priv fn Html.start(mut p: Html, why: Why, indent: u64, hang: u64) {
+    let blank = match why {
+        .Break => false
+        _ if p.frames.is_empty() => why == .Block || p.gap != .None
+        _ => p.gap == .Blank
+    }
+    p.flow.line(blank, indent, hang)
+}
+
+priv fn Html.breaks_sentence(p: Html, source: str, t: HtmlToken) -> bool {
+    let text = text_at(source, p.flow.lines, t.span.start)
+    if !text.starts_with("<") { return false }
+    let start = if text.starts_with("</") { 2 } else { 1 }
+    let end = text.skip_bytes(start, std.text.is_ascii_alnum)
+    html_name(text[start..end]) is .P | .Pre | .Heading
+}
+
+/// DocTreeMaker ignores a sentence-breaking element at UTF-16 offset
+/// one. Preserve whether the first character and this tag were adjacent.
+priv fn Html.offset_one(p: Html, source: str, t: HtmlToken) -> Option<bool> {
+    let .Some(start) = p.lone_first else { return .None }
+    if !p.breaks_sentence(source, t) { return .None }
+    .Some(start == Pos {} && t.sep == .None)
+}
+
+priv fn Html.keeps_line(p: Html, source: str, t: HtmlToken) -> bool {
+    if t.pinned { return true }
+    if t.sep != .None || !p.flow.started { return false }
+    if p.offset_one(source, t) is .Some(keep) { return keep }
+    p.ends_sentence && !p.breaks_sentence(source, t)
+}
+
+priv fn Html.join(p: Html, source: str, t: HtmlToken, glue: bool) -> Join {
+    if p.offset_one(source, t) == .Some(false) { return .Space }
+    if t.sep == .None { return .None }
+    if t.pinned || (p.attach && p.ends_sentence) { return .Space }
+    if p.attach && !t.after_head { return .None }
+    if glue { .Space } else { .Wrap }
+}
+
+priv fn Html.emit(mut p: Html, mut d: Docs, t: HtmlToken, glue: bool) {
+    let first = !p.flow.started
+    let next = std.mem.replace(mut p.next_line, .None)
+    if t.pinned && next.is_some() {
+        p.flow.hang = p.column()
+        next = .None
+    }
+    let join = p.join(d.source, t, glue || t.pinned)
+    if next is .Some(why) {
+        let column = p.column()
+        if why == .Block && p.keeps_line(d.source, t) {
+            p.flow.hang = column
+            join = .None
+        } else if !first && t.sticky &&
+            (t.sep != .Line || text_at(d.source, p.flow.lines, t.span.start).starts_with("@")) {
+            p.flow.hang = column
+            join = p.join(d.source, t, true)
+        } else {
+            p.start(why, column, column)
+            join = .Wrap
+        }
+    }
+    p.flow.word(mut d, t.span, join, t.sticky)
+    let last = line_piece(p.flow.lines, t.span, t.span.end.line).text(d.source)
+    p.ends_sentence = !last.is_empty() && last.byte(last.len() - 1) is '.' | '!' | '?'
+    p.lone_first = .None
+    if first && t.span.start.line == t.span.end.line && !last.is_empty() && last.len() <= 3 &&
+        std.text.decode_char(last, 0).len == last.len() { p.lone_first = .Some(t.span.start) }
+    p.attach = false
+    p.gap = .None
+}
+
+priv fn Html.start_tag(mut p: Html, pinned: bool) {
+    p.frames.clear()
+    p.flow.multiline = true
+    p.next_line = .None
+    if !pinned { p.flow.line(!p.in_tags, 0, 4) }
+    p.in_tags = true
+    p.frames.push(.Tag)
+    p.attach = false
+    p.gap = .None
+}
+
+priv fn Html.open_item(mut p: Html, mut d: Docs, t: HtmlToken) {
+    if p.top() is .Some(.Item(_, _)) { p.frames.truncate(p.frames.len() - 1) }
+    let line = p.column()
+    let column = std.num.min(line + 4, MAX_HTML_INDENT)
+    let kept = p.keeps_line(d.source, t)
+    if kept { p.next_line = .Some(.Block) } else {
+        p.next_line = .None
+        p.start(.Block, line, column)
+    }
+    p.emit(mut d, t, false)
+    p.frames.push(.Item(line, column))
+    if kept { p.flow.hang = column }
+    p.attach = t.span.end.line == t.span.start.line
+}
+
+priv fn Html.end_block(mut p: Html) {
+    p.gap = std.num.max(p.gap, .Block)
+    p.request(.Text)
+}
+
+priv fn Html.close_list(mut p: Html, mut d: Docs, t: HtmlToken) {
+    let index = p.frames.len()
+    while index > 0 {
+        index -= 1
+        if p.frames[index] is .List(open, _) {
+            p.frames.truncate(index)
+            if p.keeps_line(d.source, t) {
+                p.next_line = .Some(.Block)
+            } else {
+                p.next_line = .None
+                p.flow.line(p.gap == .Blank, open, open)
+            }
+            p.emit(mut d, t, false)
+            p.end_block()
+            return
+        }
+    }
+    p.emit(mut d, t, false)
+}
+
+priv fn Html.element(mut p: Html, mut d: Docs, t: HtmlToken, name: HtmlName, closing: bool) {
+    match name {
+        .P | .Heading if !closing => {
+            if !p.attach || name != .P { p.request(.Block) }
+            p.emit(mut d, t, false)
+            p.attach = t.span.end.line == t.span.start.line
+        }
+        .P | .Heading => {
+            if p.next_line.is_none() { p.attach = true }
+            p.emit(mut d, t, true)
+            if name == .Heading { p.end_block() }
+        }
+        .List if !closing => {
+            p.request(.Block)
+            let open = p.column()
+            p.emit(mut d, t, false)
+            p.frames.push(.List(open, std.num.min(open + 2, MAX_HTML_INDENT)))
+            p.request(.Text)
+        }
+        .List => p.close_list(mut d, t)
+        .Item if !closing => p.open_item(mut d, t)
+        .Item => {
+            if p.top() is .Some(.Item(line, _)) {
+                if p.next_line.is_some() {
+                    p.next_line = .None
+                    p.flow.line(p.gap == .Blank, line, line)
+                } else { p.attach = true }
+                p.emit(mut d, t, true)
+                p.frames.truncate(p.frames.len() - 1)
+                p.flow.hang = p.column()
+            } else { p.emit(mut d, t, true) }
+        }
+        .Br => {
+            p.emit(mut d, t, true)
+            p.request(.Break)
+        }
+        .Block | .Pre | .Table => {
+            if closing {
+                if p.keeps_line(d.source, t) { p.next_line = .Some(.Block) } else { p.request(.Break) }
+                p.emit(mut d, t, false)
+                p.end_block()
+            } else {
+                p.request(.Block)
+                p.emit(mut d, t, false)
+                p.request(.Text)
+            }
+        }
+        _ => p.emit(mut d, t, false)
+    }
+}
+
+priv fn Html.token(mut p: Html, mut d: Docs, t: HtmlToken) {
+    match t.kind {
+        .Blank => { p.request(.Text); p.gap = .Blank }
+        .BlockTag => p.start_tag(t.pinned)
+        .Break => p.request(.Break)
+        .Word => p.emit(mut d, t, t.glue)
+        .Element(name, closing) => p.element(mut d, t, name, closing)
+        .Region => {
+            p.request(.Block)
+            p.emit(mut d, t, false)
+            p.end_block()
+        }
+        .Lines => {
+            let why = std.num.max(p.next_line ?? .Text, .Text)
+            p.next_line = .None
+            p.start(why, p.column(), p.column())
+            p.flow.verbatim_lines(mut d, t.span.start.line, t.span.end.line)
+            p.attach = false
+            p.gap = .Block
+            p.request(.Text)
+        }
+    }
+}

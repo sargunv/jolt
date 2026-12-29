@@ -1,0 +1,79 @@
+namespace jolt_cli
+
+/// Both consumers derive option names, integer sizes and help from the
+/// settings used to decode their respective configurations.
+priv fn schema(plugin: bool) -> str fails { Problem } {
+    let properties: Vec<str> = []
+    for setting in jolt.SETTINGS {
+        let key = setting.key(plugin)
+        let description = setting.description()
+        let constraint = if setting == .UseTabs {
+            r#""type": ["boolean", "null"]"#
+        } else {
+            "\"type\": [\"integer\", \"null\"], \"format\": \"uint${setting.bits()}\", \"minimum\": 1.0"
+        }
+        properties.push("\"$key\": {\"description\": \"$description\", $constraint}")
+    }
+    let format = std.text.join(properties, ",")
+    let about = "Jolt formatting options. An unset option falls through to a less specific layer, and finally to its default."
+    let draft = r#""$schema": "http://json-schema.org/draft-07/schema#""#
+    let ref = r"$ref"
+    let raw = if plugin {
+        """
+        {
+          $draft, "title": "dprint jolt plugin configuration", "type": "object",
+          "properties": {"jolt": {
+            "additionalProperties": false,
+            "properties": {
+              $format,
+              "associations": {
+                "description": "Glob patterns of the files this plugin formats (read by dprint).",
+                "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]
+              },
+              "locked": {
+                "description": "Read by dprint itself; see its configuration documentation.",
+                "type": "boolean"
+              }
+            },
+            "description": "$about", "type": "object"
+          }}
+        }
+        """
+    } else {
+        """
+        {
+          $draft, "title": "Jolt configuration", "description": "The `jolt.toml` file format.",
+          "type": "object",
+          "properties": {
+            "files": {"description": "File selection options.", "default": {}, "allOf": [{"$ref": "#/definitions/Files"}]},
+            "format": {"description": "Formatting options.", "default": {}, "allOf": [{"$ref": "#/definitions/FormatConfig"}]},
+            "root": {"description": "Marks this config as the project root when set to true.", "type": ["boolean", "null"]}
+          },
+          "additionalProperties": false,
+          "definitions": {
+            "Files": {
+              "type": "object",
+              "properties": {
+                "exclude": {
+                  "description": "Source file globs to exclude, relative to this config's directory.",
+                  "type": ["array", "null"], "items": {"type": "string"}
+                },
+                "include": {
+                  "description": "Source file globs to include, relative to this config's directory.",
+                  "type": ["array", "null"], "items": {"type": "string"}
+                }
+              },
+              "additionalProperties": false
+            },
+            "FormatConfig": {
+              "description": "$about", "type": "object",
+              "properties": {$format}, "additionalProperties": false
+            }
+          }
+        }
+        """
+    }
+    std.json.format_pretty(raw) catch {
+        std.json.Bad { .. } => fail Problem { message: "failed to serialize config schema" }
+    }
+}

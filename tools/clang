@@ -1,0 +1,7 @@
+#!/bin/sh
+# Use the host sysroot. The conda Clang config redirects libc to its own
+# sysroot, where LLD cannot resolve the absolute paths in libm.so.
+# The ARM64 musl target does not discover the host GCC startup objects.
+set -eu
+libgcc=$(gcc -print-libgcc-file-name)
+exec clang --no-default-config --gcc-install-dir="${libgcc%/*}" "$@"

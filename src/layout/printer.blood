@@ -1,0 +1,270 @@
+namespace jolt
+
+@derive(Copy, Eq)
+pub struct FormatOptions {
+    pub line_width: u32 = 80
+    pub indent_width: u32 = 2
+    pub use_tabs: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum Mode { Flat, Break }
+
+@derive(Copy)
+priv struct Command {
+    priv doc: Doc
+    priv indent: u32 = 0
+    priv mode: Mode = .Break
+}
+
+@derive(Copy, Eq)
+priv enum LineState { FileStart, Text, Commented }
+
+@derive(Copy)
+priv enum Pending {
+    None
+    Space
+    Newlines(u8, u32)
+}
+
+priv struct Printer {
+    priv options: FormatOptions
+    priv out: str = std.text.with_capacity(1152)
+    priv column: u32 = 0
+    priv line_ws: str = ""
+    priv line_indent: u32 = 0
+    priv verbatim_base: str = ""
+    priv pending: Pending = .None
+    priv line: LineState = .FileStart
+    priv last: Option<u32> = .None
+    priv starts_run: bool = false
+    priv run_ended: bool = false
+    priv suffixes: Vec<Command> = []
+    priv stack: Vec<Command> = Vec.with_capacity(64)
+    priv lookahead: Vec<(Doc, Option<Mode>)> = []
+    priv fit_stack: Vec<Fit> = Vec.with_capacity(32)
+}
+
+/// The sink can stop after the first chunk that differs in check mode.
+priv fn render(d: Docs, root: Doc, options: FormatOptions, final_newline: bool, write: view str -> bool) -> bool {
+    let p = Printer { options }
+    p.stack.push(Command { doc: root })
+    while !p.stack.is_empty() || !p.suffixes.is_empty() {
+        let cmd = p.stack.pop() catch { NotFound {} => { p.flush_suffixes(); continue } }
+        let indent = cmd.indent
+        let mode = cmd.mode
+        match layout(d, cmd.doc) {
+            .Nil | .BreakParent => ()
+            .Text(index, width, flags) => p.text(d, cmd, index, width, flags)
+            .Space => p.space()
+            .Line if mode == .Flat => p.space()
+            .SoftLine if mode == .Flat => ()
+            .Line | .SoftLine | .HardLine => p.newline(cmd, 1)
+            .EmptyLine => p.newline(cmd, 2)
+            .Concat(start, len) => {
+                let end = start + len
+                while end > start {
+                    end -= 1
+                    p.stack.push(Command { doc: d.children[end.to_u64()], ..cmd })
+                }
+            }
+            .Indent(doc) => p.stack.push(Command { doc, indent: indent + 1, mode })
+            .Group(doc) => {
+                let flat = !d.breaks(cmd.doc) && (mode == .Flat || fits(mut p, d, doc, indent))
+                p.stack.push(Command { doc, indent, mode: if flat { .Flat } else { .Break } })
+            }
+            .IfBreak(broken, flat) => {
+                let doc = if mode == .Break { broken } else { flat }
+                p.stack.push(Command { doc, ..cmd })
+            }
+            .DocComment(laid_out, as_written) => {
+                let alone = p.at_line_start() && p.line_ends_after(d)
+                p.stack.push(Command { doc: if alone { laid_out } else { as_written }, ..cmd })
+            }
+            .LineSuffix(doc) => p.suffixes.push(Command { doc, ..cmd })
+            .Hug(hugged, broken) => {
+                let first = Fit { doc: hugged, indent }
+                let hug = mode == .Break && probe(mut p, d, [first], .Hung(indent))
+                p.stack.push(Command { doc: if hug { hugged } else { broken }, ..cmd })
+            }
+            .Hang(line, value) => {
+                let choice = if mode == .Flat { Hang.Flat } else {
+                    hang(mut p, d, cmd, line, value)
+                }
+                let depth = if choice == .Next { indent + 1 } else { indent }
+                let value_mode = if choice == .Flat { Mode.Flat } else { Mode.Break }
+                let line_mode = if choice == .Next { Mode.Break } else { Mode.Flat }
+                p.stack.push(Command { doc: value, indent: depth, mode: value_mode })
+                p.stack.push(Command { doc: line, indent: depth, mode: line_mode })
+            }
+        }
+        if p.out.len() >= 1024 {
+            if !write(p.out) { return false }
+            p.out.clear()
+        }
+    }
+    if final_newline { p.out.push("\n") }
+    write(p.out)
+}
+
+priv fn Printer.at_line_start(p: Printer) -> bool {
+    p.pending is .Newlines(_, _) || p.line != .Text || !p.suffixes.is_empty()
+}
+
+/// Inspect only certain line breaks. An undecided group or a pending suffix
+/// may still put text on this line. The lookahead stops at 256 commands.
+priv fn Printer.line_ends_after(mut p: Printer, d: Docs) -> bool {
+    p.lookahead.clear()
+    let rest = p.stack.len()
+    let budget: u32 = 256
+    loop {
+        let (doc, mode) = p.lookahead.pop() catch { NotFound {} => {
+            if rest == 0 { return true }
+            rest -= 1
+            (p.stack[rest].doc, Option.Some(p.stack[rest].mode))
+        } }
+        if budget == 0 { return false }
+        budget -= 1
+        match layout(d, doc) {
+            .Nil | .BreakParent | .Space => ()
+            .HardLine | .EmptyLine => return true
+            .Line | .SoftLine => {
+                if mode is .Some(.Break) { return true }
+                if mode is .None { return false }
+            }
+            .Concat(start, len) => {
+                let end = start + std.num.min(len, budget + 1)
+                while end > start {
+                    end -= 1
+                    p.lookahead.push((d.children[end.to_u64()], mode))
+                }
+            }
+            .Indent(child) | .DocComment(_, child) => p.lookahead.push((child, mode))
+            .Group(child) => {
+                let next: Option<Mode> = if d.breaks(doc) { .Some(.Break) }
+                    else if mode is .Some(.Flat) { mode } else { .None }
+                p.lookahead.push((child, next))
+            }
+            .IfBreak(broken, flat) => {
+                let .Some(known) = mode else { return false }
+                p.lookahead.push((if known == .Break { broken } else { flat }, mode))
+            }
+            .Text(_, _, _) | .LineSuffix(_) | .Hang(_, _) | .Hug(_, _) => return false
+        }
+    }
+}
+
+priv fn Printer.flush_suffixes(mut p: Printer) {
+    while (try p.suffixes.pop()).ok() is .Some(cmd) { p.stack.push(cmd) }
+}
+
+priv fn Printer.space(mut p: Printer) {
+    if p.pending is .None { p.pending = .Space }
+}
+
+priv fn Printer.newline(mut p: Printer, cmd: Command, count: u8) {
+    if !p.suffixes.is_empty() {
+        p.stack.push(cmd)
+        p.flush_suffixes()
+        return
+    }
+    let n = if p.pending is .Newlines(prev, _) { std.num.max(count, prev) } else { count }
+    p.pending = .Newlines(n, cmd.indent)
+}
+
+priv fn Printer.text(mut p: Printer, d: Docs, cmd: Command, index: u32, width: u32, flags: u8) {
+    if flags & STICKY == 0 && !p.suffixes.is_empty() {
+        p.stack.push(cmd)
+        p.stack.push(Command { doc: HARD_LINE, ..cmd })
+        p.flush_suffixes()
+        return
+    }
+    let (text, indent) = content(d, index, flags)
+    if p.line == .Commented && !(p.pending is .Newlines(_, _)) {
+        p.pending = .Newlines(1, cmd.indent)
+    }
+    if p.pending is .Newlines(count, depth) {
+        p.starts_run = text.starts_with("///")
+        if p.run_ended && count == 1 && p.starts_run { p.pending = .Newlines(2, depth) }
+    }
+    p.run_ended = flags & RUN_END != 0 && p.starts_run
+    p.flush_pending()
+    if p.last is .Some(last) && flags & GLUED == 0 && joins(last, std.text.decode_char(text, 0).c) {
+        p.out.push(" ")
+        p.column += 1
+    }
+    let last = text.byte(text.len() - 1)
+    p.last = if last == ' ' { .None } else if last < 128 { .Some(last.to_u32()) } else {
+        .Some(std.text.decode_char(text, text.floor_char_boundary(text.len() - 1)).c)
+    }
+    if flags & VERBATIM_START != 0 {
+        p.verbatim_base.clear()
+        p.verbatim_base.push(p.line_ws)
+    }
+    if flags & MULTILINE == 0 {
+        p.out.push(text)
+        p.column += width
+    } else if indent is .Comment(span) {
+        write_comment(mut p, text, span.text(d.source))
+    } else {
+        p.multiline(text, d.source, indent)
+    }
+    p.line = if flags & LINE_COMMENT == 0 { .Text } else { .Commented }
+}
+
+priv fn Printer.flush_pending(mut p: Printer) {
+    match p.pending {
+        .None => return
+        .Space => {
+            if p.line != .FileStart {
+                p.out.push(" ")
+                p.column += 1
+                p.last = .None
+            }
+        }
+        .Newlines(count, indent) => {
+            if p.line != .FileStart {
+                for _ in 0..count { p.out.push("\n") }
+            }
+            p.line_indent = indent
+            p.column = indent * p.options.indent_width
+            p.line_ws = if p.options.use_tabs { "\t".repeat(indent.to_u64()) } else { " ".repeat(p.column.to_u64()) }
+            p.out.push(p.line_ws)
+            p.last = .None
+        }
+    }
+    p.pending = .None
+}
+
+priv fn Printer.multiline(mut p: Printer, text: str, source: str, indent: Reindent) {
+    let cursor = 0u64
+    while cursor <= text.len() {
+        let span = next_line(text, mut cursor)
+        let raw = span.text(text)
+        let strip = indent is .Strip(_)
+        let line: view str = if strip && cursor <= text.len() {
+            raw[0..raw.rskip_bytes(raw.len(), horizontal)]
+        } else { raw }
+        if span.start == 0 {
+            p.out.push(line)
+            p.column += display_width(line)
+            continue
+        }
+        p.out.push("\n")
+        p.line_ws.clear()
+        p.column = 0
+        if indent is .Strip(prefix) {
+            if line.is_empty() && cursor <= text.len() { continue }
+            let rest = drop_prefix(line, prefix.text(source))
+            p.out.push(p.verbatim_base)
+            p.out.push(rest)
+            p.line_ws.push(p.verbatim_base)
+            p.line_ws.push(leading_ws(rest))
+            p.column = display_width(p.verbatim_base) + display_width(rest)
+        } else {
+            p.out.push(line)
+            p.line_ws.push(leading_ws(line))
+            p.column = display_width(line)
+        }
+    }
+}

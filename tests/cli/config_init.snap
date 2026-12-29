@@ -1,0 +1,15 @@
+$ jolt config init
+status: 0
+--- stderr
+Created $TEMP/jolt.toml
+--- wrote jolt.toml
+#:schema https://github.com/sargunv/jolt/releases/download/$VERSION/jolt-schema.json
+root = true
+
+[format]
+line-width = 80
+indent-width = 2
+use-tabs = false
+
+[files]
+include = ["**/*.java"]

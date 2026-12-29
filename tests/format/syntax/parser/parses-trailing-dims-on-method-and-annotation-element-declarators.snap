@@ -1,0 +1,11 @@
+formatted:
+class TrailingMethodDims {
+  int values()[];
+}
+
+@interface TrailingAnnotationElementDims {
+  int value()[];
+}
+
+diagnostics:
+(none)

@@ -1,0 +1,346 @@
+input:
+class SuperConditional {
+    void run(boolean flag, Object value, java.util.List<java.util.List<? super String>> lists) {
+        for (int i = flag ? super.hashCode() : 0; i > 0; --i) {}
+        for (java.util.function.Supplier<String> f = flag ? super::toString : this::toString; flag;) {}
+        for (java.util.List<? super String> list : lists) {}
+        switch (value) {
+            case String s when flag ? super.equals(s) : false -> {}
+            default -> {}
+        }
+    }
+}
+
+syntax:
+CompilationUnit
+  CompilationUnitItemList
+    ClassDeclaration
+      ClassKw "class" @ 0..5 trailing=[Whitespace " "]
+      Identifier "SuperConditional" @ 6..22 trailing=[Whitespace " "]
+      ClassBody
+        LBrace "{" @ 23..24
+        ClassBodyMemberList
+          MethodDeclaration
+            VoidType
+              VoidKw "void" @ 29..33 leading=[Newline "\n", Whitespace "    "] trailing=[Whitespace " "]
+            Identifier "run" @ 34..37
+            LParen "(" @ 37..38
+            FormalParameterList
+              FormalParameter
+                ParameterModifierList
+                PrimitiveType
+                  AnnotationList
+                  BooleanKw "boolean" @ 38..45 trailing=[Whitespace " "]
+                AnnotationList
+                Identifier "flag" @ 46..50
+              Comma "," @ 50..51 trailing=[Whitespace " "]
+              FormalParameter
+                ParameterModifierList
+                ClassType
+                  ClassTypeSegmentList
+                    ClassTypeSegmentNode
+                      AnnotationList
+                      Name
+                        Identifier "Object" @ 52..58 trailing=[Whitespace " "]
+                AnnotationList
+                Identifier "value" @ 59..64
+              Comma "," @ 64..65 trailing=[Whitespace " "]
+              FormalParameter
+                ParameterModifierList
+                ClassType
+                  ClassTypeSegmentList
+                    ClassTypeSegmentNode
+                      AnnotationList
+                      QualifiedName
+                        QualifiedNameSegmentNode
+                          AnnotationList
+                          Identifier "java" @ 66..70
+                        Dot "." @ 70..71
+                        NameSegmentDotList
+                          QualifiedNameSegmentNode
+                            AnnotationList
+                            Identifier "util" @ 71..75
+                          Dot "." @ 75..76
+                          QualifiedNameSegmentNode
+                            AnnotationList
+                            Identifier "List" @ 76..80
+                      TypeArgumentList
+                        Lt "<" @ 80..81
+                        TypeArgumentSeparatedList
+                          TypeArgument
+                            AnnotationList
+                            ClassType
+                              ClassTypeSegmentList
+                                ClassTypeSegmentNode
+                                  AnnotationList
+                                  QualifiedName
+                                    QualifiedNameSegmentNode
+                                      AnnotationList
+                                      Identifier "java" @ 81..85
+                                    Dot "." @ 85..86
+                                    NameSegmentDotList
+                                      QualifiedNameSegmentNode
+                                        AnnotationList
+                                        Identifier "util" @ 86..90
+                                      Dot "." @ 90..91
+                                      QualifiedNameSegmentNode
+                                        AnnotationList
+                                        Identifier "List" @ 91..95
+                                  TypeArgumentList
+                                    Lt "<" @ 95..96
+                                    TypeArgumentSeparatedList
+                                      TypeArgument
+                                        AnnotationList
+                                        WildcardType
+                                          Question "?" @ 96..97 trailing=[Whitespace " "]
+                                          SuperKw "super" @ 98..103 trailing=[Whitespace " "]
+                                          ClassType
+                                            ClassTypeSegmentList
+                                              ClassTypeSegmentNode
+                                                AnnotationList
+                                                Name
+                                                  Identifier "String" @ 104..110
+                                    Gt ">" @ 110..111
+                        Gt ">" @ 111..112 trailing=[Whitespace " "]
+                AnnotationList
+                Identifier "lists" @ 113..118
+            RParen ")" @ 118..119 trailing=[Whitespace " "]
+            Block
+              LBrace "{" @ 120..121
+              BlockStatementList
+                BlockStatement
+                  ForStatement
+                    BasicForStatement
+                      ForKw "for" @ 130..133 leading=[Newline "\n", Whitespace "        "] trailing=[Whitespace " "]
+                      LParen "(" @ 134..135
+                      ForInitializer
+                        LocalVariableDeclaration
+                          ParameterModifierList
+                          PrimitiveType
+                            AnnotationList
+                            IntKw "int" @ 135..138 trailing=[Whitespace " "]
+                          VariableDeclaratorList
+                            VariableDeclarator
+                              Identifier "i" @ 139..140 trailing=[Whitespace " "]
+                              Assign "=" @ 141..142 trailing=[Whitespace " "]
+                              VariableInitializer
+                                ConditionalExpression
+                                  NameExpression
+                                    Identifier "flag" @ 143..147 trailing=[Whitespace " "]
+                                  Question "?" @ 148..149 trailing=[Whitespace " "]
+                                  MethodInvocationExpression
+                                    QualifiedMethodInvocation
+                                      SuperExpression
+                                        SuperKw "super" @ 150..155
+                                      Dot "." @ 155..156
+                                      Identifier "hashCode" @ 156..164
+                                      ArgumentList
+                                        LParen "(" @ 164..165
+                                        ExpressionList
+                                        RParen ")" @ 165..166 trailing=[Whitespace " "]
+                                  Colon ":" @ 167..168 trailing=[Whitespace " "]
+                                  LiteralExpression
+                                    IntegerLiteral "0" @ 169..170
+                      Semicolon ";" @ 170..171 trailing=[Whitespace " "]
+                      BinaryExpression
+                        NameExpression
+                          Identifier "i" @ 172..173 trailing=[Whitespace " "]
+                        Gt ">" @ 174..175 trailing=[Whitespace " "]
+                        LiteralExpression
+                          IntegerLiteral "0" @ 176..177
+                      Semicolon ";" @ 177..178 trailing=[Whitespace " "]
+                      ForUpdate
+                        StatementExpressionList
+                          UnaryExpression
+                            MinusMinus "--" @ 179..181
+                            NameExpression
+                              Identifier "i" @ 181..182
+                      RParen ")" @ 182..183 trailing=[Whitespace " "]
+                      Block
+                        LBrace "{" @ 184..185
+                        BlockStatementList
+                        RBrace "}" @ 185..186
+                BlockStatement
+                  ForStatement
+                    BasicForStatement
+                      ForKw "for" @ 195..198 leading=[Newline "\n", Whitespace "        "] trailing=[Whitespace " "]
+                      LParen "(" @ 199..200
+                      ForInitializer
+                        LocalVariableDeclaration
+                          ParameterModifierList
+                          ClassType
+                            ClassTypeSegmentList
+                              ClassTypeSegmentNode
+                                AnnotationList
+                                QualifiedName
+                                  QualifiedNameSegmentNode
+                                    AnnotationList
+                                    Identifier "java" @ 200..204
+                                  Dot "." @ 204..205
+                                  NameSegmentDotList
+                                    QualifiedNameSegmentNode
+                                      AnnotationList
+                                      Identifier "util" @ 205..209
+                                    Dot "." @ 209..210
+                                    QualifiedNameSegmentNode
+                                      AnnotationList
+                                      Identifier "function" @ 210..218
+                                    Dot "." @ 218..219
+                                    QualifiedNameSegmentNode
+                                      AnnotationList
+                                      Identifier "Supplier" @ 219..227
+                                TypeArgumentList
+                                  Lt "<" @ 227..228
+                                  TypeArgumentSeparatedList
+                                    TypeArgument
+                                      AnnotationList
+                                      ClassType
+                                        ClassTypeSegmentList
+                                          ClassTypeSegmentNode
+                                            AnnotationList
+                                            Name
+                                              Identifier "String" @ 228..234
+                                  Gt ">" @ 234..235 trailing=[Whitespace " "]
+                          VariableDeclaratorList
+                            VariableDeclarator
+                              Identifier "f" @ 236..237 trailing=[Whitespace " "]
+                              Assign "=" @ 238..239 trailing=[Whitespace " "]
+                              VariableInitializer
+                                ConditionalExpression
+                                  NameExpression
+                                    Identifier "flag" @ 240..244 trailing=[Whitespace " "]
+                                  Question "?" @ 245..246 trailing=[Whitespace " "]
+                                  MethodReferenceExpression
+                                    SuperExpression
+                                      SuperKw "super" @ 247..252
+                                    DoubleColon "::" @ 252..254
+                                    Identifier "toString" @ 254..262 trailing=[Whitespace " "]
+                                  Colon ":" @ 263..264 trailing=[Whitespace " "]
+                                  MethodReferenceExpression
+                                    ThisExpression
+                                      ThisKw "this" @ 265..269
+                                    DoubleColon "::" @ 269..271
+                                    Identifier "toString" @ 271..279
+                      Semicolon ";" @ 279..280 trailing=[Whitespace " "]
+                      NameExpression
+                        Identifier "flag" @ 281..285
+                      Semicolon ";" @ 285..286
+                      RParen ")" @ 286..287 trailing=[Whitespace " "]
+                      Block
+                        LBrace "{" @ 288..289
+                        BlockStatementList
+                        RBrace "}" @ 289..290
+                BlockStatement
+                  ForStatement
+                    EnhancedForStatement
+                      ForKw "for" @ 299..302 leading=[Newline "\n", Whitespace "        "] trailing=[Whitespace " "]
+                      LParen "(" @ 303..304
+                      EnhancedForVariable
+                        ParameterModifierList
+                        ClassType
+                          ClassTypeSegmentList
+                            ClassTypeSegmentNode
+                              AnnotationList
+                              QualifiedName
+                                QualifiedNameSegmentNode
+                                  AnnotationList
+                                  Identifier "java" @ 304..308
+                                Dot "." @ 308..309
+                                NameSegmentDotList
+                                  QualifiedNameSegmentNode
+                                    AnnotationList
+                                    Identifier "util" @ 309..313
+                                  Dot "." @ 313..314
+                                  QualifiedNameSegmentNode
+                                    AnnotationList
+                                    Identifier "List" @ 314..318
+                              TypeArgumentList
+                                Lt "<" @ 318..319
+                                TypeArgumentSeparatedList
+                                  TypeArgument
+                                    AnnotationList
+                                    WildcardType
+                                      Question "?" @ 319..320 trailing=[Whitespace " "]
+                                      SuperKw "super" @ 321..326 trailing=[Whitespace " "]
+                                      ClassType
+                                        ClassTypeSegmentList
+                                          ClassTypeSegmentNode
+                                            AnnotationList
+                                            Name
+                                              Identifier "String" @ 327..333
+                                Gt ">" @ 333..334 trailing=[Whitespace " "]
+                        Identifier "list" @ 335..339 trailing=[Whitespace " "]
+                      Colon ":" @ 340..341 trailing=[Whitespace " "]
+                      NameExpression
+                        Identifier "lists" @ 342..347
+                      RParen ")" @ 347..348 trailing=[Whitespace " "]
+                      Block
+                        LBrace "{" @ 349..350
+                        BlockStatementList
+                        RBrace "}" @ 350..351
+                BlockStatement
+                  SwitchStatement
+                    SwitchKw "switch" @ 360..366 leading=[Newline "\n", Whitespace "        "] trailing=[Whitespace " "]
+                    LParen "(" @ 367..368
+                    NameExpression
+                      Identifier "value" @ 368..373
+                    RParen ")" @ 373..374 trailing=[Whitespace " "]
+                    SwitchBlock
+                      LBrace "{" @ 375..376
+                      SwitchEntryList
+                        SwitchRule
+                          SwitchLabel
+                            CaseKw "case" @ 389..393 leading=[Newline "\n", Whitespace "            "] trailing=[Whitespace " "]
+                            SwitchLabelItemList
+                              CasePattern
+                                TypePattern
+                                  ParameterModifierList
+                                  ClassType
+                                    ClassTypeSegmentList
+                                      ClassTypeSegmentNode
+                                        AnnotationList
+                                        Name
+                                          Identifier "String" @ 394..400 trailing=[Whitespace " "]
+                                  Identifier "s" @ 401..402 trailing=[Whitespace " "]
+                            Guard
+                              Identifier "when" @ 403..407 trailing=[Whitespace " "]
+                              ConditionalExpression
+                                NameExpression
+                                  Identifier "flag" @ 408..412 trailing=[Whitespace " "]
+                                Question "?" @ 413..414 trailing=[Whitespace " "]
+                                MethodInvocationExpression
+                                  QualifiedMethodInvocation
+                                    SuperExpression
+                                      SuperKw "super" @ 415..420
+                                    Dot "." @ 420..421
+                                    Identifier "equals" @ 421..427
+                                    ArgumentList
+                                      LParen "(" @ 427..428
+                                      ExpressionList
+                                        NameExpression
+                                          Identifier "s" @ 428..429
+                                      RParen ")" @ 429..430 trailing=[Whitespace " "]
+                                Colon ":" @ 431..432 trailing=[Whitespace " "]
+                                LiteralExpression
+                                  BooleanLiteral "false" @ 433..438 trailing=[Whitespace " "]
+                          Arrow "->" @ 439..441 trailing=[Whitespace " "]
+                          Block
+                            LBrace "{" @ 442..443
+                            BlockStatementList
+                            RBrace "}" @ 443..444
+                        SwitchRule
+                          SwitchLabel
+                            DefaultKw "default" @ 457..464 leading=[Newline "\n", Whitespace "            "] trailing=[Whitespace " "]
+                            SwitchLabelItemList
+                          Arrow "->" @ 465..467 trailing=[Whitespace " "]
+                          Block
+                            LBrace "{" @ 468..469
+                            BlockStatementList
+                            RBrace "}" @ 469..470
+                      RBrace "}" @ 479..480 leading=[Newline "\n", Whitespace "        "]
+              RBrace "}" @ 485..486 leading=[Newline "\n", Whitespace "    "]
+        RBrace "}" @ 487..488 leading=[Newline "\n"]
+  Eof "" @ 489..489 leading=[Newline "\n"]
+
+diagnostics:
+(none)

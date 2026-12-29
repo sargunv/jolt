@@ -1,0 +1,89 @@
+namespace jolt
+
+priv fn expect_type_identifier(mut p: Parser, message: str) {
+    if at_type_identifier(p) {
+        p.bump()
+    } else if p.at(.Identifier) {
+        p.error("restricted_type_identifier", message)
+        p.bump()
+    } else {
+        p.error_expected(message)
+    }
+}
+
+/// Eats an identifier or the unnamed variable `_`.
+priv fn expect_variable_identifier(mut p: Parser, message: str) {
+    if p.lookahead().at_variable_identifier() {
+        p.bump()
+    } else {
+        p.error_expected(message)
+    }
+}
+
+/// A qualified name. Returns whether there was one; reports a diagnostic
+/// otherwise.
+priv fn consume_qualified_name_required(mut p: Parser) -> bool {
+    let consumed = consume_qualified_name_contents(mut p)
+    if !consumed {
+        p.error_expected("expected identifier")
+    }
+    consumed
+}
+
+/// A qualified name, then (when anything but a `stops` token or the next
+/// name follows) a `Bogus` up to one of those: a name ends where another
+/// name, such as a contextual keyword or the next directive, starts.
+priv fn consume_qualified_name_required_until(mut p: Parser, stops: TokenSet) {
+    let start = p.pending
+    let found = consume_qualified_name_contents(mut p)
+    if at_qualified_name_boundary(p, stops) {
+        if !found { p.error_expected("expected identifier") }
+        return
+    }
+    p.error_expected("expected identifier")
+    while !at_qualified_name_boundary(p, stops) { p.bump() }
+    p.reduce(start, .Bogus)
+}
+
+priv fn at_qualified_name_boundary(p: Parser, stops: TokenSet) -> bool {
+    p.at_eof() || p.at_any(stops) || p.at(.Identifier)
+}
+
+priv fn consume_qualified_name_contents(mut p: Parser) -> bool {
+    if !p.at(.Identifier) {
+        return false
+    }
+
+    let name = p.pending
+    if p.nth(1) != .Dot || p.nth(2) != .Identifier {
+        p.bump()
+        p.reduce(name, .Name)
+        return true
+    }
+
+    let first_segment = p.pending
+    parse_annotations(mut p)
+    p.bump()
+    p.reduce(first_segment, .QualifiedNameSegmentNode)
+    p.bump()
+
+    let remaining_segments = p.pending
+    loop {
+        let segment = p.pending
+        parse_annotations(mut p)
+        p.bump()
+        p.reduce(segment, .QualifiedNameSegmentNode)
+        if !p.at(.Dot) || p.nth(1) != .Identifier {
+            break
+        }
+        p.bump()
+    }
+    p.reduce(remaining_segments, .NameSegmentDotList)
+    p.reduce(name, .QualifiedName)
+    true
+}
+
+priv fn at_type_identifier(p: Parser) -> bool {
+    p.current() == .Identifier
+        && !(p.current_text() is "permits" | "record" | "sealed" | "var" | "yield")
+}

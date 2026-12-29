@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const dest = join(root, "docs/.vitepress/theme/assets/jolt-plugin.wasm");
 const sources = {
-  debug: "target/wasm32-unknown-unknown/debug/jolt_fmt_dprint.wasm",
+  debug: "target/debug/plugin.wasm",
   release: "target/plugin.wasm",
 };
 

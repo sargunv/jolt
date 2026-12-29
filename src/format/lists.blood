@@ -1,0 +1,130 @@
+namespace jolt
+
+@derive(Copy, Eq)
+pub enum ListLayout { Plain, Arguments, Initializer }
+
+priv fn has_body(t: Tree, element: Element) -> bool {
+    let .Node(n) = element else { return false }
+    if t.node(n).malformed { return false }
+    match t.node(n).kind {
+        .LambdaExpression => t.kind(t.field(n, .Body)) == .Block
+        .ObjectCreationExpression => t.field(n, .Body) != .Empty
+        .SwitchExpression => true
+        .LiteralExpression => t.kind(t.field(n, .Literal)) == .TextBlockLiteral
+        _ => false
+    }
+}
+
+priv fn Formatter.before_close(f: Formatter, open: Element, line: Doc) -> Doc {
+    if open is .Token(i) && f.comments.unclosed.get(i.to_u64()) { NIL } else { line }
+}
+
+/// Preserve separators and recovered items in source order. For a final
+/// argument with its own body, build both layouts from the same documents.
+pub fn Formatter.delimited(
+    mut f: Formatter, owner: u32, open: Element, list: Element, close: Element, style: ListLayout
+) -> Doc {
+    let (start, end) = f.t.bounds(list)
+    let base = f.parts.len()
+    defer f.parts.truncate(base)
+    let has_items = false
+    let after_item = false
+    let last_breaks = false
+    let earlier_breaks = false
+    let last_body = false
+    for i in start..end {
+        let element = f.t.slots[i].child
+        if element == .Empty { continue }
+        let separator = element is .Token(_)
+        if f.parts.len() != base && !(after_item && separator) { f.parts.push(LINE) }
+        let doc = f.fmt(element)
+        if !separator && style == .Arguments {
+            earlier_breaks = earlier_breaks || last_breaks
+            last_breaks = f.d.breaks(doc)
+            last_body = last_breaks && has_body(f.t, element)
+        }
+        f.parts.push(doc)
+        after_item = !separator
+        has_items = has_items || after_item
+    }
+    let normalize = !f.t.node(owner).recovery
+    if has_items && style == .Initializer {
+        if !after_item { f.parts.push(BREAK_PARENT) }
+        else if normalize { f.parts.push(f.d.if_break(f.d.literal(",", STICKY), NIL)) }
+    }
+    let items = concat_parts(mut f, base)
+    let hugs = style == .Arguments && last_body && !earlier_breaks && after_item && normalize &&
+        !has_side(f.comments, .Node(owner), .Dangling)
+    let inner = f.with_dangling(owner, items)
+    let line = if style == .Initializer { LINE } else { SOFT_LINE }
+    let before_close = f.before_close(open, line)
+    let left = f.fmt(open)
+    let right = f.fmt(close)
+    if inner == NIL { return f.d.concat([left, right]) }
+    let body = f.d.indent(f.d.concat([line, inner]))
+    let broken = f.d.group(f.d.concat([left, body, before_close, right]))
+    if !hugs { return broken }
+    for i in base..f.parts.len() {
+        if f.parts[i] == LINE { f.parts[i] = SPACE }
+    }
+    let hugged = f.d.concat([left, concat_parts(mut f, base), right])
+    f.d.hug(hugged, broken)
+}
+
+pub fn Formatter.enclosed(
+    mut f: Formatter, owner: u32, open: Element, close: Element, inner: Doc, indent: bool
+) -> Doc {
+    let left = f.fmt(open)
+    let dangling = has_side(f.comments, .Node(owner), .Dangling)
+    let body = if dangling { f.d.indent(f.with_dangling(owner, inner)) }
+        else if indent { f.d.indent(inner) } else { inner }
+    let line = if dangling { HARD_LINE } else { NIL }
+    f.d.concat([left, body, line, f.fmt(close)])
+}
+
+pub fn Formatter.parenthesized(mut f: Formatter, owner: u32, open: Element, inner: Doc, close: Element) -> Doc {
+    let line = f.before_close(open, SOFT_LINE)
+    let left = f.fmt(open)
+    let body = f.d.indent(f.d.concat([SOFT_LINE, f.with_dangling(owner, inner)]))
+    f.d.group(f.d.concat([left, body, line, f.fmt(close)]))
+}
+
+pub fn Formatter.joined(mut f: Formatter, list: Element, after: Doc) -> Doc {
+    let (start, end) = f.t.bounds(list)
+    if end == start + 1 { return f.fmt(f.t.slots[start].child) }
+    let base = f.parts.len()
+    defer f.parts.truncate(base)
+    let pending = false
+    for i in start..end {
+        let element = f.t.slots[i].child
+        if element == .Empty { continue }
+        if pending { f.parts.push(after) }
+        pending = element is .Token(_)
+        f.parts.push(f.fmt(element))
+    }
+    concat_parts(mut f, base)
+}
+
+pub fn Formatter.paren_list(mut f: Formatter, n: u32, field: Field, style: ListLayout) -> Doc {
+    f.delimited(n, f.t.field(n, .OpenParen), f.t.field(n, field), f.t.field(n, .CloseParen), style)
+}
+
+pub fn Formatter.brace_list(mut f: Formatter, n: u32, field: Field) -> Doc {
+    f.delimited(n, f.t.field(n, .OpenBrace), f.t.field(n, field), f.t.field(n, .CloseBrace), .Initializer)
+}
+
+/// Annotations and inline modifiers also separate themselves from the
+/// following declaration or type.
+pub fn Formatter.each_with(mut f: Formatter, list: Element, separator: Doc) -> Doc {
+    let (start, end) = f.t.bounds(list)
+    let base = f.parts.len()
+    defer f.parts.truncate(base)
+    for i in start..end {
+        let child = f.t.slots[i].child
+        if child != .Empty {
+            f.parts.push(f.fmt(child))
+            f.parts.push(separator)
+        }
+    }
+    concat_parts(mut f, base)
+}

@@ -1,0 +1,284 @@
+namespace jolt
+
+@derive(Copy, Eq)
+priv enum CommentKind { Line, Block, Doc }
+
+@derive(Copy, Eq)
+priv enum CommentLayout { OwnLine, StartOfLine, EndOfLine, Inline }
+
+@derive(Copy, Eq, std.EnumTag)
+priv enum Side { Leading, Trailing, Dangling }
+
+@derive(Copy, Eq)
+priv enum Run { None, Head(u64), Member }
+
+@derive(Copy)
+priv struct Placement {
+    priv target: Element
+    priv side: Side
+    priv layout: CommentLayout
+}
+
+/// Comments live in the gap before token next. A gap can contain any number
+/// of comments. Each gets one placement, in the order it appears in the gap.
+@derive(Copy)
+priv struct Comment {
+    priv span: Span
+    priv next: u32
+    priv kind: CommentKind
+    priv lines_before: u8
+    priv lines_after: u8 = 0
+    priv raw: bool
+    priv source_layout: CommentLayout = .Inline
+    priv placement: Placement = Placement { target: .Empty, side: .Leading, layout: .Inline }
+    priv run: Run = .None
+}
+
+@derive(Copy)
+priv struct Attachment {
+    priv key: u64
+    priv index: u64
+}
+
+pub struct Comments {
+    priv list: Vec<Comment>
+    priv attachments: Vec<Attachment>
+    priv marked: std.BitSet
+    priv unclosed: std.BitSet
+}
+
+priv fn element_key(element: Element) -> u64 {
+    match element {
+        .Node(n) => n.to_u64() * 2
+        .Token(i) => i.to_u64() * 2 + 1
+        .Empty => std.u64.MAX
+    }
+}
+
+priv fn attachment_key(element: Element, side: Side) -> u64 {
+    element_key(element) * 3 + side.tag()
+}
+
+pub fn Comments.has(c: Comments, element: Element) -> bool {
+    element != .Empty && c.marked.get(element_key(element))
+}
+
+/// The returned indices can be held across mutations of the formatter.
+priv fn positions(c: Comments, element: Element, side: Side) -> (u64, u64) {
+    if !c.has(element) { return (0, 0) }
+    let key = attachment_key(element, side)
+    let items = c.attachments.view_of()
+    let start = items.partition_point { a => a.key < key }
+    let end = items.partition_point { a => a.key <= key }
+    (start, end)
+}
+
+priv fn within(c: Comments, span: Span) -> (u64, u64) {
+    let items = c.list.view_of()
+    let start = items.partition_point { item => item.span.start < span.start }
+    let end = items.partition_point { item => item.span.end <= span.end }
+    (start, std.num.max(start, end))
+}
+
+priv fn is_comment(kind: TriviaKind) -> bool {
+    kind is .LineComment | .DocComment | .BlockComment | .UnterminatedBlockComment
+}
+
+priv fn is_doc_line(text: str) -> bool { text.starts_with("///") && !text.starts_with("////") }
+
+priv fn collect_comments(t: Tree) -> Vec<Comment> {
+    let list: Vec<Comment> = []
+    let start = 0u64
+    for i in 0..t.tokens.len() {
+        // The preceding token's trailing trivia and this token's leading
+        // trivia occupy consecutive ranges in the same buffer.
+        let end = t.tokens[i].trailing.to_u64()
+        let gap = list.len()
+        let lines: u8 = 0
+        for j in start..end {
+            let piece = t.trivia[j]
+            if piece.kind == .Newline && lines < 2 { lines += 1 }
+            if !is_comment(piece.kind) { continue }
+            if list.len() > gap { list[list.len() - 1].lines_after = lines }
+            let text = piece.span.text(t.source)
+            let kind: CommentKind = match piece.kind {
+                .LineComment => .Line
+                .DocComment => .Doc
+                _ => .Block
+            }
+            let raw = piece.kind == .UnterminatedBlockComment ||
+                (kind != .Line && !(text.starts_with("/*") && text.ends_with("*/")))
+            list.push(Comment { span: piece.span, next: i.to_u32(), kind, raw, lines_before: lines })
+            lines = 0
+        }
+        start = end
+        if list.len() == gap { continue }
+        list[list.len() - 1].lines_after = lines
+        // In x; /* a */ // b, both comments end the line.
+        let line_ends = t.tokens[i].kind == .Eof
+        let j = list.len()
+        while j > gap {
+            j -= 1
+            let c = list[j]
+            line_ends = line_ends || c.lines_after > 0
+            let before = (j == 0 && i == 0) || c.lines_before > 0
+            let after = c.lines_after > 0 || (!before && line_ends) ||
+                (j + 1 == list.len() && t.tokens[i].kind == .Eof)
+            list[j].source_layout = match (before, after) {
+                (true, true) => .OwnLine
+                (true, false) => .StartOfLine
+                (false, true) => .EndOfLine
+                (false, false) => .Inline
+            }
+        }
+    }
+    move list
+}
+
+priv fn group_runs(source: str, mut list: Vec<Comment>) {
+    let head: Option<u64> = .None
+    for i in 0..list.len() {
+        let c = list[i]
+        let p = c.placement
+        if c.kind != .Line || (c.source_layout != .OwnLine && p.layout != .OwnLine) ||
+            !is_doc_line(c.span.text(source)) {
+            head = .None
+            continue
+        }
+        if head is .Some(h) && c.lines_before == 1 && list[i - 1].next == c.next {
+            let first = list[h].placement
+            if first.target == p.target && first.side == p.side && first.layout == p.layout {
+                list[h].run = .Head(i)
+                list[i].run = .Member
+                continue
+            }
+        }
+        head = .Some(i)
+        list[i].run = .Head(i)
+    }
+}
+
+/// In one gap only its first and last comments can see different
+/// separator rules. For the rest, each of the three kinds and four
+/// source layouts needs at most one walk up the syntax tree. Apply
+/// neighbor constraints afterwards, in source order.
+priv fn placement_in_gap(
+    t: Tree, missing: Unclosed, c: Comment, first: bool, last: bool,
+    mut choices: Vec<(CommentKind, CommentLayout, Placement)>
+) -> Placement {
+    if first { choices.clear() }
+    if !first && !last {
+        for (kind, layout, choice) in choices {
+            if kind == c.kind && layout == c.source_layout { return choice }
+        }
+    }
+    let p = java_placement(t, missing, c) ?? generic_placement(t, missing, c, c.source_layout, first, last)
+    if !first && !last { choices.push((c.kind, c.source_layout, p)) }
+    p
+}
+
+priv fn place_comments(t: Tree) -> Comments {
+    let list = collect_comments(t)
+    let attachments = Vec.with_capacity<Attachment>(list.len())
+    let marked = std.BitSet.new()
+    let missing = unclosed_openers(t)
+    let choices: Vec<(CommentKind, CommentLayout, Placement)> = []
+    for i in 0..list.len() {
+        let c = list[i]
+        let first = i == 0 || list[i - 1].next != c.next
+        let last = i + 1 == list.len() || list[i + 1].next != c.next
+        let p = placement_in_gap(t, missing, c, first, last, mut choices)
+        if i > 0 && p.side == .Trailing {
+            let earlier = list[i - 1]
+            let prev = earlier.placement
+            // Within a gap, never move a comment before a leading or
+            // dangling one. Nothing may follow a trailing // on its line.
+            if !first && prev.side != .Trailing {
+                p = prev
+                if prev.side != .Leading || prev.layout != .OwnLine ||
+                    c.source_layout != .EndOfLine || c.kind != .Line || !is_doc_line(c.span.text(t.source)) {
+                    p.layout = c.source_layout
+                }
+            } else if prev.side == .Trailing && prev.target == p.target && earlier.kind == .Line {
+                p = generic_placement(t, missing, c, .OwnLine, first, last)
+            }
+        }
+        list[i].placement = p
+        let _ = marked.set(element_key(p.target))
+        attachments.push(Attachment { key: attachment_key(p.target, p.side), index: i })
+    }
+    group_runs(t.source, mut list)
+    attachments.sort_by { a, b =>
+        if a.key == b.key { a.index.cmp(b.index) } else { a.key.cmp(b.key) }
+    }
+    Comments { list: move list, attachments: move attachments, marked: move marked, unclosed: move missing.tokens }
+}
+
+/// Deepest node containing the gap before next.
+priv fn enclosing(t: Tree, next: u32) -> u32 {
+    if next == 0 { return t.root() }
+    let node = t.token(next).parent
+    while t.node(node).first >= next && t.node(node).parent != NO_PARENT { node = t.node(node).parent }
+    node
+}
+
+/// The outermost non-list element starting or ending at token, excluding
+/// the root. A missing final slot may insert a break after the last token.
+priv fn comment_target(t: Tree, token: u32, leading: bool) -> Element {
+    let best = Element.Token(token)
+    let id = t.token(token).parent
+    while id != t.root() {
+        let n = t.node(id)
+        if leading {
+            if n.first != token { break }
+        } else {
+            if n.after != token + 1 { break }
+            if n.recovery && n.first != token && n.start != n.end {
+                let last = t.slots[n.end.to_u64() - 1].child
+                if t.first(last).is_none() { break }
+            }
+        }
+        if list_shape(n.kind).is_none() { best = .Node(id) }
+        id = n.parent
+    }
+    best
+}
+
+priv fn leading(t: Tree, token: u32, mode: CommentLayout) -> Placement {
+    Placement { target: comment_target(t, token, true), side: .Leading, layout: mode }
+}
+
+priv fn trailing(t: Tree, token: u32, mode: CommentLayout) -> Placement {
+    Placement { target: comment_target(t, token, false), side: .Trailing, layout: mode }
+}
+
+priv fn generic_placement(
+    t: Tree, missing: Unclosed, c: Comment, mode: CommentLayout, first: bool, last: bool
+) -> Placement {
+    let next = t.token(c.next)
+    let opens = false
+    if c.next > 0 && closer_for(t, c.next - 1) is .Some(closer) {
+        let prev = t.token(c.next - 1)
+        if next.kind == closer && next.parent == prev.parent {
+            return Placement { target: .Node(prev.parent), side: .Dangling, layout: c.source_layout }
+        }
+        opens = !missing.tokens.get(c.next.to_u64() - 1)
+        if mode == .EndOfLine && first && (opens || next.kind == .Eof) {
+            return leading(t, c.next, .OwnLine)
+        }
+    }
+    let own = mode is .OwnLine | .StartOfLine
+    if own && is_closer(t, c.next) && t.node(next.parent).first != c.next {
+        return Placement { target: .Node(next.parent), side: .Dangling, layout: c.source_layout }
+    }
+    // S1 moves an end-of-line // past the next separator.
+    if mode == .EndOfLine && c.kind == .Line && last && is_separator(next.kind) &&
+        (c.next == 0 || !is_separator(t.token(c.next - 1).kind)) {
+        return trailing(t, c.next, mode)
+    }
+    if c.next > 0 && (mode == .EndOfLine ||
+        (mode == .Inline && !opens && (is_closer(t, c.next) || is_separator(next.kind)))) {
+        return trailing(t, c.next - 1, mode)
+    }
+    leading(t, c.next, mode)
+}

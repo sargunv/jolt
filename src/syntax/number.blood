@@ -1,0 +1,62 @@
+namespace jolt
+
+// Underscores may repeat within a digit run, but never at either edge.
+priv fn digits(mut s: Scanner, radix: u8, mut valid: bool) -> bool {
+    let start = s.pos
+    while s.pos < s.source.len() {
+        let c = s.source.byte(s.pos)
+        if c != '_' && std.num.digit_value(c) >= radix { break }
+        s.pos += 1
+    }
+    if s.pos == start { return false }
+    if s.source.byte(start) == '_' || s.source.byte(s.pos - 1) == '_' { valid = false }
+    true
+}
+
+priv fn number(mut s: Scanner) -> Kind {
+    let start = s.pos
+    let zero = peek(s, 0) == '0'
+    let hex = zero && peek(s, 1) is 'x' | 'X'
+    let binary = zero && peek(s, 1) is 'b' | 'B'
+    if hex || binary { s.pos += 2 }
+    let radix: u8 = if hex { 16 } else if binary { 2 } else { 10 }
+    let valid = true
+    let whole = digits(mut s, radix, mut valid)
+    let floating = false
+    if binary {
+        if !whole || std.text.is_ascii_digit(peek(s, 0)) {
+            valid = false
+            let _ = digits(mut s, 10, mut valid)
+        }
+    } else {
+        let fraction = false
+        if peek(s, 0) == '.' {
+            floating = true
+            s.pos += 1
+            fraction = digits(mut s, radix, mut valid)
+        }
+        let next = peek(s, 0)
+        let exponent = if hex { next is 'p' | 'P' } else { next is 'e' | 'E' }
+        if exponent {
+            floating = true
+            s.pos += 1
+            if peek(s, 0) is '+' | '-' { s.pos += 1 }
+            if !digits(mut s, 10, mut valid) { valid = false }
+        }
+        if hex && ((!whole && !fraction) || (floating && !exponent)) { valid = false }
+        if peek(s, 0) is 'f' | 'F' | 'd' | 'D' {
+            floating = true
+            s.pos += 1
+        }
+    }
+    if !floating {
+        if zero && !hex && !binary {
+            for i in start..s.pos {
+                if s.source.byte(i) is '8' | '9' { valid = false }
+            }
+        }
+        if peek(s, 0) is 'l' | 'L' { s.pos += 1 }
+    }
+    if !valid { lex_error(mut s, start, "invalid_numeric_literal", "invalid numeric literal") }
+    if floating { .FloatingPointLiteral } else { .IntegerLiteral }
+}

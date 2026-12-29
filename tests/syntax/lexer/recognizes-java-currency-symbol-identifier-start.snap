@@ -1,0 +1,12 @@
+input:
+¢value
+
+syntax:
+CompilationUnit
+  CompilationUnitItemList
+    Bogus
+      Identifier "¢value" @ 0..7
+  Eof "" @ 7..7
+
+diagnostics:
+code=java.parse.unexpected_syntax range=0..7 message=unexpected token at top level

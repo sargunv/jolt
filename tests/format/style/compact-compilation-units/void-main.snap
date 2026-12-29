@@ -1,0 +1,7 @@
+formatted:
+void main() {
+  IO.println("Hello World!");
+}
+
+diagnostics:
+(none)

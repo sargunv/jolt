@@ -1,0 +1,127 @@
+namespace jolt
+
+priv fn format_parens(mut f: Formatter, n: u32, inner: Doc) -> Doc {
+    f.parenthesized(n, f.t.field(n, .OpenParen), inner, f.t.field(n, .CloseParen))
+}
+
+/// N4. Promote non-block control bodies only when the whole owner is
+/// recovery-free. A removed empty statement can still carry comments.
+priv fn Formatter.control_body(mut f: Formatter, owner: u32, branch: Element) -> Doc {
+    let .Node(id) = branch else { return NIL }
+    if f.t.node(id).kind == .Block || f.t.node(owner).recovery {
+        return f.d.concat([SPACE, f.node(id)])
+    }
+    let content = if f.t.node(id).kind == .EmptyStatement {
+        f.item_list([ListItem { node: id, elide: true }], statement_separator)
+    } else { f.node(id) }
+    let body = f.braced(.None, f.d.literal("{", 0), content, f.d.literal("}", 0))
+    f.d.concat([SPACE, body])
+}
+
+/// Walk else-if chains iteratively. Interior leading comments precede
+/// each keyword and trailing comments unwind in reverse nesting order.
+priv fn format_if_statement(mut f: Formatter, n: u32) -> Doc {
+    let parts: Vec<Doc> = []
+    let current = n
+    loop {
+        parts.push(f.field(current, .IfKeyword))
+        parts.push(SPACE)
+        parts.push(format_parens(mut f, current, f.field(current, .Condition)))
+        parts.push(f.control_body(current, f.t.field(current, .ThenBranch)))
+        parts.push(f.spaced(f.field(current, .ElseKeyword)))
+        let branch = f.t.field(current, .ElseBranch)
+        if branch is .Node(next) && f.t.node(next).kind == .IfStatement && !f.t.node(next).malformed {
+            parts.push(SPACE)
+            parts.push(f.leading_comments(next))
+            current = next
+        } else {
+            parts.push(f.control_body(current, branch))
+            break
+        }
+    }
+    while current != n {
+        parts.push(f.trailing_comments(current))
+        current = f.t.node(current).parent
+    }
+    f.d.concat(parts)
+}
+
+priv fn Formatter.for_header(mut f: Formatter, n: u32) -> Doc {
+    if f.t.node(n).kind == .EnhancedForStatement {
+        return f.d.concat([f.field(n, .Variable), SPACE, f.field(n, .Colon), SPACE, f.field(n, .Iterable)])
+    }
+    let empty = f.t.field(n, .Initializer) == .Empty && f.t.field(n, .Condition) == .Empty &&
+        f.t.field(n, .Update) == .Empty
+    if empty { return f.d.concat([f.field(n, .FirstSemicolon), SOFT_LINE, f.field(n, .SecondSemicolon)]) }
+    f.d.concat([
+        f.field(n, .Initializer), f.field(n, .FirstSemicolon), LINE,
+        f.field(n, .Condition), f.field(n, .SecondSemicolon), LINE, f.field(n, .Update)
+    ])
+}
+
+priv fn format_loop_statement(mut f: Formatter, n: u32) -> Doc {
+    let kind = f.t.node(n).kind
+    let body = f.t.field(n, .Body)
+    if kind == .DoStatement {
+        return f.d.concat([
+            f.field(n, .DoKeyword), f.control_body(n, body), SPACE,
+            f.field(n, .WhileKeyword), SPACE, format_parens(mut f, n, f.field(n, .Condition)), f.field(n, .Semicolon)
+        ])
+    }
+    let keyword = f.field(n, if kind == .WhileStatement { .WhileKeyword } else { .ForKeyword })
+    let parts = if kind == .WhileStatement { f.field(n, .Condition) } else { f.for_header(n) }
+    f.d.concat([keyword, SPACE, format_parens(mut f, n, parts), f.control_body(n, body)])
+}
+
+priv fn format_jump(mut f: Formatter, n: u32) -> Doc {
+    let fields: (Field, Field) = match f.t.node(n).kind {
+        .ReturnStatement => (.ReturnKeyword, .Expression)
+        .ThrowStatement => (.ThrowKeyword, .Expression)
+        .YieldStatement => (.YieldKeyword, .Expression)
+        .BreakStatement => (.BreakKeyword, .Label)
+        .ContinueStatement => (.ContinueKeyword, .Label)
+        _ => (.AssertKeyword, .Condition)
+    }
+    let value = f.t.field(n, fields.1)
+    let doc = NIL
+    if fields.0 == .AssertKeyword {
+        let colon = f.t.field(n, .Colon)
+        let message = f.t.field(n, .Message)
+        if colon != .Empty || message != .Empty {
+            doc = f.d.concat([SPACE, f.fmt(colon), SPACE, f.fmt(message)])
+        }
+        if value != .Empty { doc = f.d.concat([f.fmt(value), doc]) }
+        else { value = if colon != .Empty { colon } else { message } }
+    } else { doc = f.fmt(value) }
+    f.after_token(f.t.field(n, fields.0), value, doc, f.field(n, .Semicolon))
+}
+
+priv fn format_try_statement(mut f: Formatter, n: u32) -> Doc {
+    let parts: Vec<Doc> = [f.field(n, .TryKeyword), SPACE]
+    if f.t.node(n).kind == .TryWithResourcesStatement {
+        parts.push(f.field(n, .Resources))
+        parts.push(SPACE)
+    }
+    parts.push(f.field(n, .Body))
+    let (start, end) = f.t.bounds(f.t.field(n, .Catches))
+    for i in start..end {
+        parts.push(SPACE)
+        parts.push(f.fmt(f.t.slots[i].child))
+    }
+    parts.push(f.spaced(f.field(n, .Finally)))
+    f.d.concat(parts)
+}
+
+priv fn format_resources(mut f: Formatter, n: u32) -> Doc {
+    let inner = f.joined(f.t.field(n, .Resources), LINE)
+    let semi = f.t.field(n, .TrailingSemicolon)
+    if semi != .Empty {
+        if f.t.node(n).recovery {
+            inner = f.d.concat([inner, f.fmt(semi)])
+        } else {
+            let comments = f.removed(semi)
+            if comments != NIL { inner = f.d.concat([inner, HARD_LINE, comments]) }
+        }
+    }
+    format_parens(mut f, n, inner)
+}

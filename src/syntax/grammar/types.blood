@@ -1,0 +1,325 @@
+namespace jolt
+
+priv fn parse_type(mut p: Parser) -> Completed {
+    let start = p.pending
+    parse_annotations(mut p)
+    let kind: Kind = if p.at(.Identifier) {
+        parse_class_type_tail(mut p, start)
+        .ClassType
+    } else if is_primitive_type_start(p.current()) {
+        p.bump()
+        .PrimitiveType
+    } else {
+        p.error_expected("expected type")
+        return p.complete(start, .Bogus)
+    }
+    let base = p.complete(start, kind)
+    if !starts_array_dimensions(p) { return base }
+    parse_array_dimensions(mut p)
+    p.complete(start, .ArrayType)
+}
+
+priv fn parse_void_type(mut p: Parser) {
+    let start = p.pending
+    p.expect(.VoidKw, "expected `void`")
+    p.reduce(start, .VoidType)
+}
+
+priv fn parse_class_type(mut p: Parser) {
+    let start = p.pending
+    parse_annotations(mut p)
+    if p.at(.Identifier) {
+        parse_class_type_tail(mut p, start)
+        p.reduce(start, .ClassType)
+        if !starts_array_dimensions(p) { return }
+        p.error_expected("expected class or interface type")
+        parse_array_dimensions(mut p)
+    } else {
+        p.error_expected("expected class or interface type")
+        if is_primitive_type_start(p.current()) || p.at(.VoidKw) {
+            p.bump()
+            parse_array_dimensions(mut p)
+        }
+    }
+    p.reduce(start, .Bogus)
+}
+
+priv fn parse_reference_type(mut p: Parser) {
+    let ty = parse_type(mut p)
+    if ty.kind == .PrimitiveType {
+        p.error_expected("expected reference type")
+        p.reduce(ty.first, .Bogus)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TypeContext { Cast, Bound, Catch }
+
+priv fn parse_type_member(mut p: Parser, context: TypeContext) {
+    if context == .Cast { let _ = parse_type(mut p) } else { parse_class_type(mut p) }
+}
+
+/// The first type has its own slot. Each subsequent type belongs to the
+/// separated list. A cast permits primitive types, bounds and catches do not.
+priv fn parse_compound_type(mut p: Parser, context: TypeContext) {
+    let separator: Kind = if context == .Catch { .Bar } else { .Amp }
+    let start = p.pending
+    parse_type_member(mut p, context)
+    if !p.eat(separator) { return }
+    let rest = p.pending
+    loop {
+        parse_type_member(mut p, context)
+        if !p.eat(separator) { break }
+    }
+    if separator == .Amp {
+        p.reduce(rest, .TypeAmpList)
+        p.reduce(start, .IntersectionType)
+    } else {
+        p.reduce(rest, .TypeBarList)
+        p.reduce(start, .UnionType)
+    }
+}
+
+priv fn parse_class_type_tail(mut p: Parser, start: u64) {
+    let segment = start
+    loop {
+        parse_class_type_name_run(mut p)
+        parse_optional_type_argument_list(mut p)
+        p.reduce(segment, .ClassTypeSegmentNode)
+        if !dot_is_followed_by_annotated_name(p) { break }
+        p.bump()
+        segment = p.pending
+        parse_annotations(mut p)
+    }
+    p.reduce(start, .ClassTypeSegmentList)
+}
+
+priv fn parse_class_type_name_run(mut p: Parser) {
+    let name = p.pending
+    let lookahead = p.lookahead()
+    lookahead.bump()
+    let qualified = if lookahead.at(.Dot) {
+        lookahead.bump()
+        let _ = lookahead.skip_annotations()
+        lookahead.at_name_segment()
+    } else {
+        false
+    }
+    if !qualified {
+        p.bump()
+        p.reduce(name, .Name)
+        return
+    }
+
+    let first_segment = p.pending
+    parse_annotations(mut p)
+    p.bump()
+    p.reduce(first_segment, .QualifiedNameSegmentNode)
+    p.bump()
+
+    let remaining_segments = p.pending
+    loop {
+        let segment = p.pending
+        parse_annotations(mut p)
+        p.bump()
+        p.reduce(segment, .QualifiedNameSegmentNode)
+        if p.at(.Lt) || !dot_is_followed_by_annotated_name(p) {
+            break
+        }
+        p.bump()
+    }
+    p.reduce(remaining_segments, .NameSegmentDotList)
+    p.reduce(name, .QualifiedName)
+}
+
+priv fn parse_optional_type_argument_list(mut p: Parser) {
+    if !p.at(.Lt) {
+        return
+    }
+
+    let list = p.pending
+    p.bump()
+    p.generic_depth += 1
+    let arguments = p.pending
+    parse_comma_separated(mut p,
+        "expected type argument",
+        { q => at_type_argument_close(q) }
+        { mut parser => parse_type_argument(mut parser); .Parsed }
+    )
+    p.reduce(arguments, .TypeArgumentSeparatedList)
+    if !eat_type_argument_close(mut p) {
+        p.error_expected("expected `>` after type arguments")
+    }
+    p.generic_depth -= 1
+    p.reduce(list, .TypeArgumentList)
+}
+
+priv fn parse_type_argument(mut p: Parser) {
+    let argument = p.pending
+    parse_annotations(mut p)
+    if is_type_argument_value_start(p.current()) {
+        parse_type_argument_value(mut p)
+    } else {
+        parse_malformed_type_argument_value(mut p)
+    }
+    p.reduce(argument, .TypeArgument)
+}
+
+/// A type argument's type: the recursive owner of nested type arguments.
+priv fn parse_type_argument_value(mut p: Parser) {
+    if p.nested(parse_type_argument_value_inner).is_none() {
+        let _ = p.recover_too_deep(type_stops())
+    }
+}
+
+priv fn parse_type_argument_value_inner(mut p: Parser) {
+    if p.at(.Question) {
+        let wildcard = p.pending
+        p.bump()
+        if p.at(.ExtendsKw) || p.at(.SuperKw) {
+            p.bump()
+            let _ = parse_type(mut p)
+        }
+        p.reduce(wildcard, .WildcardType)
+    } else {
+        let _ = parse_type(mut p)
+    }
+}
+
+priv fn parse_malformed_type_argument_value(mut p: Parser) {
+    let ty = p.pending
+    p.error_expected("expected type")
+    let guard = std.u64.MAX
+    loop {
+        if is_type_argument_recovery_boundary(p.current()) || !p.advance_loop(mut guard) {
+            break
+        }
+        if p.at(.At) {
+            let annotation_start = p.pos
+            parse_annotations(mut p)
+            if is_type_argument_value_start(p.current()) {
+                parse_type_argument_value(mut p)
+                break
+            }
+            if p.pos == annotation_start {
+                p.bump()
+            }
+            continue
+        }
+        if is_type_argument_value_start(p.current()) {
+            parse_type_argument_value(mut p)
+            break
+        }
+        p.bump()
+    }
+    p.reduce(ty, .Bogus)
+}
+
+priv fn parse_array_dimensions(mut p: Parser) {
+    if !starts_array_dimensions(p) {
+        return
+    }
+
+    let dimensions = p.pending
+    let guard = std.u64.MAX
+    while starts_array_dimensions(p) && p.advance_loop(mut guard) {
+        let dimension = p.pending
+        parse_annotations(mut p)
+        p.expect(.LBracket, "expected `[`")
+        p.expect(.RBracket, "expected `]`")
+        p.reduce(dimension, .ArrayDimension)
+    }
+    p.reduce(dimensions, .ArrayDimensions)
+}
+
+priv fn parse_annotation_element_values(mut p: Parser, stop: Kind) {
+    let arguments = p.pending
+    parse_comma_separated(mut p,
+        "expected annotation argument",
+        { parser => at_expression_list_close(parser, stop) }
+        { mut parser =>
+            if parser.at(.Comma) {
+                let bogus = parser.pending
+                parser.error_expected("expected annotation argument")
+                parser.reduce(bogus, .Bogus)
+            } else {
+                parse_annotation_element_value_or_pair(mut parser, stop)
+            }
+            .Parsed
+        }
+    )
+    p.reduce(arguments, .AnnotationElementArgumentList)
+}
+
+priv fn parse_annotation_element_value_or_pair(mut p: Parser, stop: Kind) {
+    if p.at(.Identifier) && p.nth(1) == .Assign {
+        let pair = p.pending
+        p.bump()
+        p.bump()
+        parse_annotation_element_value(mut p, stop)
+        p.reduce(pair, .AnnotationElementValuePair)
+    } else {
+        parse_annotation_element_value(mut p, stop)
+    }
+}
+
+priv fn parse_annotation_element_value(mut p: Parser, stop: Kind) {
+    let value = p.pending
+    if p
+        .nested({ mut parser => parse_annotation_element_value_contents(mut parser, stop) })
+        .is_none()
+    {
+        let _ = p.recover_too_deep(expression_stops())
+    }
+    p.reduce(value, .AnnotationElementValue)
+}
+
+priv fn parse_annotation_element_value_contents(mut p: Parser, stop: Kind) {
+    if p.at(.LBrace) {
+        let initializer = p.pending
+        p.bump()
+        let values = p.pending
+        let guard = std.u64.MAX
+        while !at_expression_list_close(p, .RBrace) && p.advance_loop(mut guard) {
+            parse_annotation_element_value(mut p, .RBrace)
+            let _ = p.eat(.Comma)
+        }
+        p.reduce(values, .AnnotationElementValueList)
+        p.expect(.RBrace, "expected `}` after annotation array initializer")
+        p.reduce(initializer, .AnnotationArrayInitializer)
+    } else if starts_annotation(p.current(), p.nth(1)) {
+        parse_annotation(mut p)
+    } else {
+        parse_expression_until(mut p, token_set([.Comma]).with(stop))
+    }
+}
+
+priv fn at_type_argument_close(p: Parser) -> bool {
+    is_gt_family(p.current())
+}
+
+/// Consumes one `>`, splitting it off a longer `>`-family token.
+priv fn eat_type_argument_close(mut p: Parser) -> bool {
+    if gt_rest(p.current()) is .Some(rest) {
+        p.bump_prefix(rest)
+        return true
+    }
+    p.eat(.Gt)
+}
+
+priv fn type_arguments_followed_by(p: Parser, kind: Kind) -> bool {
+    let scan = p.lookahead()
+    let _ = scan.skip_type_arguments()
+    scan.at(kind)
+}
+
+priv fn dot_is_followed_by_annotated_name(p: Parser) -> bool {
+    if !p.at(.Dot) {
+        return false
+    }
+
+    let lookahead = p.lookahead()
+    lookahead.bump()
+    let _ = lookahead.skip_annotations()
+    lookahead.at_name_segment()
+}

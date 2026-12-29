@@ -1,0 +1,13 @@
+input:
+enum E // c
+, }
+
+formatted:
+enum E
+
+// c
+, }
+
+diagnostics:
+code=java.parse.expected_syntax range=12..13 message=expected type body
+code=java.parse.unexpected_syntax range=12..13 message=unexpected token at top level

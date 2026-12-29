@@ -1,0 +1,103 @@
+namespace jolt
+
+priv fn format_qualified_name(mut f: Formatter, n: u32) -> Doc {
+    let first = f.field(n, .FirstSegment)
+    let dot = f.field(n, .FirstDot)
+    let segments: Vec<Doc> = []
+    let (start, end) = f.t.bounds(f.t.field(n, .RemainingSegments))
+    for i in start..end {
+        let element = f.t.slots[i].child
+        match element {
+            .Token(token) => {
+                segments.push(dot)
+                dot = f.token(token)
+            }
+            .Node(id) => dot = f.d.concat([dot, f.node(id)])
+            .Empty => ()
+        }
+    }
+    segments.push(dot)
+    let broken = f.d.breaks(first) || segments.any({ doc => f.d.breaks(doc) })
+    if !broken { return f.d.concat([first, f.d.concat(segments)]) }
+    let rest = Vec.with_capacity<Doc>(2 * segments.len())
+    for segment in segments {
+        rest.push(HARD_LINE)
+        rest.push(segment)
+    }
+    f.d.concat([first, f.d.indent(f.d.concat(rest))])
+}
+
+priv fn format_array_dimension(mut f: Formatter, n: u32) -> Doc {
+    let annotations = f.spaced(f.field(n, .Annotations))
+    let open = f.field(n, .OpenBracket)
+    let dangling = f.dangling(n)
+    let close = f.field(n, .CloseBracket)
+    if dangling == NIL { return f.d.concat([annotations, open, close]) }
+    let inner = f.d.indent(f.d.concat([SOFT_LINE, dangling]))
+    let brackets = f.d.group(f.d.concat([open, inner, SOFT_LINE, close]))
+    f.d.concat([annotations, brackets])
+}
+
+priv fn format_compound_type(mut f: Formatter, n: u32) -> Doc {
+    let first = f.field(n, .FirstType)
+    let union = f.t.node(n).kind == .UnionType
+    let op = f.t.field(n, if union { .FirstBar } else { .FirstAmp })
+    let (start, end) = f.t.bounds(f.t.field(n, .RemainingTypes))
+    let parts: Vec<Doc> = []
+    for i in start..end {
+        let child = f.t.slots[i].child
+        match child {
+            .Empty => ()
+            .Token(_) => {
+                if op != .Empty {
+                    parts.push(LINE)
+                    parts.push(f.fmt(op))
+                }
+                op = child
+            }
+            .Node(id) => {
+                let doc = f.node(id)
+                parts.push(LINE)
+                parts.push(if op == .Empty { doc } else { f.after_token(op, child, doc, NIL) })
+                op = .Empty
+            }
+        }
+    }
+    if op != .Empty {
+        parts.push(LINE)
+        parts.push(f.fmt(op))
+    }
+    let rest = f.d.concat(parts)
+    if union { return f.d.concat([first, rest]) }
+    let chain = f.d.concat([first, f.d.indent(rest)])
+    let parent = f.t.node(n).parent
+    if parent != NO_PARENT && f.t.node(parent).kind == .TypeBoundList { chain } else { f.d.group(chain) }
+}
+
+priv fn format_parameter(mut f: Formatter, n: u32) -> Doc {
+    let dimensions = f.field(n, .Dimensions)
+    f.d.concat([
+        f.each_with(f.t.field(n, .Modifiers), SPACE), f.field(n, .Type),
+        f.spaced(f.field(n, .VarargsAnnotations)), f.field(n, .Ellipsis), SPACE,
+        f.field(n, .Name), dimensions
+    ])
+}
+
+priv fn format_declarators(mut f: Formatter, n: u32) -> Doc {
+    let (start, end) = f.t.bounds(.Node(n))
+    let base = f.parts.len()
+    defer f.parts.truncate(base)
+    for i in start..end {
+        let element = f.t.slots[i].child
+        if element == .Empty { continue }
+        f.parts.push(f.fmt(element))
+        if element is .Token(_) { f.parts.push(LINE) }
+    }
+    let list = concat_parts(mut f, base)
+    if f.parts.len() - base < 2 { list } else { f.d.group(f.d.indent(list)) }
+}
+
+priv fn format_initialized(mut f: Formatter, left: Doc, assign: Element, initializer: Element) -> Doc {
+    if assign == .Empty && initializer == .Empty { return left }
+    f.assignment(left, assign, f.t.child(initializer, .Value), f.fmt(initializer))
+}

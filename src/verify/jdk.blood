@@ -1,0 +1,193 @@
+namespace jolt
+
+priv const DOC_BATCH: u64 = 256
+
+priv fn java_command() -> std.sys.Command {
+    let cmd = std.sys.command("java")
+    cmd.args = ["-Xmx512m", "-XX:ActiveProcessorCount=1", "--add-modules", "jdk.internal.md"]
+    for package in ["parser", "node", "renderer.html", "ext.gfm.tables"] {
+        cmd.args.push("--add-exports")
+        cmd.args.push("jdk.internal.md/jdk.internal.org.commonmark.$package=ALL-UNNAMED")
+    }
+    cmd.args.push("tools/doc-oracle/DocOracle.java")
+    move cmd
+}
+
+priv struct Readings {
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv cursor: u64 = 0
+}
+
+priv fn Readings.fill(mut r: Readings, mut child: std.sys.IoChild) fails { std.sys.IoError, std.Malformed } {
+    if child.read_stdout_some(mut r.bytes)? == 0 { fail std.Malformed { at: 0 } }
+}
+
+priv fn Readings.number(mut r: Readings, mut child: std.sys.IoChild) -> u64 fails { std.sys.IoError, std.Malformed } {
+    let value = 0u64
+    loop {
+        if r.cursor == r.bytes.len() { r.fill(mut child)? }
+        let b = r.bytes.byte(r.cursor)
+        r.cursor += 1
+        if b == '\n' { return value }
+        if !std.text.is_ascii_digit(b) || value > std.u32.MAX.to_u64() { fail std.Malformed { at: 0 } }
+        value = value * 10 + (b - '0').to_u64()
+    }
+}
+
+priv fn dump_batch(mut child: std.sys.IoChild, comments: [str]) -> Vec<str> fails { std.sys.IoError, std.Malformed } {
+    let request = std.bytes.Bytes.new()
+    request.push_u64(comments.len())
+    request.push_byte('\n')
+    for text in comments {
+        request.push_u64(text.len())
+        request.push_byte('\n')
+        request.push_str(text)
+    }
+    child.write_all(request.view_of())?
+    let r = Readings {}
+    if r.number(mut child)? != comments.len() { fail std.Malformed { at: 0 } }
+    let out = Vec.with_capacity<str>(comments.len())
+    for _ in 0..comments.len() {
+        let length = r.number(mut child)?
+        let end = r.cursor + length
+        while r.bytes.len() < end { r.fill(mut child)? }
+        out.push(r.bytes.to_str_range(r.cursor, end)?)
+        r.cursor = end
+    }
+    move out
+}
+
+/// The JDK worker exits after a javac timeout. Reopen it on a failed
+/// exchange and retry that batch once, retaining all complete replies.
+priv fn read_javadoc(texts: [str]) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let out = Vec.with_capacity<str>(texts.len())
+    let retry = false
+    while out.len() < texts.len() {
+        let options = std.sys.SpawnOptions.piped()
+        options.stderr = .Inherit
+        let child = std.sys.spawn_io(java_command(), options)?
+        defer std.sys.IoChild.abort(move child)
+        while out.len() < texts.len() {
+            let end = std.num.min(out.len() + DOC_BATCH, texts.len())
+            let batch = texts[out.len()..end]
+            if retry {
+                out.append_move(dump_batch(mut child, batch)?)
+            } else {
+                let result: Option<Vec<str>> = try dump_batch(mut child, batch)
+                let .Some(dumps) = result else { retry = true; break }
+                out.append_move(move dumps)
+            }
+            retry = false
+        }
+    }
+    move out
+}
+
+priv fn worker(texts: [str]) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    read_javadoc(texts) catch {
+        std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: "JDK doc oracle reply" }
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+}
+
+priv fn dump_all(texts: [str]) -> Vec<str> needs { std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    if texts.is_empty() { return [] }
+    let batches = (texts.len() + DOC_BATCH - 1) / DOC_BATCH
+    let workers = std.num.min(std.num.min(batches, std.tasks.Tasks.width()), 8)
+    let ranges: Vec<Span> = []
+    for i in 0..workers {
+        let start = (i * batches / workers) * DOC_BATCH
+        let end = std.num.min(((i + 1) * batches / workers) * DOC_BATCH, texts.len())
+        ranges.push(Span { start, end })
+    }
+    let replies = std.tasks.par_map_dynamic(ranges.view_of(), 1, { span =>
+        try worker(texts[span.start..span.end])
+    })
+    let out = Vec.with_capacity<str>(texts.len())
+    for reply in move replies {
+        out.append_move(reply?)
+    }
+    move out
+}
+
+priv struct Origin {
+    priv file: u64
+    priv label: str
+}
+
+/// Intern full comments once. A comparison key is the two ordered
+/// multisets of comment IDs separated by a sentinel. Keep one reproducer
+/// for each pair, even when many edits leave the same comments.
+priv struct DocChecks {
+    priv texts: Map<str, bool> = Map.new()
+    priv pending: Map<Vec<u64>, Origin> = Map.new()
+}
+
+priv fn record_docs(mut c: DocChecks, file: u64, label: str, v: Verification) {
+    if v.before_docs.is_empty() && v.after_docs.is_empty() { return }
+    let ids = Vec.with_capacity<u64>(v.before_docs.len() + v.after_docs.len() + 1)
+    for text in v.before_docs { ids.push(c.texts.ensure_str(text, true)) }
+    ids.push(std.u64.MAX)
+    for text in v.after_docs { ids.push(c.texts.ensure_str(text, true)) }
+    if !c.pending.contains(ids) { c.pending.insert(move ids, Origin { file, label: label.clone() }) }
+}
+
+priv fn merge_docs(mut c: DocChecks, other: DocChecks) {
+    if other.pending.is_empty() { return }
+    let remap = Vec.with_capacity<u64>(other.texts.len())
+    for text in other.texts.keys_view() { remap.push(c.texts.ensure_str(text, true)) }
+    for i in 0..other.pending.len() {
+        let ids = other.pending.keys_view()[i].clone()
+        for id in mut ids { if id != std.u64.MAX { id = remap[id] } }
+        if !c.pending.contains(ids) {
+            let origin = other.pending.values_view()[i]
+            c.pending.insert(move ids, Origin { file: origin.file, label: origin.label.clone() })
+        }
+    }
+}
+
+priv fn compare_readings(texts: [str], dumps: [str], ids: [u64]) -> Option<Failure> {
+    let left: Vec<u64> = []
+    let right: Vec<u64> = []
+    let before = true
+    for id in ids {
+        if id == std.u64.MAX { before = false }
+        else if before { left.push(id) }
+        else { right.push(id) }
+    }
+    left.sort_by { a, b => std.text.cmp(dumps[a], dumps[b]) }
+    right.sort_by { a, b => std.text.cmp(dumps[a], dumps[b]) }
+    let i = 0u64
+    let j = 0u64
+    let old_errors = 0u64
+    let new_errors = 0u64
+    let detail = ""
+    while i < left.len() || j < right.len() {
+        if j == right.len() || (i < left.len() && dumps[left[i]] < dumps[right[j]]) {
+            let id = left[i]
+            old_errors += dumps[id].count("ERRONEOUS")
+            detail.push("--- before:\n${texts[id]}\n--- before (javadoc):\n${dumps[id]}\n")
+            i += 1
+        } else if i == left.len() || dumps[right[j]] < dumps[left[i]] {
+            let id = right[j]
+            new_errors += dumps[id].count("ERRONEOUS")
+            detail.push("--- after:\n${texts[id]}\n--- after (javadoc):\n${dumps[id]}\n")
+            j += 1
+        } else { i += 1; j += 1 }
+    }
+    if detail.is_empty() { return .None }
+    let check = if new_errors > old_errors { "javadoc-error" } else { "javadoc-changed" }
+    .Some(Failure { check, detail: move detail })
+}
+
+priv fn resolve_docs(c: DocChecks, record: (u64, str, Failure) -> ())
+    needs { std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let dumps = dump_all(c.texts.keys_view())?
+    for i in 0..c.pending.len() {
+        let key = c.pending.keys_view()[i]
+        if compare_readings(c.texts.keys_view(), dumps, key) is .Some(failure) {
+            let origin = c.pending.values_view()[i]
+            record(origin.file, origin.label, failure)
+        }
+    }
+}

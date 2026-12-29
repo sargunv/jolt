@@ -1,0 +1,4 @@
+$ jolt fmt --format-with-errors A.java
+status: 0
+--- stderr
+Reformatted 0 of 1 file in $TIME

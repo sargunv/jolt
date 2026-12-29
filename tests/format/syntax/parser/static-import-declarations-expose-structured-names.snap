@@ -1,0 +1,8 @@
+formatted:
+import static java.util.Collections.*;
+import static java.util.Collections.emptyList;
+
+class StaticImports {}
+
+diagnostics:
+(none)

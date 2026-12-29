@@ -1,0 +1,92 @@
+namespace jolt
+
+priv fn starts_local_variable_declaration(p: Parser) -> bool {
+    let lookahead = p.lookahead()
+    lookahead.skip_variable_modifiers()
+
+    if lookahead.at_contextual("yield") && lookahead.nth(1) != .Dot {
+        return false
+    }
+
+    if lookahead.at_contextual("var") && lookahead.nth(1) != .Dot {
+        return (lookahead.nth(1) is .Identifier | .UnderscoreKw) && !(lookahead.nth(2) is .LParen | .Dot)
+    }
+
+    if !lookahead.at_non_void_type_start() {
+        return false
+    }
+
+    let _ = lookahead.skip_type()
+    lookahead.at_variable_identifier() && lookahead.nth(1) != .LParen
+}
+
+priv fn starts_labeled_statement(p: Parser) -> bool {
+    p.current() == .Identifier && p.nth(1) == .Colon
+}
+
+priv fn starts_yield_statement(p: Parser) -> bool {
+    let position = p.pos
+    p.at_contextual("yield")
+        && !is_assignment_operator(p.nth(1))
+        && !(p.nth(1) is .LBracket | .Dot | .PlusPlus | .MinusMinus | .Semicolon)
+        && (p.nth(1) != .LParen || !tokens_touch(p, position))
+}
+
+/// Whether the statement at the current token is an explicit constructor
+/// invocation: a `this(` or `super(` before its `;`.
+priv fn starts_constructor_invocation_statement(p: Parser) -> bool {
+    if p.current() is .LBrace | .RParen | .RBracket {
+        return false
+    }
+    p.table[p.pos].invocation
+}
+
+priv fn starts_switch_label(p: Parser) -> bool {
+    p.current() is .CaseKw | .DefaultKw
+}
+
+/// A run of colon labels forms one group up to the first arrow rule.
+priv fn switch_label_is_rule(p: Parser) -> bool {
+    let ends = token_set([.Arrow, .RBrace, .RParen, .RBracket])
+    first_top_level_colon_or(p, p.pos + 1, ends) == .Arrow
+}
+
+/// Skip bracketed groups and conditional colons. A wildcard is followed
+/// by a bound, comma or closing angle. Counting opening angles instead
+/// would mistake a comparison for a type argument list.
+priv fn first_top_level_colon_or(p: Parser, start: u64, ends: TokenSet) -> Kind {
+    let index = start
+    let conditionals = 0u64
+    let following_label = false
+    loop {
+        let kind = p.kind_at(index)
+        match kind {
+            .Eof => return kind
+            .LParen | .LBracket => {
+                index = p.table[index].bracket.to_u64()
+                continue
+            }
+            _ if ends.contains(kind) => return kind
+            // Recovery can consume the next label if its predecessor
+            // lost a delimiter. Never scan through a second one.
+            .DefaultKw if p.kind_at(index - 1) == .Comma => {} // case null, default
+            .CaseKw | .DefaultKw => {
+                if following_label { return kind }
+                following_label = true
+            }
+            .Question => {
+                let wildcard = match p.kind_at(index + 1) {
+                    .ExtendsKw | .Comma => true
+                    // A conditional's true operand can start with super.m or super::m.
+                    .SuperKw => !(p.kind_at(index + 2) is .Dot | .DoubleColon)
+                    next => is_gt_family(next)
+                }
+                if !wildcard { conditionals += 1 }
+            }
+            .Colon if conditionals > 0 => conditionals -= 1
+            .Colon => return kind
+            _ => {}
+        }
+        index += 1
+    }
+}

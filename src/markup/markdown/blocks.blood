@@ -1,0 +1,199 @@
+namespace jolt
+
+priv struct Paragraph {
+    priv range: Span
+    priv atoms: Vec<Span> = []
+    priv breaks: Vec<u64> = []
+}
+
+priv struct MdBlock {
+    priv lines: Span
+    priv paragraph: Option<Paragraph> = .None
+}
+
+priv struct Blocks {
+    priv list: Vec<MdBlock> = []
+    priv html: MdHtml = MdHtml {}
+    priv keep_original: bool = false
+    priv open_fence: bool = false
+    priv covered: u64 = 0
+}
+
+priv fn block_lines(m: MdText, range: Span) -> Span {
+    let end = range.end
+    if end == m.text.len() && m.ends_mid_line && m.newline_before(end) is .Some(n) &&
+        n >= range.start && m.text.skip_bytes(n + 1, tab_space) == end { end = n }
+    while end > range.start && m.text.byte(end - 1) == '\n' { end -= 1 }
+    let first = m.pos(range.start).line
+    let last = m.end(std.num.max(end, range.start + 1)).line
+    Span { start: first, end: std.num.max(first, last) + 1 }
+}
+
+priv fn open_fence(block: str) -> bool {
+    let body = block.trim_view()
+    if !body.starts_with("```") && !body.starts_with("~~~") { return false }
+    let fence = body.byte(0)
+    let n = body.skip_bytes(0, { b => b == fence })
+    let last = body.rfind("\n") ?? body.len()
+    if last == body.len() { return true }
+    let line = body[last + 1..body.len()].trim_view()
+    line.len() < n || line.skip_bytes(0, { b => b == fence }) != line.len()
+}
+
+/// Match backtick runs by length, indexing the next equal run in one
+/// reverse pass. An unmatched opener never rescans the rest of a paragraph.
+priv fn tick_pairs(text: str) -> Map<u64, u64> {
+    let pairs = Map.new<u64, u64>()
+    if !text.contains("`") { return move pairs }
+    let next = Map.new<u64, u64>()
+    let i = text.len()
+    while i > 0 {
+        if text.byte(i - 1) != '`' { i -= 1; continue }
+        let end = i
+        i = text.rskip_bytes(end, { b => b == '`' })
+        let width = end - i
+        if next.lookup(width) is .Some(close) { pairs.insert(i, close) }
+        next.insert(width, end)
+    }
+    move pairs
+}
+
+/// The Markdown parser borrows the spelling of each HTML event without
+/// exposing its offset. Walk the source once, skipping identical spellings
+/// inside code spans, escapes and link destinations. If a tag cannot be
+/// located, preserve the comment rather than risk reflowing significant text.
+priv fn inline_html(m: MdText, range: Span, pairs: Map<u64, u64>, mut inlines: md.Inlines) -> Option<Vec<Span>> {
+    let body = range.text(m.text)
+    let spans: Vec<Span> = []
+    if !body.contains("<") { return .Some(move spans) }
+    let cursor = 0u64
+    // Bound comparisons even when many unmatched < characters precede a long tag.
+    let budget = 4 * body.len()
+    let matched = true
+    inlines.parse(body) { event =>
+        if matched && event is .Html { text } {
+            matched = false
+            while cursor < body.len() {
+                let at = cursor
+                let b = body.byte(at)
+                cursor += 1
+                if b == '\\' && cursor < body.len() { cursor += 1 }
+                else if b == '`' {
+                    cursor = pairs.lookup(at) ?? body.skip_bytes(at, { c => c == '`' })
+                } else if b == ']' && cursor < body.len() && body.byte(cursor) == '(' {
+                    cursor = after_destination(body, cursor + 1)
+                } else if b == '<' {
+                    if text.len() > budget { break }
+                    budget -= text.len()
+                    if std.bytes.starts_with(body[at..body.len()], text) {
+                        cursor = at + text.len()
+                        spans.push(Span { start: at, end: cursor })
+                        matched = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if matched { .Some(move spans) } else { .None }
+}
+
+priv fn inline_atoms(m: MdText, mut para: Paragraph, mut reader: MdHtml, mut inlines: md.Inlines, mut f: Flow) -> bool {
+    let base = para.range.start
+    let body = para.range.text(m.text)
+    let pairs = tick_pairs(body)
+    let .Some(tags) = inline_html(m, para.range, pairs, mut inlines) else { return false }
+    let exact: Option<u64> = .None
+    let tag = 0u64
+    let i = 0u64
+    while i < body.len() {
+        while tag < tags.len() && tags[tag].start < i { tag += 1 }
+        if tag < tags.len() && tags[tag].start == i {
+            let span = Span { start: base + i, end: base + tags[tag].end }
+            let before = reader.exact()
+            reader.read_lines(m, span, mut f)
+            if !before && reader.exact() { exact = .Some(span.start) }
+            else if before && !reader.exact() && exact is .Some(start) {
+                para.atoms.push(Span { start, end: span.end })
+                exact = .None
+            } else if !reader.exact() { para.atoms.push(span) }
+            i = tags[tag].end
+            continue
+        }
+        let b = body.byte(i)
+        if b == '`' {
+            if pairs.lookup(i) is .Some(end) {
+                let span = Span { start: base + i, end: base + end }
+                f.keep_ends(m.pos(span.start).line, m.end(span.end).line)
+                if exact.is_none() { para.atoms.push(span) }
+                i = end
+            } else { i = body.skip_bytes(i, { c => c == '`' }) }
+            continue
+        }
+        if b == '\\' && i + 1 < body.len() {
+            if body.byte(i + 1) == '\n' { para.breaks.push(base + i) }
+            if body.byte(i + 1) is '\\' | '`' { i += 1 }
+        }
+        if b == '\n' && i >= 2 && body.byte(i - 1) == ' ' && body.byte(i - 2) == ' ' {
+            para.breaks.push(base + i - 2)
+        }
+        i += 1
+    }
+    if exact is .Some(start) {
+        para.atoms.push(Span { start, end: std.num.max(start, base + trim_right(body).len()) })
+    }
+    true
+}
+
+priv fn Blocks.batch(mut b: Blocks, m: MdText, batch: md.Batch, mut inlines: md.Inlines, mut f: Flow) {
+    for i in 0..batch.events.len() {
+        let event = batch.events[i]
+        let raw = batch.sources[i]
+        if raw.start >= raw.end { continue }
+        let range = Span { start: raw.start, end: raw.end }
+        let top = range.start >= b.covered
+        // The whitespace closing a top-level list includes indentation
+        // before the next block. If the two share a line, preserve it.
+        let extent = range
+        if top && event is .Item { .. } {
+            extent.end = m.text.skip_bytes(range.end, md_space)
+        }
+        let lines = block_lines(m, extent)
+        let block = MdBlock { lines }
+        match event {
+            .Code { .. } => {
+                f.keep_ends(lines.start, lines.end)
+                if range.end == m.text.len() && open_fence(range.text(m.text)) { b.open_fence = true }
+            }
+            .Raw { .. } => {
+                b.html.read_lines(m, range, mut f)
+                if !(b.html.lex is .Text) { b.keep_original = true }
+            }
+            .Para { .. } | .Heading { .. } | .Table { .. } => {
+                let fill = top && event is .Para { .. } && !b.html.exact()
+                let para = Paragraph { range }
+                if !inline_atoms(m, mut para, mut b.html, mut inlines, mut f) {
+                    b.keep_original = true
+                    return
+                }
+                if fill { block.paragraph = .Some(move para) }
+            }
+            _ => {}
+        }
+        if top {
+            b.covered = range.end
+            b.list.push(move block)
+        }
+    }
+}
+
+priv fn markdown_blocks(m: MdText, mut f: Flow) -> Blocks {
+    let blocks = Blocks {}
+    md.parse_events(m.text, .Gfm) { batch, mut inlines =>
+        blocks.batch(m, batch, mut inlines, mut f)
+    }
+    if blocks.html.kept_start is .Some(start) {
+        f.keep_ends(m.pos(start).line, m.end(m.text.len()).line + 1)
+    }
+    move blocks
+}

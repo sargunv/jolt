@@ -1,0 +1,103 @@
+namespace jolt
+
+priv fn flattens(parent: Kind, child: Kind) -> bool {
+    let .Some(precedence) = binary_precedence(parent) else { return false }
+    if binary_precedence(child) != .Some(precedence) { return false }
+    match parent {
+        .LShift | .RShift | .UnsignedRShift | .Percent => false
+        .Star | .Slash => parent == child
+        _ => true
+    }
+}
+
+priv fn operator_kind(t: Tree, node: u32) -> Kind { t.kind(t.field(node, .Operator)) }
+
+priv fn left_operand(t: Tree, id: u32) -> Element {
+    if t.node(id).kind == .InstanceofExpression { t.field(id, .Expression) } else { t.field(id, .Left) }
+}
+
+/// N6. Parentheses around the left operand of a flattened run can be
+/// removed only when the whole operation is intact and the operand quiet.
+priv fn left_operation(f: Formatter, parent: u32, id: u32) -> Option<u32> {
+    let n = f.t.node(id)
+    if n.malformed { return .None }
+    if n.kind is .BinaryExpression | .InstanceofExpression { return .Some(id) }
+    let outer = f.t.node(parent)
+    if n.kind == .ParenthesizedExpression && outer.kind == .BinaryExpression && !outer.recovery &&
+        !f.has_comments_within(id) && f.t.field(id, .Expression) is .Node(inner) &&
+        f.t.node(inner).kind == .BinaryExpression && flattens(operator_kind(f.t, parent), operator_kind(f.t, inner)) {
+        return .Some(inner)
+    }
+    .None
+}
+
+priv fn Docs.readability(mut d: Docs, body: Doc) -> Doc {
+    let inner = d.indent(d.concat([SOFT_LINE, body]))
+    d.group(d.concat([d.literal("(", 0), inner, SOFT_LINE, d.literal(")", 0)]))
+}
+
+priv fn Formatter.binary_operand(mut f: Formatter, right: Element, readability: bool) -> Doc {
+    if readability && right is .Node(id) && f.t.node(id).kind == .BinaryExpression {
+        if f.t.node(id).malformed { return f.d.readability(f.node(id)) }
+        let leading = f.leading_comments(id)
+        let body = f.d.readability(format_binary(mut f, id))
+        f.d.concat([leading, body, f.trailing_comments(id)])
+    } else { f.fmt(right) }
+}
+
+priv fn Docs.binary_run(mut d: Docs, first: Doc, rest: [Doc]) -> Doc {
+    if rest.is_empty() { return first }
+    d.group(d.concat([first, d.indent(d.concat(rest))]))
+}
+
+/// Walk the left spine once. A change in precedence or a non-flattening
+/// operator closes the current group before starting the next one.
+priv fn format_binary(mut f: Formatter, outer: u32) -> Doc {
+    let n = outer
+    let head = left_operand(f.t, outer)
+    let leading: Vec<Doc> = []
+    while head is .Node(left) {
+        let .Some(next) = left_operation(f, n, left) else { break }
+        n = next
+        if f.comments.has(.Node(n)) { leading.push(f.leading_comments(n)) }
+        head = left_operand(f.t, next)
+    }
+    let first = f.d.concat([f.d.concat(leading), f.fmt(head)])
+    let binary = f.t.kind(head) == .BinaryExpression
+    let previous = Kind.Unknown
+    let rest: Vec<Doc> = []
+    let trailing = NIL
+    loop {
+        if f.t.node(n).kind == .InstanceofExpression {
+            first = f.d.binary_run(first, rest)
+            rest.clear()
+            let tail = f.d.indent(f.d.concat([LINE, f.field(n, .InstanceofKeyword), SPACE, f.field(n, .Target)]))
+            first = f.d.group(f.d.concat([first, trailing, tail]))
+            binary = false
+            previous = .Unknown
+        } else {
+            let kind = operator_kind(f.t, n)
+            let readability = !f.t.node(n).recovery &&
+                kind is .Amp | .Bar | .Caret | .LShift | .RShift | .UnsignedRShift
+            if flattens(kind, previous) {
+                rest.push(trailing)
+            } else {
+                first = f.d.binary_run(first, rest)
+                rest.clear()
+                if readability && binary { first = f.d.readability(first) }
+                first = f.d.concat([first, trailing])
+            }
+            let op = f.field(n, .Operator)
+            let value = f.binary_operand(f.t.field(n, .Right), readability)
+            rest.append_copy([LINE, op, SPACE, value])
+            previous = kind
+            binary = true
+        }
+        if n == outer { break }
+        trailing = f.trailing_comments(n)
+        n = f.t.node(n).parent
+        // N6 may have skipped a pair of parentheses on the way down.
+        if f.t.node(n).kind == .ParenthesizedExpression { n = f.t.node(n).parent }
+    }
+    f.d.binary_run(first, rest)
+}

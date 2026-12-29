@@ -26,7 +26,7 @@ services:
 tasks:
   install-dependencies:
     name: Install dependencies
-    description: Install pinned tools and fetch Rust and Node dependencies
+    description: Install pinned tools and fetch Blood and Node dependencies
     triggeredBy:
       - manual
       - postDevcontainerStart

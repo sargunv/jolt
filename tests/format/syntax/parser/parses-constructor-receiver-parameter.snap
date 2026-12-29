@@ -1,0 +1,11 @@
+formatted:
+class ConstructorReceiverOuter {
+  class ConstructorReceiverInner {
+    ConstructorReceiverInner(
+      ConstructorReceiverOuter ConstructorReceiverOuter.this
+    ) {}
+  }
+}
+
+diagnostics:
+(none)

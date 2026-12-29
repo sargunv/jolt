@@ -1,0 +1,114 @@
+namespace jolt
+
+@derive(Copy)
+priv enum HtmlLex {
+    Text
+    Tag(HtmlName, bool, bool)
+    Value(HtmlName, bool, u8)
+    Comment
+    Declaration
+}
+
+/// A Markdown block or inline HTML event can end inside an attribute,
+/// comment or raw element. Track which newlines carry significant spaces.
+@derive(Copy)
+pub struct MdHtml {
+    priv pre: u64 = 0
+    priv code: u64 = 0
+    priv raw: Option<HtmlName> = .None
+    priv lex: HtmlLex = .Text
+    priv kept_start: Option<u64> = .None
+}
+
+pub fn MdHtml.exact(h: MdHtml) -> bool {
+    h.pre > 0 || h.code > 0 || h.raw.is_some() || !(h.lex is .Text)
+}
+
+priv fn MdHtml.close_tag(mut h: MdHtml, name: HtmlName, closing: bool) {
+    if name == .Pre {
+        if !closing { h.pre += 1 } else if h.pre > 0 { h.pre -= 1 }
+    } else if name == .Code {
+        if !closing { h.code += 1 } else if h.code > 0 { h.code -= 1 }
+    } else if raw_element(name) {
+        h.raw = if closing { .None } else { .Some(name) }
+    }
+}
+
+priv fn MdHtml.after_lt(mut h: MdHtml, html: str, at: u64) -> u64 {
+    let rest = html[at..html.len()]
+    if h.raw.is_none() {
+        if rest.starts_with("!-->") { return at + 4 }
+        if rest.starts_with("!--->") { return at + 5 }
+        if rest.starts_with("!--") { h.lex = .Comment; return at + 3 }
+        if rest.starts_with("!") || rest.starts_with("?") { h.lex = .Declaration; return at }
+    }
+    let closing = rest.starts_with("/")
+    let start = if closing { at + 1 } else { at }
+    if start == html.len() || !std.text.is_ascii_alpha(html.byte(start)) { return at }
+    let end = html.skip_bytes(start, { b => std.text.is_ascii_alnum(b) || b == '-' })
+    let name = html_name(html[start..end])
+    if h.raw is .Some(raw) {
+        if !closing || raw != name || end == html.len() { return at }
+        let next = html.byte(end)
+        if !horizontal(next) && !newline(next) && next != '/' && next != '>' { return at }
+    }
+    h.lex = .Tag(name, closing, false)
+    end
+}
+
+priv fn MdHtml.read(mut h: MdHtml, html: str) {
+    let at = 0u64
+    while at < html.len() {
+        match h.lex {
+            .Text => {
+                let found = html.find_from("<", at) ?? html.len()
+                if found == html.len() { return }
+                at = h.after_lt(html, found + 1)
+            }
+            .Tag(name, closing, eq) => {
+                let b = html.byte(at)
+                at += 1
+                match b {
+                    '>' => { h.lex = .Text; h.close_tag(name, closing) }
+                    '"' | '\'' if eq => h.lex = .Value(name, closing, b)
+                    ' ' | '\t' | '\n' | '\r' | 12 => {}
+                    _ => h.lex = .Tag(name, closing, b == '=')
+                }
+            }
+            .Value(name, closing, quote) => {
+                let end = std.text.find_byte_in(html, at, html.len(), quote)
+                if end == html.len() { return }
+                at = end + 1
+                h.lex = .Tag(name, closing, false)
+            }
+            .Comment | .Declaration => {
+                let terminator = if h.lex is .Comment { "-->" } else { ">" }
+                let end = html.find_from(terminator, at) ?? html.len()
+                if end == html.len() { return }
+                at = end + terminator.len()
+                h.lex = .Text
+            }
+        }
+    }
+}
+
+pub fn MdHtml.read_lines(mut h: MdHtml, m: MdText, span: Span, mut f: Flow) {
+    let before = h.exact()
+    let at = span.start
+    while at < span.end {
+        let end = std.text.find_byte_in(m.text, at, span.end, '\n')
+        let next = if end < span.end { end + 1 } else { end }
+        h.read(m.text[at..next])
+        if next > end && h.exact() {
+            let line = m.pos(end).line
+            f.keep_ends(line, line + 1)
+        }
+        at = next
+    }
+    if !before && h.exact() {
+        h.kept_start = .Some(span.start)
+    } else if before && !h.exact() && h.kept_start is .Some(start) {
+        f.keep_ends(m.pos(start).line, m.end(span.end).line)
+        h.kept_start = .None
+    }
+}

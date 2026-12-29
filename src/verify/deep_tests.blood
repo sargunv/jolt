@@ -1,0 +1,41 @@
+namespace jolt
+
+priv fn verify_depth(source: str) {
+    let v = verify(parse(source), FormatOptions {})
+    assert v.failures.is_empty()
+    assert v.output.contains("int following;")
+}
+
+test "long left spines, else-if chains and inline tags format without recursion" {
+    let depth = 20000u64
+    let chain = " else if (b) {}".repeat(depth)
+    verify_depth("class C { void m() { if (a) {}$chain } int following; }")
+    let tags = "${"{@summary ".repeat(depth)}text${"}".repeat(depth)}"
+    verify_depth("class C {\n  /** $tags */\n  int following;\n}")
+    verify_depth("class C {\n  /// $tags\n  int following;\n}")
+    verify_depth("class C {\n  /** <a title=\"$tags\">link</a> */\n  int following;\n}")
+    for suffix in [" + value", ".method()", "[0]", ".new Inner()", ".field", ".field.method()[0].new Inner()"] {
+        verify_depth("class C { Object value = root${suffix.repeat(depth)}; int following; }")
+    }
+}
+
+test "format recovered nesting beyond the Java parser depth limit" {
+    let depth = 4096u64
+    for (open, leaf, close) in [
+        ("(", "leaf", ")"), ("f(", "leaf", ")"), ("!", "leaf", ""), ("a = ", "leaf", ""),
+        ("c ? d : ", "leaf", ""), ("() -> ", "leaf", ""), ("new int[] {", "1", "}"),
+        ("new Object() { Object o = ", "leaf", "; }"),
+    ] {
+        let value = "${open.repeat(depth)}$leaf${close.repeat(depth)}"
+        verify_depth("class C { Object value = $value; int following; }")
+    }
+    for (open, leaf, close) in [("{ ", "sibling();", " }"), ("if (a) ", "b();", ""), ("label: ", ";", "")] {
+        let body = "${open.repeat(depth)}$leaf${close.repeat(depth)}"
+        verify_depth("class C { void m() { $body } int following; }")
+    }
+    let branch = "if (a) ".repeat(MAX_DEPTH / 2 + 6)
+    verify_depth("class C { void m() { ${branch}b(); } int following; }")
+    verify_depth("${"class C { ".repeat(depth)}${" }".repeat(depth)} int following; class D {}")
+    verify_depth("class C { ${"T<".repeat(depth)}Leaf${">".repeat(depth)} value; int following; }")
+    verify_depth("${"@A(".repeat(depth)}@Leaf${")".repeat(depth)} class C { int following; }")
+}

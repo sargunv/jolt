@@ -1,0 +1,35 @@
+namespace jolt_cli
+
+priv fn execute(cwd: str, args: [std.bytes.Bytes]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let command = cli.parse_versioned_bytes<Command>("jolt", "jolt ${jolt.VERSION} ($REVISION)", args) catch {
+        u => return cli.report(move u)
+    }
+    try {
+        match command {
+            .Format(options) => return files(cwd, options)?
+            .Config(cmd) => config(cwd, cmd)?
+            .Completions(options) => std.sys.Stdio.write_out(completions(options.shell))?
+        }
+        0
+    } catch {
+        Problem { message } => { std.sys.Stdio.eprintln(message); 2 }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("failed to write $path: ${kind.message()}")
+            2
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.sys.Process.ignore_sigpipe()
+        let cwd = std.sys.Fs.resolve(".") catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("failed to read current directory: ${kind.message()}")
+                return 2
+            }
+        }
+        execute(cwd, std.os.args_bytes())
+    }
+}

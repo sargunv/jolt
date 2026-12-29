@@ -1,0 +1,9 @@
+formatted:
+enum Color {
+  RED,
+  GREEN,
+  BLUE,
+}
+
+diagnostics:
+(none)

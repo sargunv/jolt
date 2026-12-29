@@ -1,0 +1,14 @@
+input:
+"""
+\b\s\t\n\f\r\"\'\\\0\77\377
+"""
+
+syntax:
+CompilationUnit
+  CompilationUnitItemList
+    Bogus
+      TextBlockLiteral "\"\"\"\n\\b\\s\\t\\n\\f\\r\\\"\\'\\\\\\0\\77\\377\n\"\"\"" @ 0..35
+  Eof "" @ 35..35
+
+diagnostics:
+code=java.parse.unexpected_syntax range=0..35 message=unexpected token at top level

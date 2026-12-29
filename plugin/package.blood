@@ -1,0 +1,27 @@
+Package {
+    name: "jolt_plugin"
+    caps: []
+    deps: [Dep { name: "jolt" }]
+    ffi: Ffi {
+        symbols: [
+            "jolt_state_*"
+            "dprint_plugin_version_4"
+            "get_shared_bytes_ptr"
+            "clear_shared_bytes"
+            "get_plugin_info"
+            "get_license_text"
+            "get_config_file_matching"
+            "check_config_updates"
+            "register_config"
+            "release_config"
+            "get_resolved_config"
+            "get_config_diagnostics"
+            "set_file_path"
+            "set_override_config"
+            "format"
+            "format_range"
+            "get_formatted_text"
+            "get_error_text"
+        ]
+    }
+}

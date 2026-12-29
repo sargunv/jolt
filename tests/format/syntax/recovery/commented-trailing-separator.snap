@@ -1,0 +1,20 @@
+input:
+class CommentedTrailingSeparator {
+  void call() {
+    f(
+        1, // separator
+        );
+  }
+}
+
+formatted:
+class CommentedTrailingSeparator {
+  void call() {
+    f(
+      1, // separator
+    );
+  }
+}
+
+diagnostics:
+code=java.parse.expected_syntax range=90..91 message=expected argument

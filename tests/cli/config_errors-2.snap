@@ -1,0 +1,8 @@
+$ jolt fmt -
+status: 2
+--- stderr
+$TEMP/jolt.toml: TOML parse error at line 2, column 16
+  |
+2 | indent-width = 0
+  |                ^
+invalid value: integer `0`, expected a nonzero u8

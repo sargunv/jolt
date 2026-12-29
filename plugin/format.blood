@@ -1,0 +1,20 @@
+namespace jolt_plugin
+
+priv enum Reply {
+    Same
+    Changed(std.bytes.Bytes)
+    Error(str)
+}
+
+priv fn format_file(path: str, move bytes: std.bytes.Bytes, options: jolt.FormatOptions) -> Reply {
+    let source = std.bytes.Bytes.into_str(move bytes) catch {
+        std.Malformed { at } => return .Error("Jolt requires UTF-8 input: invalid UTF-8 at byte $at")
+    }
+    if !jolt.supports(path) { return .Error("Jolt does not format $path") }
+    let tree = jolt.parse(source)
+    if !tree.diagnostics.is_empty() { return .Error(jolt.syntax_errors(tree, "").trim_end()) }
+    let out = std.bytes.Bytes.with_capacity(source.len())
+    let _ = jolt.format_parsed(tree, options) { chunk => out.push_str(chunk); true }
+    let original: [u8] = source
+    if out.view_of() == original { .Same } else { .Changed(move out) }
+}

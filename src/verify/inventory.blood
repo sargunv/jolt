@@ -1,0 +1,170 @@
+namespace jolt
+
+priv struct Inventory {
+    priv clean: bool
+    priv comments: Vec<str> = []
+    priv docs: Vec<str> = []
+    priv run: str = ""
+    priv characters: str = ""
+    priv newlines: u64 = 0
+}
+
+priv fn append_characters(mut out: str, text: str) {
+    for c in text.chars() {
+        if !std.text.is_whitespace(c) { std.text.push_scalar(mut out, c) }
+    }
+}
+
+/// Remove only the decoration that Javadoc strips. The hunt separately
+/// compares the JDK's reading of the two complete comments.
+priv fn Inventory.javadoc(mut inv: Inventory, text: str) {
+    let doc = ""
+    let chars = "javadoc:"
+    let cursor = 0u64
+    let stop = text.len()
+    if text.len() >= 5 && text.ends_with("*/") { stop -= 2 }
+    stop = text.rskip_bytes(stop, { b => b == '*' })
+    while cursor <= text.len() {
+        let line = next_line(text, mut cursor)
+        let raw = line.text(text)
+        let trimmed = raw.skip_bytes(0, horizontal)
+        let star = trimmed < raw.len() && raw.byte(trimmed) == '*'
+        if line.start > 0 { doc.push("\n") }
+        if line.start > 0 && star { doc.push(raw[trimmed..raw.len()]) } else { doc.push(raw) }
+        let from = if line.start == 0 && text.starts_with("/**") { 3 } else { line.start }
+        let end = std.num.min(stop, line.end)
+        if from < end {
+            let body = text[from..end]
+            let left = body.skip_bytes(body.skip_bytes(0, horizontal), { b => b == '*' })
+            append_characters(mut chars, body[left..body.len()])
+        }
+    }
+    inv.docs.push(move doc)
+    inv.comments.push(move chars)
+}
+
+priv fn canonical_body(text: str) -> view str from { text } {
+    if text.starts_with("//") { return text[2..text.len()] }
+    if !text.starts_with("/*") { return text }
+    if text.len() < 4 || !text.ends_with("*/") { return text[2..text.len()] }
+    let start = if text.len() >= 5 && text.starts_with("/**") { 3 } else { 2 }
+    text[start..text.len() - 2]
+}
+
+priv fn star_text(line: str) -> view str from { line } {
+    let trimmed = trim_left(line)
+    if !trimmed.starts_with("*") { return trim_right(trimmed) }
+    let text = trim_right(trimmed[1..trimmed.len()])
+    if text.starts_with(" ") { text[1..text.len()] } else { text }
+}
+
+priv fn canonical_comment(text: str) -> str {
+    let body = canonical_body(text)
+    if !has_line_break(body) { return body.trim() }
+    let doc = text.starts_with("/**")
+    let lines: Vec<Span> = []
+    let cursor = 0u64
+    let stars = false
+    let shared = 0u64
+    let first = 0u64
+    let out = ""
+    while cursor <= body.len() {
+        let span = next_line(body, mut cursor)
+        let line = span.text(body)
+        let left = trim_left(line)
+        if left.is_empty() { continue }
+        if left.starts_with("*") { stars = true }
+        if !doc && span.start == 0 { out.push(trim_right(left)); continue }
+        if lines.is_empty() {
+            first = span.start
+            shared = line.skip_bytes(0, tab_space)
+        } else {
+            let n = 0u64
+            while n < shared && n < line.len() && body.byte(first + n) == line.byte(n) { n += 1 }
+            shared = n
+        }
+        lines.push(span)
+    }
+    for span in lines {
+        let line = span.text(body)
+        let value: view str = if stars || doc { star_text(line) } else { trim_right(line[shared..line.len()]) }
+        if !value.is_empty() {
+            if !out.is_empty() { out.push("\n") }
+            out.push(value)
+        }
+    }
+    move out
+}
+
+priv fn Inventory.end_run(mut inv: Inventory) {
+    inv.newlines = 0
+    if inv.run.is_empty() { return }
+    if inv.clean {
+        inv.comments.push("markdown:${inv.characters}")
+        inv.characters = ""
+    }
+    inv.docs.push(std.mem.take(mut inv.run))
+}
+
+priv fn Inventory.piece(mut inv: Inventory, piece: Trivia, source: str) {
+    let text = piece.span.text(source)
+    match piece.kind {
+        .Whitespace => {}
+        .Newline => inv.newlines += 1
+        .LineComment if text.starts_with("///") => {
+            if inv.newlines != 1 { inv.end_run() }
+            if !inv.run.is_empty() { inv.run.push("\n") }
+            inv.run.push(text)
+            inv.newlines = 0
+            append_characters(mut inv.characters, text[3..text.len()])
+        }
+        _ => {
+            inv.end_run()
+            match piece.kind {
+                .DocComment => inv.javadoc(text)
+                .LineComment => inv.comments.push("line:${canonical_comment(text)}")
+                .BlockComment | .UnterminatedBlockComment => inv.comments.push("block:${canonical_comment(text)}")
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn inventory(t: Tree) -> Inventory {
+    let inv = Inventory { clean: t.diagnostics.is_empty() }
+    for i in 0..t.tokens.len() {
+        let id = i.to_u32()
+        for piece in t.leading(id) { inv.piece(piece, t.source) }
+        let span = t.token(id).span
+        if span.start != span.end { inv.end_run() }
+        for piece in t.trailing(id) { inv.piece(piece, t.source) }
+    }
+    inv.end_run()
+    if !inv.clean && !inv.characters.is_empty() { inv.comments.push("markdown:${inv.characters}") }
+    inv.comments.sort()
+    inv.docs.sort()
+    move inv
+}
+
+/// Recovered trees can change shape. Compare tokens by spelling, allowing
+/// angle tokens to split and unterminated literals to lose trailing spaces.
+priv fn significant_tokens(t: Tree) -> Vec<str> {
+    let words: Vec<str> = []
+    for token in t.tokens {
+        if punctuation(token.kind) || token.span.start == token.span.end { continue }
+        let text = token.span.text(t.source)
+        if token.kind is .Gt | .RShift | .UnsignedRShift {
+            for c in text.chars() {
+                let s = ""
+                std.text.push_scalar(mut s, c)
+                words.push(move s)
+            }
+        } else {
+            let end = text.rskip_bytes(text.len(), horizontal)
+            let raw: view str = text[0..end]
+            words.push(raw.to_owned().replace("\r\n", "\n").replace("\r", "\n"))
+        }
+    }
+    words.sort()
+    move words
+}

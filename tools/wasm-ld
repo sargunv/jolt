@@ -1,0 +1,4 @@
+#!/bin/sh
+# A common FFI linker flag would also reach native plugin tests.
+# wasm-merge supplies the three jolt_state imports from plugin/state.wat.
+exec wasm-ld --allow-undefined "$@"

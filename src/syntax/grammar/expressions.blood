@@ -1,0 +1,782 @@
+namespace jolt
+
+@derive(Copy, Eq)
+priv enum LambdaParameterStyle {
+    Explicit
+    Implicit
+    Var
+}
+
+@derive(Copy, Eq)
+priv struct ParsedLambdaParameter {
+    priv style: LambdaParameterStyle
+    priv varargs: bool
+}
+
+priv fn expected_bogus_expression(mut p: Parser, message: str, consume: bool) -> Completed {
+    let expression = p.pending
+    p.error_expected(message)
+    if consume && !p.at_eof() {
+        p.bump()
+    }
+    p.complete(expression, .Bogus)
+}
+
+priv fn consume_statement_expression_until(mut p: Parser, boundaries: TokenSet) {
+    if p.at_eof() || p.at_any(boundaries) {
+        let error = p.pending
+        p.error("invalid_statement_expression", "expected statement expression")
+        p.reduce(error, .Bogus)
+        return
+    }
+
+    let start_kind = p.current()
+    let expression = parse_expression(mut p)
+    if !is_statement_expression(expression.kind, start_kind)
+        && expression.kind != .Bogus
+    {
+        let error = expression.first
+        p.error("invalid_statement_expression", "expected statement expression")
+        expression = p.complete(error, .Bogus)
+    }
+
+    let stops = boundaries.with(.RBrace)
+    if !p.at_eof() && !p.at_any(stops) {
+        let error = expression.first
+        p.error("invalid_statement_expression", "unexpected token in statement expression")
+        p.skip_balanced(stops)
+        p.reduce(error, .Bogus)
+    }
+}
+
+priv fn is_statement_expression(expression: Kind, start_kind: Kind) -> bool {
+    match expression {
+        .AssignmentExpression | .MethodInvocationExpression | .ObjectCreationExpression |
+        .PostfixExpression => true
+        .UnaryExpression => start_kind is .PlusPlus | .MinusMinus
+        _ => false
+    }
+}
+
+priv fn parse_expression_until(mut p: Parser, stops: TokenSet) {
+    parse_until(mut p, stops, parse_expression)
+}
+
+/// Preserve any unexpected suffix up to a delimiter or statement end
+/// in a bogus node with the expression it follows.
+priv fn parse_until(mut p: Parser, boundaries: TokenSet, parse: (mut Parser) -> Completed) {
+    let stops = boundaries.union(statement_ends())
+    if p.at_eof() || p.at_any(stops) {
+        let _ = expected_bogus_expression(mut p, "expected expression", false)
+        return
+    }
+
+    let expression = parse(mut p)
+    if !p.at_eof() && !p.at_any(stops) {
+        let error = expression.first
+        p.error_unexpected("unexpected token in expression")
+        p.skip_balanced(stops)
+        p.reduce(error, .Bogus)
+    }
+}
+
+/// The end of a list of expressions closed by `close`: `close` itself, or
+/// a token that ends the enclosing statement when `close` is missing.
+priv fn at_expression_list_close(p: Parser, close: Kind) -> bool {
+    p.at(close) || p.at_any(statement_ends())
+}
+
+priv fn parse_expression(mut p: Parser) -> Completed {
+    if p.nested(parse_expression_inner) is .Some(expression) {
+        return expression
+    }
+    p.recover_too_deep(expression_stops())
+}
+
+priv fn parse_expression_inner(mut p: Parser) -> Completed {
+    if starts_lambda_expression(p) {
+        return parse_lambda_expression(mut p)
+    }
+
+    parse_assignment(mut p)
+}
+
+priv fn parse_assignment(mut p: Parser) -> Completed {
+    let lhs = parse_conditional_expression(mut p)
+    if !is_assignment_operator(p.current()) {
+        return lhs
+    }
+
+    let assignment = lhs.first
+    if !is_assignment_target_syntax(lhs.kind) {
+        p.error_expected("expected assignment left-hand side")
+        p.reduce(assignment, .Bogus)
+    }
+    p.bump()
+    let _ = parse_expression(mut p)
+    p.complete(assignment, .AssignmentExpression)
+}
+
+priv fn parse_conditional_expression(mut p: Parser) -> Completed {
+    let condition = parse_binary_expression(mut p, 0)
+    if !p.eat(.Question) {
+        return condition
+    }
+
+    let conditional = condition.first
+    let _ = parse_expression(mut p)
+    p.expect(.Colon, "expected `:` in conditional expression")
+    let _ = parse_expression(mut p)
+    p.complete(conditional, .ConditionalExpression)
+}
+
+priv fn parse_binary_expression(mut p: Parser, minimum_precedence: u8) -> Completed {
+    let lhs = parse_unary_expression(mut p)
+
+    let guard = std.u64.MAX
+    while binary_precedence(p.current()) is .Some(precedence) {
+        if precedence < minimum_precedence || !p.advance_loop(mut guard) {
+            break
+        }
+
+        let binary = lhs.first
+        let operator = p.current()
+        p.bump()
+
+        if operator == .InstanceofKw {
+            if pattern_start(p) is .Some(pattern_start) {
+                parse_pattern_until(mut p,
+                    pattern_start,
+                    token_set([.Semicolon, .RParen, .RBracket, .RBrace, .Comma, .Colon, .Question, .Arrow])
+                )
+            } else {
+                parse_reference_type(mut p)
+            }
+        } else {
+            let _ = parse_binary_expression(mut p, precedence + 1)
+        }
+
+        let expression_kind: Kind = if operator == .InstanceofKw {
+            .InstanceofExpression
+        } else {
+            .BinaryExpression
+        }
+        lhs = p.complete(binary, expression_kind)
+    }
+
+    lhs
+}
+
+priv fn parse_unary_expression(mut p: Parser) -> Completed {
+    if p.nested(parse_unary_expression_inner) is .Some(expression) {
+        return expression
+    }
+
+    p.recover_too_deep(expression_stops())
+}
+
+priv fn parse_unary_expression_inner(mut p: Parser) -> Completed {
+    if is_unary_operator(p.current()) {
+        let unary = p.pending
+        p.bump()
+        if is_expression_recovery_boundary(p.current()) {
+            let _ = expected_bogus_expression(mut p, "expected expression", false)
+        } else {
+            let _ = parse_unary_expression(mut p)
+        }
+        return p.complete(unary, .UnaryExpression)
+    }
+
+    if starts_cast_expression(p) {
+        return parse_cast_expression(mut p)
+    }
+
+    parse_postfix_expression(mut p)
+}
+
+/// Delimiters owned by the surrounding grammar must remain available when
+/// a prefix operator has no operand. Consuming one here would make the
+/// malformed expression own the next statement or list entry as recovery.
+priv fn is_expression_recovery_boundary(kind: Kind) -> bool {
+    (kind is .Semicolon | .Comma | .Colon | .RParen | .RBracket | .RBrace)
+}
+
+priv fn parse_cast_expression(mut p: Parser) -> Completed {
+    let cast = p.pending
+    p.expect(.LParen, "expected `(` in cast expression")
+    let lookahead = p.lookahead()
+    let _ = lookahead.skip_annotations()
+    let is_primitive_cast = lookahead.at_primitive_type_start()
+    parse_compound_type(mut p, .Cast)
+    p.expect(.RParen, "expected `)` after cast type")
+
+    if !is_primitive_cast && starts_lambda_expression(p) {
+        let _ = parse_lambda_expression(mut p)
+    } else {
+        let _ = parse_unary_expression(mut p)
+    }
+
+    p.complete(cast, .CastExpression)
+}
+
+priv fn parse_postfix_expression(mut p: Parser) -> Completed {
+    let expression = parse_primary_expression(mut p)
+    let type_name_like = expression.kind == .NameExpression
+
+    let guard = std.u64.MAX
+    while p.advance_loop(mut guard) {
+        match p.current() {
+            .Lt if type_arguments_followed_by(p, .DoubleColon) => {
+                parse_optional_type_argument_list(mut p)
+            }
+            .LParen if expression.kind == .NameExpression => {
+                parse_argument_list(mut p)
+                p.reduce(expression.first, .UnqualifiedMethodInvocation)
+                expression = p.complete(expression.first, .MethodInvocationExpression)
+                type_name_like = false
+            }
+            .LBracket if p.nth(1) == .RBracket => {
+                parse_array_dimensions(mut p)
+            }
+            .LBracket => {
+                let access = expression.first
+                p.bump()
+                parse_expression_until(mut p, token_set([.RBracket]))
+                p.expect(.RBracket, "expected `]` after array index")
+                expression = p.complete(access, .ArrayAccessExpression)
+                type_name_like = false
+            }
+            .Dot => {
+                expression = parse_dot_suffix(mut p, expression, type_name_like)
+                type_name_like = type_name_like && expression.kind == .FieldAccessExpression
+            }
+            .DoubleColon => {
+                expression = method_reference_receiver(mut p, expression)
+                let reference = expression.first
+                parse_method_reference_suffix(mut p)
+                expression = p.complete(reference, .MethodReferenceExpression)
+                type_name_like = false
+            }
+            .PlusPlus | .MinusMinus => {
+                let postfix = expression.first
+                p.bump()
+                expression = p.complete(postfix, .PostfixExpression)
+                type_name_like = false
+            }
+            _ => break
+        }
+    }
+
+    expression
+}
+
+priv fn parse_dot_suffix(mut p: Parser, expression: Completed, type_name_like: bool) -> Completed {
+    if p.nth(1) == .ClassKw {
+        let target = class_literal_target(mut p, expression, type_name_like)
+        let suffix = target.first
+        p.bump()
+        p.bump()
+        return p.complete(suffix, .ClassLiteralExpression)
+    }
+
+    p.bump()
+
+    if p.at(.NewKw) {
+        let suffix = expression.first
+        parse_object_creation_after_new(mut p)
+        return p.complete(suffix, .ObjectCreationExpression)
+    }
+
+    if p.eat(.ThisKw) {
+        let suffix = expression.first
+        return p.complete(suffix, .ThisExpression)
+    }
+
+    if p.eat(.SuperKw) {
+        let suffix = expression.first
+        return p.complete(suffix, .SuperExpression)
+    }
+
+    let suffix = expression.first
+    parse_optional_type_argument_list(mut p)
+    p.expect(.Identifier, "expected member name")
+    if p.at(.Lt) && type_arguments_followed_by(p, .DoubleColon) {
+        parse_optional_type_argument_list(mut p)
+    }
+    if p.at(.LParen) {
+        parse_argument_list(mut p)
+        p.reduce(suffix, .QualifiedMethodInvocation)
+        p.complete(suffix, .MethodInvocationExpression)
+    } else {
+        p.complete(suffix, .FieldAccessExpression)
+    }
+}
+
+priv fn parse_primary_expression(mut p: Parser) -> Completed {
+    if p.at_contextual("yield") && p.nth(1) == .LParen {
+        let error = p.pending
+        p.error(
+            "unqualified_yield_method_invocation",
+            "unqualified `yield` method invocation is not allowed"
+        )
+        p.bump()
+        parse_argument_list(mut p)
+        return p.complete(error, .Bogus)
+    }
+
+    if p.lookahead().starts_literal_expression() {
+        return parse_literal_expression(mut p)
+    }
+
+    if p.at(.ThisKw) {
+        let this = p.pending
+        p.bump()
+        return p.complete(this, .ThisExpression)
+    }
+
+    if p.at(.SuperKw) {
+        let super_expression = p.pending
+        p.bump()
+        return p.complete(super_expression, .SuperExpression)
+    }
+
+    if p.at(.SwitchKw) {
+        return parse_switch(mut p, .SwitchExpression)
+    }
+
+    if p.at(.NewKw) {
+        return parse_new_expression(mut p)
+    }
+
+    if p.at(.LParen) {
+        let parenthesized = p.pending
+        p.bump()
+        if p.at(.RParen) {
+            p.error_expected("expected expression")
+        } else {
+            parse_expression_until(mut p, token_set([.RParen]))
+        }
+        p.expect(.RParen, "expected `)` after expression")
+        return p.complete(parenthesized, .ParenthesizedExpression)
+    }
+
+    if starts_array_method_reference_type(p) {
+        return parse_type(mut p)
+    }
+
+    if p.lookahead().starts_primitive_or_void_class_literal() {
+        let literal = p.pending
+        if p.at(.VoidKw) {
+            parse_void_type(mut p)
+        } else {
+            let primitive = p.pending
+            p.bump()
+            p.reduce(primitive, .PrimitiveType)
+            parse_array_dimensions(mut p)
+        }
+        p.expect(.Dot, "expected `.` in class literal")
+        p.expect(.ClassKw, "expected `class` in class literal")
+        return p.complete(literal, .ClassLiteralExpression)
+    }
+
+    if starts_annotation(p.current(), p.nth(1)) {
+        let annotated = p.pending
+        parse_annotations(mut p)
+        if p.at(.Identifier) {
+            p.bump()
+            return p.complete(annotated, .NameExpression)
+        }
+
+        p.error_expected("expected expression after annotation")
+        return p.complete(annotated, .Bogus)
+    }
+
+    if p.at(.Identifier) {
+        let name = p.pending
+        p.bump()
+        return p.complete(name, .NameExpression)
+    }
+
+    let consume = !is_expression_recovery_boundary(p.current())
+    expected_bogus_expression(mut p, "expected expression", consume)
+}
+
+priv fn starts_array_method_reference_type(p: Parser) -> bool {
+    let lookahead = p.lookahead()
+    if !lookahead.at_non_void_type_start() || !lookahead.skip_type_base() {
+        return false
+    }
+
+    let saw_array_dimensions = false
+    loop {
+        let _ = lookahead.skip_annotations()
+        if lookahead.at(.LBracket)
+            && lookahead.nth(1) == .RBracket
+        {
+            saw_array_dimensions = true
+            lookahead.bump()
+            lookahead.bump()
+        } else {
+            break
+        }
+    }
+
+    saw_array_dimensions && lookahead.at(.DoubleColon)
+}
+
+priv fn class_literal_target(mut p: Parser, target: Completed, type_name_like: bool) -> Completed {
+    if type_name_like {
+        return target
+    }
+
+    let bogus = target.first
+    p.error_expected_at(1, "expected type name before class literal")
+    p.complete(bogus, .Bogus)
+}
+
+priv fn method_reference_receiver(mut p: Parser, receiver: Completed) -> Completed {
+    if receiver.kind != .Bogus && is_method_reference_receiver_syntax(receiver.kind) {
+        return receiver
+    }
+
+    let bogus = receiver.first
+    p.error_expected("expected valid method reference receiver")
+    p.complete(bogus, .Bogus)
+}
+
+priv fn parse_lambda_expression(mut p: Parser) -> Completed {
+    if p.at(.LParen) {
+        parse_parenthesized_lambda_expression(mut p)
+    } else {
+        parse_unparenthesized_lambda_expression(mut p)
+    }
+}
+
+priv fn parse_unparenthesized_lambda_expression(mut p: Parser) -> Completed {
+    let lambda = p.pending
+    let parameters = p.pending
+    let _ = parse_lambda_parameter(mut p, .None)
+    p.reduce(parameters, .LambdaParameterList)
+    p.expect(.Arrow, "expected `->` after lambda parameter")
+    parse_lambda_body(mut p)
+    p.complete(lambda, .LambdaExpression)
+}
+
+priv fn parse_parenthesized_lambda_expression(mut p: Parser) -> Completed {
+    let lambda = p.pending
+    p.expect(.LParen, "expected lambda parameter list")
+    let list = p.pending
+    let style: Option<LambdaParameterStyle> = .None
+    parse_comma_separated(mut p,
+        "expected lambda parameter name",
+        { parser => parser.at(.RParen) }
+        { mut parser =>
+            let parameter = parse_lambda_parameter(mut parser, style)
+            if style.is_none() {
+                style = .Some(parameter.style)
+            }
+
+            // A varargs parameter must be last, so it decides for itself
+            // whether a separator may follow.
+            if parameter.varargs && !parser.at(.RParen) && !parser.at_eof() {
+                return if parser.eat(.Comma) {
+                    .ConsumedSeparator
+                } else {
+                    .Stop
+                }
+            }
+
+            .Parsed
+        }
+    )
+    p.reduce(list, .LambdaParameterList)
+    p.expect(.RParen, "expected `)` after lambda parameters")
+    p.expect(.Arrow, "expected `->` after lambda parameters")
+    parse_lambda_body(mut p)
+    p.complete(lambda, .LambdaExpression)
+}
+
+priv fn parse_lambda_body(mut p: Parser) {
+    if p.at(.LBrace) {
+        parse_block(mut p)
+    } else {
+        let _ = parse_expression(mut p)
+    }
+}
+
+priv fn parse_lambda_parameter(mut p: Parser, expected_style: Option<LambdaParameterStyle>) -> ParsedLambdaParameter {
+    let parameter = p.pending
+    if p.at(.Comma) {
+        p.error_expected("expected lambda parameter name")
+        p.bump()
+        p.reduce(parameter, .LambdaParameter)
+        return ParsedLambdaParameter {
+            style: expected_style ?? .Implicit,
+            varargs: false
+        }
+    }
+    let (has_modifiers, has_var_modifier) = parse_lambda_modifiers(mut p)
+    let starts_typed_parameter = starts_typed_lambda_parameter(p)
+    let style: LambdaParameterStyle = if has_var_modifier {
+        .Var
+    } else if has_modifiers || starts_typed_parameter {
+        .Explicit
+    } else {
+        .Implicit
+    }
+    let varargs = false
+    if has_var_modifier {
+        parse_annotations(mut p)
+        expect_variable_identifier(mut p, "expected lambda parameter name")
+        parse_array_dimensions(mut p)
+    } else if starts_typed_parameter {
+        parse_local_variable_type(mut p)
+        parse_annotations(mut p)
+        varargs = p.eat(.Ellipsis)
+        expect_variable_identifier(mut p, "expected lambda parameter name")
+        parse_array_dimensions(mut p)
+    } else if has_modifiers {
+        parse_annotations(mut p)
+        p.error_expected("expected lambda parameter type after modifiers")
+        expect_variable_identifier(mut p, "expected lambda parameter name")
+    } else {
+        parse_annotations(mut p)
+        expect_variable_identifier(mut p, "expected lambda parameter name")
+    }
+    if expected_style is .Some(expected) && style != expected {
+        p.error_expected("lambda parameters must use the same form")
+    }
+    if varargs && !p.at(.RParen) && !p.at_eof() {
+        p.error_expected("varargs lambda parameter must be last")
+    }
+    p.reduce(parameter, .LambdaParameter)
+    ParsedLambdaParameter { style, varargs }
+}
+
+priv fn parse_lambda_modifiers(mut p: Parser) -> (bool, bool) {
+    let modifiers = p.pending
+    let saw_modifier = false
+    let saw_var = false
+    let guard = std.u64.MAX
+    while p.advance_loop(mut guard) {
+        if starts_annotation(p.current(), p.nth(1)) {
+            saw_modifier = true
+            parse_annotation(mut p)
+        } else if p.at(.FinalKw) {
+            saw_modifier = true
+            p.bump()
+        } else if p.at_contextual("var")
+            && !(p.nth(1) is .Dot | .Arrow)
+        {
+            saw_modifier = true
+            saw_var = true
+            p.bump()
+            break
+        } else {
+            break
+        }
+    }
+    p.reduce(modifiers, .LambdaModifierList)
+    (saw_modifier, saw_var)
+}
+
+priv fn parse_new_expression(mut p: Parser) -> Completed {
+    if new_expression_is_array_creation(p) {
+        parse_array_creation_expression(mut p)
+    } else {
+        parse_object_creation_expression(mut p)
+    }
+}
+
+priv fn parse_object_creation_expression(mut p: Parser) -> Completed {
+    let creation = p.pending
+    parse_object_creation_after_new(mut p)
+    p.complete(creation, .ObjectCreationExpression)
+}
+
+priv fn parse_object_creation_after_new(mut p: Parser) {
+    p.bump()
+    parse_optional_type_argument_list(mut p)
+    parse_object_creation_type(mut p)
+    if p.at(.LParen) {
+        parse_argument_list(mut p)
+    } else {
+        p.error_expected("expected constructor arguments")
+    }
+    if p.at(.LBrace) {
+        parse_type_body(mut p, .ClassBody, .None)
+    }
+}
+
+priv fn parse_object_creation_type(mut p: Parser) {
+    let ty = p.pending
+    let lookahead = p.lookahead()
+    let _ = lookahead.skip_annotations()
+
+    if lookahead.at_name_segment() {
+        let segments = p.pending
+        let segment = p.pending
+        parse_annotations(mut p)
+        parse_class_type_to_instantiate_tail(mut p)
+        p.reduce(segment, .ClassTypeSegmentNode)
+        p.reduce(segments, .ClassTypeSegmentList)
+        return p.reduce(ty, .ClassType)
+    }
+
+    parse_annotations(mut p)
+    p.error_expected("expected class type in object creation")
+    if is_primitive_type_start(p.current()) {
+        p.bump()
+    }
+
+    p.reduce(ty, .Bogus)
+}
+
+priv fn parse_class_type_to_instantiate_tail(mut p: Parser) {
+    if p.nth(1) != .Dot {
+        let name = p.pending
+        p.bump()
+        p.reduce(name, .Name)
+        parse_optional_type_argument_list(mut p)
+        return
+    }
+
+    let name = p.pending
+    let first_segment = p.pending
+    parse_annotations(mut p)
+    p.bump()
+    p.reduce(first_segment, .QualifiedNameSegmentNode)
+    p.bump()
+
+    let remaining_segments = p.pending
+    // Unguarded: every further iteration first bumps a `.`.
+    loop {
+        let segment = p.pending
+        parse_annotations(mut p)
+        expect_type_identifier(mut p, "expected class type segment")
+        if p.at(.Lt) && type_arguments_followed_by(p, .Dot) {
+            p.error_unexpected(
+                "type arguments in class instance creation must appear on the final type segment"
+            )
+            parse_optional_type_argument_list(mut p)
+        }
+        p.reduce(segment, .QualifiedNameSegmentNode)
+
+        if !p.at(.Dot) {
+            break
+        }
+
+        if !dot_is_followed_by_annotated_name(p) {
+            break
+        }
+
+        p.bump()
+    }
+
+    p.reduce(remaining_segments, .NameSegmentDotList)
+    p.reduce(name, .QualifiedName)
+    parse_optional_type_argument_list(mut p)
+}
+
+priv fn parse_array_creation_expression(mut p: Parser) -> Completed {
+    let creation = p.pending
+    p.bump()
+    let ty = parse_type(mut p)
+    if !(ty.kind is .PrimitiveType | .ClassType | .ArrayType) {
+        p.error_expected("expected array element type")
+        p.reduce(ty.first, .Bogus)
+    }
+    let base_has_unsized_dimensions = ty.kind == .ArrayType
+
+    let dimensions = p.pending
+    let saw_dim_expression = false
+    let guard = std.u64.MAX
+    while starts_dim_expression(p) && p.advance_loop(mut guard) {
+        if base_has_unsized_dimensions {
+            p.error_unexpected("sized array dimension cannot follow unsized dimensions")
+        }
+        parse_dim_expression(mut p)
+        saw_dim_expression = true
+    }
+    p.reduce(dimensions, .DimExpressionList)
+
+    parse_array_dimensions(mut p)
+
+    if p.at(.LBrace) {
+        if saw_dim_expression {
+            p.error_unexpected("array initializer cannot follow dimension expressions")
+        }
+        parse_array_initializer(mut p)
+    } else if base_has_unsized_dimensions && !saw_dim_expression {
+        p.error_expected("expected array initializer or dimension expression")
+    }
+
+    p.complete(creation, .ArrayCreationExpression)
+}
+
+priv fn parse_dim_expression(mut p: Parser) {
+    let dim = p.pending
+    parse_annotations(mut p)
+    p.expect(.LBracket, "expected `[`")
+    parse_expression_until(mut p, token_set([.RBracket]))
+    p.expect(.RBracket, "expected `]`")
+    p.reduce(dim, .DimExpression)
+}
+
+priv fn parse_array_initializer(mut p: Parser) {
+    let initializer = p.pending
+    p.expect(.LBrace, "expected array initializer")
+    parse_array_values(mut p)
+    p.expect(.RBrace, "expected `}` after array initializer")
+    p.reduce(initializer, .ArrayInitializer)
+}
+
+priv fn parse_array_values(mut p: Parser) {
+    let values = p.pending
+    let guard = std.u64.MAX
+    while !at_expression_list_close(p, .RBrace) && p.advance_loop(mut guard) {
+        if p.at(.LBrace) {
+            if p.nested(parse_array_initializer).is_none() {
+                let _ = p.recover_too_deep(expression_stops())
+            }
+        } else {
+            parse_expression_until(mut p, token_set([.Comma, .RBrace]))
+        }
+
+        let _ = p.eat(.Comma)
+    }
+    p.reduce(values, .VariableInitializerList)
+}
+
+priv fn parse_argument_list(mut p: Parser) {
+    let arguments = p.pending
+    p.expect(.LParen, "expected argument list")
+    let expressions = p.pending
+    parse_comma_separated(mut p,
+        "expected argument",
+        { parser => at_expression_list_close(parser, .RParen) }
+        { mut parser =>
+            parse_expression_until(mut parser, token_set([.Comma, .RParen]))
+            .Parsed
+        }
+    )
+    p.reduce(expressions, .ExpressionList)
+    p.expect(.RParen, "expected `)` after arguments")
+    p.reduce(arguments, .ArgumentList)
+}
+
+priv fn parse_method_reference_suffix(mut p: Parser) {
+    p.expect(.DoubleColon, "expected `::`")
+    parse_optional_type_argument_list(mut p)
+    if p.at(.NewKw) || p.at(.Identifier) {
+        p.bump()
+    } else {
+        p.error_expected("expected method reference target")
+    }
+}
+
+priv fn parse_literal_expression(mut p: Parser) -> Completed {
+    let literal = p.pending
+    p.bump()
+    p.complete(literal, .LiteralExpression)
+}

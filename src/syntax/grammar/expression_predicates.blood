@@ -1,0 +1,75 @@
+namespace jolt
+
+priv fn starts_parenthesized_lambda_expression(p: Parser) -> bool {
+    p.at(.LParen)
+        && p.kind_at(p.table[p.pos].bracket.to_u64()) == .Arrow
+}
+
+priv fn starts_lambda_expression(p: Parser) -> bool {
+    starts_parenthesized_lambda_expression(p)
+        || (p.lookahead().at_variable_identifier() && p.nth(1) == .Arrow)
+}
+
+/// Whether the tokens at `index` and `index + 1` touch, with no trivia
+/// between them.
+priv fn tokens_touch(p: Parser, index: u64) -> bool {
+    p.range_at(index).end == p.range_at(index + 1).start
+}
+
+priv fn starts_cast_expression(p: Parser) -> bool {
+    if p.current() != .LParen {
+        return false
+    }
+
+    let lookahead = p.lookahead()
+    let _ = lookahead.eat(.LParen)
+    let _ = lookahead.skip_annotations()
+    let is_primitive_cast = lookahead.at_primitive_type_start() && lookahead.nth(1) == .RParen
+    if !lookahead.skip_cast_type()
+        || !lookahead.at(.RParen)
+        || lookahead.nth(1) == .Arrow
+    {
+        return false
+    }
+    lookahead.bump()
+
+    if is_primitive_cast {
+        lookahead.starts_expression()
+    } else {
+        lookahead.starts_expression_not_plus_minus()
+    }
+}
+
+priv fn starts_typed_lambda_parameter(p: Parser) -> bool {
+    let lookahead = p.lookahead()
+    if lookahead.at_contextual("var") && lookahead.nth(1) != .Dot {
+        lookahead.bump()
+        return lookahead.at_variable_identifier()
+    }
+
+    if !lookahead.at_type_start() {
+        return false
+    }
+
+    let _ = lookahead.skip_type()
+    let _ = lookahead.skip_annotations()
+    let _ = lookahead.eat(.Ellipsis)
+
+    lookahead.at_variable_identifier()
+}
+
+priv fn new_expression_is_array_creation(p: Parser) -> bool {
+    if p.current() != .NewKw {
+        return false
+    }
+
+    let lookahead = p.lookahead()
+    lookahead.bump()
+    if lookahead.at(.Lt) {
+        let _ = lookahead.skip_type_arguments()
+    }
+
+    let _ = lookahead.skip_type_base()
+    let _ = lookahead.skip_annotations()
+    lookahead.at(.LBracket)
+}

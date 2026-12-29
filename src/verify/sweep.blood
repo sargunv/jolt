@@ -1,0 +1,277 @@
+namespace jolt
+
+priv struct Suite {
+    priv path: str
+    priv exhaustive: bool
+}
+
+priv const SUITES: [Suite; 7] = [
+    Suite { path: "fixtures/java", exhaustive: true },
+    Suite { path: "tools/import/.imports/google-java-format/input", exhaustive: true },
+    Suite { path: "tools/import/.imports/palantir-java-format/input", exhaustive: true },
+    Suite { path: "tools/import/.imports/prettier-java/input", exhaustive: true },
+    Suite { path: "tools/import/.imports/commonmark-spec/input", exhaustive: true },
+    Suite { path: "tools/import/.imports/spring-framework", exhaustive: false },
+    Suite { path: "tools/import/.imports/openjdk", exhaustive: false },
+]
+
+priv const EXHAUSTIVE_MAX_BYTES: u64 = 4096
+priv const WIDTHS: [u32; 3] = [40, 80, 120]
+priv const SAMPLE_LIMIT: u64 = 20
+priv const KNOWN_OPEN: [str; 0] = []
+
+priv struct SweepFile {
+    priv path: str
+    priv source: str
+    priv exhaustive: bool
+    priv number: u64
+}
+
+priv struct Sample {
+    priv file: u64
+    priv label: str
+    priv check: str
+    priv detail: str
+}
+
+priv struct Findings {
+    priv counts: Map<str, u64> = Map.new()
+    priv files: Map<u64, u64> = Map.new()
+    priv samples: Vec<Sample> = []
+    priv total: u64 = 0
+}
+
+priv struct Sweep {
+    priv file: u64
+    priv findings: Findings = Findings {}
+    priv docs: DocChecks = DocChecks {}
+    priv elapsed: u64 = 0
+}
+
+priv fn summary_key(label: str, check: str) -> str {
+    let end = label.find("@") ?? label.len()
+    let name = label.rskip_bytes(end, std.text.is_ascii_digit)
+    "${label[0..name]}${label[end..]}:$check"
+}
+
+priv fn Findings.record(mut r: Findings, file: u64, label: str, failure: Failure) {
+    let key = summary_key(label, failure.check)
+    let count = (r.counts.lookup(key) ?? 0) + 1
+    r.counts.insert(move key, count)
+    r.files.insert(file, (r.files.lookup(file) ?? 0) + 1)
+    r.total += 1
+    if count <= SAMPLE_LIMIT {
+        r.samples.push(Sample { file, label: label.clone(), check: failure.check.clone(), detail: failure.detail.clone() })
+    }
+}
+
+priv fn Findings.merge(mut r: Findings, other: Findings) {
+    let retained = Map.new<str, u64>()
+    for sample in other.samples {
+        let key = summary_key(sample.label, sample.check)
+        let count = (retained.lookup(key) ?? 0) + 1
+        if (r.counts.lookup(key) ?? 0) + count <= SAMPLE_LIMIT {
+            r.samples.push(Sample {
+                file: sample.file, label: sample.label.clone()
+                check: sample.check.clone(), detail: sample.detail.clone()
+            })
+        }
+        retained.insert(move key, count)
+    }
+    other.counts.for_each { key, n => r.counts.insert(key.clone(), (r.counts.lookup(key) ?? 0) + n) }
+    other.files.for_each { file, n => r.files.insert(file, (r.files.lookup(file) ?? 0) + n) }
+    r.total += other.total
+}
+
+priv fn Sweep.check(mut s: Sweep, tree: Tree, label: str, width: u32) {
+    let v = verify(tree, FormatOptions { line_width: width })
+    for failure in v.failures { s.findings.record(s.file, label, failure) }
+    record_docs(mut s.docs, s.file, label, v)
+}
+
+priv fn Sweep.changed(mut s: Sweep, source: str, clean: bool, exhaustive: bool, name: str, i: u64) {
+    let tree = parse(source)
+    if clean && !tree.diagnostics.is_empty() { return }
+    for width in WIDTHS {
+        if exhaustive || width == 80 { s.check(tree, variant_label(name, i, width), width) }
+    }
+}
+
+priv fn sweep_file(file: SweepFile) -> Sweep {
+    let start = std.perf.now_ns()
+    let s = Sweep { file: file.number }
+    let t = parse(file.source)
+    for width in WIDTHS { s.check(t, "w$width", width) }
+    let spans = boundaries(t)
+    let clean = t.diagnostics.is_empty()
+    for shape in PROBE_SHAPES {
+        for i in 0..probe_count(spans.len(), file.exhaustive) {
+            let index = probe_index(shape, file.source.len(), spans.len(), file.exhaustive, i)
+            let input = probed_source(file.source, spans[index].end, shape)
+            s.changed(input, clean, file.exhaustive, shape.name, i)
+        }
+    }
+    let edits = doc_edits(t, file.exhaustive)
+    for i in 0..edits.len() {
+        let input = apply_edit(file.source, edits[i])
+        s.changed(input, clean, file.exhaustive, "docedit", i)
+    }
+    if file.exhaustive {
+        for i in 0..spans.len() {
+            let input = edited(file.source, spans[i], "")
+            s.check(parse(input), "delete$i", 80)
+        }
+    }
+    s.elapsed = (std.perf.now_ns() - start) / 1000000
+    move s
+}
+
+priv fn suite_exhaustive(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.resolve(path)?
+    for suite in SUITES {
+        if !suite.exhaustive { continue }
+        let dir = std.path.resolve(suite.path)?
+        if full.starts_with(dir) && full.len() > dir.len() &&
+            std.path.is_sep_in(std.path.host_flavor(), full.byte(dir.len())) { return true }
+    }
+    false
+}
+
+priv fn replay_file(arg: str, number: u64) -> (str, Sweep) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let colon = arg.rfind(":") ?? arg.len()
+    let path: str = if colon < arg.len() && arg[0..colon].ends_with(".java") { arg[0..colon].clone() } else { arg.clone() }
+    let source = std.sys.Fs.read_text(path)?
+    let exhaustive = source.len() <= EXHAUSTIVE_MAX_BYTES && suite_exhaustive(path)?
+    if path.len() != arg.len() {
+        let label = arg[colon + 1..arg.len()].clone()
+        let s = Sweep { file: number }
+        let tree = parse(source)
+        for width in WIDTHS {
+            if label == "w$width" {
+                s.check(tree, label, width)
+                return (move path, move s)
+            }
+        }
+        if replay(tree, exhaustive, label) is .Some(pair) {
+            std.sys.Stdio.write_out("=== variant source ($label):\n${pair.0}\n")?
+            s.check(parse(pair.0), label, pair.1)
+        } else {
+            let failure = Failure { check: "invalid-variant", detail: "$label is unknown or out of range" }
+            s.findings.record(number, label, failure)
+        }
+        return (move path, move s)
+    }
+    let file = SweepFile { path: path.clone(), source: move source, exhaustive, number }
+    (move path, sweep_file(file))
+}
+
+priv fn load_suites() -> Vec<SweepFile> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let files: Vec<SweepFile> = []
+    for suite in SUITES {
+        for path in move java_files(suite.path)? {
+            let source = std.sys.Fs.read_text(path)?
+            let exhaustive = suite.exhaustive && source.len() <= EXHAUSTIVE_MAX_BYTES
+            files.push(SweepFile { path: move path, source: move source, exhaustive, number: 0 })
+        }
+    }
+    files.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    for i in 0..files.len() { files[i].number = i }
+    move files
+}
+
+priv fn findings_report(mut r: Findings, paths: [str], mut slow: Vec<(u64, u64)>, full: bool) -> (str, bool)
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let root = "target/hunt/java"
+    if full {
+        if std.sys.Fs.exists(root)? { std.sys.Fs.remove_tree(root)? }
+        std.sys.Fs.make_dir_all(root)?
+    }
+    let report = ""
+    r.samples.sort_by { a, b =>
+        let by_label = std.text.cmp(a.label, b.label)
+        if by_label == .Equal { std.text.cmp(paths[a.file], paths[b.file]) } else { by_label }
+    }
+    for sample in r.samples {
+        let path = paths[sample.file]
+        let category = "${sample.label}:${sample.check}"
+        report.push("[$category] $path\n    ${sample.detail.replace("\n", "\n    ")}\n")
+        if full {
+            let dir = "$root/${summary_key(sample.label, sample.check).replace(":", "-")}"
+            std.sys.Fs.make_dir_all(dir)?
+            let name = std.path.file_name(path) ?? "input.java"
+            let source = std.sys.Fs.read_text(path)?
+            std.sys.write_text("$dir/${sample.file}-$name", "// repro from: $path ($category)\n$source")?
+        }
+    }
+    if r.total == 0 { report.push("no failures\n") }
+    if !full { return (move report, r.total == 0) }
+    let keys = r.counts.keys()
+    keys.sort()
+    report.push("\nchecked ${paths.len()} files, ${r.total} failures\n")
+    for key in keys {
+        let count = r.counts.lookup(key) ?? 0
+        report.push("[$key] $count\n")
+        if count > SAMPLE_LIMIT { report.push("elided ${count - SAMPLE_LIMIT} further samples\n") }
+    }
+    let failed = r.files.keys()
+    failed.sort_by { a, b => std.Ord.cmp(r.files.lookup(b) ?? 0, r.files.lookup(a) ?? 0) }
+    for i in 0..std.num.min(failed.len(), 40) {
+        let id = failed[i]
+        report.push("failures: ${r.files.lookup(id) ?? 0} ${paths[id]}\n")
+    }
+    slow.sort_by { a, b => std.Ord.cmp(b.1, a.1) }
+    for i in 0..std.num.min(slow.len(), 20) {
+        let (id, ms) = slow[i]
+        report.push("slow: ${ms}ms ${paths[id]}\n")
+    }
+    let passed = true
+    for key in keys {
+        if !std.slice.any(KNOWN_OPEN, { known => key == known }) {
+            report.push("REGRESSION: $key\n")
+            passed = false
+        }
+    }
+    for key in KNOWN_OPEN {
+        if !r.counts.contains(key) {
+            report.push("FIXED: $key\n")
+            passed = false
+        }
+    }
+    std.sys.write_text("$root/report.txt", report)?
+    (move report, passed)
+}
+
+pub fn run_hunt(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed } {
+    let paths: Vec<str> = []
+    let findings = Findings {}
+    let docs = DocChecks {}
+    let slow: Vec<(u64, u64)> = []
+    let full = args.len() == 0
+    if full {
+        let files = load_suites()?
+        for file in files { paths.push(file.path.clone()) }
+        let results = std.tasks.par_map_dynamic(files.view_of(), 1, sweep_file)
+        for result in move results {
+            findings.merge(result.findings)
+            merge_docs(mut docs, result.docs)
+            if result.elapsed > 1000 { slow.push((result.file, result.elapsed)) }
+        }
+    } else {
+        for arg in args {
+            let (path, result) = replay_file(arg, paths.len())?
+            paths.push(move path)
+            findings.merge(result.findings)
+            merge_docs(mut docs, result.docs)
+        }
+    }
+    let start = std.perf.now_ns()
+    let before = findings.total
+    resolve_docs(docs) { file, label, failure => findings.record(file, label, failure) }?
+    let elapsed = (std.perf.now_ns() - start) / 1000000
+    std.sys.Stdio.write_out("doc oracle: ${docs.pending.len()} comparisons, ${docs.texts.len()} comments read by the JDK, ${findings.total - before} failing (${elapsed} ms)\n")?
+    let (report, passed) = findings_report(mut findings, paths, mut slow, full)?
+    std.sys.Stdio.write_out(report)?
+    if full { std.sys.Stdio.write_out("report: target/hunt/java/report.txt\n")? }
+    if passed { 0 } else { 1 }
+}

@@ -1,0 +1,6 @@
+$ jolt fmt --stdin-filename src/Main.java -
+status: 2
+--- stderr
+src/Main.java:1:7: java.parse.expected_syntax: expected type name
+src/Main.java:2:1: java.parse.expected_syntax: expected `}` after type body
+1 file could not be formatted

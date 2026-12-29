@@ -1,0 +1,82 @@
+namespace jolt
+
+priv fn hoists_annotations(kind: Kind) -> bool {
+    kind is .ClassDeclaration | .RecordDeclaration | .EnumDeclaration | .InterfaceDeclaration |
+        .AnnotationInterfaceDeclaration | .ConstructorDeclaration | .CompactConstructorDeclaration |
+        .AnnotationElementDeclaration
+}
+
+// The schema admits only the contextual keyword sealed as an identifier
+// in a modifier list, including its Unicode-escaped spellings.
+priv fn keyword_order(kind: Kind) -> u8 {
+    match kind {
+        .PublicKw => 0
+        .ProtectedKw => 1
+        .PrivateKw => 2
+        .AbstractKw => 3
+        .DefaultKw => 4
+        .StaticKw => 5
+        .FinalKw => 6
+        .TransientKw => 7
+        .VolatileKw => 8
+        .SynchronizedKw => 9
+        .NativeKw => 10
+        .Identifier => 11
+        .NonSealedModifier => 12
+        .StrictfpKw => 13
+        _ => std.u8.MAX
+    }
+}
+
+priv fn barrier(f: Formatter, element: Element) -> bool {
+    match element {
+        .Token(_) => f.comments.has(element)
+        .Node(id) => f.t.node(id).kind != .NonSealedModifier || f.has_comments_within(id)
+        .Empty => true
+    }
+}
+
+/// N2. Sort only uninterrupted keyword runs. An annotation before the
+/// first keyword applies to the declaration. Later annotations can apply
+/// to the following type, except on declarations with no such type.
+priv fn format_modifiers(mut f: Formatter, id: u32) -> Doc {
+    let n = f.t.node(id)
+    let normalize = !n.recovery && n.kind == .ModifierList
+    let hoist = normalize && n.parent != NO_PARENT && hoists_annotations(f.t.node(n.parent).kind)
+    let base = f.parts.len()
+    defer f.parts.truncate(base)
+    let keywords: Vec<Element> = []
+    let type_use: Vec<Element> = []
+    let saw_keyword = false
+    for i in n.start.to_u64()..n.end.to_u64() {
+        let child = f.t.slots[i].child
+        if child == .Empty { continue }
+        let annotation = f.t.kind(child) == .Annotation
+        let own = annotation && (!saw_keyword || hoist)
+        if !normalize || own {
+            f.parts.push(f.fmt(child))
+            f.parts.push(if own { HARD_LINE } else { SPACE })
+        } else if annotation {
+            type_use.push(child)
+        } else {
+            keywords.push(child)
+        }
+        if !annotation { saw_keyword = true }
+    }
+    let start = 0u64
+    for end in 0..=keywords.len() {
+        if end == keywords.len() || barrier(f, keywords[end]) {
+            if end > start + 1 {
+                let run = keywords.slice_mut(start, end)
+                run.sort_by_key { e => keyword_order(f.t.kind(e)) }
+            }
+            start = end + 1
+        }
+    }
+    keywords.append_copy(type_use)
+    for element in keywords {
+        f.parts.push(f.fmt(element))
+        f.parts.push(SPACE)
+    }
+    concat_parts(mut f, base)
+}

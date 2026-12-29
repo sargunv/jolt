@@ -1,0 +1,152 @@
+namespace jolt
+
+priv fn format_type_declaration(mut f: Formatter, n: u32) -> Doc {
+    let kind = f.t.node(n).kind
+    let keyword: Field = match kind {
+        .ClassDeclaration => .ClassKeyword
+        .RecordDeclaration => .RecordKeyword
+        .EnumDeclaration => .EnumKeyword
+        _ => .InterfaceKeyword
+    }
+    let modifiers = f.field(n, .Modifiers)
+    let head = f.d.concat([
+        f.field(n, .At), f.field(n, keyword), SPACE, f.field(n, .Name), f.field(n, .TypeParameters)
+    ])
+    let clauses = [f.t.field(n, .Extends), f.t.field(n, .Implements), f.t.field(n, .Permits)]
+    let tail = Element.Empty
+    if kind == .RecordDeclaration {
+        let close = f.t.field(n, .CloseParen)
+        if clauses[1] == .Empty {
+            tail = close
+            close = .Empty
+        }
+        let components = f.delimited(n, f.t.field(n, .OpenParen), f.t.field(n, .Components), close, .Plain)
+        head = f.d.concat([head, components])
+    }
+    let header = f.header(head, clauses, tail)
+    let body = f.spaced_node(f.t.field(n, .Body))
+    f.d.concat([modifiers, header, body, f.field(n, .MissingBodySemicolon)])
+}
+
+priv fn format_method(mut f: Formatter, n: u32) -> Doc {
+    let modifiers = f.field(n, .Modifiers)
+    let params = f.field(n, .TypeParameters)
+    let throws = f.t.field(n, .Throws)
+    let split = throws == .Empty && f.t.field(n, .Dimensions) == .Empty
+    let close = f.t.field(n, .CloseParen)
+    let inner = if split { Element.Empty } else { close }
+    let head = f.d.concat([
+        params, if params != NIL { SPACE } else { NIL },
+        f.field(n, .ReturnAnnotations), f.field(n, .ReturnType),
+        if f.t.node(n).kind == .MethodDeclaration { SPACE } else { NIL },
+        f.field(n, .Name),
+        f.delimited(n, f.t.field(n, .OpenParen), f.t.field(n, .Parameters), inner, .Plain),
+        f.field(n, .Dimensions)
+    ])
+    let header = f.header(head, [throws], if split { close } else { .Empty })
+    let body = f.t.field(n, .Body)
+    let end = if body is .Token(token) { f.token(token) } else { f.spaced_node(body) }
+    f.d.concat([modifiers, header, end])
+}
+
+/// Group the head separately from the clauses. A trailing comment on the
+/// closing parenthesis or final clause must not break the whole header.
+priv fn Formatter.header(mut f: Formatter, head: Doc, clauses: [Element], tail: Element) -> Doc {
+    let after = f.fmt(tail)
+    let last = clauses.len()
+    while last > 0 && clauses[last - 1] == .Empty { last -= 1 }
+    let parts: Vec<Doc> = []
+    for i in 0..last {
+        let .Node(n) = clauses[i] else { continue }
+        let clause = if i + 1 < last || f.t.node(n).malformed {
+            f.node(n)
+        } else {
+            let before = f.leading_comments(n)
+            let body = format_clause(mut f, n)
+            after = f.trailing_comments(n)
+            f.d.concat([before, body])
+        }
+        parts.push(f.d.indent(f.d.concat([LINE, clause])))
+    }
+    f.d.concat([f.d.group(head), f.d.group(f.d.concat(parts)), after])
+}
+
+priv fn format_clause(mut f: Formatter, n: u32) -> Doc {
+    let fields: (Field, Field) = match f.t.node(n).kind {
+        .ExtendsClause => (.ExtendsKeyword, .Types)
+        .ImplementsClause => (.ImplementsKeyword, .Types)
+        .PermitsClause => (.PermitsKeyword, .Names)
+        .ThrowsClause => (.ThrowsKeyword, .Exceptions)
+        .ModuleTargetClause => (.ToKeyword, .Targets)
+        .ModuleImplementationClause => (.WithKeyword, .Implementations)
+        _ => { assert false; return NIL }
+    }
+    let keyword = f.field(n, fields.0)
+    let items = f.joined(f.t.field(n, fields.1), LINE)
+    f.d.concat([keyword, f.d.indent(f.d.group(f.d.concat([LINE, items])))])
+}
+
+priv fn format_annotation_element(mut f: Formatter, n: u32) -> Doc {
+    let declaration = f.d.concat([
+        f.field(n, .Modifiers), f.field(n, .Type), SPACE, f.field(n, .Name),
+        f.paren_list(n, .Parameters, .Plain), f.field(n, .Dimensions), f.spaced_node(f.t.field(n, .Default))
+    ])
+    f.d.concat([f.d.group(declaration), f.field(n, .Semicolon)])
+}
+
+priv fn format_enum_body(mut f: Formatter, n: u32) -> Doc {
+    let open = f.field(n, .OpenBrace)
+    let items = body_items(f.t, n, f.t.field(n, .Members))
+    let constants = f.enum_constants(n, items.any({ item => !item.elide }))
+    let members = f.item_list(items, member_separator)
+    let content = if constants == NIL { members } else if members == NIL { constants } else {
+        f.d.concat([constants, EMPTY_LINE, members])
+    }
+    f.braced(.Some(n), open, content, f.field(n, .CloseBrace))
+}
+
+priv fn Formatter.enum_constants(mut f: Formatter, n: u32, has_members: bool) -> Doc {
+    let separator = f.t.field(n, .BodySeparator)
+    let (start, end) = f.t.bounds(f.t.field(n, .Constants))
+    let trailing_comma = Element.Empty
+    let any_constant = false
+    for i in start..end {
+        let element = f.t.slots[i].child
+        if element is .Node(_) {
+            any_constant = true
+            trailing_comma = .Empty
+        } else if element is .Token(_) && trailing_comma == .Empty {
+            trailing_comma = element
+        }
+    }
+    let keep = has_members && (f.comments.has(trailing_comma) || f.comments.has(separator))
+    let normalize = !f.t.node(n).recovery && !keep
+    let move_semicolon = normalize && has_members && any_constant
+    let parts: Vec<Doc> = []
+    let needs_comma = false
+    for i in start..end {
+        let element = f.t.slots[i].child
+        match element {
+            .Node(id) => {
+                if !parts.is_empty() { parts.push(HARD_LINE) }
+                parts.push(f.node(id))
+                needs_comma = normalize && !has_members
+            }
+            .Token(id) => {
+                needs_comma = false
+                if !move_semicolon || element != trailing_comma { parts.push(f.token(id)) }
+            }
+            .Empty => ()
+        }
+    }
+    if separator != .Empty && move_semicolon {
+        parts.push(f.d.literal(";", STICKY))
+    } else if separator != .Empty && (has_members || !normalize) {
+        if trailing_comma != .Empty && keep { parts.push(HARD_LINE) }
+        parts.push(f.fmt(separator))
+    } else {
+        if needs_comma { parts.push(f.d.literal(",", STICKY)) }
+        if separator != .Empty { parts.push(f.removed(separator)) }
+    }
+    f.d.concat(parts)
+}

@@ -1,17 +1,8 @@
 #!/usr/bin/env python3
-"""Build the jolt CLI with profile-guided optimization.
-
-Training formats a copy of fixtures/java. PGO makes `jolt format --check` on
-the Spring Framework sources about 18% faster single-threaded (measured with
-hyperfine, 2026-11-07); training on fixtures/java gets nearly all of that,
-so releases need no imported corpus.
-
-Run by `mise run build:jolt --mode release`, which writes target/release/jolt,
-and by cargo-dist (dist/jolt/dist.toml), which sets CARGO_DIST_TARGET and wants
-the binary in dist/jolt/out.
-"""
+"""Train the Blood CLI on the Java fixtures and smoke-test the release."""
 
 import os
+import platform
 import shutil
 import subprocess
 import tempfile
@@ -21,114 +12,121 @@ ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / "target/pgo"
 
 
+def run(*args: str | Path, **options) -> None:
+    print("+", " ".join(map(str, args)), flush=True)
+    subprocess.run(args, check=True, **options)
+
+
+def prepare_workspace(work: Path) -> None:
+    """Stamp both builds without writing into the checkout."""
+    for file in ("workspace.blood", "package.lock"):
+        shutil.copy2(ROOT / file, work)
+    for package in ("src", "cli", "plugin"):
+        shutil.copytree(ROOT / package, work / package)
+    if shutil.which("git"):
+        result = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 0:
+            revision = result.stdout.strip()
+            (work / "cli/revision.blood").write_text(
+                f'namespace jolt_cli\n\npriv const REVISION: str = "{revision}"\n'
+            )
+
+
 def main() -> None:
-    dist_target = os.environ.get("CARGO_DIST_TARGET")
-    host = capture("rustc", "-vV").split("host: ")[1].split()[0]
-    target = dist_target or host
-    exe = ".exe" if "windows" in target else ""
+    target = os.environ.get("CARGO_DIST_TARGET")
+    name = "jolt.exe" if os.name == "nt" else "jolt"
+    out = ROOT / ("dist/jolt/out" if target else "target/release")
+    out.mkdir(parents=True, exist_ok=True)
+    build = ["blood", "build", "jolt_cli.main", "--release", "--lto", "thin"]
+    # The SDK, profiling runtime and profile reader must agree. On macOS
+    # use the active Xcode toolchain for both native and cross builds.
+    profdata = ["llvm-profdata"]
+    if platform.system() == "Darwin":
+        os.environ["BLOOD_CC"] = "/usr/bin/clang"
+        profdata = ["xcrun", "llvm-profdata"]
+    elif os.name == "nt":
+        # mise's Conda launchers are .cmd scripts. Clang's expanded object
+        # list exceeds cmd.exe's limit when it invokes lld-link through one.
+        bins = []
+        for tool in ("clang", "conda:lld", "conda:llvm-tools"):
+            prefix = subprocess.check_output(
+                ["mise", "where", tool], cwd=ROOT, text=True
+            )
+            bins.append(str(Path(prefix.strip()) / "Library" / "bin"))
+        os.environ["PATH"] = os.pathsep.join([*bins, os.environ["PATH"]])
+    native = build
+    if target:
+        build = [*build, "--target", target]
+        os.environ["BLOOD_CPU"] = "generic"
 
-    if dist_target:
-        run("rustup", "component", "add", "llvm-tools-preview")
-        run("rustup", "target", "add", target)
+    # A host cannot run the training binary for another architecture.
+    host = platform.machine().lower()
+    if host in ("arm64", "aarch64"):
+        host = "aarch64"
+    elif host == "amd64":
+        host = "x86_64"
 
-    if target.split("-")[0] == host.split("-")[0]:
-        binary = pgo_build(host, target, exe)
-        run(binary, "--version")
+    WORK.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=WORK) as directory:
+        work = Path(directory)
+        prepare_workspace(work)
+        if target and not target.startswith(host + "-"):
+            run(*build, "-o", out / name, cwd=work)
+            return
+
+        training = work / "java"
+        profiles = work / "profiles"
+        profiles.mkdir()
+        # Train on the host libc. The LLVM profile runtime uses glibc-only
+        # symbols, while the distributed Linux executable links musl statically.
+        run(
+            *native,
+            "--pgo",
+            f"generate={profiles}",
+            "-o",
+            work / name,
+            cwd=work,
+        )
+        shutil.copytree(ROOT / "fixtures/java", training)
+        run(
+            work / name,
+            "fmt",
+            "--no-config",
+            "--format-with-errors",
+            "--threads",
+            "1",
+            training,
+            cwd=work,
+            env={
+                **os.environ,
+                "HOME": str(work),
+                "XDG_CONFIG_HOME": str(work),
+                "LLVM_PROFILE_FILE": str(profiles / "jolt-%m-%p.profraw"),
+            },
+        )
+        raw = sorted(profiles.glob("*.profraw"))
+        if not raw:
+            raise SystemExit("training wrote no profiles")
+        profile = work / "jolt.profdata"
+        run(*profdata, "merge", "-o", profile, *raw)
+        run(*build, "--pgo", f"use={profile}", "-o", work / name, cwd=work)
+        run(work / name, "--version")
         smoke = subprocess.run(
-            [binary, "fmt", "-"],
+            [work / name, "fmt", "--no-config", "-"],
             input="class Smoke{}\n",
             text=True,
             check=True,
             capture_output=True,
         )
-        if not smoke.stdout.startswith("class Smoke {"):
+        if smoke.stdout != "class Smoke {}\n":
             raise SystemExit(f"smoke test produced {smoke.stdout!r}")
-    else:
-        # The ARM64 Windows release builds on an x64 runner, where the
-        # instrumented binary cannot run to train.
-        run(
-            "cargo",
-            "build",
-            "--release",
-            "--package",
-            "jolt_cli",
-            "--target",
-            target,
-        )
-        binary = ROOT / f"target/{target}/release/jolt{exe}"
-
-    out = ROOT / "dist/jolt/out" if dist_target else ROOT / "target/release"
-    out.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(binary, out / f"jolt{exe}")
-    print(f"Built {out / f'jolt{exe}'}")
-
-
-def pgo_build(host: str, target: str, exe: str) -> Path:
-    shutil.rmtree(WORK, ignore_errors=True)
-    profiles = WORK / "profiles"
-    # With an explicit --target, RUSTFLAGS skip build scripts, so only the
-    # CLI is instrumented.
-    cargo_build(WORK / "instrumented", f"-Cprofile-generate={profiles}", host)
-    with tempfile.TemporaryDirectory() as training:
-        shutil.copytree(ROOT / "fixtures/java", training, dirs_exist_ok=True)
-        subprocess.run(
-            [
-                WORK / f"instrumented/{host}/release/jolt{exe}",
-                "fmt",
-                "--no-config",
-                "--format-with-errors",
-                training,
-            ],
-            env={
-                **os.environ,
-                "LLVM_PROFILE_FILE": str(profiles / "jolt-%m-%p.profraw"),
-            },
-            check=True,
-        )
-    raw = sorted(profiles.glob("*.profraw"))
-    if not raw:
-        raise SystemExit("training wrote no profiles")
-    sysroot = Path(capture("rustc", "--print", "sysroot").strip())
-    profdata = WORK / "jolt.profdata"
-    host_exe = ".exe" if os.name == "nt" else ""
-    run(
-        sysroot / f"lib/rustlib/{host}/bin/llvm-profdata{host_exe}",
-        "merge",
-        "-o",
-        profdata,
-        *raw,
-    )
-    cargo_build(WORK / "optimized", f"-Cprofile-use={profdata}", target)
-    return WORK / f"optimized/{target}/release/jolt{exe}"
-
-
-def cargo_build(target_dir: Path, rustflags: str, target: str) -> None:
-    run(
-        "cargo",
-        "build",
-        "--release",
-        "--package",
-        "jolt_cli",
-        "--target",
-        target,
-        env={"CARGO_TARGET_DIR": str(target_dir), "RUSTFLAGS": rustflags},
-    )
-
-
-def capture(*args: str) -> str:
-    return subprocess.run(
-        args, check=True, text=True, capture_output=True
-    ).stdout
-
-
-def run(*args: str | Path, env: dict[str, str] | None = None) -> None:
-    print("+", " ".join(map(str, args)), flush=True)
-    subprocess.run(
-        [str(arg) for arg in args],
-        cwd=ROOT,
-        check=True,
-        env={**os.environ, **(env or {})},
-    )
+        (work / name).replace(out / name)
+        print(f"Built {out / name}")
 
 
 if __name__ == "__main__":

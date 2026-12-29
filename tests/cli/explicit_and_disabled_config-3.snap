@@ -1,0 +1,4 @@
+$ jolt fmt --config missing.toml -
+status: 2
+--- stderr
+$TEMP/missing.toml: config file does not exist

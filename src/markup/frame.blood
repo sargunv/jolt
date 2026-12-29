@@ -1,0 +1,121 @@
+namespace jolt
+
+/// Javac joins these lines with LF. The raw span includes the shared
+/// indentation, and for Markdown also the three leading slashes.
+@derive(Copy)
+priv struct DocLine {
+    priv text: Span
+    priv raw: Span
+}
+
+priv struct Frame {
+    priv lines: Vec<DocLine> = []
+    priv opener_text: bool = false
+    priv prefix: Option<Span> = .None
+}
+
+/// javac decodes Unicode escapes before reading a comment. An odd number
+/// of backslashes followed by u can change that reading. A form feed is
+/// significant in some positions and skipped in others.
+priv fn keep_spelling(text: str) -> bool {
+    if text.contains("\u{c}") { return true }
+    let cursor = 0u64
+    while cursor < text.len() {
+        let start = text.find_from("\\", cursor) ?? text.len()
+        if start == text.len() { break }
+        cursor = text.skip_bytes(start, { b => b == '\\' })
+        if (cursor - start) % 2 == 1 && cursor < text.len() && text.byte(cursor) == 'u' { return true }
+    }
+    false
+}
+
+priv fn java_whitespace(c: u32) -> bool {
+    (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || c == 0x1680 ||
+        (c >= 0x2000 && c <= 0x200a && c != 0x2007) || c is 0x2028 | 0x2029 | 0x205f | 0x3000
+}
+
+priv fn blank_doc_line(s: str) -> bool {
+    for c in s.chars() { if !java_whitespace(c) { return false } }
+    true
+}
+
+/// Count the shared margin in Character.isWhitespace characters. Blank
+/// lines lose at most that many characters, including in code samples.
+priv fn strip_indent(source: str, mut lines: Vec<DocLine>) {
+    let shared = std.u64.MAX
+    for line in lines {
+        let count = 0u64
+        for c in line.text.text(source).chars() {
+            if !java_whitespace(c) {
+                shared = std.num.min(shared, count)
+                break
+            }
+            count += 1
+        }
+        if shared == 0 { return }
+    }
+    if shared == std.u64.MAX { return }
+    for line in mut lines {
+        let count = 0u64
+        while count < shared && line.text.start < line.text.end {
+            let ch = std.text.decode_char(source, line.text.start)
+            if !java_whitespace(ch.c) { break }
+            line.text.start += ch.len
+            count += 1
+        }
+    }
+}
+
+priv fn strip_closer(text: str) -> view str from { text } {
+    let end = text.rskip_bytes(text.len() - 1, { b => b == '*' })
+    let leading = text[0..end]
+    if leading.skip_bytes(0, { b => b == '*' || horizontal(b) }) == end { return text[end..end] }
+    leading
+}
+
+priv fn javadoc_frame(source: str, span: Span) -> Option<Frame> {
+    let text = span.text(source)
+    if text.len() < 5 || !is_doc_block(text) || text.starts_with("/***") ||
+        !text.ends_with("*/") || keep_spelling(text) { return .None }
+    let cursor = text.skip_bytes(3, horizontal)
+    let frame = Frame { opener_text: !newline(text.byte(cursor)) }
+    if !frame.opener_text { let _ = next_line(text, mut cursor) }
+    while cursor < text.len() {
+        let line = next_line(text, mut cursor)
+        let raw = line.text(text)
+        let ruler = raw.trim_view()
+        if ruler.len() >= 2 && after_stars(ruler).is_empty() { return .None }
+        let body: view str = if line.end == text.len() { strip_closer(raw) } else { raw }
+        let margin = body.skip_bytes(0, horizontal)
+        let stars = body.skip_bytes(margin, { b => b == '*' })
+        let skip = if stars > margin || margin == body.len() { stars } else { 0 }
+        let base = span.start + line.start
+        let content = Span { start: base + skip, end: base + body.len() }
+        frame.lines.push(DocLine { text: content, raw: content })
+    }
+    strip_indent(source, mut frame.lines)
+    .Some(move frame)
+}
+
+priv fn markdown_frame(source: str, run: [Comment]) -> Option<Frame> {
+    if run.is_empty() { return .None }
+    let indent = std.u64.MAX
+    let prefix = Span { start: run[0].span.start, end: run[0].span.start + 3 }
+    for c in run {
+        let line = c.span.text(source)
+        if keep_spelling(line) { return .None }
+        let end = line.skip_bytes(3, horizontal)
+        if end < line.len() && end - 3 < indent {
+            indent = end - 3
+            prefix = Span { start: c.span.start, end: c.span.start + end }
+        }
+    }
+    if indent == std.u64.MAX { indent = 0 }
+    let frame = Frame { prefix: .Some(prefix), lines: Vec.with_capacity(run.len()) }
+    for c in run {
+        let raw = c.span
+        let start = std.num.min(raw.start + 3 + indent, raw.end)
+        frame.lines.push(DocLine { raw, text: Span { start, end: raw.end } })
+    }
+    .Some(move frame)
+}

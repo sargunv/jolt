@@ -1,0 +1,14 @@
+input:
+import ;
+module m { requires ; }
+
+formatted:
+import ;
+
+module m {
+  requires ;
+}
+
+diagnostics:
+code=java.parse.expected_syntax range=7..8 message=expected identifier
+code=java.parse.expected_syntax range=29..30 message=expected identifier

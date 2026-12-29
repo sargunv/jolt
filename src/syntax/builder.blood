@@ -1,0 +1,225 @@
+namespace jolt
+
+@derive(Copy)
+priv struct Child {
+    priv kind: Kind
+    priv element: Element
+}
+
+@derive(Copy)
+priv enum Trailing { Forbidden, Optional, Required }
+
+@derive(Copy)
+priv struct ListShape {
+    priv nonempty: bool = false
+    priv separator: Option<Kind> = .None
+    priv trailing: Trailing = .Forbidden
+}
+
+/// The parser supplies children in source order. The schema places them in
+/// a contiguous run of slots, leaving explicit gaps for missing syntax.
+pub struct Builder {
+    priv source: view str
+    priv input: Lexed
+    priv nodes: Vec<Node>
+    priv slots: Vec<Slot>
+    priv pending: Vec<Child>
+    priv cursor: u64 = 0
+    priv recovery: bool = false
+    priv unexpected: Vec<Diagnostic> = []
+}
+
+priv fn build_tree(source: str) -> Builder from { source } {
+    let (input, reductions) = parse_tokens(source)
+    let b = Builder {
+        source
+        nodes: Vec.with_capacity(reductions.len())
+        slots: Vec.with_capacity(input.tokens.len() + 2 * reductions.len())
+        pending: Vec.with_capacity(64)
+        input: move input
+    }
+    let next = 0u64
+    for r in reductions {
+        for i in next..r.end.to_u64() {
+            b.pending.push(Child { kind: b.input.tokens[i].kind, element: .Token(i.to_u32()) })
+        }
+        next = r.end.to_u64()
+        b.reduce(r)
+    }
+    assert next == b.input.tokens.len() && b.pending.len() == 1
+    move b
+}
+
+priv fn Builder.reduce(mut b: Builder, r: Reduction) {
+    let base = r.first.to_u64()
+    let end = r.end.to_u64()
+    b.cursor = base
+    b.recovery = false
+    let first = if base == b.pending.len() { end } else {
+        b.token_bounds(b.pending[base].element).0
+    }
+    let start = if list_shape(r.kind) is .Some(shape) {
+        b.list(r.kind, shape)
+    } else {
+        let at = b.slots.len()
+        b.fixed(r.kind)
+        at
+    }
+    let malformed = r.kind == .Bogus || b.cursor < b.pending.len()
+    if malformed {
+        if r.kind != .Bogus {
+            b.mismatch(first, end, "unexpected syntax in ${kind_name(r.kind)}")
+        }
+        // Preserve off-schema syntax in its entirety.
+        b.slots.truncate(start)
+        for i in base..b.pending.len() {
+            b.slots.push(Slot { child: b.pending[i].element })
+        }
+    }
+    let id = b.finish(r.kind, start, first, end, malformed, b.recovery)
+    b.pending.truncate(base)
+    b.pending.push(Child { kind: r.kind, element: .Node(id) })
+}
+
+pub fn Builder.current(b: Builder) -> Kind {
+    if b.cursor < b.pending.len() { b.pending[b.cursor].kind } else { .Eof }
+}
+
+pub fn Builder.contextual(b: Builder, word: str) -> bool {
+    if b.current() != .Identifier { return false }
+    let .Token(id) = b.pending[b.cursor].element else { return false }
+    b.input.tokens[id.to_u64()].span.text(b.source) == word
+}
+
+pub fn Builder.require(mut b: Builder, field: Field, fits: bool) {
+    if !fits || b.cursor == b.pending.len() { b.recovery = true }
+    b.optional(field, fits)
+}
+
+pub fn Builder.optional(mut b: Builder, field: Field, fits: bool) {
+    if fits && b.cursor < b.pending.len() {
+        b.slots.push(Slot { field, child: b.pending[b.cursor].element })
+        b.cursor += 1
+    } else {
+        b.slots.push(Slot { field })
+    }
+}
+
+priv fn Builder.missing(mut b: Builder) {
+    b.slots.push(Slot {})
+    b.recovery = true
+}
+
+priv fn Builder.list(mut b: Builder, kind: Kind, shape: ListShape) -> u64 {
+    // Wrap off-schema items before starting the list's own slots. Each
+    // bogus node needs its own slot and must precede its parent.
+    let base = b.cursor
+    let has_item = false
+    while b.cursor < b.pending.len() {
+        let child = b.pending[b.cursor]
+        if !(shape.separator is .Some(sep) && child.kind == sep) {
+            has_item = true
+            if !b.accepts_item(kind) {
+                let wrapped = b.wrap(kind, child)
+                b.pending[b.cursor].element = wrapped
+            }
+        }
+        b.cursor += 1
+    }
+    let start = b.slots.len()
+    let expect_item = true
+    for i in base..b.cursor {
+        let child = b.pending[i]
+        if shape.separator is .Some(sep) {
+            let separator = child.kind == sep
+            if separator == expect_item { b.missing() }
+            expect_item = separator
+        }
+        b.slots.push(Slot { child: child.element })
+    }
+    if shape.separator.is_some() && b.cursor != base {
+        if (expect_item && shape.trailing is .Forbidden) || (!expect_item && shape.trailing is .Required) {
+            b.missing()
+        }
+    }
+    if shape.nonempty && !has_item { b.missing() }
+    start
+}
+
+priv fn Builder.token_bounds(b: Builder, child: Element) -> (u64, u64) {
+    match child {
+        .Node(id) => {
+            let n = b.nodes[id.to_u64()]
+            (n.first.to_u64(), n.after.to_u64())
+        }
+        .Token(id) => (id.to_u64(), id.to_u64() + 1)
+        .Empty => (0, 0)
+    }
+}
+
+priv fn Builder.wrap(mut b: Builder, list: Kind, child: Child) -> Element {
+    let (first, end) = b.token_bounds(child.element)
+    b.mismatch(first, end, "unexpected ${kind_name(child.kind)} in ${kind_name(list)}")
+    let start = b.slots.len()
+    b.slots.push(Slot { child: child.element })
+    .Node(b.finish(.Bogus, start, first, end, true, true))
+}
+
+priv fn Builder.finish(
+    mut b: Builder, kind: Kind, start: u64, first: u64, end: u64, malformed: bool, missing: bool
+) -> u32 {
+    let id = b.nodes.len().to_u32()
+    let recovery = malformed || missing
+    for i in start..b.slots.len() {
+        match b.slots[i].child {
+            .Node(child) => {
+                let index = child.to_u64()
+                b.nodes[index].parent = id
+                b.nodes[index].index = (i - start).to_u32()
+                recovery = recovery || b.nodes[index].recovery
+            }
+            .Token(child) => b.input.tokens[child.to_u64()].parent = id
+            .Empty => {}
+        }
+    }
+    b.nodes.push(Node {
+        kind, malformed, recovery, start: start.to_u32(), end: b.slots.len().to_u32()
+        first: first.to_u32(), after: end.to_u32()
+    })
+    id
+}
+
+priv fn kind_name(kind: Kind) -> str {
+    std.text.show(kind).strip_prefix("Kind.") ?? std.text.show(kind)
+}
+
+priv fn Builder.mismatch(mut b: Builder, first: u64, end: u64, move message: str) {
+    let start = if first < b.input.tokens.len() { b.input.tokens[first].span.start } else { 0 }
+    let span = Span { start, end: if first == end { start } else { b.input.tokens[end - 1].span.end } }
+    b.unexpected.push(Diagnostic { span, message: move message, code: "java.parse.unexpected_syntax" })
+}
+
+// Sort once and sweep both lists, suppressing mismatches covered by a
+// parser error or an earlier, wider mismatch.
+priv fn report_mismatches(mut diagnostics: Vec<Diagnostic>, move unexpected: Vec<Diagnostic>) {
+    diagnostics.sort_by_key { d => d.span.start }
+    unexpected.sort_by { a, b =>
+        if a.span.start == b.span.start { b.span.end.cmp(a.span.end) }
+        else { a.span.start.cmp(b.span.start) }
+    }
+    let reported = diagnostics.len()
+    let i = 0u64
+    let limit = 0u64
+    for d in move unexpected {
+        while i < reported && diagnostics[i].span.start <= d.span.start {
+            limit = std.num.max(limit, diagnostics[i].span.end + 1)
+            i += 1
+        }
+        if i < reported && diagnostics[i].span.start <= d.span.end { continue }
+        if d.span.start >= limit {
+            limit = d.span.end + 1
+            diagnostics.push(move d)
+        }
+    }
+    diagnostics.sort_by_key { d => d.span.start }
+}

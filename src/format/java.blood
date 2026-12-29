@@ -1,0 +1,239 @@
+namespace jolt
+
+priv fn is_separator(kind: Kind) -> bool { kind is .Comma | .Semicolon }
+
+priv fn angle_list(t: Tree, token: u32) -> bool {
+    t.node(t.token(token).parent).kind is .TypeArgumentList | .TypeParameterList
+}
+
+priv fn closer_for(t: Tree, token: u32) -> Option<Kind> {
+    match t.token(token).kind {
+        .LParen => .Some(.RParen)
+        .LBracket => .Some(.RBracket)
+        .LBrace => .Some(.RBrace)
+        .Lt if angle_list(t, token) => .Some(.Gt)
+        _ => .None
+    }
+}
+
+priv fn is_closer(t: Tree, token: u32) -> bool {
+    match t.token(token).kind {
+        .RParen | .RBracket | .RBrace => true
+        .Gt => angle_list(t, token)
+        _ => false
+    }
+}
+
+priv fn hugs_next(t: Tree, token: u32) -> bool {
+    closer_for(t, token).is_some() || t.token(token).kind is .Dot | .DoubleColon | .At
+}
+
+priv fn is_open_literal(t: Tree, token: u32) -> bool {
+    let tok = t.token(token)
+    if tok.kind != .TextBlockLiteral { return false }
+    let text = tok.span.text(t.source)
+    text.len() < 6 || !text.ends_with("\"\"\"")
+}
+
+priv struct Unclosed {
+    priv tokens: std.BitSet = std.BitSet.new()
+    priv first: Vec<u32> = []
+}
+
+/// In recovery, mark every opener with no corresponding closer later among
+/// its siblings. Remember the first such child for header placement.
+priv fn unclosed_openers(t: Tree) -> Unclosed {
+    let missing = Unclosed {}
+    if !t.node(t.root()).recovery { return move missing }
+    missing.first = Vec.filled(t.nodes.len(), std.u32.MAX)
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        if !n.recovery { continue }
+        let seen = TokenSet {}
+        let j = n.end.to_u64()
+        while j > n.start.to_u64() {
+            j -= 1
+            let .Token(id) = t.slots[j].child else { continue }
+            if closer_for(t, id) is .Some(k) && !seen.contains(k) {
+                let _ = missing.tokens.set(id.to_u64())
+                missing.first[i] = id
+            }
+            seen = seen.with(t.token(id).kind)
+        }
+    }
+    move missing
+}
+
+priv fn type_body(kind: Kind) -> bool {
+    kind is .ClassBody | .InterfaceBody | .EnumBody | .RecordBody | .AnnotationInterfaceBody
+}
+
+priv fn ignore_scope(t: Tree, enclosing_node: u32) -> Option<u32> {
+    let node = enclosing_node
+    while node != NO_PARENT {
+        let n = t.node(node)
+        if type_body(n.kind) || n.kind is .CompilationUnit | .Block | .ConstructorBody |
+            .SwitchBlockStatementGroup | .ModuleDeclaration { return .Some(node) }
+        if !(n.kind is .CompilationUnitItemList | .ClassBodyMemberList | .InterfaceBodyMemberList |
+            .RecordBodyMemberList | .AnnotationInterfaceBodyMemberList | .BlockStatementList |
+            .ConstructorBodyEntryList | .ModuleDirectiveList) { break }
+        node = n.parent
+    }
+    .None
+}
+
+priv fn declares_type(t: Tree) -> bool {
+    for slot in t.children(t.root()) {
+        if slot.child is .Node(id) && t.node(id).kind == .CompilationUnitItemList {
+            for item in t.children(id) {
+                if t.kind(item.child) is .ClassDeclaration | .InterfaceDeclaration | .EnumDeclaration |
+                    .RecordDeclaration | .AnnotationInterfaceDeclaration | .ModuleDeclaration { return true }
+            }
+        }
+    }
+    false
+}
+
+/// A license before a package declaration stays as written. In package-info
+/// the same position holds the documentation for the package.
+priv fn file_header(t: Tree, element: Element, has_types: bool) -> bool {
+    let kind = if element is .Token(i) { t.node(t.token(i).parent).kind } else { t.kind(element) }
+    kind == .ImportDeclaration || (kind == .PackageDeclaration && has_types)
+}
+
+/// Walk up only until reaching a declaration or a node that also contains
+/// the preceding printed token. Local types don't take documentation here.
+priv fn documents(t: Tree, before: Option<u32>, after: u32, has_types: bool) -> bool {
+    let id = t.token(after).parent
+    while id != NO_PARENT {
+        let n = t.node(id)
+        if before is .Some(prev) && n.first <= prev { return false }
+        match n.kind {
+            .ModuleDeclaration | .PackageDeclaration | .ClassDeclaration | .InterfaceDeclaration |
+            .EnumDeclaration | .RecordDeclaration | .AnnotationInterfaceDeclaration |
+            .FieldDeclaration | .MethodDeclaration | .ConstructorDeclaration |
+            .CompactConstructorDeclaration | .EnumConstant | .AnnotationElementDeclaration => {
+                let local = n.parent != NO_PARENT && t.node(n.parent).kind == .LocalClassOrInterfaceDeclaration
+                return !local && !file_header(t, .Node(id), has_types)
+            }
+            .LocalClassOrInterfaceDeclaration => return false
+            _ => id = n.parent
+        }
+    }
+    false
+}
+
+// H1. A comment between a header and a body moves inside the body, unless
+// it would start documenting the first member of a type.
+priv fn body_comment(t: Tree, missing: Unclosed, c: Comment, prev: u32) -> Option<Placement> {
+    if c.source_layout == .Inline { return .None }
+    let open = c.next
+    if c.kind == .Line && c.source_layout == .EndOfLine && is_separator(t.token(open).kind) &&
+        !is_separator(t.token(prev).kind) { open += 1 }
+    if t.token(open).kind == .LBrace {
+        let body = t.token(open).parent
+        let n = t.node(body)
+        if n.malformed || !(type_body(n.kind) || n.kind is .Block | .ConstructorBody | .SwitchBlock) {
+            return .None
+        }
+        if n.parent == NO_PARENT { return .None }
+        let header = t.node(n.parent)
+        if header.first == open || header.parent == NO_PARENT || header.kind == .LabeledStatement {
+            return .None
+        }
+        let id = t.token(prev).parent
+        loop {
+            if id == NO_PARENT || (!missing.first.is_empty() && missing.first[id.to_u64()] <= prev) {
+                return .None
+            }
+            if id == n.parent { break }
+            id = t.node(id).parent
+        }
+        let inner = open + 1
+        if t.token(inner).parent == body && is_closer(t, inner) {
+            return .Some(Placement { target: .Node(body), side: .Dangling, layout: c.source_layout })
+        }
+        if c.kind == .Doc && type_body(n.kind) { return .Some(leading(t, open, .Inline)) }
+        return .Some(leading(t, inner, .OwnLine))
+    }
+    if c.source_layout != .EndOfLine && c.kind != .Line { return .None }
+    let .Some(body) = control_body(t, prev) else { return .None }
+    if t.first(.Node(body)) != .Some(c.next) || list_shape(t.node(body).kind).is_some() { return .None }
+    .Some(Placement { target: .Node(body), side: .Leading, layout: .OwnLine })
+}
+
+priv fn control_body(t: Tree, prev: u32) -> Option<u32> {
+    let token = t.token(prev)
+    let parent = t.node(token.parent)
+    let end: Element = match token.kind {
+        .RParen => match parent.kind {
+            .IfStatement | .WhileStatement | .BasicForStatement | .EnhancedForStatement |
+            .SwitchStatement | .SwitchExpression | .SynchronizedStatement | .CatchClause => .Token(prev)
+            .ResourceSpecification => .Node(token.parent)
+            _ => return .None
+        }
+        .ElseKw | .DoKw => .Token(prev)
+        _ => return .None
+    }
+    let owner = if end is .Node(_) { parent.parent } else { token.parent }
+    if owner == NO_PARENT { return .None }
+    let .Node(body) = t.next_sibling(owner, end) else { return .None }
+    let n = t.node(body)
+    if n.malformed || (token.kind == .ElseKw && n.kind == .IfStatement) { return .None }
+    .Some(body)
+}
+
+// H4. Keep a trailing comment inside braces added to a control body.
+priv fn promoted_body(t: Tree, prev: u32) -> Option<Placement> {
+    let id = t.token(prev).parent
+    while t.node(id).after == prev + 1 {
+        let n = t.node(id)
+        if n.parent == NO_PARENT { break }
+        let parent = t.node(n.parent)
+        let body = match parent.kind {
+            .IfStatement => !parent.malformed &&
+                !(n.kind == .IfStatement && t.field(n.parent, .ElseBranch) == .Node(id))
+            .WhileStatement | .BasicForStatement | .EnhancedForStatement => true
+            _ => false
+        }
+        if body && n.kind != .Block && is_statement(n.kind) {
+            return .Some(Placement { target: .Node(id), side: .Trailing, layout: .EndOfLine })
+        }
+        id = n.parent
+    }
+    .None
+}
+
+priv fn header_clause(kind: Kind) -> bool {
+    kind is .ExtendsClause | .ImplementsClause | .PermitsClause | .ThrowsClause
+}
+
+priv fn java_placement(t: Tree, missing: Unclosed, c: Comment) -> Option<Placement> {
+    if c.next == 0 { return .None }
+    let prev = c.next - 1
+    if body_comment(t, missing, c, prev) is .Some(p) { return .Some(p) }
+    if c.source_layout != .EndOfLine { return .None }
+    if promoted_body(t, prev) is .Some(p) { return .Some(p) }
+    let next = t.token(c.next)
+    let clause = t.node(next.parent)
+    // H3. A removable stray semicolon cannot take the preceding comment.
+    if next.kind == .Semicolon && clause.kind is .EmptyStatement | .EmptyDeclaration &&
+        closer_for(t, prev).is_none() { return .Some(trailing(t, prev, .EndOfLine)) }
+    if c.kind == .Line { return .None }
+    // H5. Keep block comments inline before a first header clause, or
+    // between an opener or assignment and its value.
+    let before = t.token(prev)
+    if header_clause(clause.kind) && clause.first == c.next {
+        let id = before.parent
+        while id != NO_PARENT && !header_clause(t.node(id).kind) { id = t.node(id).parent }
+        if id == NO_PARENT {
+            return .Some(Placement { target: .Node(next.parent), side: .Leading, layout: .Inline })
+        }
+    }
+    let opener = before.kind is .LParen | .LBracket ||
+        (before.kind == .Lt && angle_list(t, prev)) || is_assignment_operator(before.kind)
+    if !opener || (is_closer(t, c.next) && next.parent == before.parent) { return .None }
+    let inside = if closer_for(t, prev).is_some() { !missing.tokens.get(prev.to_u64()) }
+        else { t.node(before.parent).after > c.next }
+    if inside { .Some(leading(t, c.next, .Inline)) } else { .None }
+}

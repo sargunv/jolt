@@ -1,0 +1,26 @@
+namespace jolt
+
+/// Keep one snapshot per input, using the fixture's relative path.
+priv fn snapshot(path: str, actual: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, NotFound } {
+    if std.sys.Env.var("JOLT_UPDATE_SNAPSHOTS") == .Some("1") {
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        std.sys.write_text(path, actual)?
+        return true
+    }
+    let expected = std.sys.Fs.read_text(path)?
+    if actual == expected { return true }
+    std.sys.Stdio.eprintln("snapshot differs: $path")
+    false
+}
+
+test "the Java fixture manifest covers every test input" {
+    provide { std.sys.Host } {
+        let manifest = ""
+        for file in java_files("fixtures/java")? {
+            manifest.push(file.strip_prefix("fixtures/java/")?)
+            manifest.push("\n")
+        }
+        assert snapshot("tests/fixtures.txt", manifest)?
+    }
+}

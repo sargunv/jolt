@@ -1,0 +1,6 @@
+$ jolt fmt --check --stdin-filename src/Main.java -
+status: 1
+--- stdout
+src/Main.java
+--- stderr
+1 file needs formatting

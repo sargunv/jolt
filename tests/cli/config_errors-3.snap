@@ -1,0 +1,4 @@
+$ jolt fmt -
+status: 2
+--- stderr
+$TEMP/jolt.toml: invalid glob pattern `[`: error parsing glob '[': unclosed character class; missing ']'

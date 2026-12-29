@@ -1,0 +1,198 @@
+namespace jolt
+
+@derive(Copy, Eq)
+priv enum MemberMode { Optional, Disallowed, Required }
+
+/// Invalid references turn the current tag into an error. If deciding
+/// validity needs more of javac's grammar, preserve the entire comment.
+@derive(Copy, Eq)
+priv enum ReferenceError { Invalid, Unknown }
+
+@derive(Copy, Eq)
+priv enum RefToken {
+    Name
+    Restricted
+    Primitive
+    Void
+    Bound
+    Reserved
+    Dot
+    Lt
+    Gt
+    Comma
+    Question
+    LBracket
+    RBracket
+    Other
+    End
+}
+
+priv fn ref_word(word: str) -> RefToken {
+    match word {
+        "var" | "yield" | "record" | "sealed" | "permits" => .Restricted
+        "extends" | "super" => .Bound
+        "void" => .Void
+        "_" | "assert" | "enum" => .Reserved
+        _ => {
+            let k = keyword(word)
+            if k == .Identifier { .Name } else if is_primitive_type_start(k) { .Primitive } else { .Other }
+        }
+    }
+}
+
+priv struct RefPart {
+    priv tokens: Vec<RefToken> = []
+    priv at: u64 = 0
+    priv depth: u32 = 0
+    priv failure: ReferenceError = .Invalid
+}
+
+priv fn ref_part(text: str, params: bool) -> RefPart {
+    let part = RefPart {}
+    let pos = 0u64
+    while pos < text.len() {
+        let start = pos
+        let ch = std.text.decode_char(text, pos)
+        pos += ch.len
+        let next: u8 = if pos < text.len() { text.byte(pos) } else { 0 }
+        let token: RefToken = match ch.c {
+            ' ' | '\t' | 12 | '\n' | '\r' => continue
+            '/' if next is '/' | '*' => { part.failure = .Unknown; .Other }
+            '@' if !params => { part.failure = .Unknown; .Other }
+            '.' if params && next == '.' && pos + 1 < text.len() && text.byte(pos + 1) == '.' => {
+                pos += 2
+                part.tokens.push(.LBracket)
+                .RBracket
+            }
+            '.' if next == '.' || std.text.is_ascii_digit(next) => .Other
+            '.' => .Dot
+            '<' => .Lt
+            '>' => .Gt
+            ',' => .Comma
+            '?' => .Question
+            '[' => .LBracket
+            ']' => .RBracket
+            c if java_start(c) => {
+                let strip = false
+                while pos < text.len() {
+                    let item = std.text.decode_char(text, pos)
+                    if !java_part(item.c) { break }
+                    if ignorable(item.c) { strip = true }
+                    pos += item.len
+                }
+                let word: view str = text[start..pos]
+                if strip {
+                    let bare = ""
+                    for scalar in word.chars() {
+                        if !ignorable(scalar) { bare.push_scalar(scalar) }
+                    }
+                    ref_word(bare)
+                } else { ref_word(word) }
+            }
+            _ => .Other
+        }
+        part.tokens.push(token)
+    }
+    part.tokens.push(.End)
+    move part
+}
+
+priv fn RefPart.peek(p: RefPart) -> RefToken { p.tokens[p.at] }
+
+priv fn RefPart.eat(mut p: RefPart, token: RefToken) -> bool {
+    if p.peek() != token { return false }
+    p.at += 1
+    true
+}
+
+priv fn RefPart.expect(mut p: RefPart, token: RefToken) fails { ReferenceError } {
+    if !p.eat(token) { fail p.failure }
+}
+
+priv fn RefPart.name(mut p: RefPart) fails { ReferenceError } {
+    if !p.eat(.Name) && !p.eat(.Restricted) { fail p.failure }
+}
+
+priv fn RefPart.arguments(mut p: RefPart) -> bool fails { ReferenceError } {
+    if !p.eat(.Lt) { return false }
+    if p.depth == 32 { fail .Unknown }
+    p.depth += 1
+    loop {
+        if !p.eat(.Question) || p.eat(.Bound) {
+            p.ty()?
+        } else if p.peek() is .Name | .Restricted | .Reserved {
+            fail p.failure
+        }
+        if !p.eat(.Comma) { break }
+    }
+    p.expect(.Gt)?
+    p.depth -= 1
+    true
+}
+
+priv fn RefPart.ty(mut p: RefPart) fails { ReferenceError } {
+    if p.eat(.Void) { return }
+    let restricted = false
+    if !p.eat(.Primitive) {
+        restricted = p.peek() == .Restricted
+        p.name()?
+        if p.arguments()? { restricted = false }
+        while p.eat(.Dot) {
+            p.name()?
+            let _ = p.arguments()?
+            restricted = false
+        }
+    }
+    while p.eat(.LBracket) { p.expect(.RBracket)? }
+    if restricted { fail .Invalid }
+}
+
+priv fn ref_type(text: str) fails { ReferenceError } {
+    let p = ref_part(text, false)
+    p.ty()?
+    p.expect(.End)?
+}
+
+/// Split a signature in the order used by JDK 25 ReferenceParser. The
+/// optional module, qualifier, member and parameters have distinct grammars.
+priv fn check_reference(sig: str, mode: MemberMode) fails { ReferenceError } {
+    let end = sig.len()
+    let slash = sig.find("/") ?? end
+    let start = 0u64
+    if slash < end {
+        if slash == 0 { fail .Invalid }
+        let module = ref_part(sig[0..slash], false)
+        module.name()?
+        while module.eat(.Dot) { module.name()? }
+        module.expect(.End)?
+        start = slash + 1
+        if start == end { return }
+    }
+    let hash = sig.find_from("#", start) ?? end
+    let member = if hash == end { start } else { hash + 1 }
+    let open = sig.find_from("(", member) ?? end
+    if hash == end && open == end && mode != .Required {
+        ref_type(sig[start..end])?
+        return
+    }
+    if mode == .Disallowed { fail .Invalid }
+    if hash < end && hash != start { ref_type(sig[start..hash])? }
+    if hash < end && member < end && sig.byte(member) == '#' {
+        if mode != .Optional { fail .Invalid }
+    } else {
+        let p = ref_part(sig[member..open], false)
+        p.name()?
+        p.expect(.End)?
+    }
+    if open == end { return }
+    if (sig.find_from(")", open) ?? end) != end - 1 { fail .Invalid }
+    let params: view str = sig[open + 1..end - 1]
+    if blank_doc_line(params) { return }
+    let p = ref_part(params, true)
+    loop {
+        p.ty()?
+        if p.peek() is .Name | .Restricted { p.at += 1 }
+        if !p.eat(.Comma) { break }
+    }
+    p.expect(.End)?
+}

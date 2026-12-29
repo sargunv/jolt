@@ -2,34 +2,33 @@
 
 ## Workspace tests
 
-Run `mise run test` to run the workspace test suite through cargo-nextest:
+Run `mise run test` for the Blood workspace tests and plugin integration suite.
 
-- `jolt_syntax/tests/parser.rs`, `jolt_java_syntax/tests/parser_fixtures.rs`,
-  and `jolt_java_syntax/tests/codegen/` check parser loop guards, depth limits,
-  lossless parsing across fixtures and imported inputs, and generated schema
-  code.
-- `jolt_formatter/tests/corpus.rs` and `recovery_snapshots.rs` snapshot
-  formatted output with insta and check the invariant oracle at line widths 40,
-  80, and 120. Run `mise run test --update` when an output change is
-  intentional.
-- `jolt_formatter/tests/corpus_fixtures.rs` runs the oracle at width 80 across
-  imported inputs from google-java-format, palantir-java-format, prettier-java,
-  and the CommonMark spec.
-- `jolt_formatter/tests/probes.rs` injects comment shapes at every token
-  boundary of the comment and trivia fixtures and checks the oracle.
-- `jolt_formatter/tests/deep.rs` formats 20,000-element `else if`, binary, and
-  receiver chains on a 256 KiB thread, and maximum-depth nested constructs on a
-  1 MiB thread matching the WebAssembly stack.
-- `jolt_formatter/tests/style_guide.rs` checks every Java code block in
-  [Java style](/guides/style) so documented examples cannot drift from the
-  formatter.
-- `jolt_cli/tests/cli.rs` and `jolt_fmt_dprint/tests/dprint.rs` test config
-  resolution, stdin, exit codes, and the dprint plugin end to end.
+- `src/syntax/` checks parser loop guards, lookahead, depth limits, lossless
+  parsing across fixtures and imported inputs, and the trees and diagnostics in
+  `tests/syntax/`.
+- `src/verify/corpus_tests.blood` checks the output in `tests/format/` and runs
+  the invariant oracle at widths 40, 80, and 120. Recovery fixtures and imported
+  inputs from google-java-format, palantir-java-format, prettier-java, and the
+  CommonMark spec run at width 80.
+- `src/verify/probe_tests.blood` injects comment shapes at every token boundary
+  of the comment and trivia fixtures and checks the oracle.
+- `src/verify/deep_tests.blood` formats 20,000-element `else if`, binary, and
+  receiver chains and nested constructs beyond the parser depth limit.
+  `cost_tests.blood` exercises the scan budgets for HTML, Markdown, and Javadoc.
+- `src/verify/style_tests.blood` checks the Java examples in
+  [Java style](/guides/style).
+- `cli/cli_tests.blood` checks stdin, file writes, configuration, and exit codes
+  against `tests/cli/`. `scripts/test-plugin.mjs` loads the built Wasm plugin in
+  dprint and in the JavaScript host used by the playground.
+
+Run `mise run test --update` when an output change is intentional. Review the
+snapshot diffs and the list of inputs in `tests/fixtures.txt`.
 
 ## The invariant oracle
 
-For an input `S` and output `F = format(S)`, the oracle in `jolt_test_support`
-checks five properties:
+For an input `S` and output `F = format(S)`, the oracle in
+`src/verify/oracle.blood` checks five properties:
 
 1. Reparse validity: clean inputs reparse with zero diagnostics; inputs with
    syntax errors keep the same multiset of diagnostic codes.
@@ -44,15 +43,15 @@ checks five properties:
 
 ## The JDK doc-comment oracle
 
-`mise run hunt` and `jcheck` also verify every changed doc comment against the
-real JDK using `tools/doc-oracle/DocOracle.java` (driven by
-`jolt_test_support::doc_oracle`).
+Full and single-file `mise run hunt` runs also verify every changed doc comment
+against the real JDK using `tools/doc-oracle/DocOracle.java` (driven by
+`src/verify/jdk.blood`).
 
 Each changed before-and-after doc comment pair is parsed by javac's
 `DocTrees.getDocCommentTree` and, for `///` comments, rendered through the JDK's
 Markdown doclet. The oracle asserts that the first sentence, full body, block
 tags, verbatim regions, and javadoc diagnostics match. `mise run test` never
-starts a JVM; the doc oracle runs during `mise run hunt` and `jcheck`.
+starts a JVM; the doc oracle runs during `mise run hunt`.
 
 ## Corpus sweep with hunt
 
@@ -70,13 +69,13 @@ doc oracle.
 Reports land in `target/hunt/`. `KNOWN_OPEN` must remain empty, and
 `.github/workflows/hunt.yml` runs the sweep nightly on `main`.
 
-To replay a single failure from a hunt report, run `jcheck` with the reported
-variant:
+To replay a single failure from a hunt report, pass the reported file and
+variant to the same task.
 
 ```sh
-cargo run --release -p jolt_formatter --example jcheck -- path/to/File.java:ownline12
-cargo run --release -p jolt_formatter --example jcheck -- path/to/File.java:docedit42@40
-cargo run --release -p jolt_formatter --example jcheck -- path/to/File.java:delete7
+mise run hunt path/to/File.java:ownline12
+mise run hunt path/to/File.java:docedit42@40
+mise run hunt path/to/File.java:delete7
 ```
 
 ## Checking output diffs
@@ -85,8 +84,8 @@ Before changing formatter output, build a baseline from `origin/main` and
 compare your build across the imported corpora:
 
 ```sh
-tools/baseline.sh build
-cargo build --release -p jolt_cli
+mise exec -- tools/baseline.sh build
+mise run build:jolt --mode release
 tools/baseline.sh compare target/release/jolt
 ```
 
@@ -94,6 +93,10 @@ tools/baseline.sh compare target/release/jolt
 individual mismatches with `jref`:
 
 ```sh
-mise run jref -- --input tools/import/.imports/.baseline/input/spring-framework \
+mise run jref --input tools/import/.imports/.baseline/input/spring-framework \
   --expected tools/import/.imports/.baseline/output/spring-framework
 ```
+
+`jref` writes a summary to `target/jref/summary.txt` and mismatched outputs to
+`target/jref/jref-diffs/`. Each comparison replaces the generated directory. Use
+`--out DIR` to choose a different report location.

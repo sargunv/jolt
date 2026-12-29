@@ -1,0 +1,195 @@
+namespace jolt
+
+/// Index into one format run's append-only document arena.
+@derive(Copy, Eq)
+pub struct Doc { priv id: u32 }
+
+priv const NIL: Doc = Doc { id: 0 }
+priv const SPACE: Doc = Doc { id: 1 }
+priv const LINE: Doc = Doc { id: 2 }
+priv const SOFT_LINE: Doc = Doc { id: 3 }
+priv const HARD_LINE: Doc = Doc { id: 4 }
+priv const EMPTY_LINE: Doc = Doc { id: 5 }
+priv const BREAK_PARENT: Doc = Doc { id: 6 }
+
+priv fn line_break(blank: bool) -> Doc { if blank { EMPTY_LINE } else { HARD_LINE } }
+
+@derive(Copy)
+priv enum Layout {
+    Nil
+    Space
+    Line
+    SoftLine
+    HardLine
+    EmptyLine
+    BreakParent
+    Text(u32, u32, u8)
+    Concat(u32, u32)
+    Group(Doc)
+    Indent(Doc)
+    IfBreak(Doc, Doc)
+    LineSuffix(Doc)
+    Hang(Doc, Doc)
+    Hug(Doc, Doc)
+    DocComment(Doc, Doc)
+}
+
+@derive(Copy)
+pub enum Reindent {
+    None
+    Comment(Span)
+    Strip(Span)
+}
+
+// Summary bits propagated once, when a node is built. LINES marks choices
+// controlled by an enclosing group's mode. BREAKS forces every group open.
+priv const BREAKS: u8 = 1
+priv const LINES: u8 = 2
+
+// Text flags. Fit checks use just the width and flags in the node. Only
+// rendering needs to look up the original text or its indentation prefix.
+priv const STICKY: u8 = 1
+priv const LINE_COMMENT: u8 = 2
+priv const MULTILINE: u8 = 4
+priv const VERBATIM_START: u8 = 8
+priv const RUN_END: u8 = 16
+priv const GLUED: u8 = 32
+priv const REINDENT: u8 = 64
+priv const LITERAL: u8 = 128
+
+pub struct Docs {
+    priv source: view str
+    priv nodes: Vec<Layout>
+    priv flags: Vec<u8>
+    priv children: Vec<Doc>
+    priv texts: Vec<(u32, u32)>
+    priv reindented: Vec<(Span, Reindent)> = []
+    priv literals: Vec<str> = []
+}
+
+pub fn Docs.new(source: view str, tokens: u64) -> Docs from { source } {
+    let d = Docs {
+        source
+        nodes: Vec.with_capacity(7 + 3 * tokens)
+        flags: Vec.with_capacity(7 + 3 * tokens)
+        children: Vec.with_capacity(3 * tokens)
+        texts: Vec.with_capacity(tokens + tokens / 4)
+    }
+    d.nodes.append_copy([.Nil, .Space, .Line, .SoftLine, .HardLine, .EmptyLine, .BreakParent])
+    d.flags.append_copy([0, 0, LINES, LINES, BREAKS, BREAKS, BREAKS])
+    move d
+}
+
+priv fn layout(d: Docs, doc: Doc) -> Layout { d.nodes[doc.id.to_u64()] }
+
+pub fn Docs.breaks(d: Docs, doc: Doc) -> bool { d.flags[doc.id.to_u64()] & BREAKS != 0 }
+
+priv fn Docs.push(mut d: Docs, node: Layout, flags: u8) -> Doc {
+    let id = d.nodes.len().to_u32()
+    d.nodes.push(node)
+    d.flags.push(flags)
+    Doc { id }
+}
+
+pub fn Docs.text(mut d: Docs, span: Span) -> Doc { d.text_with(span, .None, 0) }
+
+pub fn Docs.text_with(mut d: Docs, span: Span, indent: Reindent, flags: u8) -> Doc {
+    if span.start == span.end { return NIL }
+    let text = span.text(d.source)
+    let (columns, multiline) = measure(text)
+    let width = if indent is .Comment(_) { comment_width(text) } else { columns }
+    let bits = if multiline { flags | MULTILINE } else { flags }
+    let summary = if multiline { BREAKS } else { 0 }
+    // Store ordinary source offsets at the same width as document IDs.
+    // The reindent table retains full offsets for unusually large files.
+    if indent is .None && span.end <= std.u32.MAX.to_u64() {
+        let index = d.texts.len().to_u32()
+        d.texts.push((span.start.to_u32(), span.end.to_u32()))
+        d.push(.Text(index, width, bits), summary)
+    } else {
+        let index = d.reindented.len().to_u32()
+        d.reindented.push((span, indent))
+        d.push(.Text(index, width, bits | REINDENT), summary)
+    }
+}
+
+/// Synthesized punctuation and single-line comment frames.
+pub fn Docs.literal(mut d: Docs, text: str, flags: u8) -> Doc {
+    if text.is_empty() { return NIL }
+    let index = d.literals.len().to_u32()
+    d.literals.push(text.clone())
+    d.push(.Text(index, display_width(text), flags | LITERAL), 0)
+}
+
+priv fn content(d: Docs, index: u32, flags: u8) -> (view str, Reindent) from { d } {
+    let i = index.to_u64()
+    if flags & LITERAL != 0 { return (d.literals[i], .None) }
+    if flags & REINDENT != 0 {
+        let (span, indent) = d.reindented[i]
+        return (span.text(d.source), indent)
+    }
+    let (start, end) = d.texts[i]
+    (d.source[start.to_u64()..end.to_u64()], .None)
+}
+
+pub fn Docs.concat(mut d: Docs, docs: [Doc]) -> Doc {
+    let start = d.children.len()
+    let flags: u8 = 0
+    for doc in docs {
+        if doc != NIL {
+            flags |= d.flags[doc.id.to_u64()]
+            d.children.push(doc)
+        }
+    }
+    match d.children.len() - start {
+        0 => NIL
+        1 => d.children.pop() ?? NIL
+        n => d.push(.Concat(start.to_u32(), n.to_u32()), flags)
+    }
+}
+
+/// A deferred line-ending comment. It forces a break even before it is filled.
+pub fn Docs.slot(mut d: Docs) -> Doc {
+    let start = d.children.len().to_u32()
+    d.children.push(NIL)
+    d.push(.Concat(start, 1), BREAKS)
+}
+
+pub fn Docs.fill(mut d: Docs, slot: Doc, doc: Doc) {
+    let .Concat(start, 1) = layout(d, slot) else { assert false; return }
+    d.children[start.to_u64()] = doc
+}
+
+pub fn Docs.group(mut d: Docs, doc: Doc) -> Doc {
+    let flags = d.flags[doc.id.to_u64()]
+    if flags & LINES == 0 { return doc }
+    d.push(.Group(doc), flags & BREAKS)
+}
+
+pub fn Docs.indent(mut d: Docs, doc: Doc) -> Doc {
+    if doc == NIL { return NIL }
+    d.push(.Indent(doc), d.flags[doc.id.to_u64()])
+}
+
+pub fn Docs.hang(mut d: Docs, line: Doc, value: Doc) -> Doc {
+    d.push(.Hang(line, value), (d.flags[value.id.to_u64()] & BREAKS) | LINES)
+}
+
+pub fn Docs.hug(mut d: Docs, hugged: Doc, broken: Doc) -> Doc {
+    d.push(.Hug(hugged, broken), d.flags[broken.id.to_u64()] & BREAKS)
+}
+
+/// Lay out a doc comment only when it has its own output lines. Fit checks
+/// measure the as-written form that can share a line with code.
+pub fn Docs.doc_comment(mut d: Docs, laid_out: Doc, as_written: Doc) -> Doc {
+    d.push(.DocComment(laid_out, as_written), d.flags[as_written.id.to_u64()] | LINES)
+}
+
+pub fn Docs.if_break(mut d: Docs, broken: Doc, flat: Doc) -> Doc {
+    d.push(.IfBreak(broken, flat), (d.flags[flat.id.to_u64()] & BREAKS) | LINES)
+}
+
+pub fn Docs.line_suffix(mut d: Docs, doc: Doc) -> Doc {
+    if doc == NIL { return NIL }
+    d.push(.LineSuffix(doc), d.flags[doc.id.to_u64()] & LINES)
+}

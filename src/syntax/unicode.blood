@@ -1,0 +1,96 @@
+namespace jolt
+
+// JLS 3.3. Translate escapes before lexing, including in comments. Each
+// replacement changes the offset of all subsequent tokens by a fixed delta.
+@derive(Copy)
+priv struct Replacement {
+    priv end: u64
+    priv delta: u64
+}
+
+priv struct Translation {
+    priv text: str = ""
+    priv replacements: Vec<Replacement> = []
+    priv diagnostics: Vec<Diagnostic> = []
+}
+
+priv fn raw_offset(changes: [Replacement], pos: u64) -> u64 {
+    let i = changes.partition_point { change => change.end <= pos }
+    if i == 0 { pos } else { pos + changes[i - 1].delta }
+}
+
+priv fn raw_span(changes: [Replacement], span: Span) -> Span {
+    Span { start: raw_offset(changes, span.start), end: raw_offset(changes, span.end) }
+}
+
+priv fn escape_digits(source: str, start: u64) -> u64 {
+    let pos = start + 1
+    while pos < source.len() && source.byte(pos) == 'u' {
+        pos += 1
+    }
+    pos
+}
+
+priv fn code_unit(source: str, pos: u64) -> Option<u32> {
+    if pos + 4 > source.len() { return .None }
+    let value = 0u32
+    for i in pos..pos + 4 {
+        let digit = std.num.digit_value(source.byte(i))
+        if digit >= 16 { return .None }
+        value = (value << 4) | digit.to_u32()
+    }
+    .Some(value)
+}
+
+priv fn translate(source: str) -> Translation {
+    let result = Translation {}
+    if !source.contains(r"\u") { return result }
+    let literal = 0u64
+    let pos = 0u64
+    let slashes = 0u64
+    let escaped = false
+    while pos < source.len() {
+        if source.byte(pos) != '\\' {
+            slashes = 0
+            escaped = false
+            pos += 1
+            continue
+        }
+        let eligible = escaped || slashes % 2 == 0
+        slashes += 1
+        escaped = false
+        if !eligible || pos + 1 == source.len() || source.byte(pos + 1) != 'u' {
+            pos += 1
+            continue
+        }
+        let digits = escape_digits(source, pos)
+        let .Some(first) = code_unit(source, digits) else {
+            result.diagnostics.push(Diagnostic {
+                code: "java.lex.malformed_unicode_escape"
+                message: "malformed Unicode escape"
+                span: Span { start: pos, end: digits }
+            })
+            pos += 1
+            continue
+        }
+        result.text.push(source[literal..pos])
+        pos = digits + 4
+        let scalar = first
+        if first >= 0xd800 && first <= 0xdbff && source[pos..].starts_with(r"\u") {
+            let second = escape_digits(source, pos)
+            if code_unit(source, second) is .Some(low) && low >= 0xdc00 && low <= 0xdfff {
+                scalar = 0x10000 + ((first - 0xd800) << 10) + (low - 0xdc00)
+                pos = second + 4
+            }
+        }
+        // push_scalar replaces isolated surrogates with U+FFFD.
+        std.text.push_scalar(mut result.text, scalar)
+        let end = result.text.len()
+        result.replacements.push(Replacement { end, delta: pos - end })
+        literal = pos
+        slashes = if scalar == '\\' { slashes } else { 0 }
+        escaped = true
+    }
+    if literal > 0 { result.text.push(source[literal..]) }
+    result
+}

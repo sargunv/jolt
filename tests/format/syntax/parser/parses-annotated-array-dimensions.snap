@@ -1,0 +1,9 @@
+formatted:
+class AnnotatedDims {
+  String @Marker [] @Marker [] names;
+}
+
+@interface Marker {}
+
+diagnostics:
+(none)

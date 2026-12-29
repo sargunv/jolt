@@ -1,0 +1,198 @@
+namespace jolt
+
+priv fn parse_compilation_unit(mut p: Parser) {
+    let unit = p.pending
+
+    let items = p.pending
+    let guard = std.u64.MAX
+    while p.advance_loop(mut guard) {
+        if starts_package_declaration(p) {
+            parse_package_declaration(mut p)
+        } else if p.at(.ImportKw) {
+            parse_import_declaration(mut p)
+        } else if p.at(.Semicolon) {
+            parse_empty_declaration(mut p)
+        } else if starts_module_declaration(p) {
+            parse_module_declaration(mut p)
+        } else if starts_type_declaration(p) {
+            parse_type_declaration(mut p)
+        } else if starts_method_declaration(p) || starts_field_declaration(p) {
+            parse_compact_member_declaration(mut p)
+        } else {
+            error_unexpected_top_level_token(mut p)
+        }
+    }
+    p.reduce(items, .CompilationUnitItemList)
+
+    p.bump()
+    p.reduce(unit, .CompilationUnit)
+}
+
+priv fn parse_package_declaration(mut p: Parser) {
+    let package = p.pending
+    parse_annotations(mut p)
+    p.expect(.PackageKw, "expected `package`")
+    let _ = consume_qualified_name_required(mut p)
+    p.expect(.Semicolon, "expected `;` after package declaration")
+    p.reduce(package, .PackageDeclaration)
+}
+
+priv fn parse_import_declaration(mut p: Parser) {
+    let import = p.pending
+    p.expect(.ImportKw, "expected `import`")
+
+    if p.at_contextual("module") && p.nth(1) == .Identifier {
+        p.bump()
+        let _ = consume_qualified_name_required(mut p)
+        p.expect(.Semicolon, "expected `;` after module import")
+        p.reduce(import, .ImportDeclaration)
+        return
+    }
+
+    let _ = p.eat(.StaticKw)
+    if consume_qualified_name_required(mut p)
+        && p.at(.Dot)
+        && p.nth(1) == .Star
+    {
+        p.bump()
+        p.bump()
+    }
+    if !p.at_eof() && !p.at(.Semicolon) {
+        let suffix = p.pending
+        p.error_unexpected("unexpected token in import declaration")
+        while !p.at_eof()
+            && !p.at(.Semicolon)
+            && !at_program_item_recovery_boundary(p)
+        {
+            p.bump()
+        }
+        p.reduce(suffix, .Bogus)
+    }
+    p.expect(.Semicolon, "expected `;` after import declaration")
+    p.reduce(import, .ImportDeclaration)
+}
+
+priv fn parse_module_declaration(mut p: Parser) {
+    let module = p.pending
+    parse_annotations(mut p)
+    let _ = p.eat_contextual("open")
+    p.expect_contextual("module", "expected `module`")
+    consume_qualified_name_required_until(mut p, token_set([.LBrace, .RBrace]))
+
+    let has_open_brace = p.eat(.LBrace)
+    if !has_open_brace {
+        p.error_expected("expected module body")
+    }
+    let directives = p.pending
+    let guard = std.u64.MAX
+    if has_open_brace {
+        while !p.at(.RBrace) && p.advance_loop(mut guard) {
+            if at_module_directive_start(p) {
+                parse_module_directive(mut p)
+            } else {
+                error_unexpected_module_token(mut p)
+            }
+        }
+    } else {
+        while at_module_directive_start(p) && p.advance_loop(mut guard) {
+            parse_module_directive(mut p)
+        }
+    }
+    p.reduce(directives, .ModuleDirectiveList)
+    p.expect(.RBrace, "expected `}` after module declaration")
+
+    p.reduce(module, .ModuleDeclaration)
+}
+
+priv fn parse_module_directive(mut p: Parser) {
+    let directive = p.pending
+    let kind: Kind = match p.current_text() {
+        "requires" => {
+            parse_requires_directive_rest(mut p)
+            .RequiresDirective
+        }
+        "exports" => {
+            p.bump()
+            consume_qualified_name_required_until(mut p, token_set([.Semicolon, .RBrace]))
+            parse_optional_module_target_clause(mut p)
+            p.expect(.Semicolon, "expected `;` after exports directive")
+            .ExportsDirective
+        }
+        "opens" => {
+            p.bump()
+            consume_qualified_name_required_until(mut p, token_set([.Semicolon, .RBrace]))
+            parse_optional_module_target_clause(mut p)
+            p.expect(.Semicolon, "expected `;` after opens directive")
+            .OpensDirective
+        }
+        "uses" => {
+            p.bump()
+            consume_qualified_name_required_until(mut p, token_set([.Semicolon, .RBrace]))
+            p.expect(.Semicolon, "expected `;` after uses directive")
+            .UsesDirective
+        }
+        "provides" => {
+            parse_provides_directive_rest(mut p)
+            .ProvidesDirective
+        }
+        _ => {
+            p.error_expected("expected module directive")
+            recover_module_directive(mut p)
+            .Bogus
+        }
+    }
+    p.reduce(directive, kind)
+}
+
+priv fn parse_requires_directive_rest(mut p: Parser) {
+    p.bump()
+    let modifiers = p.pending
+    while p.at(.StaticKw)
+        || (p.at_contextual("transitive")
+            && !(p.nth(1) is .Dot | .Semicolon))
+    {
+        p.bump()
+    }
+    p.reduce(modifiers, .RequiresModifierList)
+    consume_qualified_name_required_until(mut p, token_set([.Semicolon, .RBrace]))
+    p.expect(.Semicolon, "expected `;` after requires directive")
+}
+
+priv fn parse_provides_directive_rest(mut p: Parser) {
+    p.bump()
+    consume_qualified_name_required_until(mut p, token_set([.Semicolon, .RBrace]))
+    parse_module_implementation_clause(mut p)
+    p.expect(.Semicolon, "expected `;` after provides directive")
+}
+
+priv fn parse_module_implementation_clause(mut p: Parser) {
+    let implementation = p.pending
+    p.expect_contextual("with", "expected `with` in provides directive")
+    let implementations = p.pending
+    parse_module_name_list_item(mut p)
+    while p.eat(.Comma) {
+        parse_module_name_list_item(mut p)
+    }
+    p.reduce(implementations, .ModuleNameList)
+    p.reduce(implementation, .ModuleImplementationClause)
+}
+
+priv fn parse_module_name_list_item(mut p: Parser) {
+    consume_qualified_name_required_until(mut p, token_set([.Comma, .Semicolon, .RBrace]))
+}
+
+priv fn parse_optional_module_target_clause(mut p: Parser) {
+    if !p.at_contextual("to") && !p.at(.Identifier) {
+        return
+    }
+
+    let clause = p.pending
+    p.expect_contextual("to", "expected `to` before module target list")
+    let modules = p.pending
+    parse_module_name_list_item(mut p)
+    while p.eat(.Comma) {
+        parse_module_name_list_item(mut p)
+    }
+    p.reduce(modules, .ModuleNameList)
+    p.reduce(clause, .ModuleTargetClause)
+}

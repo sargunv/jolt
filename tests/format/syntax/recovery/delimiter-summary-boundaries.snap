@@ -1,0 +1,19 @@
+input:
+class NestedParentheses {
+  Object value = (((((input)))));
+}
+
+@Outer(value = @Middle(value = @Inner(value = (1 + (2));
+class FollowingDeclaration {}
+
+formatted:
+class NestedParentheses {
+  Object value = (((((input)))));
+}
+
+@Outer(value = @Middle(value = @Inner(value = (1 + (2));
+
+class FollowingDeclaration {}
+
+diagnostics:
+code=java.parse.unexpected_syntax range=63..64 message=unexpected token at top level

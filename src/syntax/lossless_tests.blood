@@ -1,0 +1,112 @@
+namespace jolt
+
+// Every byte must be reachable exactly once in source order. Check the raw
+// offsets after Unicode translation and after splitting shift tokens.
+priv fn assert_lossless(tree: Tree) {
+    let end = 0u64
+    for i in 0..tree.tokens.len() {
+        let id = i.to_u32()
+        let token = tree.token(id)
+        for piece in tree.leading(id) {
+            let span = piece.span
+            assert span.start == end
+            end = span.end
+        }
+        assert token.span.start == end
+        end = token.span.end
+        for piece in tree.trailing(id) {
+            let span = piece.span
+            assert span.start == end
+            end = span.end
+        }
+    }
+    assert end == tree.source.len()
+    if tree.diagnostics.is_empty() { assert !tree.nodes[tree.root().to_u64()].recovery }
+}
+
+test "the repository and imported Java fixtures parse losslessly" {
+    provide { std.sys.Host } {
+        for root in [
+            "fixtures/java",
+            "tools/import/.imports/google-java-format/input",
+            "tools/import/.imports/palantir-java-format/input",
+            "tools/import/.imports/prettier-java/input",
+            "tools/import/.imports/commonmark-spec/input",
+        ] {
+            for path in java_files(root)? {
+                let source = std.sys.Fs.read_text(path)?
+                assert_lossless(parse(source))
+            }
+        }
+    }
+}
+
+test "random token sequences always advance and preserve the source" (seed: u64, mut random: std.Tape) {
+    let vocabulary: Vec<str> = [
+        "class", "interface", "enum", "record", "@", "(", ")", "{", "}", "[", "]",
+        "<", ">", ">>", ">>>", ">=", ">>=", ">>>=", ",", ";", ".", "...", "::",
+        "->", "=", "?", ":", "+", "-", "!", "~", "&&", "||", "&", "|", "^",
+        "case", "default", "switch", "if", "else", "for", "while", "do", "try",
+        "catch", "finally", "new", "this", "super", "return", "yield", "var",
+        "sealed", "non", "permits", "module", "requires", "exports", "import",
+        "package", "static", "final", "public", "void", "int", "x", "T", "1",
+        "\"s\"", "'c'", "/* c */", "// c\n", "\n", "instanceof", "when", "throws",
+        "extends", "implements", "_",
+    ]
+    let lengths: [u64; 9] = [1, 2, 3, 5, 8, 13, 40, 200, 2000]
+    let source = ""
+    for _ in 0..lengths[seed % 9] {
+        source.push(vocabulary[random.pick(vocabulary.len())])
+        source.push(" ")
+    }
+    assert_lossless(parse(source))
+}
+
+test "deeply nested syntax recovers at the parser depth limit" {
+    for (open, middle, close, template) in [
+        ("(", "x", ")", "class C { void m() { # } }"),
+        ("{", "", "}", "class C { void m() { # } }"),
+        ("List<", "T", ">", "class C { # f; }"),
+        ("@A(", "1", ")", "class C { # void m() {} }"),
+        ("class C { ", "", " }", "#"),
+        ("void m() { class D { ", "", " } }", "class C { # }"),
+        ("x = ", "1", "", "class C { void m() { #; } }"),
+        ("-", "1", "", "class C { void m() { x = #; } }"),
+        ("new int[] {", "1", "}", "class C { void m() { x = #; } }"),
+        ("if (x) ", ";", "", "class C { void m() { # } }"),
+        ("switch (x) { case 1 -> ", "1;", " }", "class C { void m() { # } }"),
+        ("R(", "R r", ")", "class C { void m() { x = o instanceof #; } }"),
+        ("() -> ", "x", "", "class C { void m() { x = #; } }"),
+    ] {
+        let body = "${open.repeat(5000)}$middle${close.repeat(5000)}"
+        let source = template.replace("#", body)
+        let tree = parse(source)
+        let limited = false
+        for d in tree.diagnostics {
+            if d.code == "java.parse.excessive_syntax_nesting" { limited = true }
+        }
+        assert limited
+        assert_lossless(tree)
+    }
+}
+
+test "long unbalanced runs and repeated incomplete headers terminate losslessly" {
+    for unit in ["x ", "x() ", "a b c ", "public "] {
+        let source = "class C { ${unit.repeat(20000)} }"
+        assert_lossless(parse(source))
+    }
+    for unit in ["x ", "A<"] {
+        let run = unit.repeat(20000)
+        let constructor = "class C { C() { $run } }"
+        let method = "class C { void m() { x = $run } }"
+        assert_lossless(parse(constructor))
+        assert_lossless(parse(method))
+    }
+    let parameters = "a b c ".repeat(20000)
+    let header = "class C { void m($parameters) {} }"
+    assert_lossless(parse(header))
+    for unit in ["(", ")", "{", "}", "[", "]", "<", ">", "@A("] {
+        let source = unit.repeat(20000)
+        assert_lossless(parse(source))
+    }
+}

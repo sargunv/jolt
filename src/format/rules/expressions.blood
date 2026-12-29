@@ -1,0 +1,74 @@
+namespace jolt
+
+priv fn format_conditional(mut f: Formatter, n: u32) -> Doc {
+    let parent = f.t.node(n).parent
+    let nested = parent != NO_PARENT && f.t.node(parent).kind == .ConditionalExpression
+    let force = if nested { BREAK_PARENT } else { NIL }
+    let condition = f.field(n, .Condition)
+    let parts = Vec.with_capacity<Doc>(8)
+    for pair in [(Field.Question, Field.ThenExpression), (Field.Colon, Field.ElseExpression)] {
+        let op = f.field(n, pair.0)
+        let value = f.field(n, pair.1)
+        if op != NIL || value != NIL { parts.append_copy([LINE, op, SPACE, value]) }
+    }
+    f.d.group(f.d.concat([force, condition, f.d.indent(f.d.concat(parts))]))
+}
+
+priv fn format_cast_expression(mut f: Formatter, n: u32) -> Doc {
+    let ty = f.field(n, .Type)
+    let close = f.t.field(n, .CloseParen)
+    let value = f.t.field(n, .Expression)
+    let operand = f.value_after(close, value, f.fmt(value))
+    let cast = f.enclosed(n, f.t.field(n, .OpenParen), close, ty, false)
+    f.d.concat([cast, operand])
+}
+
+priv fn format_brackets(mut f: Formatter, n: u32, field: Field) -> Doc {
+    let inner = f.field(n, field)
+    let open = f.t.field(n, .OpenBracket)
+    let close = f.t.field(n, .CloseBracket)
+    f.d.group(f.enclosed(n, open, close, inner, true))
+}
+
+priv fn single_parameter(f: Formatter, n: u32, list: Element, open: Element, close: Element) -> Option<u32> {
+    if open == .Empty || close == .Empty || f.t.node(n).recovery ||
+        has_side(f.comments, .Node(n), .Dangling) || f.comments.has(open) || f.comments.has(close) {
+        return .None
+    }
+    let (start, end) = f.t.bounds(list)
+    if start + 1 != end { return .None }
+    let .Node(id) = f.t.slots[start].child else { return .None }
+    let (a, b) = f.t.bounds(f.t.field(id, .Modifiers))
+    if a != b || f.t.field(id, .Type) != .Empty || f.t.field(id, .Ellipsis) != .Empty ||
+        f.t.field(id, .Dimensions) != .Empty || f.has_comments_within(id) { return .None }
+    .Some(id)
+}
+
+priv fn format_lambda_expression(mut f: Formatter, n: u32) -> Doc {
+    let list = f.t.field(n, .Parameters)
+    let open = f.t.field(n, .OpenParen)
+    let close = f.t.field(n, .CloseParen)
+    let params = if single_parameter(f, n, list, open, close) is .Some(id) {
+        f.node(id)
+    } else if open == .Empty && close == .Empty {
+        f.joined(list, NIL)
+    } else {
+        f.delimited(n, open, list, close, .Plain)
+    }
+    let body = f.t.field(n, .Body)
+    let value = f.after_token(f.t.field(n, .Arrow), body, f.fmt(body), NIL)
+    f.d.concat([params, SPACE, value])
+}
+
+priv fn format_lambda_parameter(mut f: Formatter, n: u32) -> Doc {
+    let typed = f.t.field(n, .Type) != .Empty || f.t.field(n, .Ellipsis) != .Empty
+    f.d.concat([
+        f.each_with(f.t.field(n, .Modifiers), SPACE), f.field(n, .Type),
+        f.spaced(f.field(n, .VarargsAnnotations)), f.field(n, .Ellipsis),
+        if typed { SPACE } else { NIL }, f.field(n, .Name), f.field(n, .Dimensions)
+    ])
+}
+
+priv fn format_invocation_segment(mut f: Formatter, n: u32) -> Doc {
+    f.d.concat([f.field(n, .Dot), f.field(n, .TypeArguments), f.field(n, .Name), f.field(n, .Arguments)])
+}

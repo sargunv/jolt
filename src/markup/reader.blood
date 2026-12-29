@@ -1,0 +1,215 @@
+namespace jolt
+
+/// Byte offset within a framed line. Its length denotes the newline, or
+/// the end of input on the final line.
+@derive(Copy, Eq, Ord)
+priv struct Pos {
+    priv line: u64 = 0
+    priv off: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv struct MarkSpan {
+    priv start: Pos
+    priv end: Pos
+}
+
+priv fn line_piece(lines: [DocLine], span: MarkSpan, index: u64) -> Span {
+    let line = lines[index].text
+    let start = if index == span.start.line { line.start + span.start.off } else { line.start }
+    let end = if index == span.end.line { line.start + span.end.off } else { line.end }
+    Span { start, end }
+}
+
+@derive(Copy)
+priv enum MarkKind {
+    Text
+    Atom
+    Erroneous
+    Element(MarkSpan, bool)
+    Inline(MarkSpan, Option<u64>)
+}
+
+priv struct Mark {
+    priv span: MarkSpan
+    priv kind: MarkKind
+}
+
+priv struct RichTag {
+    priv head: Option<MarkSpan>
+    priv content: Vec<Mark>
+    priv close: Option<MarkSpan>
+}
+
+priv struct BlockTag {
+    priv span: MarkSpan
+    priv head: Vec<MarkSpan>
+    priv body: Option<Vec<Mark>>
+}
+
+priv struct DocTree {
+    priv body: Vec<Mark>
+    priv tags: Vec<BlockTag>
+    priv rich: Vec<RichTag>
+    priv tail: Option<MarkSpan>
+}
+
+priv const EOI: u32 = 26
+
+@derive(Copy)
+priv struct DocCursor {
+    priv pos: Pos = Pos {}
+    priv ch: u32 = EOI
+    priv width: u64 = 0
+    priv prev: u32 = EOI
+}
+
+/// Follow javac's DocCommentParser over the original source. Backtracking
+/// restores the cursor but never refunds the budget. When a malformed
+/// construct would require excessive rescanning, retain the original text.
+pub struct DocReader {
+    priv source: view str
+    priv lines: [DocLine]
+    priv cur: DocCursor = DocCursor {}
+    priv end: Pos
+    priv steps: u64 = 0
+    priv budget: u64
+    priv newline: bool = true
+    priv text_start: Option<Pos> = .None
+    priv last_non_white: Option<Pos> = .None
+    priv markdown: bool
+    priv md: MarkdownState = MarkdownState {}
+    priv depth: u32 = 0
+    priv rich: Vec<RichTag> = []
+}
+
+priv fn parse_comment(source: str, lines: [DocLine], markdown_mode: bool) -> Option<DocTree> {
+    if lines.is_empty() { return .None }
+    let size = lines.len()
+    for line in lines { size += line.text.end - line.text.start }
+    let last = lines[lines.len() - 1].text
+    let p = DocReader {
+        source, lines, markdown: markdown_mode, budget: 8 * size + 64
+        end: Pos { line: lines.len() - 1, off: last.end - last.start }
+    }
+    p.decode()
+    let (body, _) = p.content(false)
+    if !body.is_empty() && body[0].kind is .Text {
+        let start = body[0].span.start
+        if start.off < lines[start.line].text.text(source).len() && java_whitespace(p.char_at(start)) {
+            p.give_up()
+        }
+    }
+    let tags: Vec<BlockTag> = []
+    while !p.at_end() && p.cur.ch == '@' { tags.push(p.block_tag()) }
+    p.skip_whitespace()
+    let tail: Option<MarkSpan> = .None
+    if !p.at_end() {
+        let end = p.end
+        while p.before(end) is .Some(pair) && doc_space(pair.1) && pair.0 > p.cur.pos { end = pair.0 }
+        tail = .Some(MarkSpan { start: p.cur.pos, end })
+    }
+    if p.steps > p.budget { return .None }
+    .Some(DocTree { body: move body, tags: move tags, rich: move p.rich, tail })
+}
+
+priv fn doc_space(c: u32) -> bool { c is '\n' | '\r' | 12 | ' ' | '\t' }
+
+pub fn DocReader.at_end(p: DocReader) -> bool { p.cur.pos >= p.end }
+
+priv fn DocReader.scalar(p: DocReader, pos: Pos) -> (u32, u64) {
+    let span = p.lines[pos.line].text
+    let offset = span.start + pos.off
+    if offset >= span.end {
+        if pos.line + 1 < p.lines.len() { return ('\n', 0) }
+        return (EOI, 0)
+    }
+    let byte = p.source.byte(offset)
+    if byte < 128 { return (byte.to_u32(), 1) }
+    let ch = std.text.decode_char(p.source, offset)
+    let value: u32 = ch.c
+    (value, ch.len)
+}
+
+pub fn DocReader.decode(mut p: DocReader) {
+    let (ch, width) = p.scalar(p.cur.pos)
+    p.cur.ch = ch
+    p.cur.width = width
+}
+
+priv fn DocReader.char_at(p: DocReader, pos: Pos) -> u32 { p.scalar(pos).0 }
+
+priv fn DocReader.step(p: DocReader, pos: Pos, width: u64) -> Pos {
+    if width > 0 { return Pos { line: pos.line, off: pos.off + width } }
+    if pos < p.end { Pos { line: pos.line + 1 } } else { pos }
+}
+
+pub fn DocReader.after_cur(p: DocReader) -> Pos { p.step(p.cur.pos, p.cur.width) }
+
+priv fn DocReader.before(p: DocReader, pos: Pos) -> Option<(Pos, u32)> {
+    if pos.off > 0 {
+        let text = p.lines[pos.line].text.text(p.source)
+        let off = text.floor_char_boundary(pos.off - 1)
+        let value: u32 = std.text.decode_char(text, off).c
+        return .Some((Pos { line: pos.line, off }, value))
+    }
+    if pos.line == 0 { return .None }
+    let line = pos.line - 1
+    .Some((Pos { line, off: p.lines[line].text.text(p.source).len() }, '\n'))
+}
+
+pub fn DocReader.charge(mut p: DocReader, cost: u64) -> bool {
+    p.steps += cost
+    if p.steps <= p.budget { return false }
+    p.cur = DocCursor { pos: p.end, prev: p.cur.prev }
+    true
+}
+
+pub fn DocReader.give_up(mut p: DocReader) { let _ = p.charge(p.budget + 1) }
+
+pub fn DocReader.advance(mut p: DocReader) {
+    if p.at_end() || p.charge(1) { return }
+    p.cur.prev = p.cur.ch
+    p.cur.pos = p.after_cur()
+    p.decode()
+    if p.cur.ch == '\n' { p.newline = true }
+}
+
+pub fn DocReader.peek(p: DocReader) -> u32 {
+    if p.at_end() { EOI } else { p.char_at(p.after_cur()) }
+}
+
+pub fn DocReader.span(p: DocReader, start: Pos) -> MarkSpan { MarkSpan { start, end: p.cur.pos } }
+
+pub fn DocReader.skip_whitespace(mut p: DocReader) {
+    while !p.at_end() && java_whitespace(p.cur.ch) { p.advance() }
+}
+
+pub fn DocReader.read_name(mut p: DocReader, part: u32 -> bool) -> MarkSpan {
+    let start = p.cur.pos
+    p.advance()
+    while !p.at_end() && part(p.cur.ch) { p.advance() }
+    p.span(start)
+}
+
+pub fn DocReader.read_tag_name(mut p: DocReader) -> MarkSpan {
+    p.read_name { c => unicode_part(c) || c is '.' | '-' | ':' }
+}
+
+pub fn DocReader.text(p: DocReader, span: MarkSpan) -> view str from { p } {
+    line_piece(p.lines, span, span.start.line).text(p.source)
+}
+
+pub fn DocReader.erroneous(mut p: DocReader, start: Pos) -> Mark {
+    let end = p.cur.pos
+    while p.before(end) is .Some(pair) {
+        let (before, ch) = pair
+        if before <= start || !doc_space(ch) { break }
+        if ch is 12 | '\n' | '\r' { p.newline = true }
+        end = before
+    }
+    if end <= start { end = p.step(start, p.scalar(start).1) }
+    if end == p.end && !p.markdown { p.give_up() }
+    p.text_start = .None
+    Mark { span: MarkSpan { start, end }, kind: .Erroneous }
+}

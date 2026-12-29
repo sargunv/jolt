@@ -1,0 +1,61 @@
+namespace jolt
+
+// Contextual keywords remain identifiers until the grammar recognizes them.
+priv fn keyword(text: str) -> Kind {
+    match text {
+        "true" | "false" => .BooleanLiteral
+        "null" => .NullLiteral
+        "abstract" => .AbstractKw
+        "assert" => .AssertKw
+        "boolean" => .BooleanKw
+        "break" => .BreakKw
+        "byte" => .ByteKw
+        "case" => .CaseKw
+        "catch" => .CatchKw
+        "char" => .CharKw
+        "class" => .ClassKw
+        "const" => .ConstKw
+        "continue" => .ContinueKw
+        "default" => .DefaultKw
+        "do" => .DoKw
+        "double" => .DoubleKw
+        "else" => .ElseKw
+        "enum" => .EnumKw
+        "extends" => .ExtendsKw
+        "final" => .FinalKw
+        "finally" => .FinallyKw
+        "float" => .FloatKw
+        "for" => .ForKw
+        "goto" => .GotoKw
+        "if" => .IfKw
+        "implements" => .ImplementsKw
+        "import" => .ImportKw
+        "instanceof" => .InstanceofKw
+        "int" => .IntKw
+        "interface" => .InterfaceKw
+        "long" => .LongKw
+        "native" => .NativeKw
+        "new" => .NewKw
+        "package" => .PackageKw
+        "private" => .PrivateKw
+        "protected" => .ProtectedKw
+        "public" => .PublicKw
+        "return" => .ReturnKw
+        "short" => .ShortKw
+        "static" => .StaticKw
+        "strictfp" => .StrictfpKw
+        "super" => .SuperKw
+        "switch" => .SwitchKw
+        "synchronized" => .SynchronizedKw
+        "this" => .ThisKw
+        "throw" => .ThrowKw
+        "throws" => .ThrowsKw
+        "transient" => .TransientKw
+        "try" => .TryKw
+        "void" => .VoidKw
+        "volatile" => .VolatileKw
+        "while" => .WhileKw
+        "_" => .UnderscoreKw
+        _ => .Identifier
+    }
+}

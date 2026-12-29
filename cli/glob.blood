@@ -1,0 +1,126 @@
+namespace jolt_cli
+
+priv struct Glob {
+    priv pattern: str
+    priv matcher: regex.Matcher
+}
+
+priv fn invalid_glob(pattern: str, reason: str) -> Problem {
+    Problem { message: "invalid glob pattern `$pattern`: error parsing glob '$pattern': $reason" }
+}
+
+/// Encode literals as bytes so regex operators, including nested class
+/// operators, cannot acquire a meaning they did not have in the glob.
+priv fn literal_byte(mut out: std.text.Builder, b: u8) {
+    if b < 128 && std.text.is_ascii_alnum(b) { out.push_byte(b); return }
+    out.push_str("\\x")
+    out.push_hex(b.to_u64(), 2, .Lower)
+}
+
+priv fn character_class(pattern: str, mut out: std.text.Builder, mut at: u64) fails { Problem } {
+    out.push_byte('[')
+    if at < pattern.len() && pattern.byte(at) is '!' | '^' {
+        out.push_byte('^')
+        at += 1
+    }
+    let start = at
+    while at < pattern.len() {
+        if pattern.byte(at) == ']' && at > start {
+            at += 1
+            out.push_byte(']')
+            return
+        }
+        let first = at
+        let lo = std.text.decode_char(pattern, first)
+        at += lo.len
+        let last = first
+        while at + 1 < pattern.len() && pattern.byte(at) == '-' && pattern.byte(at + 1) != ']' {
+            last = at + 1
+            let hi = std.text.decode_char(pattern, last)
+            at = last + hi.len
+            if lo.c > hi.c {
+                let range = "'${pattern[first..first + lo.len]}' > '${pattern[last..at]}'"
+                fail invalid_glob(pattern, "invalid range; $range")
+            }
+        }
+        for i in first..first + lo.len { literal_byte(mut out, pattern.byte(i)) }
+        if last != first {
+            out.push_byte('-')
+            for i in last..at { literal_byte(mut out, pattern.byte(i)) }
+        }
+    }
+    fail invalid_glob(pattern, "unclosed character class; missing ']'")
+}
+
+/// Compile a whole relative path in byte mode. A double star spans path
+/// segments only at a component boundary. Brace alternatives are encoded
+/// directly, so their Cartesian product is never expanded.
+priv fn project_glob(pattern: str) -> Glob fails { Problem } {
+    let out = std.text.Builder.new()
+    let groups: Vec<u64> = []
+    let at = 0u64
+    while at < pattern.len() {
+        let b = pattern.byte(at)
+        at += 1
+        match b {
+            '\\' => {
+                if at == pattern.len() { fail invalid_glob(pattern, "dangling '\\'") }
+                literal_byte(mut out, pattern.byte(at))
+                at += 1
+            }
+            '[' => character_class(pattern, mut out, mut at)?
+            '?' => out.push_str("[^/]")
+            '*' => {
+                let root = at == 1
+                let after_slash = !root && pattern.byte(at - 2) == '/'
+                let branch = !groups.is_empty() && pattern.byte(at - 2) is '{' | ','
+                let pair = (root || after_slash || branch) && at < pattern.len() && pattern.byte(at) == '*'
+                if pair && at + 1 < pattern.len() && pattern.byte(at + 1) == '/' {
+                    at += 2
+                    while pattern[at..].starts_with("**/") { at += 3 }
+                    out.push_str(if root && at == pattern.len() { ".*" } else { "(?:.*/)?" })
+                } else if pair && !branch && (at + 1 == pattern.len() ||
+                    (!groups.is_empty() && pattern.byte(at + 1) is ',' | '}')) {
+                    out.push_str(".*")
+                    at += 1
+                } else { out.push_str("[^/]*") }
+            }
+            '{' => {
+                out.push_str("(?:")
+                groups.push(out.len())
+            }
+            ',' if !groups.is_empty() => {
+                if out.len() > groups[groups.len() - 1] && out.byte(out.len() - 1) != '|' { out.push_byte('|') }
+            }
+            '}' => {
+                let start = groups.pop() catch {
+                    NotFound {} => fail invalid_glob(pattern, "unopened alternate group; missing '{'")
+                }
+                if out.byte(out.len() - 1) == '|' { out.truncate(out.len() - 1) }
+                if out.len() == start { out.truncate(start - 3) } else { out.push_byte(')') }
+            }
+            _ => literal_byte(mut out, b)
+        }
+    }
+    if !groups.is_empty() { fail invalid_glob(pattern, "unclosed alternate group; missing '}'") }
+    let text = std.text.Builder.finish(move out)
+    let matcher = regex.Matcher.compile(text, unicode: false, budget: .Runtime) catch {
+        regex.Refused { why, .. } => fail invalid_glob(pattern, why)
+    }
+    Glob { pattern: pattern.clone(), matcher: move matcher }
+}
+
+priv fn matches(globs: [Glob], path: str, base: str) -> bool {
+    let .Some(relative) = below(path, base) else { return false }
+    if std.path.host_flavor() == .Windows {
+        return matches_relative(globs, relative.to_owned().replace("\\", "/"))
+    }
+    matches_relative(globs, relative)
+}
+
+priv fn matches_relative(globs: [Glob], relative: str) -> bool {
+    for glob in globs {
+        if glob.matcher.matches(relative) { return true }
+    }
+    false
+}

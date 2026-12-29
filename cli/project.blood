@@ -1,0 +1,125 @@
+namespace jolt_cli
+
+priv const CONFIG_FILES: [str; 3] = [".config/jolt/config.toml", ".config/jolt.toml", "jolt.toml"]
+priv const VCS: [str; 4] = [".git", ".hg", ".jj", ".svn"]
+priv const DEFAULT_INCLUDE: str = "**/*.java"
+
+priv struct Problem { priv message: str }
+
+priv struct Project {
+    priv base: str
+    priv origin: str
+    priv root: bool = false
+    priv format: jolt.FormatConfig = jolt.FormatConfig {}
+    priv include: Option<Vec<Glob>> = .None
+    priv exclude: Option<Vec<Glob>> = .None
+}
+
+priv fn toml_error(text: str, at: u64, length: u64, message: str) -> Problem {
+    let pos = text.floor_char_boundary(std.num.min(text.len(), at))
+    let line = text[0..pos].count("\n") + 1
+    let start = if (try text[0..pos].rfind("\n")).ok() is .Some(n) { n + 1 } else { 0 }
+    let end = text.find_from("\n", pos) ?? text.len()
+    let col = text[start..pos].char_count() + 1
+    let excerpt = text[start..end]
+    let margin = " ".repeat(std.text.show(line).len() + 1)
+    let spaces = " ".repeat(col - 1)
+    let mark = "^".repeat(std.num.max(1, std.num.min(length, end - pos)))
+    let title = "TOML parse error at line $line, column $col"
+    Problem { message: "$title\n$margin|\n$line | $excerpt\n$margin| $spaces$mark\n$message" }
+}
+
+// Resolve offsets only on the diagnostic path. The value parser handles
+// quoted and dotted keys, inline tables and multiline arrays.
+priv fn bad_field(text: str, table: str, key: str, value: bool, message: str) -> Problem {
+    if (try toml.parse_cst_bytes_with(text, .V1_1)).ok() is .Some(doc) {
+        for section in doc.sections {
+            let header = section.header_keys
+            let index = if table.is_empty() { 0u64 } else { 1u64 }
+            if index > 0 && !header.is_empty() && header[0].name != table { continue }
+            if header.len() > index {
+                if header[index].name != key { continue }
+                let span = header[index].span
+                return toml_error(text, span.start, span.len(), message)
+            }
+            for item in section.items {
+                let .Entry { entry } = item else { continue }
+                let offset = index - header.len()
+                if entry.keys.len() <= offset || entry.keys[offset].name != key { continue }
+                if offset > 0 && entry.keys[0].name != table { continue }
+                let span = if value { entry.value_span } else { entry.keys[offset].span }
+                return toml_error(text, span.start, span.len(), message)
+            }
+        }
+    }
+    toml_error(text, text.find(key) ?? 0, key.len(), message)
+}
+
+priv fn unknown_field(text: str, table: str, key: str) -> Problem {
+    let expected = match table {
+        "format" => "one of `line-width`, `indent-width`, `use-tabs`"
+        "files" => "`include` or `exclude`"
+        _ => "one of `root`, `format`, `files`"
+    }
+    bad_field(text, table, key, false, "unknown field `$key`, expected $expected")
+}
+
+priv fn format_table(text: str, value: toml.Value) -> jolt.FormatConfig fails { Problem } {
+    let .Table { entries } = value else { fail bad_field(text, "", "format", true, "expected a table") }
+    let format = jolt.FormatConfig {}
+    for entry in entries {
+        let .Some(setting) = jolt.setting_named(entry.key, false) else {
+            fail unknown_field(text, "format", entry.key)
+        }
+        match entry.value {
+            .Bool { v } if setting == .UseTabs => format.use_tabs = .Some(v)
+            .Int { v } if setting != .UseTabs => {
+                if v <= 0 || !format.set_width(setting, v.to_u64()) {
+                    let msg = "invalid value: integer `$v`, expected a nonzero u${setting.bits()}"
+                    fail bad_field(text, "format", entry.key, true, msg)
+                }
+            }
+            _ => {
+                let expected = if setting == .UseTabs { "a boolean" } else { "a nonzero u${setting.bits()}" }
+                fail bad_field(text, "format", entry.key, true, "expected $expected")
+            }
+        }
+    }
+    format
+}
+
+priv fn Project.files(mut p: Project, text: str, value: toml.Value) fails { Problem } {
+    let .Table { entries } = value else { fail bad_field(text, "", "files", true, "expected a table") }
+    for entry in entries {
+        if entry.key != "include" && entry.key != "exclude" { fail unknown_field(text, "files", entry.key) }
+        let .Array { items } = entry.value else {
+            fail bad_field(text, "files", entry.key, true, "expected an array of globs")
+        }
+        let globs: Vec<Glob> = []
+        for item in items {
+            let .Str { v } = item else { fail bad_field(text, "files", entry.key, true, "expected a glob string") }
+            globs.push(project_glob(v)?)
+        }
+        if entry.key == "include" { p.include = .Some(move globs) } else { p.exclude = .Some(move globs) }
+    }
+}
+
+priv fn parse_project(base: view str, path: str, text: str) -> Project fails { Problem } {
+    let data = toml.parse(text) catch {
+        toml.Error { offset, msg, .. } => fail toml_error(text, offset, 1, msg)
+    }
+    let .Table { entries } = data else { fail toml_error(text, 0, 1, "expected a table") }
+    let p = Project { base: base.to_owned(), origin: path.clone() }
+    for entry in entries {
+        match entry.key {
+            "root" => {
+                let .Bool { v } = entry.value else { fail bad_field(text, "", "root", true, "expected a boolean") }
+                p.root = v
+            }
+            "format" => p.format = format_table(text, entry.value)?
+            "files" => p.files(text, entry.value)?
+            _ => fail unknown_field(text, "", entry.key)
+        }
+    }
+    move p
+}

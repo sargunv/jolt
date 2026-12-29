@@ -1,0 +1,96 @@
+namespace jolt
+
+priv fn write_trivia(mut out: str, source: str, label: str, pieces: [Trivia]) {
+    if pieces.len() == 0 { return }
+    out.push(label)
+    out.push("[")
+    for i in 0..pieces.len() {
+        let piece = pieces[i]
+        if i != 0 { out.push(", ") }
+        let name = std.text.show(piece.kind).strip_prefix("TriviaKind.") ?? ""
+        out.push(name)
+        out.push(" ")
+        let text = piece.span.text(source)
+        out.push(quoted(text))
+    }
+    out.push("]")
+}
+
+priv fn syntax_snapshot(tree: Tree) -> str {
+    let out = "input:\n"
+    if tree.source.is_empty() { out.push("<empty>") } else { out.push(tree.source) }
+    if !out.ends_with("\n") { out.push("\n") }
+    out.push("\nsyntax:\n")
+    let pending: Vec<(Element, u64)> = [(.Node(tree.root()), 0)]
+    while (try pending.pop()).ok() is .Some(entry) {
+        let (element, depth) = entry
+        for _ in 0..depth { out.push("  ") }
+        match element {
+            .Node(id) => {
+                let n = tree.nodes[id.to_u64()]
+                out.push(kind_name(n.kind))
+                let children = tree.children(id)
+                let i = children.len()
+                while i > 0 {
+                    i -= 1
+                    let child = children[i].child
+                    if child != .Empty { pending.push((child, depth + 1)) }
+                }
+            }
+            .Token(id) => {
+                let token = tree.tokens[id.to_u64()]
+                out.push(kind_name(token.kind))
+                out.push(" ")
+                let text = token.span.text(tree.source)
+                out.push(quoted(text))
+                out.push(" @ ${token.span.start}..${token.span.end}")
+                write_trivia(mut out, tree.source, " leading=", tree.leading(id))
+                write_trivia(mut out, tree.source, " trailing=", tree.trailing(id))
+            }
+            .Empty => {}
+        }
+        out.push("\n")
+    }
+    out.push("\ndiagnostics:\n")
+    if tree.diagnostics.is_empty() { out.push("(none)\n") }
+    for d in tree.diagnostics {
+        out.push("code=${d.code} range=${d.span.start}..${d.span.end} message=${d.message}\n")
+    }
+    move out
+}
+
+test "Java syntax trees, trivia and diagnostics match the fixture snapshots" {
+    provide { std.sys.Host } {
+        let failed = false
+        for file in java_files("fixtures/java/syntax")? {
+            let source = std.sys.Fs.read_text(file)?
+            let key = file.strip_prefix("fixtures/java/")?.strip_suffix(".java")?
+            let actual = syntax_snapshot(parse(source)).replace("\r\n", "\n")
+            if !snapshot("tests/$key.snap", actual)? { failed = true }
+        }
+        assert !failed
+    }
+}
+
+priv fn quoted(text: str) -> str {
+    let s = "\""
+    for c in text.chars() {
+        match c {
+            '\n' => s.push(r"\n")
+            '\r' => s.push(r"\r")
+            '\t' => s.push(r"\t")
+            '\0' => s.push(r"\0")
+            '"' => s.push("\\\"")
+            '\\' => s.push(r"\\")
+            _ if c < 32 || (c >= 127 && c <= 160) || (c >= 0x300 && c <= 0x36f)
+                || c == 0x2028 || c == 0x2029 || c == 0xfeff => {
+                s.push(r"\u{")
+                std.text.push_hex_u64(mut s, c.to_u64(), 0)
+                s.push("}")
+            }
+            _ => std.text.push_scalar(mut s, c)
+        }
+    }
+    s.push("\"")
+    move s
+}

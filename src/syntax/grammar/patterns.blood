@@ -1,0 +1,97 @@
+namespace jolt
+
+// Patterns: type patterns and record patterns.
+@derive(Copy, Eq)
+priv enum PatternStart {
+    Type
+    Record
+}
+
+priv fn parse_pattern_until(mut p: Parser, start: PatternStart, stops: TokenSet) {
+    match start {
+        .Record => {
+            if p.nested(parse_record_pattern).is_none() {
+                let _ = p.recover_too_deep(pattern_stops())
+            }
+        }
+        .Type => parse_type_pattern_until(mut p, stops, parse_pattern_type)
+    }
+}
+
+/// The type of a type pattern outside a record pattern: a reference type.
+priv fn parse_pattern_type(mut p: Parser) {
+    if p.at_contextual("var") && p.nth(1) != .Dot {
+        let bogus_type = p.pending
+        p.error_expected("expected reference type")
+        p.bump()
+        p.reduce(bogus_type, .Bogus)
+    } else {
+        parse_reference_type(mut p)
+    }
+}
+
+/// A type pattern whose type `parse_type` parses.
+priv fn parse_type_pattern_until(mut p: Parser, stops: TokenSet, parse_type: (mut Parser) -> ()) {
+    let pattern = p.pending
+    parse_variable_modifiers(mut p)
+    parse_type(mut p)
+    expect_variable_identifier(mut p, "expected pattern variable name")
+    parse_array_dimensions(mut p)
+    p.reduce(pattern, .TypePattern)
+
+    let first = p.pos
+    while !p.at_eof() && !p.at_any(stops) && !p.at_contextual("when") && binary_precedence(p.current()).is_none() {
+        if p.pos == first { p.error_unexpected("invalid type pattern declaration") }
+        p.bump()
+    }
+    if p.pos != first { p.reduce(pattern, .Bogus) }
+}
+
+priv fn parse_record_pattern(mut p: Parser) {
+    let pattern = p.pending
+    parse_class_type(mut p)
+    p.expect(.LParen, "expected `(` in record pattern")
+    let components = p.pending
+    parse_comma_separated(mut p,
+        "expected component pattern",
+        { parser => parser.at(.RParen) }
+        { mut parser => parse_component_pattern(mut parser); .Parsed }
+    )
+    p.reduce(components, .ComponentPatternList)
+    p.expect(.RParen, "expected `)` after record pattern")
+    p.reduce(pattern, .RecordPattern)
+}
+
+priv fn parse_component_pattern(mut p: Parser) {
+    let component = p.pending
+    if p.at(.UnderscoreKw) {
+        let match_all = p.pending
+        p.bump()
+        p.reduce(match_all, .MatchAllPattern)
+    } else if pattern_start(p) is .Some(.Record) {
+        parse_pattern_until(mut p, .Record, token_set([.Comma, .RParen]))
+    } else {
+        // A record component's type may be primitive.
+        parse_type_pattern_until(mut p, token_set([.Comma, .RParen]), { mut parser =>
+            let _ = parse_type(mut parser)
+        })
+    }
+    p.reduce(component, .ComponentPattern)
+}
+
+priv fn pattern_start(p: Parser) -> Option<PatternStart> {
+    let lookahead = p.lookahead()
+    lookahead.skip_variable_modifiers()
+    if !lookahead.at_non_void_type_start() {
+        return .None
+    }
+
+    let _ = lookahead.skip_type()
+    if lookahead.at_variable_identifier() {
+        .Some(.Type)
+    } else if lookahead.at(.LParen) {
+        .Some(.Record)
+    } else {
+        .None
+    }
+}

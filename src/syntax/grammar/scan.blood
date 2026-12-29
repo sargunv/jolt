@@ -1,0 +1,234 @@
+namespace jolt
+
+/// Skips a run of annotations, if one starts here.
+pub fn Lookahead.skip_annotations(mut a: Lookahead) -> bool {
+    if !a.at_annotation_start() {
+        return false
+    }
+    a.seek_forward(a.parser.table[a.pos].annotations.to_u64())
+    true
+}
+
+/// Whether an annotation starts here (`@interface` starts a declaration).
+priv fn Lookahead.at_annotation_start(a: Lookahead) -> bool {
+    starts_annotation(a.kind(), a.nth(1))
+}
+
+/// Skips a run of annotations and modifiers.
+pub fn Lookahead.skip_type_modifiers(mut a: Lookahead) {
+    a.seek_forward(a.parser.table[a.pos].modifiers.to_u64())
+}
+
+pub fn Lookahead.skip_variable_modifiers(mut a: Lookahead) {
+    loop {
+        if a.skip_annotations() {
+            continue
+        }
+
+        if a.eat(.FinalKw) {
+            continue
+        }
+
+        return
+    }
+}
+
+pub fn Lookahead.skip_type(mut a: Lookahead) -> bool {
+    if !a.skip_type_base() {
+        return false
+    }
+
+    loop {
+        let checkpoint = a.checkpoint()
+        let _ = a.skip_annotations()
+        if a.at(.LBracket) && a.nth(1) == .RBracket {
+            a.bump()
+            a.bump()
+        } else {
+            a.rewind(checkpoint)
+            return true
+        }
+    }
+}
+
+pub fn Lookahead.skip_type_base(mut a: Lookahead) -> bool {
+    let _ = a.skip_annotations()
+
+    if a.at_primitive_type_start() {
+        a.bump()
+        return true
+    }
+
+    if !a.at_name_segment() {
+        return false
+    }
+
+    a.bump()
+    let _ = a.skip_type_arguments()
+
+    while a.at(.Dot) {
+        let checkpoint = a.checkpoint()
+        a.bump()
+        let _ = a.skip_annotations()
+        if !a.at_name_segment() {
+            a.rewind(checkpoint)
+            break
+        }
+
+        a.bump()
+        let _ = a.skip_type_arguments()
+    }
+
+    true
+}
+
+pub fn Lookahead.skip_cast_type(mut a: Lookahead) -> bool {
+    let _ = a.skip_annotations()
+    if !a.at_type_start() {
+        return false
+    }
+
+    if !a.skip_type() {
+        return false
+    }
+
+    loop {
+        let checkpoint = a.checkpoint()
+        if !a.eat(.Amp) {
+            return true
+        }
+
+        let _ = a.skip_annotations()
+        if !a.at_type_start() || !a.skip_type() {
+            a.rewind(checkpoint)
+            return true
+        }
+    }
+}
+
+pub fn Lookahead.skip_type_arguments(mut a: Lookahead) -> bool {
+    if !a.eat(.Lt) {
+        return false
+    }
+
+    a.generic_depth += 1
+    while !a.at_eof() && !a.at_type_argument_close() {
+        if !a.skip_type_argument() {
+            while !is_type_argument_recovery_boundary(a.kind()) {
+                let _ = a.skip_annotations()
+                if is_type_argument_value_start(a.kind()) {
+                    let _ = a.skip_type_argument()
+                    break
+                }
+                if is_type_argument_recovery_boundary(a.kind()) {
+                    break
+                }
+                a.bump()
+            }
+        }
+
+        if !a.eat(.Comma) {
+            break
+        }
+    }
+
+    let _ = a.eat_type_argument_close()
+    a.generic_depth -= 1
+    true
+}
+
+pub fn Lookahead.skip_type_parameters(mut a: Lookahead) -> bool {
+    if !a.eat(.Lt) {
+        return false
+    }
+
+    while !a.at_eof() && !a.at_type_argument_close() {
+        let _ = a.skip_annotations()
+        a.bump()
+
+        if a.eat(.ExtendsKw) {
+            let _ = a.skip_type()
+            while a.eat(.Amp) {
+                let _ = a.skip_type()
+            }
+        }
+
+        if !a.eat(.Comma) {
+            break
+        }
+    }
+
+    let _ = a.eat_type_argument_close()
+    true
+}
+
+priv fn Lookahead.skip_type_argument(mut a: Lookahead) -> bool {
+    // Past the depth limit the consuming parser recovers anyway; failing
+    // here keeps every scan bounded.
+    if a.generic_depth > MAX_DEPTH {
+        return false
+    }
+
+    let _ = a.skip_annotations()
+    if a.eat(.Question) {
+        if a.eat(.ExtendsKw) || a.eat(.SuperKw) {
+            let _ = a.skip_type()
+        }
+        true
+    } else {
+        a.skip_type()
+    }
+}
+
+priv fn Lookahead.at_type_argument_close(a: Lookahead) -> bool {
+    is_gt_family(a.kind())
+}
+
+/// Consumes one `>`, which may be the first character of a longer token.
+priv fn Lookahead.eat_type_argument_close(mut a: Lookahead) -> bool {
+    let kind = a.kind()
+    if kind == .Gt {
+        a.bump()
+    } else if is_gt_family(kind) {
+        a.split += 1
+    } else {
+        return false
+    }
+    true
+}
+
+pub fn Lookahead.at_name_segment(a: Lookahead) -> bool {
+    a.at(.Identifier)
+}
+
+pub fn Lookahead.at_variable_identifier(a: Lookahead) -> bool {
+    (a.kind() is .Identifier | .UnderscoreKw)
+}
+
+pub fn Lookahead.at_type_start(a: Lookahead) -> bool {
+    a.at_non_void_type_start() || a.at(.VoidKw)
+}
+
+pub fn Lookahead.at_non_void_type_start(a: Lookahead) -> bool {
+    a.at_name_segment() || a.at_primitive_type_start()
+}
+
+pub fn Lookahead.at_primitive_type_start(a: Lookahead) -> bool {
+    is_primitive_type_start(a.kind())
+}
+
+pub fn Lookahead.starts_expression(a: Lookahead) -> bool {
+    let kind = a.kind()
+    (kind is .Identifier | .UnderscoreKw | .ThisKw | .SuperKw | .SwitchKw | .NewKw | .LParen)
+        || is_unary_operator(kind) || is_literal_expression_start(kind)
+        || a.starts_primitive_or_void_class_literal()
+}
+
+pub fn Lookahead.starts_expression_not_plus_minus(a: Lookahead) -> bool {
+    a.starts_expression()
+        && !(a.kind() is .Plus | .Minus | .PlusPlus | .MinusMinus)
+}
+
+pub fn Lookahead.starts_literal_expression(a: Lookahead) -> bool {
+    is_literal_expression_start(a.kind())
+}

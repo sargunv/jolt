@@ -4,14 +4,14 @@
   "runs": 5,
   "files": 9206,
   "bytes": 52549613,
-  "machine": "Apple M6, 12 threads, Darwin",
-  "commit": "3cc71f8a",
-  "date": "2026-12-12",
+  "machine": "AMD Ryzen 7 7840U w/ Radeon  780M Graphics, 16 threads, Linux",
+  "commit": "3f75e1ce",
+  "date": "2026-12-29",
   "medianSeconds": {
-    "jolt": 0.4086,
-    "jolt, 1 thread": 1.8958,
-    "jolt (dprint)": 0.7369,
-    "google-java-format": 10.5707,
-    "prettier-java": 19.3947
+    "jolt": 0.1672,
+    "jolt, 1 thread": 1.2642,
+    "jolt (dprint)": 0.5737,
+    "google-java-format": 24.8713,
+    "prettier-java": 43.9339
   }
 }

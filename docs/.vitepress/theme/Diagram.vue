@@ -1,18 +1,18 @@
 <script setup lang="ts">
-defineProps<{ name: "crates" | "pipeline" }>();
+defineProps<{ name: "packages" | "pipeline" }>();
 </script>
 
 <template>
   <figure class="diagram">
     <svg
-      v-if="name === 'crates'"
-      viewBox="0 0 580 212"
+      v-if="name === 'packages'"
+      viewBox="0 0 580 142"
       role="img"
-      aria-label="Crate dependency diagram: jolt_cli and jolt_fmt_dprint depend on jolt_config and jolt_formatter; jolt_config depends on jolt_formatter; jolt_formatter depends on jolt_java_syntax and jolt_syntax; jolt_java_syntax depends on jolt_syntax."
+      aria-label="jolt_cli and jolt_plugin both depend on jolt."
     >
       <defs>
         <marker
-          id="jolt-arrow-crates"
+          id="jolt-arrow-packages"
           viewBox="0 0 8 8"
           refX="7"
           refY="4"
@@ -24,39 +24,19 @@ defineProps<{ name: "crates" | "pipeline" }>();
         </marker>
       </defs>
 
-      <!-- Connectors -->
-      <path d="M156 34 H180 V106 H156" class="edge" />
-      <path d="M180 34 H202" class="edge" marker-end="url(#jolt-arrow-crates)" />
-      <path d="M180 106 H202" class="edge" marker-end="url(#jolt-arrow-crates)" />
-      <path d="M278 54 V84" class="edge" marker-end="url(#jolt-arrow-crates)" />
-      <path d="M352 106 H398" class="edge" marker-end="url(#jolt-arrow-crates)" />
-      <path d="M484 126 V156" class="edge" marker-end="url(#jolt-arrow-crates)" />
-      <path d="M278 126 V178 H398" class="edge" marker-end="url(#jolt-arrow-crates)" />
-
-      <!-- Nodes -->
+      <path d="M200 34 H260 V70 H318" class="edge" marker-end="url(#jolt-arrow-packages)" />
+      <path d="M200 106 H260 V70" class="edge" />
       <g class="node">
-        <rect x="8" y="14" width="148" height="40" rx="3" />
-        <text x="82" y="34">jolt_cli</text>
+        <rect x="52" y="14" width="148" height="40" rx="3" />
+        <text x="126" y="34">jolt_cli</text>
       </g>
       <g class="node">
-        <rect x="8" y="86" width="148" height="40" rx="3" />
-        <text x="82" y="106">jolt_fmt_dprint</text>
-      </g>
-      <g class="node">
-        <rect x="204" y="14" width="148" height="40" rx="3" />
-        <text x="278" y="34">jolt_config</text>
+        <rect x="52" y="86" width="148" height="40" rx="3" />
+        <text x="126" y="106">jolt_plugin</text>
       </g>
       <g class="node accent">
-        <rect x="204" y="86" width="148" height="40" rx="3" />
-        <text x="278" y="106">jolt_formatter</text>
-      </g>
-      <g class="node">
-        <rect x="400" y="86" width="168" height="40" rx="3" />
-        <text x="484" y="106">jolt_java_syntax</text>
-      </g>
-      <g class="node">
-        <rect x="400" y="158" width="168" height="40" rx="3" />
-        <text x="484" y="178">jolt_syntax</text>
+        <rect x="320" y="50" width="208" height="40" rx="3" />
+        <text x="424" y="70">jolt</text>
       </g>
     </svg>
 
@@ -64,7 +44,7 @@ defineProps<{ name: "crates" | "pipeline" }>();
       v-else
       viewBox="0 0 580 288"
       role="img"
-      aria-label="Formatting pipeline: source is lexed into tokens and trivia, parsed and built into a SyntaxTree, analyzed by comment placement and formatter-ignore scan, converted by Formatter::node rules into a Doc arena, and written by the printer in chunks to a Sink."
+      aria-label="Formatting pipeline: source is lexed into tokens and trivia, parsed and built into a Tree, analyzed by comment placement and formatter-ignore scan, converted by Formatter.node rules into a Doc arena, and written by the printer in chunks to a callback."
     >
       <defs>
         <marker
@@ -116,7 +96,7 @@ defineProps<{ name: "crates" | "pipeline" }>();
       </g>
       <g class="node accent">
         <rect x="424" y="22" width="144" height="36" rx="3" />
-        <text x="496" y="40">SyntaxTree</text>
+        <text x="496" y="40">Tree</text>
       </g>
 
       <!-- Row 2 nodes -->
@@ -132,7 +112,7 @@ defineProps<{ name: "crates" | "pipeline" }>();
       <!-- Row 3 nodes -->
       <g class="node">
         <rect x="68" y="166" width="208" height="36" rx="3" />
-        <text x="172" y="184">Formatter::node</text>
+        <text x="172" y="184">Formatter.node</text>
       </g>
       <g class="node accent">
         <rect x="356" y="166" width="156" height="36" rx="3" />
@@ -146,7 +126,7 @@ defineProps<{ name: "crates" | "pipeline" }>();
       </g>
       <g class="node accent">
         <rect x="356" y="238" width="156" height="36" rx="3" />
-        <text x="434" y="256">Sink</text>
+        <text x="434" y="256">callback</text>
       </g>
     </svg>
   </figure>

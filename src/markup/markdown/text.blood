@@ -1,0 +1,93 @@
+namespace jolt
+
+priv const PLACEHOLDER: str = "\u{fffc}"
+
+priv struct Segment {
+    priv start: u64
+    priv span: MarkSpan
+    priv kind: MarkKind
+}
+
+/// The Markdown input seen by javadoc has one placeholder per inline
+/// tag. Segment boundaries translate its offsets back to original lines,
+/// even when a placeholder spans several lines of Java.
+pub struct MdText {
+    priv text: str = ""
+    priv segments: Vec<Segment> = []
+    priv newlines: Vec<u64> = []
+    priv ends_mid_line: bool = false
+}
+
+priv fn MdText.newline(mut m: MdText) {
+    m.newlines.push(m.text.len())
+    m.text.push("\n")
+}
+
+priv fn markdown_text(source: str, lines: [DocLine], nodes: [Mark]) -> MdText {
+    let m = MdText {}
+    for node in nodes {
+        let span = node.span
+        let kind = node.kind
+        if kind is .Text {
+            for line in span.start.line..=span.end.line {
+                let piece = line_piece(lines, span, line)
+                let base = lines[line].text.start
+                let part = word_span(line, piece.start - base, piece.end - base)
+                m.segments.push(Segment { start: m.text.len(), span: part, kind })
+                m.text.push(piece.text(source))
+                if line < span.end.line { m.newline() }
+            }
+        } else {
+            m.segments.push(Segment { start: m.text.len(), span, kind })
+            if kind is .Inline(name, _) && line_piece(lines, name, name.start.line).text(source) == "{@snippet" {
+                if !m.text.is_empty() && !m.text.ends_with("\n") { m.newline() }
+                m.text.push("<!--\u{fffc}-->")
+            } else { m.text.push(PLACEHOLDER) }
+        }
+    }
+    if !nodes.is_empty() {
+        let last = nodes[nodes.len() - 1]
+        let end = last.span.end
+        m.ends_mid_line = last.kind is .Text && end.off < lines[end.line].text.text(source).len()
+    }
+    move m
+}
+
+pub fn MdText.pos(m: MdText, offset: u64) -> Pos {
+    let i = std.slice.partition_point(m.segments.view_of(), { s => s.start <= offset })
+    let seg = m.segments[i - 1]
+    let pos = seg.span.start
+    if seg.kind is .Text { pos.off += offset - seg.start }
+    pos
+}
+
+pub fn MdText.end(m: MdText, offset: u64) -> Pos {
+    if offset > 0 {
+        let i = std.slice.partition_point(m.segments.view_of(), { s => s.start < offset })
+        let seg = m.segments[i - 1]
+        if !(seg.kind is .Text) { return seg.span.end }
+    }
+    m.pos(offset)
+}
+
+pub fn MdText.inline_at(m: MdText, offset: u64) -> Option<(MarkSpan, u64)> {
+    let i = std.slice.partition_point(m.segments.view_of(), { s => s.start < offset })
+    if i < m.segments.len() && m.segments[i].start == offset &&
+        m.segments[i].kind is .Inline(name, .Some(index)) { return .Some((name, index)) }
+    .None
+}
+
+pub fn MdText.erroneous_before(m: MdText, offset: u64) -> bool {
+    let i = std.slice.partition_point(m.segments.view_of(), { s => s.start < offset })
+    i > 0 && m.segments[i - 1].kind is .Erroneous && m.segments[i - 1].start + PLACEHOLDER.len() == offset
+}
+
+pub fn MdText.newline_before(m: MdText, offset: u64) -> Option<u64> {
+    let i = std.slice.partition_point(m.newlines.view_of(), { n => n < offset })
+    if i == 0 { .None } else { .Some(m.newlines[i - 1]) }
+}
+
+pub fn MdText.newline_after(m: MdText, offset: u64) -> Option<u64> {
+    let i = std.slice.partition_point(m.newlines.view_of(), { n => n < offset })
+    m.newlines.get_cloned(i)
+}

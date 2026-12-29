@@ -1,0 +1,10 @@
+formatted:
+class Example {
+  void method() {
+    call(xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx ? true : false);
+    next();
+  }
+}
+
+diagnostics:
+(none)

@@ -1,9 +1,0 @@
----
-source: crates/jolt_formatter/tests/corpus.rs
-expression: snapshot
----
-formatted:
-
-
-diagnostics:
-(none)

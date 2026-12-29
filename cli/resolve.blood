@@ -1,0 +1,156 @@
+namespace jolt_cli
+
+@derive(Copy)
+priv struct Directory {
+    priv start: u64
+    priv end: u64
+    priv root: bool
+}
+
+priv struct Settings {
+    priv format: jolt.FormatConfig = jolt.FormatConfig {}
+    priv include: Option<u64> = .None
+    priv excludes: Vec<u64> = []
+    priv sources: Vec<u64> = []
+}
+
+priv fn Settings.apply(mut s: Settings, project: Project, index: u64) {
+    s.format.apply(project.format)
+    if project.include.is_some() { s.include = .Some(index) }
+    if project.exclude.is_some() { s.excludes.push(index) }
+    if index != 0 { s.sources.push(index) }
+}
+
+priv fn load_project(base: view str, path: str) -> Project needs { std.sys.Fs } fails { Problem } {
+    try {
+        let text = read_text(path)?
+        parse_project(base, path, text)?
+    } catch {
+        Problem { message } => fail Problem { message: "$path: $message" }
+    }
+}
+
+/// Discovery is completed before sending file jobs to workers. Cache
+/// each directory, including errors, and share its settings by ID.
+/// Project zero contains the command-line overrides.
+priv struct Resolver {
+    priv projects: Vec<Project>
+    priv dirs: Map<str, Result<Directory, Problem>> = Map.new()
+    priv resolved: Map<(str, str), Result<u64, Problem>> = Map.new()
+    priv settings: Vec<Settings> = []
+    priv fixed: bool = false
+}
+
+priv fn command_globs(patterns: [str]) -> Option<Vec<Glob>> fails { Problem } {
+    if patterns.len() == 0 { return .None }
+    let globs = Vec.with_capacity<Glob>(patterns.len())
+    for pattern in patterns { globs.push(project_glob(pattern)?) }
+    .Some(move globs)
+}
+
+priv fn resolver(cwd: str, args: FormatArgs) -> Resolver needs { std.sys.Fs } fails { Problem } {
+    let flags = Project {
+        base: cwd.clone(), origin: "command line"
+        include: command_globs(args.include)?
+        exclude: command_globs(args.exclude)?
+    }
+    if args.line_width is .Some(n) && !flags.format.set_width(.LineWidth, n) {
+        fail Problem { message: "--line-width must be between 1 and 65535" }
+    }
+    if args.indent_width is .Some(n) && !flags.format.set_width(.IndentWidth, n) {
+        fail Problem { message: "--indent-width must be between 1 and 255" }
+    }
+    if args.use_tabs is .Some(toggle) { flags.format.use_tabs = .Some(toggle.on) }
+    let r = Resolver { projects: [move flags], fixed: args.no_config || args.config.is_some() }
+    if r.fixed {
+        let s = Settings {}
+        if args.config is .Some(name) {
+            let path = absolute(cwd, name)
+            if !is_file(path) { fail Problem { message: "$path: config file does not exist" } }
+            let base: view str = parent(path) ?? cwd
+            r.projects.push(load_project(base, path)?)
+            s.apply(r.projects[1], 1)
+        }
+        s.apply(r.projects[0], 0)
+        r.settings.push(move s)
+    }
+    move r
+}
+
+priv fn Resolver.load(mut r: Resolver, dir: str) -> Directory needs { std.sys.Fs } fails { Problem } {
+    let start = r.projects.len()
+    let root = false
+    for file in CONFIG_FILES {
+        let path = join(dir, file)
+        if is_file(path) {
+            let p = load_project(dir, path)?
+            if p.root { root = true }
+            r.projects.push(move p)
+        }
+    }
+    for marker in VCS {
+        if std.sys.Fs.exists(join(dir, marker)) ?? false { root = true; break }
+    }
+    Directory { start, end: r.projects.len(), root }
+}
+
+priv fn Resolver.discover(mut r: Resolver, dir: str, fallback: str) -> Settings needs { std.sys.Fs } fails { Problem } {
+    let path: view str = dir
+    let stack: Vec<u64> = []
+    let limit: Option<u64> = .None
+    loop {
+        let index = if r.dirs.index_of_str_opt(path) is .Some(i) { i } else {
+            let loaded = try r.load(path.to_owned())
+            r.dirs.ensure_str(path, move loaded)
+        }
+        stack.push(index)
+        if path == fallback { limit = .Some(stack.len()) }
+        match r.dirs.values_view()[index] {
+            .Err(problem) => fail Problem { message: problem.message.clone() }
+            .Ok(d) if d.root => { limit = .None; break }
+            _ => {}
+        }
+        let .Some(above) = parent(path) else { break }
+        path = above
+    }
+    if limit is .Some(n) { stack.truncate(n) }
+    let s = Settings {}
+    while (try stack.pop()).ok() is .Some(i) {
+        if r.dirs.values_view()[i] is .Ok(d) {
+            for j in d.start..d.end { s.apply(r.projects[j], j) }
+        }
+    }
+    s.apply(r.projects[0], 0)
+    move s
+}
+
+priv fn resolve_settings(mut r: Resolver, dir: view str, target: view str) -> u64 needs { std.sys.Fs } fails { Problem } {
+    if r.fixed { return 0 }
+    let fallback = if below(target, r.projects[0].base).is_some() { r.projects[0].base.clone() } else { target.to_owned() }
+    let key = (dir.to_owned(), move fallback)
+    let index = if r.resolved.index_of_opt(key) is .Some(i) { i } else {
+        let result: Result<u64, Problem> = try {
+            let s = r.discover(key.0, key.1)?
+            r.settings.push(move s)
+            r.settings.len() - 1
+        }
+        r.resolved.ensure(move key, move result)
+    }
+    match r.resolved.values_view()[index] {
+        .Err(problem) => fail Problem { message: problem.message.clone() }
+        .Ok(id) => id
+    }
+}
+
+priv fn selected(r: Resolver, index: u64, path: str, named: bool) -> bool {
+    let s = r.settings[index]
+    if !named && s.include is .Some(id) {
+        let project = r.projects[id]
+        if project.include is .Some(globs) && !matches(globs, path, project.base) { return false }
+    }
+    for id in s.excludes {
+        let project = r.projects[id]
+        if project.exclude is .Some(globs) && matches(globs, path, project.base) { return false }
+    }
+    true
+}

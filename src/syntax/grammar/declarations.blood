@@ -1,0 +1,917 @@
+namespace jolt
+
+// Type, member, and parameter declarations.
+/// Whether a variable may be the unnamed variable `_`.
+@derive(Copy, Eq)
+priv enum Unnamed {
+    Allowed
+    Forbidden
+}
+
+priv fn parse_type_declaration(mut p: Parser) {
+    let type_decl = p.pending
+    parse_modifier_list(mut p, .Type)
+
+    let kind: Kind = if p.at(.At) && p.nth(1) == .InterfaceKw {
+        p.bump()
+        p.bump()
+        .AnnotationInterfaceDeclaration
+    } else if p.eat(.ClassKw) {
+        .ClassDeclaration
+    } else if p.eat(.InterfaceKw) {
+        .InterfaceDeclaration
+    } else if p.eat(.EnumKw) {
+        .EnumDeclaration
+    } else if p.eat_contextual("record") {
+        .RecordDeclaration
+    } else {
+        p.error_expected("expected top-level type declaration")
+        recover_top_level(mut p)
+        p.reduce(type_decl, .Bogus)
+        return
+    }
+
+    let type_name = p.pos
+    expect_type_identifier(mut p, "expected type name")
+    parse_type_declaration_header(mut p, kind)
+    parse_type_body(mut p, body_kind_for_type(kind), .Some(type_name))
+    p.reduce(type_decl, kind)
+}
+
+priv fn parse_type_body(mut p: Parser, kind: Kind, type_name: Option<u64>) {
+    let body = p.pending
+    if !p.at(.LBrace) {
+        p.error_expected("expected type body")
+        let members = p.pending
+        p.reduce(members, type_body_member_list_kind(kind))
+        p.reduce(body, kind)
+        let _ = p.eat(.Semicolon)
+        return
+    }
+
+    p.bump()
+
+    if kind == .EnumBody {
+        parse_enum_body_contents(mut p, type_name)
+    } else if kind == .AnnotationInterfaceBody {
+        parse_annotation_interface_body_contents(mut p)
+    } else {
+        let members = p.pending
+        let guard = std.u64.MAX
+        while !p.at(.RBrace) && p.advance_loop(mut guard) {
+            parse_body_declaration(mut p, kind, type_name)
+        }
+        p.reduce(members, type_body_member_list_kind(kind))
+    }
+
+    p.expect(.RBrace, "expected `}` after type body")
+    p.reduce(body, kind)
+}
+
+priv fn parse_empty_declaration(mut p: Parser) {
+    let empty = p.pending
+    p.expect(.Semicolon, "expected `;`")
+    p.reduce(empty, .EmptyDeclaration)
+}
+
+priv fn parse_compact_member_declaration(mut p: Parser) {
+    if starts_method_declaration(p) {
+        parse_method_declaration(mut p)
+    } else {
+        parse_field_declaration(mut p)
+    }
+}
+
+/// The modifiers of a declaration; a modifier `context` does not allow is
+/// a `Bogus`.
+priv fn parse_modifier_list(mut p: Parser, context: ModifierContext) {
+    let modifiers = p.pending
+    let start = p.pos
+
+    let guard = std.u64.MAX
+    while p.advance_loop(mut guard) {
+        if starts_annotation(p.current(), p.nth(1)) {
+            parse_annotation(mut p)
+        } else if p.table[p.pos].modifier_width > 0 {
+            if context.allows(p.current()) {
+                bump_type_modifier(mut p)
+            } else {
+                let error = p.pending
+                p.error_unexpected(context.invalid_message())
+                bump_type_modifier(mut p)
+                p.reduce(error, .Bogus)
+            }
+        } else {
+            break
+        }
+    }
+
+    if p.pos != start {
+        p.reduce(modifiers, .ModifierList)
+    }
+}
+
+priv fn parse_annotations(mut p: Parser, optional: bool = false) {
+    let annotations = p.pending
+    let guard = std.u64.MAX
+    while starts_annotation(p.current(), p.nth(1)) && p.advance_loop(mut guard) {
+        parse_annotation(mut p)
+    }
+    if !optional || p.pending != annotations { p.reduce(annotations, .AnnotationList) }
+}
+
+priv fn parse_parameter_annotations(mut p: Parser) {
+    let modifiers = p.pending
+    let guard = std.u64.MAX
+    while p.advance_loop(mut guard) {
+        if starts_annotation(p.current(), p.nth(1)) {
+            parse_annotation(mut p)
+        } else if p.table[p.pos].modifier_width > 0 {
+            parse_bogus_parameter_modifier(mut p)
+        } else {
+            break
+        }
+    }
+    p.reduce(modifiers, .ParameterModifierList)
+}
+
+priv fn parse_bogus_parameter_modifier(mut p: Parser) {
+    let bogus = p.pending
+    p.error_unexpected("invalid parameter modifier")
+    bump_type_modifier(mut p)
+    p.reduce(bogus, .Bogus)
+}
+
+priv fn parse_annotation(mut p: Parser) {
+    let annotation = p.pending
+    p.expect(.At, "expected `@`")
+    let _ = consume_qualified_name_required(mut p)
+    if p.at(.LParen) {
+        let arguments = p.pending
+        p.bump()
+        parse_annotation_element_values(mut p, .RParen)
+        p.expect(.RParen, "expected `)` after annotation arguments")
+        p.reduce(arguments, .AnnotationArgumentList)
+    }
+    p.reduce(annotation, .Annotation)
+}
+
+priv fn parse_type_declaration_header(mut p: Parser, kind: Kind) {
+    match kind {
+        .ClassDeclaration => {
+            parse_optional_type_parameter_list(mut p)
+            parse_optional_extends_clause(mut p)
+            parse_optional_implements_clause(mut p)
+            parse_optional_permits_clause(mut p)
+        }
+        .InterfaceDeclaration => {
+            parse_optional_type_parameter_list(mut p)
+            parse_optional_extends_clause(mut p)
+            parse_optional_permits_clause(mut p)
+        }
+        .EnumDeclaration => {
+            parse_optional_implements_clause(mut p)
+        }
+        .RecordDeclaration => {
+            parse_optional_type_parameter_list(mut p)
+            parse_record_header(mut p)
+            parse_optional_implements_clause(mut p)
+        }
+        _ => {}
+    }
+}
+
+priv fn parse_optional_type_parameter_list(mut p: Parser) {
+    if !p.at(.Lt) {
+        return
+    }
+
+    let list = p.pending
+    p.bump()
+    let parameters = p.pending
+    parse_comma_separated(mut p,
+        "expected type parameter",
+        { q => at_type_argument_close(q) }
+        { mut parser => parse_type_parameter(mut parser); .Parsed }
+    )
+    p.reduce(parameters, .TypeParameterSeparatedList)
+    if !eat_type_argument_close(mut p) {
+        p.error_expected("expected `>` after type parameters")
+    }
+    p.reduce(list, .TypeParameterList)
+}
+
+priv fn parse_type_parameter(mut p: Parser) {
+    let parameter = p.pending
+    parse_annotations(mut p)
+    if !at_type_identifier(p)
+        && !p.at(.Identifier)
+        && !(p.current() is .Comma)
+        && !at_type_argument_close(p)
+        && !p.at_eof()
+    {
+        p.error_expected("expected type parameter name")
+        while !p.at_eof()
+            && !p.at(.Comma)
+            && !at_type_argument_close(p)
+        {
+            p.bump()
+        }
+        p.reduce(parameter, .TypeParameter)
+        return
+    }
+    expect_type_identifier(mut p, "expected type parameter name")
+    if p.at(.ExtendsKw) {
+        let bounds = p.pending
+        p.bump()
+        parse_compound_type(mut p, .Bound)
+        p.reduce(bounds, .TypeBoundList)
+    }
+    p.reduce(parameter, .TypeParameter)
+}
+
+priv fn parse_optional_extends_clause(mut p: Parser) {
+    if !p.at(.ExtendsKw) {
+        return
+    }
+
+    let clause = p.pending
+    p.bump()
+    parse_type_list_until_clause_end(mut p)
+    p.reduce(clause, .ExtendsClause)
+}
+
+priv fn parse_optional_implements_clause(mut p: Parser) {
+    if !p.at(.ImplementsKw) {
+        return
+    }
+
+    let clause = p.pending
+    p.bump()
+    parse_type_list_until_clause_end(mut p)
+    p.reduce(clause, .ImplementsClause)
+}
+
+priv fn parse_optional_permits_clause(mut p: Parser) {
+    if !p.at_contextual("permits") {
+        return
+    }
+
+    let clause = p.pending
+    p.bump()
+    parse_type_name_list_until_clause_end(mut p)
+    p.reduce(clause, .PermitsClause)
+}
+
+priv fn parse_type_list_until_clause_end(mut p: Parser) {
+    if p.at_eof() || at_header_clause_end(p) {
+        p.error_expected("expected type")
+        return
+    }
+    let types = p.pending
+    parse_comma_separated(mut p, "expected type", { q => at_header_clause_end(q) }, { mut parser =>
+        parse_class_type(mut parser)
+        .Parsed
+    })
+    p.reduce(types, .TypeList)
+}
+
+priv fn parse_type_name_list_until_clause_end(mut p: Parser) {
+    if p.at_eof() || at_header_clause_end(p) {
+        p.error_expected("expected name")
+        return
+    }
+    let names = p.pending
+    parse_comma_separated(mut p, "expected name", { q => at_header_clause_end(q) }, { mut parser =>
+        let _ = consume_qualified_name_required(mut parser)
+        .Parsed
+    })
+    p.reduce(names, .NameList)
+}
+
+priv fn parse_record_header(mut p: Parser) {
+    if !p.eat(.LParen) {
+        p.error_expected("expected record header")
+        return
+    }
+
+    if !p.at(.RParen) {
+        let list = p.pending
+        parse_comma_separated(mut p,
+            "expected record component",
+            { parser => parser.at(.RParen) }
+            { mut parser => parse_record_component(mut parser); .Parsed }
+        )
+        p.reduce(list, .RecordComponentList)
+    }
+
+    p.expect(.RParen, "expected `)` after record header")
+}
+
+priv fn parse_record_component(mut p: Parser) {
+    let component = p.pending
+    parse_parameter_annotations(mut p)
+    let _ = parse_type(mut p)
+    parse_annotations(mut p)
+    let _ = p.eat(.Ellipsis)
+    p.expect(.Identifier, "expected record component name")
+    p.reduce(component, .RecordComponent)
+}
+
+priv fn parse_body_declaration(mut p: Parser, body_kind: Kind, type_name: Option<u64>) {
+    if p.at(.Semicolon) {
+        parse_empty_declaration(mut p)
+        return
+    }
+
+    // Body members are the recursive owners of nested type bodies.
+    let parsed = p.nested({ mut parser =>
+        if body_kind == .ClassBody || body_kind == .RecordBody {
+            parse_class_body_declaration_contents(mut parser, body_kind, type_name)
+        } else {
+            parse_member_declaration(mut parser, type_name, false)
+        }
+    })
+    if parsed.is_none() {
+        let _ = p.recover_too_deep(body_stops())
+    }
+}
+
+priv fn parse_class_body_declaration_contents(mut p: Parser, body_kind: Kind, type_name: Option<u64>) {
+    if p.at(.LBrace) {
+        let initializer = p.pending
+        parse_block(mut p)
+        p.reduce(initializer, .InstanceInitializer)
+        return
+    }
+
+    if p.at(.StaticKw) && p.nth(1) == .LBrace {
+        let initializer = p.pending
+        p.bump()
+        parse_block(mut p)
+        p.reduce(initializer, .StaticInitializer)
+        return
+    }
+
+    if body_kind == .RecordBody && starts_compact_constructor(p, type_name) {
+        parse_compact_constructor_declaration(mut p)
+    } else {
+        parse_member_declaration(mut p, type_name, false)
+    }
+}
+
+priv fn parse_member_declaration(mut p: Parser, type_name: Option<u64>, annotation_body: bool) {
+    if starts_type_declaration(p) {
+        parse_type_declaration(mut p)
+        return
+    }
+
+    if annotation_body && starts_annotation_element(p) {
+        parse_annotation_element(mut p)
+        return
+    }
+
+    if starts_constructor(p, type_name) {
+        parse_constructor_declaration(mut p)
+        return
+    }
+
+    if starts_method_declaration(p) {
+        parse_method_declaration(mut p)
+    } else if starts_field_declaration(p) {
+        parse_field_declaration(mut p)
+    } else {
+        let error = p.pending
+        p.error_unexpected("unexpected token in type body")
+        consume_body_member_fragment(mut p)
+        p.reduce(error, .Bogus)
+    }
+}
+
+priv fn parse_field_declaration(mut p: Parser) {
+    let field = p.pending
+    parse_modifier_list(mut p, .Field)
+    let _ = parse_type(mut p)
+    parse_variable_declarator_list_until(mut p, token_set([.Semicolon]), .Forbidden)
+    p.expect(.Semicolon, "expected `;` after field declaration")
+    p.reduce(field, .FieldDeclaration)
+}
+
+/// The declarators of a field or local variable declaration.
+priv fn parse_variable_declarator_list_until(mut p: Parser, stops: TokenSet, unnamed: Unnamed) {
+    let list = p.pending
+    // Unguarded: every further iteration first eats a `,`.
+    loop {
+        parse_variable_declarator_until(mut p, stops, unnamed)
+        if p.at_any(stops) {
+            break
+        }
+        if !p.eat(.Comma) {
+            break
+        }
+    }
+    p.reduce(list, .VariableDeclaratorList)
+}
+
+priv fn parse_variable_declarator_until(mut p: Parser, stops: TokenSet, unnamed: Unnamed) {
+    let declarator = p.pending
+    let lookahead = p.lookahead()
+    let has_name = match unnamed {
+        .Allowed => lookahead.at_variable_identifier()
+        .Forbidden => lookahead.at_name_segment()
+    }
+    let at_boundary = p.at_eof()
+        || p.at(.Comma)
+        || p.at(.RBrace)
+        || p.at_any(stops)
+    if !has_name
+        && !at_boundary
+        && !(p.current() is .Assign | .LBracket)
+    {
+        p.error_expected("expected variable name")
+        while !p.at_eof()
+            && !p.at(.Comma)
+            && !p.at(.RBrace)
+            && !p.at_any(stops)
+        {
+            p.bump()
+        }
+        p.reduce(declarator, .VariableDeclarator)
+        return
+    }
+    parse_variable_declarator_id(mut p, unnamed)
+    if p.eat(.Assign) {
+        parse_variable_initializer_until(mut p, stops)
+    }
+    p.reduce(declarator, .VariableDeclarator)
+}
+
+priv fn parse_variable_declarator_id(mut p: Parser, unnamed: Unnamed) {
+    match unnamed {
+        .Allowed => expect_variable_identifier(mut p, "expected variable name")
+        .Forbidden => p.expect(.Identifier, "expected variable name")
+    }
+    parse_array_dimensions(mut p)
+}
+
+priv fn parse_variable_initializer_until(mut p: Parser, stops: TokenSet) {
+    let initializer = p.pending
+    if p.at(.LBrace) {
+        parse_array_initializer(mut p)
+    } else {
+        parse_expression_until(mut p, stops.with(.Comma))
+    }
+    p.reduce(initializer, .VariableInitializer)
+}
+
+priv fn parse_method_declaration(mut p: Parser) {
+    let method = p.pending
+    parse_modifier_list(mut p, .Method)
+    parse_optional_type_parameter_list(mut p)
+    parse_annotations(mut p, true)
+    parse_result_type(mut p)
+    p.expect(.Identifier, "expected method name")
+    parse_formal_parameter_section(mut p)
+    parse_array_dimensions(mut p)
+    parse_optional_throws_clause(mut p)
+    parse_method_body(mut p)
+    p.reduce(method, .MethodDeclaration)
+}
+
+priv fn parse_annotation_element(mut p: Parser) {
+    let element = p.pending
+    parse_modifier_list(mut p, .AnnotationElement)
+    let _ = parse_type(mut p)
+    p.expect(.Identifier, "expected annotation element name")
+    p.expect(.LParen, "expected `(`")
+    p.expect(.RParen, "expected `)`")
+    parse_array_dimensions(mut p)
+    if p.at(.DefaultKw) {
+        parse_default_value(mut p)
+    }
+    p.expect(.Semicolon, "expected `;` after annotation element")
+    p.reduce(element, .AnnotationElementDeclaration)
+}
+
+priv fn parse_default_value(mut p: Parser) {
+    let default_value = p.pending
+    p.expect(.DefaultKw, "expected `default`")
+    parse_annotation_element_value(mut p, .Semicolon)
+    p.reduce(default_value, .DefaultValue)
+}
+
+priv fn parse_constructor_declaration(mut p: Parser) {
+    let constructor = p.pending
+    parse_modifier_list(mut p, .Constructor)
+    parse_optional_type_parameter_list(mut p)
+    expect_type_identifier(mut p, "expected constructor name")
+    parse_formal_parameter_section(mut p)
+    parse_optional_throws_clause(mut p)
+    parse_constructor_block(mut p)
+    p.reduce(constructor, .ConstructorDeclaration)
+}
+
+priv fn parse_compact_constructor_declaration(mut p: Parser) {
+    let constructor = p.pending
+    parse_modifier_list(mut p, .Constructor)
+    expect_type_identifier(mut p, "expected compact constructor name")
+    parse_constructor_block(mut p)
+    p.reduce(constructor, .CompactConstructorDeclaration)
+}
+
+priv fn parse_result_type(mut p: Parser) {
+    if p.at(.VoidKw) {
+        parse_void_type(mut p)
+        return
+    }
+    let _ = parse_type(mut p)
+}
+
+priv fn parse_formal_parameter_section(mut p: Parser) {
+    p.expect(.LParen, "expected `(`")
+    if !p.at(.RParen) {
+        let list = p.pending
+        let allow_receiver = true
+        parse_comma_separated(mut p,
+            "expected parameter",
+            // Without its `)`, the list ends where the body or the
+            // enclosing body does.
+            { parser =>
+                at_expression_list_close(parser, .RParen)
+                    || parser.at(.LBrace)
+            },
+            { mut parser =>
+                let element = if parser.at(.Comma) {
+                    let bogus = parser.pending
+                    parser.error_expected("expected parameter")
+                    parser.reduce(bogus, .Bogus)
+                    .Parsed
+                } else if starts_receiver_parameter(parser) {
+                    parse_receiver_parameter_entry(mut parser, !allow_receiver)
+                    .Parsed
+                } else if parse_formal_parameter(mut parser)
+                    && !parser.at(.RParen)
+                    && !parser.at_eof()
+                {
+                    // A varargs parameter must be last, so it decides for
+                    // itself whether a separator may follow.
+                    if parser.eat(.Comma) {
+                        .ConsumedSeparator
+                    } else {
+                        .Stop
+                    }
+                } else {
+                    .Parsed
+                }
+                allow_receiver = false
+                element
+            }
+        )
+        p.reduce(list, .FormalParameterList)
+    }
+    p.expect(.RParen, "expected `)` after parameters")
+}
+
+priv fn parse_receiver_parameter_entry(mut p: Parser, misplaced: bool) {
+    let parameter = p.pending
+    let valid = true
+    if misplaced {
+        p.error("misplaced_receiver_parameter", "receiver parameter must be first")
+        valid = false
+    }
+    parse_annotations(mut p)
+    while p.table[p.pos].modifier_width > 0 {
+        p.error_unexpected("invalid receiver parameter modifier")
+        valid = false
+        bump_type_modifier(mut p)
+        parse_annotations(mut p)
+    }
+    let _ = parse_type(mut p)
+    if p.at(.Identifier) && p.nth(1) == .Dot {
+        p.bump()
+        p.bump()
+    }
+    if !p.at(.ThisKw) {
+        p.error_unexpected("invalid receiver parameter")
+        valid = false
+        while !p.at_eof()
+            && !(p.current() is .ThisKw | .Comma | .RParen)
+        {
+            p.bump()
+        }
+    }
+    let _ = p.eat(.ThisKw)
+    if valid {
+        p.reduce(parameter, .ReceiverParameter)
+    } else {
+        p.reduce(parameter, .Bogus)
+    }
+}
+
+priv fn parse_formal_parameter(mut p: Parser) -> bool {
+    let parameter = p.pending
+    parse_variable_modifiers(mut p)
+    let _ = parse_type(mut p)
+    parse_annotations(mut p)
+    let varargs = p.eat(.Ellipsis)
+    expect_variable_identifier(mut p, "expected parameter name")
+    parse_array_dimensions(mut p)
+    let misplaced_varargs = varargs && !p.at(.RParen) && !p.at_eof()
+    if misplaced_varargs {
+        p.error_expected("varargs parameter must be last")
+        p.reduce(parameter, .Bogus)
+    } else {
+        p.reduce(parameter, .FormalParameter)
+    }
+    varargs
+}
+
+priv fn parse_variable_modifiers(mut p: Parser) {
+    let modifiers = p.pending
+    let guard = std.u64.MAX
+    while p.advance_loop(mut guard) {
+        if starts_annotation(p.current(), p.nth(1)) {
+            parse_annotation(mut p)
+        } else if p.at(.FinalKw) {
+            p.bump()
+        } else if p.table[p.pos].modifier_width > 0 {
+            parse_bogus_parameter_modifier(mut p)
+        } else {
+            break
+        }
+    }
+    p.reduce(modifiers, .ParameterModifierList)
+}
+
+priv fn parse_optional_throws_clause(mut p: Parser) {
+    if !p.at(.ThrowsKw) {
+        return
+    }
+
+    let clause = p.pending
+    p.bump()
+    if p.at_eof()
+        || (p.current() is .LBrace | .Semicolon)
+    {
+        p.error_expected("expected exception type")
+        p.reduce(clause, .ThrowsClause)
+        return
+    }
+    let types = p.pending
+    parse_comma_separated(mut p,
+        "expected exception type",
+        { parser =>
+            (parser.current() is .LBrace | .Semicolon)
+        },
+        { mut parser =>
+            parse_class_type(mut parser)
+            .Parsed
+        }
+    )
+    p.reduce(types, .TypeList)
+    p.reduce(clause, .ThrowsClause)
+}
+
+priv fn parse_method_body(mut p: Parser) {
+    if p.at(.LBrace) {
+        parse_block(mut p)
+    } else if p.at(.Semicolon) {
+        p.bump()
+    } else {
+        p.error_expected("expected method body")
+    }
+}
+
+priv fn parse_constructor_block(mut p: Parser) {
+    let block = p.pending
+    p.expect(.LBrace, "expected constructor body")
+    let entries = p.pending
+    let saw_constructor_invocation = false
+    let guard = std.u64.MAX
+    while !p.at(.RBrace) && p.advance_loop(mut guard) {
+        if starts_constructor_invocation_statement(p) && !saw_constructor_invocation {
+            parse_constructor_invocation(mut p)
+            saw_constructor_invocation = true
+        } else if starts_constructor_invocation_statement(p) {
+            let error = p.pending
+            p.error(
+                "misplaced_constructor_invocation",
+                "constructor body must have at most one explicit constructor invocation"
+            )
+            parse_constructor_invocation(mut p)
+            p.reduce(error, .Bogus)
+        } else {
+            parse_block_statement(mut p)
+        }
+    }
+    p.reduce(entries, .ConstructorBodyEntryList)
+    p.expect(.RBrace, "expected `}` after constructor body")
+    p.reduce(block, .ConstructorBody)
+}
+
+priv fn parse_constructor_invocation(mut p: Parser) {
+    let invocation = p.pending
+    let kind = Kind.ConstructorInvocation
+
+    if p.at(.Lt)
+        || (p.current() is .ThisKw | .SuperKw)
+    {
+        parse_optional_type_argument_list(mut p)
+        if p.at(.ThisKw) || p.at(.SuperKw) {
+            p.bump()
+            parse_argument_list(mut p)
+        } else {
+            kind = Kind.Bogus
+            p.error_expected("expected `this` or `super` in constructor invocation")
+            while !p.at_eof()
+                && !p.at(.Semicolon)
+                && !p.at(.RBrace)
+            {
+                p.bump()
+            }
+        }
+    } else {
+        parse_constructor_invocation_qualifier(mut p)
+        if p.at(.Dot) {
+            p.bump()
+        } else {
+            kind = Kind.Bogus
+            p.error_expected("expected `.` before `super`")
+        }
+        parse_optional_type_argument_list(mut p)
+        if p.at(.SuperKw) {
+            p.bump()
+        } else {
+            kind = Kind.Bogus
+            p.error_expected("expected `super` in constructor invocation")
+        }
+        parse_argument_list(mut p)
+    }
+
+    p.expect(.Semicolon, "expected `;` after constructor invocation")
+    p.reduce(invocation, kind)
+}
+
+priv fn parse_constructor_invocation_qualifier(mut p: Parser) {
+    if starts_expression_name_qualified_constructor_invocation(p) {
+        let _ = consume_qualified_name_required(mut p)
+    } else {
+        parse_constructor_invocation_primary_qualifier(mut p)
+    }
+}
+
+priv fn parse_constructor_invocation_primary_qualifier(mut p: Parser) {
+    let expression = parse_primary_expression(mut p)
+
+    let guard = std.u64.MAX
+    while p.advance_loop(mut guard) {
+        match p.current() {
+            .LParen => {
+                parse_argument_list(mut p)
+                p.reduce(expression.first, .UnqualifiedMethodInvocation)
+                expression = p.complete(expression.first, .MethodInvocationExpression)
+            }
+            .LBracket => {
+                let access = expression.first
+                p.bump()
+                parse_expression_until(mut p, token_set([.RBracket]))
+                p.expect(.RBracket, "expected `]` after array index")
+                expression = p.complete(access, .ArrayAccessExpression)
+            }
+            .Dot if !dot_starts_constructor_super_suffix(p) => {
+                expression = parse_dot_suffix(mut p, expression, false)
+            }
+            _ => break
+        }
+    }
+}
+
+priv fn parse_enum_body_contents(mut p: Parser, type_name: Option<u64>) {
+    if !p.at(.Semicolon) && !p.at(.RBrace) {
+        let list = p.pending
+        // Unguarded: every further iteration first eats a `,`.
+        loop {
+            parse_enum_constant(mut p)
+            if !p.eat(.Comma)
+                || p.at(.Semicolon)
+                || p.at(.RBrace)
+            {
+                break
+            }
+        }
+        p.reduce(list, .EnumConstantList)
+        let _ = p.eat(.Comma)
+    }
+
+    let has_body_separator = p.eat(.Semicolon)
+    let members = p.pending
+    if has_body_separator {
+        let guard = std.u64.MAX
+        while !p.at(.RBrace) && p.advance_loop(mut guard) {
+            parse_body_declaration(mut p, .ClassBody, type_name)
+        }
+    }
+    p.reduce(members, .ClassBodyMemberList)
+}
+
+priv fn parse_enum_constant(mut p: Parser) {
+    let constant = p.pending
+    parse_annotations(mut p)
+    p.expect(.Identifier, "expected enum constant name")
+    if p.at(.LParen) {
+        parse_argument_list(mut p)
+    }
+    if p.at(.LBrace) {
+        parse_type_body(mut p, .ClassBody, .None)
+    }
+    p.reduce(constant, .EnumConstant)
+}
+
+priv fn parse_annotation_interface_body_contents(mut p: Parser) {
+    let members = p.pending
+    let guard = std.u64.MAX
+    while !p.at(.RBrace) && p.advance_loop(mut guard) {
+        if p.at(.Semicolon) {
+            parse_empty_declaration(mut p)
+        } else if p
+            .nested({ mut parser => parse_member_declaration(mut parser, .None, true) })
+            .is_none()
+        {
+            let _ = p.recover_too_deep(body_stops())
+        }
+    }
+    p.reduce(members, .AnnotationInterfaceBodyMemberList)
+}
+
+/// Skips one member's worth of tokens: up to and including a `;` or a
+/// braced body, or up to the body's `}` or a type declaration.
+priv fn consume_body_member_fragment(mut p: Parser) {
+    while !p.at_eof() && !p.at(.RBrace) {
+        if p.at(.LBrace) {
+            consume_balanced_delimited(mut p, .LBrace, .RBrace)
+            break
+        }
+        if p.at(.Semicolon) {
+            p.bump()
+            break
+        }
+        if starts_type_declaration(p) {
+            break
+        }
+        p.bump()
+    }
+}
+
+/// The kind of declaration a modifier list belongs to.
+@derive(Copy, Eq)
+priv enum ModifierContext {
+    Type
+    Field
+    Method
+    Constructor
+    AnnotationElement
+}
+
+/// Whether a modifier of `kind` may modify a declaration of this kind.
+priv fn ModifierContext.allows(context: ModifierContext, kind: Kind) -> bool {
+    match context {
+        .Type => !(kind is .NativeKw | .SynchronizedKw | .TransientKw | .VolatileKw | .DefaultKw)
+        .Field => kind is .PublicKw | .ProtectedKw | .PrivateKw | .StaticKw | .FinalKw |
+            .TransientKw | .VolatileKw
+        .Method => kind is .PublicKw | .ProtectedKw | .PrivateKw | .AbstractKw | .StaticKw |
+            .FinalKw | .SynchronizedKw | .NativeKw | .StrictfpKw | .DefaultKw
+        .Constructor => kind is .PublicKw | .ProtectedKw | .PrivateKw
+        .AnnotationElement => kind is .PublicKw | .AbstractKw
+    }
+}
+
+priv fn ModifierContext.invalid_message(context: ModifierContext) -> str {
+    match context {
+        .Type => "invalid type modifier"
+        .Field => "invalid field modifier"
+        .Method => "invalid method modifier"
+        .Constructor => "invalid constructor modifier"
+        .AnnotationElement => "invalid annotation element modifier"
+    }
+}
+
+priv fn body_kind_for_type(kind: Kind) -> Kind {
+    match kind {
+        .InterfaceDeclaration => .InterfaceBody
+        .AnnotationInterfaceDeclaration => .AnnotationInterfaceBody
+        .EnumDeclaration => .EnumBody
+        .RecordDeclaration => .RecordBody
+        _ => .ClassBody
+    }
+}
+
+priv fn type_body_member_list_kind(kind: Kind) -> Kind {
+    match kind {
+        .AnnotationInterfaceBody => {
+            .AnnotationInterfaceBodyMemberList
+        }
+        .InterfaceBody => .InterfaceBodyMemberList
+        .RecordBody => .RecordBodyMemberList
+        _ => .ClassBodyMemberList
+    }
+}

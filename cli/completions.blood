@@ -1,0 +1,76 @@
+namespace jolt_cli
+
+priv fn candidates(spec: cli.Spec, cmd: cli.CmdId) -> Vec<str> {
+    let words: Vec<str> = ["-h", "--help"]
+    if cmd == cli.ROOT_CMD { words.push("-V"); words.push("--version"); words.push("fmt") }
+    for child in spec.cmds {
+        if spec.find_child(cmd, child.name).is_some() { words.push(child.name.clone()) }
+    }
+    for arg in spec.args {
+        if spec.find_arg(cmd, arg.field).is_some() {
+            let option = "--${arg.field.replace("_", "-")}"
+            if spec.find_option(cmd, option).is_some() { words.push(move option) }
+        }
+    }
+    if spec.command_name(cmd) == "completions" {
+        for shell in ["bash", "elvish", "fish", "powershell", "zsh"] { words.push(shell.clone()) }
+    }
+    move words
+}
+
+priv fn completion_table(spec: cli.Spec, cmd: cli.CmdId, name: str, powershell: bool, mut out: str) {
+    let words = candidates(spec, cmd)
+    let items = std.text.join(words, if powershell { "', '" } else { "' '" })
+    if powershell {
+        out.push("    '$name' = @('$items')\n")
+    } else {
+        out.push("    &'$name'=['$items']\n")
+    }
+    for child in spec.cmds {
+        if spec.find_child(cmd, child.name) is .Some(id) {
+            completion_table(spec, id, "$name ${child.name}", powershell, mut out)
+        }
+    }
+}
+
+priv fn completions(shell: Shell) -> str {
+    let spec = cli.with_version(cli.describe<Command>("jolt"), jolt.VERSION)
+    match shell {
+        .Bash => return cli.complete(spec, .Bash)
+        .Zsh => return cli.complete(spec, .Zsh)
+        .Fish => return cli.complete(spec, .Fish)
+        .Powershell | .Elvish => {}
+    }
+    let table = ""
+    completion_table(spec, cli.ROOT_CMD, "jolt", shell is .Powershell, mut table)
+    let script = if shell is .Powershell {
+        r#"Register-ArgumentCompleter -Native -CommandName jolt -ScriptBlock {
+  param($wordToComplete, $commandAst, $cursorPosition)
+  $choices = @{
+@TABLE@  }
+  $command = 'jolt'
+  foreach ($token in $commandAst.CommandElements | Select-Object -Skip 1) {
+    $name = $token.Extent.Text
+    if ($name -eq 'fmt') { $name = 'format' }
+    if (!$choices.ContainsKey("$command $name")) { break }
+    $command += " $name"
+  }
+  $choices[$command] | Where-Object { $_.StartsWith($wordToComplete) }
+}
+"#
+    } else {
+        r#"set edit:completion:arg-completer[jolt] = {|@words|
+  var choices = [
+@TABLE@  ]
+  var command = jolt
+  for word $words[1..-1] {
+    if (eq $word fmt) { set word = format }
+    if (not (has-key $choices $command' '$word)) { break }
+    set command = $command' '$word
+  }
+  all $choices[$command]
+}
+"#
+    }
+    script.replace("@TABLE@", table)
+}

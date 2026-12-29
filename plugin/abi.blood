@@ -1,0 +1,155 @@
+namespace jolt_plugin
+
+/// dprint Wasm plugin protocol v4. The host writes one buffer, then calls
+/// its consumer. Returned buffers live until the next request.
+extern service Instance {
+    fn get() -> u64 = "jolt_state_get"
+    fn set(handle: u64) = "jolt_state_set"
+    fn ptr(@ptr mut bytes: [u8]) -> u32 = "jolt_state_ptr"
+}
+
+priv struct Plugin {
+    priv shared: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv configs: Map<u32, Config> = Map.new()
+    priv path: str = ""
+    priv overrides: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn handle() -> u64 needs { Instance } {
+    let id = Instance.get()
+    if id != 0 { return id }
+    let state = std.hot.box_new(Plugin {})
+    Instance.set(state)
+    state
+}
+
+priv fn Plugin.send(mut p: Plugin, text: str) -> u32 {
+    p.shared.clear()
+    p.shared.push_str(text)
+    p.shared.len().to_u32()
+}
+
+priv fn send(text: str) -> u32 needs { Instance } {
+    std.hot.with_box_mut<Plugin, u32>(handle()) { p => p.send(text) }
+}
+
+@export("dprint_plugin_version_4")
+pub fn version() -> u32 { 4 }
+
+@export("get_shared_bytes_ptr")
+pub fn pointer() -> u32 needs { Instance } {
+    let id = handle()
+    let p = std.hot.box_take<Plugin>(id)
+    defer std.hot.box_put(id, move p)
+    Instance.ptr(mut p.shared)
+}
+
+@export("clear_shared_bytes")
+pub fn clear(size: u32) -> u32 needs { Instance } {
+    let id = handle()
+    let p = std.hot.box_take<Plugin>(id)
+    defer std.hot.box_put(id, move p)
+    p.shared.clear()
+    p.shared.resize(size.to_u64(), 0)
+    Instance.ptr(mut p.shared)
+}
+
+@export("get_plugin_info")
+pub fn info() -> u32 needs { Instance } {
+    let url = "https://github.com/sargunv/jolt"
+    let version = jolt.VERSION
+    send("""
+        {"name":"jolt_fmt_dprint","version":"$version","configKey":"jolt","helpUrl":"$url",
+         "configSchemaUrl":"$url/releases/download/$version/dprint-schema.json","updateUrl":null}
+        """)
+}
+
+@export("get_license_text")
+pub fn license() -> u32 needs { Instance } { send("Apache-2.0") }
+
+@export("get_config_file_matching")
+pub fn matching(_id: u32) -> u32 needs { Instance } {
+    send(r#"{"fileExtensions":["java"],"fileNames":[]}"#)
+}
+
+@export("check_config_updates")
+pub fn updates() -> u32 needs { Instance } { send(r#"{"kind":"ok","data":[]}"#) }
+
+@export("register_config")
+pub fn register(id: u32) needs { Instance } {
+    std.hot.with_box_mut<Plugin, ()>(handle()) { p =>
+        let config = resolve(p.shared.view_of()) ?? Config {
+            diagnostics: [Diagnostic { property_name: "jolt", message: "invalid dprint configuration" }]
+        }
+        p.configs.insert(id, move config)
+    }
+}
+
+@export("release_config")
+pub fn release(id: u32) needs { Instance } {
+    std.hot.with_box_mut<Plugin, ()>(handle()) { p => let _ = p.configs.remove(id) }
+}
+
+@export("get_resolved_config")
+pub fn resolved(id: u32) -> u32 needs { Instance } {
+    std.hot.with_box_mut<Plugin, u32>(handle()) { p =>
+        let .Some(c) = p.configs.get_view(id) else { return p.send("{}") }
+        let json = options_json(effective_options(c))
+        p.send(json)
+    }
+}
+
+@export("get_config_diagnostics")
+pub fn diagnostics(id: u32) -> u32 needs { Instance } {
+    std.hot.with_box_mut<Plugin, u32>(handle()) { p =>
+        let .Some(c) = p.configs.get_view(id) else { return p.send("[]") }
+        let json = std.json.encode(c.diagnostics)
+        p.send(json)
+    }
+}
+
+@export("set_file_path")
+pub fn set_path() needs { Instance } {
+    std.hot.with_box_mut<Plugin, ()>(handle()) { p =>
+        p.path = (p.shared.to_str() ?? "").replace("\\", "/")
+    }
+}
+
+@export("set_override_config")
+pub fn set_override() needs { Instance } {
+    std.hot.with_box_mut<Plugin, ()>(handle()) { p => p.overrides = std.mem.take(mut p.shared) }
+}
+
+priv fn Plugin.request(mut p: Plugin, id: u32) -> Reply {
+    let path = std.mem.take(mut p.path)
+    let overrides = std.mem.take(mut p.overrides)
+    let .Some(c) = p.configs.get_view(id) else { return .Error("Unknown Jolt configuration $id") }
+    let options = effective_options(c, overrides.view_of())
+    format_file(path, std.mem.take(mut p.shared), options)
+}
+
+priv fn format(id: u32) -> u32 needs { Instance } {
+    std.hot.with_box_mut<Plugin, u32>(handle()) { p =>
+        match move p.request(id) {
+            .Same => 0
+            .Changed(bytes) => { p.shared = move bytes; 1 }
+            .Error(message) => { let _ = p.send(message); 2 }
+        }
+    }
+}
+
+@export("format")
+pub fn format_all(id: u32) -> u32 needs { Instance } { format(id) }
+
+@export("format_range")
+pub fn format_range(id: u32, _start: u32, _end: u32) -> u32 needs { Instance } { format(id) }
+
+priv fn length() -> u32 needs { Instance } {
+    std.hot.with_box<Plugin, u32>(handle()) { p => p.shared.len().to_u32() }
+}
+
+@export("get_formatted_text")
+pub fn formatted() -> u32 needs { Instance } { length() }
+
+@export("get_error_text")
+pub fn error_text() -> u32 needs { Instance } { length() }

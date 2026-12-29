@@ -1,0 +1,7 @@
+formatted:
+import java.util.List;
+
+class OrdinaryImport {}
+
+diagnostics:
+(none)

@@ -1,0 +1,13 @@
+input:
+class A {}
+; // keep
+class B {}
+
+formatted:
+class A {}
+
+// keep
+class B {}
+
+diagnostics:
+(none)

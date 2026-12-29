@@ -1,0 +1,8 @@
+formatted:
+/* a */ /* b */
+import one.last;
+
+class FileStartCommentRun {}
+
+diagnostics:
+(none)

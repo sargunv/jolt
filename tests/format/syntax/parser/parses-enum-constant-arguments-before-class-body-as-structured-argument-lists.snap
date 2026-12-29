@@ -1,0 +1,9 @@
+formatted:
+enum StructuredEnumClassBodyArguments {
+  SPECIAL(helper(1)) {
+    void run() {}
+  },
+}
+
+diagnostics:
+(none)

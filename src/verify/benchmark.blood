@@ -1,0 +1,83 @@
+namespace jolt
+
+/// The control replaces the third byte of each literal doc opener. No
+/// token positions or file lengths change.
+priv fn ordinary_comments(mut source: str) -> u64 {
+    let tree = parse(source)
+    let out = ""
+    let at = 0u64
+    let count = 0u64
+    for part in tree.trivia {
+        let text = part.span.text(source)
+        let doc = match part.kind {
+            .DocComment => text.starts_with("/**")
+            .LineComment => text.starts_with("///") && !text.starts_with("////")
+            _ => false
+        }
+        if doc {
+            let offset = part.span.start + 2
+            out.push(source[at..offset])
+            out.push(" ")
+            at = offset + 1
+            count += 1
+        }
+    }
+    if count != 0 {
+        out.push(source[at..])
+        source = move out
+    }
+    count
+}
+
+priv fn bench_format(source: str) {
+    let tree = parse(source)
+    assert tree.diagnostics.is_empty()
+    let out = std.bytes.Bytes.with_capacity(source.len())
+    assert format_parsed(tree, FormatOptions {}, { text => out.push_str(text); true })
+    let _ = out.len().black_box()
+}
+
+priv fn measure_engine(sources: [str]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let samples = Vec.with_capacity<u64>(sources.len())
+    let runs = Vec.with_capacity<u64>(7)
+    for source in sources { bench_format(source) }
+    for _ in 0..7 {
+        samples.clear()
+        let total = 0u64
+        for source in sources {
+            let start = std.perf.now_ns()
+            bench_format(source)
+            let ns = std.perf.now_ns() - start
+            samples.push(ns)
+            total += ns
+        }
+        runs.push(total)
+    }
+    runs.sort()
+    samples.sort()
+    let n = samples.len()
+    std.sys.Stdio.write_out("Median of 7 runs: ${runs[3] / 1000000} ms\n")?
+    std.sys.Stdio.write_out("Last run per file: p50 ${samples[n / 2] / 1000} µs, p95 ${samples[n * 95 / 100] / 1000} µs, p99 ${samples[n * 99 / 100] / 1000} µs\n")?
+    let span = std.perf.Span.begin()
+    for source in sources { bench_format(source) }
+    let stats = std.perf.Span.end(move span)
+    std.sys.Stdio.write_out("${stats.allocs} allocations, ${stats.heap_bytes} bytes allocated, ${stats.buffer_copies} buffer copies\n")?
+}
+
+pub fn benchmark(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let sources: Vec<str> = []
+    let bytes = 0u64
+    for file in java_files(root)? {
+        let source = std.sys.Fs.read_text(file)?
+        bytes += source.len()
+        sources.push(move source)
+    }
+    std.sys.Stdio.write_out("${sources.len()} files, $bytes bytes\n")?
+    measure_engine(sources)?
+    let count = 0u64
+    for source in mut sources { count += ordinary_comments(mut source) }
+    if count != 0 {
+        std.sys.Stdio.write_out("Control with $count doc comment openers changed to ordinary comments\n")?
+        measure_engine(sources)?
+    }
+}

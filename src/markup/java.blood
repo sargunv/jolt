@@ -1,0 +1,47 @@
+namespace jolt
+
+// javac tests individual UTF-16 chars. Supplementary characters appear
+// as surrogate pairs, neither half of which is an identifier character.
+// The exceptions to the lexer classes below use Unicode 16.0 categories.
+priv fn currency(c: u32) -> bool {
+    c is '$' | 0x058f | 0x060b | 0x09fb | 0x0af1 | 0x0bf9 | 0x0e3f | 0x17db | 0xa838 | 0xfdfc |
+        0xfe69 | 0xff04 || (c >= 0xa2 && c <= 0xa5) || c is 0x7fe | 0x7ff | 0x9f2 | 0x9f3 ||
+        (c >= 0x20a0 && c <= 0x20c0) || c is 0xffe0 | 0xffe1 | 0xffe5 | 0xffe6
+}
+
+priv fn connector(c: u32) -> bool {
+    c is '_' | 0x203f | 0x2040 | 0x2054 | 0xfe33 | 0xfe34 | 0xff3f || (c >= 0xfe4d && c <= 0xfe4f)
+}
+
+priv fn enclosing_mark(c: u32) -> bool {
+    c is 0x488 | 0x489 | 0x1abe || (c >= 0x20dd && c <= 0x20e4 && c != 0x20e1) ||
+        (c >= 0xa670 && c <= 0xa672)
+}
+
+priv fn ignorable(c: u32) -> bool {
+    c < 9 || (c >= 14 && c <= 27) || (c >= 127 && c <= 159) ||
+        c is 0xad | 0x61c | 0x6dd | 0x70f | 0x890 | 0x891 | 0x8e2 | 0x180e | 0xfeff ||
+        (c >= 0x600 && c <= 0x605) || (c >= 0x200b && c <= 0x200f) ||
+        (c >= 0x202a && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f && c != 0x2065) ||
+        (c >= 0xfff9 && c <= 0xfffb)
+}
+
+priv fn java_start(c: u32) -> bool {
+    if c < 128 { return ascii_start(c.to_u8()) }
+    c <= 0xffff && identifier_class(c) == 2
+}
+
+priv fn java_part(c: u32) -> bool {
+    if c < 128 { return ascii_part(c.to_u8()) || ignorable(c) }
+    c <= 0xffff && identifier_class(c) != 0 && !enclosing_mark(c)
+}
+
+priv fn unicode_start(c: u32) -> bool {
+    c is 0x1885 | 0x1886 | 0x2118 | 0x212e | 0x309b | 0x309c ||
+        (java_start(c) && !currency(c) && !connector(c))
+}
+
+priv fn unicode_part(c: u32) -> bool {
+    (java_part(c) && !currency(c)) || c is 0x2118 | 0x212e | 0x309b | 0x309c | 0xb7 | 0x387 |
+        0x19da | 0x30fb | 0xff65 || (c >= 0x1369 && c <= 0x1371)
+}

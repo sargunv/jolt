@@ -1,0 +1,10 @@
+formatted:
+/*hunt*/
+import one.last;
+
+import static java.utils.*;
+
+class C {}
+
+diagnostics:
+(none)
