@@ -13,6 +13,9 @@ or `files.exclude` in [configuration](./configuration), and picks files matching
 `files.include`. When given a file path directly, Jolt formats it even if
 `files.include` does not match, while still honoring `files.exclude`.
 
+Jolt reads UTF-8 source files and paths. It rejects command-line arguments with
+invalid UTF-8 and skips directory entries whose names are not valid UTF-8.
+
 ## Checking formatting
 
 Pass `--check` to list files that would change without modifying them:

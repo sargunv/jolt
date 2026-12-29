@@ -14,7 +14,7 @@ priv struct Args {
 
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, NotFound } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let args = cli.parse<Args>(std.os.args()) catch { u => return cli.report(move u) }
+        let args = cli.parse_bytes<Args>(std.os.args_bytes()) catch { u => return cli.report(move u) }
         let root = match (args.directory, args.input, args.expected) {
             (.Some(dir), .None, .None) => dir
             (.None, .Some(dir), .Some(_)) => dir

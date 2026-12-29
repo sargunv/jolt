@@ -56,7 +56,7 @@ priv fn Case.check(mut c: Case, args: Vec<str>, input: str, writes: bool)
     out.push("${std.text.join(args, " ")}\n")
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text(input)
-        let status = execute(cwd, args)
+        let status = execute(cwd, args.map { arg => std.text.into_bytes(arg.clone()) })
         out.push("status: $status\n")
         let stdout = std.sys.Stdio.Capture.stdout_text()?
         let stderr = std.sys.Stdio.Capture.stderr_text()?
@@ -111,7 +111,7 @@ test "CLI write mode rewrites files in place" {
         defer { let _ = try std.sys.Fs.close(move fd) }
         std.sys.set_file_mode(fd, 0o754)?
         let before = std.sys.Fs.stat(path)?
-        assert execute(c.root, ["fmt", "A.java"]) == 0
+        assert execute(c.root, [std.text.into_bytes("fmt"), std.text.into_bytes("A.java")]) == 0
         let after = std.sys.Fs.stat(path)?
         assert before.mode == after.mode && before.file_id() == after.file_id()
     }

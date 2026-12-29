@@ -41,14 +41,18 @@ priv fn Plan.add_roots(mut p: Plan, cwd: str, names: [str]) needs { std.sys.Fs }
     for i in 0..std.num.max(names.len(), 1) {
         let path = if names.len() == 0 { cwd.clone() } else { absolute(cwd, names[i]) }
         if !paths.insert(path.clone()) { continue }
-        let info = metadata(path)
-        if info is .Some(stat) && stat.kind is .Dir | .File {
+        let info = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+        if info is .Ok(stat) && stat.kind is .Dir | .File {
             let dir = stat.kind == .Dir
             if dir { p.directories = true }
             let root = Root { order: i, path: move path, location: "", directory: dir }
             roots.push((move root, stat.file_id()))
         } else {
-            let error = Status.Unreadable("${display(cwd, path)}: path does not exist\n")
+            let reason = match info {
+                .Err(std.sys.IoError { kind, .. }) if kind != .NotFound => kind.message()
+                _ => "path does not exist"
+            }
+            let error = Status.Unreadable("${display(cwd, path)}: $reason\n")
             p.jobs.push(Job { root: i, path: move path, error: .Some(move error) })
         }
     }

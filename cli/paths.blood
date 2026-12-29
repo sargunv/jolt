@@ -32,12 +32,8 @@ priv fn absolute(cwd: str, name: str) -> str {
     move out
 }
 
-priv fn metadata(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
-    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
-}
-
 priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
-    metadata(path) is .Some(info) && info.kind == .File
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(stat) && stat.kind == .File
 }
 
 priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { Problem } {
