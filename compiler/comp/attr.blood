@@ -216,7 +216,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 }
             }
             .Initializer(is_static, body) => {
-                let env = Env { owner: decl.binary, package: decl.package, result: VOID, is_static }
+                let env = Env { owner: decl.binary, package: decl.package, result: VOID, is_static, slot: if is_static { 0 } else { 1 } }
                 let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
             }
             .Method(_) => {}
@@ -273,13 +273,11 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                     log.error(v.pos, "limit.locals", "too many local variables")
                     break
                 }
+                env.locals.insert(v.name, Local { ty, index: env.slot, constant: v.flags & FINAL != 0 && var.init.is_some() })
                 if var.init is .Some(init) {
                     let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, init)?
                     assign(mut trees, mut log, symbols.names, init, ty)
-                } else {
-                    log.report(Diagnostic { severity: .Unsupported, position: .Some(v.pos), key: "jolt.unsupported", message: "uninitialized local variable" })
                 }
-                env.locals.insert(v.name, Local { ty, index: env.slot, constant: v.flags & FINAL != 0 && var.init.is_some() })
                 let decl = var
                 decl.variable.ty = ty
                 trees.statements[i].kind = .Declare(decl, env.slot)

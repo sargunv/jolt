@@ -40,6 +40,7 @@ priv struct Code {
     priv locals: Vec<Type> = []
     priv stack: Vec<Type> = []
     priv depth: u16 = 0
+    priv has_blank: bool = false
     priv pending_frame: bool = false
     priv frames: Vec<Frame> = []
     priv initial_locals: Vec<Type> = []
@@ -78,7 +79,7 @@ priv fn emit(mut code: Code, opcode: u8, consumed: u16, produced: Type) fails { 
     if pc >= 65535 { fail .Code }
     // Consecutive labels share the state at the next actual instruction.
     if code.pending_frame {
-        code.frames.push(Frame { pc: pc.to_u16(), locals: code.locals.clone(), stack: code.stack.clone() })
+        code.frames.push(Frame { pc: pc.to_u16(), locals: frame_locals(code), stack: code.stack.clone() })
         code.pending_frame = false
     }
     pop(mut code, consumed)?
@@ -109,4 +110,33 @@ priv fn bind(mut code: Code, exits: [u64]) fails { Limit } {
     let target = code.instructions.len()
     for pc in exits { patch(mut code, pc, target)? }
     code.pending_frame = true
+}
+
+// Locals are indexed by physical slot. An unassigned long or double takes
+// two top slots. Once assigned, its second slot has no verification entry.
+priv fn reserve_local(mut code: Code, ty: Type, assigned: bool) {
+    code.locals.push(if assigned { ty } else { ERROR })
+    if slots(ty) == 2 { code.locals.push(if assigned { VOID } else { ERROR }) }
+    if !assigned { code.has_blank = true }
+}
+
+priv fn frame_locals(code: Code) -> Vec<Type> {
+    let n = code.locals.len()
+    while n != 0 && code.locals[n - 1] == ERROR { n -= 1 }
+    let entries = Vec.with_capacity<Type>(n)
+    for i in 0..n {
+        let ty = code.locals[i]
+        if ty != VOID { entries.push(ty) }
+    }
+    entries
+}
+
+priv fn save_locals(code: Code) -> Vec<Type> {
+    if code.has_blank { code.locals.clone() } else { [] }
+}
+
+priv fn merge_locals(mut code: Code, other: [Type]) {
+    for i in 0..other.len() {
+        if code.locals[i] != other[i] { code.locals[i] = ERROR }
+    }
 }

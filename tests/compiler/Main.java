@@ -11,6 +11,7 @@ public class Main {
   public static void main(String[] args) {
     System.out.println(widen(42));
     Operators.print(0);
+    System.out.println(Blank.test(true));
     Counter counter = new Counter();
     System.out.println(counter.add(2));
     System.out.println(Control.fib(Control.sum(9)));

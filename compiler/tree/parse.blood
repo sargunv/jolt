@@ -305,7 +305,7 @@ priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element, negated: bo
         .FieldAccessExpression => {
             let receiver = p.expr(mut ctx, t.child(item, .Receiver))
             let name = p.identifier(t.child(item, .Name), mut ctx.symbols.names)
-            .Select(receiver, name)
+            return add_expr(mut ctx.trees, Expr { pos: p.position(t.child(item, .Dot)), kind: .Select(receiver, name) })
         }
         .ThisExpression => {
             if t.child(item, .Qualifier) != .Empty { p.unsupported(mut ctx.log, item) }
@@ -493,7 +493,7 @@ priv fn Parser.constructor_body(p: Parser, mut ctx: Context, item: jolt.Element,
     for i in start..end {
         let entry = t.slots[i].child
         if t.kind(entry) == .ConstructorInvocation {
-            let at = p.position(entry)
+            let at = p.position(t.child(t.child(entry, .Arguments), .OpenParen))
             if invoked || t.child(entry, .Qualifier) != .Empty { p.unsupported(mut ctx.log, entry) }
             invoked = true
             let target: ConstructorTarget = if t.kind(t.child(entry, .Target)) == .ThisKw { .This } else { .Super }
