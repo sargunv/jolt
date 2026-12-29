@@ -68,3 +68,26 @@ test("the host receives a diagnostic for each invalid setting", () => {
   const plugin = createContext().addPlugin(wasm, { useTabs: 1, lineWidth: 0, extra: true });
   assert.deepEqual(plugin.getConfigDiagnostics().map((d) => d.propertyName), ["useTabs", "lineWidth", "extra"]);
 });
+
+test("one Wasm instance keeps registered projects separate across replacements and releases", () => {
+  const api = new WebAssembly.Instance(wasm).exports;
+  const register = (id, indentWidth) => {
+    const bytes = Buffer.from(JSON.stringify({ global: {}, plugin: { indentWidth } }));
+    const start = api.clear_shared_bytes(bytes.length);
+    new Uint8Array(api.memory.buffer, start, bytes.length).set(bytes);
+    api.register_config(id);
+  };
+  const resolved = (id) => {
+    const size = api.get_resolved_config(id);
+    const start = api.get_shared_bytes_ptr();
+    return JSON.parse(Buffer.from(api.memory.buffer, start, size).toString());
+  };
+  register(1, 3);
+  register(2, 4);
+  assert.equal(resolved(1).indentWidth, 3);
+  register(1, 8);
+  assert.equal(resolved(1).indentWidth, 8);
+  api.release_config(1);
+  assert.deepEqual(resolved(1), {});
+  assert.equal(resolved(2).indentWidth, 4);
+});

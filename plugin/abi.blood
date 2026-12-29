@@ -94,7 +94,7 @@ pub fn release(id: u32) needs { Instance } {
 pub fn resolved(id: u32) -> u32 needs { Instance } {
     std.hot.with_box_mut<Plugin, u32>(handle()) { p =>
         let .Some(c) = p.configs.get_view(id) else { return p.send("{}") }
-        let json = options_json(c.options)
+        let json = options_json(effective_options(c))
         p.send(json)
     }
 }
@@ -124,9 +124,7 @@ priv fn Plugin.request(mut p: Plugin, id: u32) -> Reply {
     let path = std.mem.take(mut p.path)
     let overrides = std.mem.take(mut p.overrides)
     let .Some(c) = p.configs.get_view(id) else { return .Error("Unknown Jolt configuration $id") }
-    let options = if overrides.is_empty() { c.options } else {
-        with_overrides(c, overrides.view_of()) ?? c.options
-    }
+    let options = effective_options(c, overrides.view_of())
     format_file(path, std.mem.take(mut p.shared), options)
 }
 

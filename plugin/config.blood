@@ -9,7 +9,7 @@ priv struct Diagnostic {
 
 priv struct Config {
     priv global: jolt.FormatConfig = jolt.FormatConfig {}
-    priv options: jolt.FormatOptions = jolt.FormatOptions {}
+    priv plugin: jolt.FormatConfig = jolt.FormatConfig {}
     priv diagnostics: Vec<Diagnostic> = []
 }
 
@@ -55,22 +55,20 @@ priv fn layer_options(base: jolt.FormatConfig, text: std.json.Cursor, global: bo
 priv fn resolve(bytes: [u8]) -> Config fails { std.json.Bad } {
     let root = std.json.Cursor.new(bytes)
     let c = Config {}
-    let layer = layer_options(jolt.FormatConfig {}, root.field("plugin")?, false, mut c.diagnostics)?
+    c.plugin = layer_options(jolt.FormatConfig {}, root.field("plugin")?, false, mut c.diagnostics)?
     c.global = layer_options(jolt.FormatConfig {}, root.field("global")?, true, mut c.diagnostics)?
-    let options = c.global
-    options.apply(layer)
-    c.options = options.resolve()
     move c
 }
 
-priv fn with_overrides(c: Config, bytes: [u8]) -> jolt.FormatOptions fails { std.json.Bad } {
-    let layer = jolt.FormatConfig {
-        line_width: .Some(c.options.line_width)
-        indent_width: .Some(c.options.indent_width)
-        use_tabs: .Some(c.options.use_tabs)
+/// dprint replaces plugin keys for one request before applying global
+/// defaults. Keep both layers intact so an explicit null can inherit.
+priv fn effective_options(c: Config, overrides: [u8] = []) -> jolt.FormatOptions {
+    let layer = c.plugin
+    if !overrides.is_empty() {
+        let ignored: Vec<Diagnostic> = []
+        layer = layer_options(c.plugin, std.json.Cursor.new(overrides), false, mut ignored) ?? c.plugin
     }
-    let ignored: Vec<Diagnostic> = []
     let options = c.global
-    options.apply(layer_options(layer, std.json.Cursor.new(bytes), false, mut ignored)?)
+    options.apply(layer)
     options.resolve()
 }
