@@ -1,0 +1,60 @@
+namespace jolt
+
+priv const NO_PARENT: u32 = std.u32.MAX
+
+pub fn Tree.node(t: Tree, id: u32) -> Node { t.nodes[id.to_u64()] }
+
+pub fn Tree.token(t: Tree, id: u32) -> Token { t.tokens[id.to_u64()] }
+
+pub fn Tree.kind(t: Tree, element: Element) -> Kind {
+    match element {
+        .Node(n) => t.node(n).kind
+        .Token(i) => t.token(i).kind
+        .Empty => .Unknown
+    }
+}
+
+pub fn Tree.first(t: Tree, element: Element) -> Option<u32> {
+    match element {
+        .Node(id) => {
+            let n = t.node(id)
+            if n.first < n.after { .Some(n.first) } else { .None }
+        }
+        .Token(i) => .Some(i)
+        .Empty => .None
+    }
+}
+
+pub fn Tree.last(t: Tree, element: Element) -> Option<u32> {
+    match element {
+        .Node(id) => {
+            let n = t.node(id)
+            if n.first < n.after { .Some(n.after - 1) } else { .None }
+        }
+        .Token(i) => .Some(i)
+        .Empty => .None
+    }
+}
+
+/// Empty nodes sit at the start of the next token, or at the end of input.
+pub fn Tree.span(t: Tree, id: u32) -> Span {
+    let n = t.node(id)
+    let start = if n.first.to_u64() < t.tokens.len() { t.token(n.first).span.start } else { t.source.len() }
+    let end = if n.first == n.after { start } else { t.token(n.after - 1).span.end }
+    Span { start, end }
+}
+
+pub fn Tree.next_sibling(t: Tree, parent: u32, element: Element) -> Element {
+    let slots = t.children(parent)
+    let start = if element is .Node(n) {
+        t.node(n).index.to_u64() + 1
+    } else {
+        let index = 0u64
+        while index < slots.len() && slots[index].child != element { index += 1 }
+        index + 1
+    }
+    for i in start..slots.len() {
+        if slots[i].child != .Empty { return slots[i].child }
+    }
+    .Empty
+}
