@@ -286,7 +286,7 @@ priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element, negated: bo
             let op = t.kind(t.child(item, .Operator))
             let operand = p.expr(mut ctx, t.child(item, .Operand), op == .Minus)
             if op is .PlusPlus | .MinusMinus {
-                .Update(operand, op == .PlusPlus, t.kind(item) == .UnaryExpression)
+                .Update(operand, if op == .PlusPlus { 1 } else { -1 }, t.kind(item) == .UnaryExpression)
             } else { .Unary(op, operand) }
         }
         .AssignmentExpression => {

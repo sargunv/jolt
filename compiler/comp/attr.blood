@@ -75,6 +75,12 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 log.report(Diagnostic { severity: .Unsupported, position: .Some(expr.pos), key: "jolt.unsupported", message: "unsupported assignment target" })
                 return ERROR
             }
+            let operand = expression(trees, right)
+            if op is .PlusEq | .MinusEq && ty == INT && operand.ty == INT && operand.kind is .Literal(.Integer(bits)) {
+                let delta = if op == .PlusEq { bits } else { bits.wrapping_neg() }
+                trees.expressions[id.index.to_u64()] = Expr { pos: expr.pos, kind: .Update(left, delta.cast_signed(), true), ty }
+                return ty
+            }
             let value = right
             if op != .Assign {
                 let operator: jolt.Kind = match op {

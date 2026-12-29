@@ -42,6 +42,7 @@ priv struct Code {
     priv depth: u16 = 0
     priv local_offset: u16 = 0
     priv has_blank: bool = false
+    priv pending: Vec<u64> = []
     priv pending_frame: bool = false
     priv frames: Vec<Frame> = []
     priv initial_locals: Vec<Type> = []
@@ -78,6 +79,10 @@ priv fn pop(mut code: Code, width: u16) fails { Limit } {
 priv fn emit(mut code: Code, opcode: u8, consumed: u16, produced: Type) fails { Limit } {
     let pc = code.instructions.len()
     if pc >= 65535 { fail .Code }
+    if !code.pending.is_empty() {
+        resolve_pending(mut code, pc)?
+        code.pending_frame = true
+    }
     // Consecutive labels share the state at the next actual instruction.
     if code.pending_frame {
         code.frames.push(Frame { pc: pc.to_u16(), locals: frame_locals(code), stack: code.stack.clone() })
@@ -106,11 +111,18 @@ priv fn patch(mut code: Code, pc: u64, target: u64) fails { Limit } {
     code.instructions.put_u16_be(pc + 1, (delta & 65535).to_u16())
 }
 
-priv fn bind(mut code: Code, exits: [u64]) fails { Limit } {
-    if exits.is_empty() { return }
-    let target = code.instructions.len()
-    for pc in exits { patch(mut code, pc, target)? }
-    code.pending_frame = true
+// A label immediately followed by a back edge can branch directly to
+// the loop head. Fix its target when the following instruction is known.
+priv fn bind(mut code: Code, exits: [u64]) {
+    for pc in exits { code.pending.push(pc) }
+}
+
+priv fn resolve_pending(mut code: Code, target: u64) fails { Limit } {
+    for i in 0..code.pending.len() {
+        let pc = code.pending[i]
+        patch(mut code, pc, target)?
+    }
+    code.pending.clear()
 }
 
 // Locals are indexed by physical slot. An unassigned long or double takes

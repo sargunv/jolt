@@ -125,7 +125,7 @@ priv enum ExprKind {
     Unary(jolt.Kind, ExprId)
     Binary(jolt.Kind, ExprId, ExprId)
     Assign(jolt.Kind, ExprId, ExprId)
-    Update(ExprId, bool, bool)
+    Update(ExprId, i32, bool)
     Convert(ExprId)
     Null
     This
