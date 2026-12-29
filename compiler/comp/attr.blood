@@ -216,11 +216,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let _ = unbox(mut trees, mut symbols.names, operand)
             unary(mut trees, mut log, mut expr, op, operand)
         }
-        .Binary(op, left, right) => {
-            let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, left)?
-            let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, right)?
-            binary(mut trees, mut log, mut symbols.names, mut expr, op, left, right)
-        }
+        .Binary(_, _, _) => return attr_binary(mut symbols, mut path, mut trees, mut log, mut env, id)?
         .Assign(op, left, right) => {
             check_writable(mut log, symbols.names, env, expression(trees, left))
             if expression(trees, left).kind is .Ident(name) && env.locals.index_of_opt(name) is .Some(index) {

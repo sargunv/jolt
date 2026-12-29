@@ -47,7 +47,7 @@ test "source compilation matches javac and passes JVM verification" {
 
 test "invalid programs match javac diagnostics in order and location" {
     provide { std.sys.Host } {
-        for fixture in ["Assignment", "Inference", "Exceptions", "InitializerFailure", "Capture", "Ambiguous", "Erasure", "Wildcards", "Deferred", "Annotations", "Records", "Conditional", "Component", "Header", "Unrelated", "EnumClashes", "Iteration", "Bounds", "Contracts"] {
+        for fixture in ["Assignment", "Inference", "Exceptions", "InitializerFailure", "Capture", "Ambiguous", "Erasure", "Wildcards", "Deferred", "Annotations", "Records", "Conditional", "Component", "Header", "Unrelated", "EnumClashes", "Iteration", "Bounds", "Contracts", "Recursive"] {
             let dir = std.r#test.TempDir.new()?
             defer std.r#test.TempDir.close_quiet(move dir)
             let file = "tests/compiler/errors/$fixture.java"
@@ -62,5 +62,21 @@ test "invalid programs match javac diagnostics in order and location" {
             check_files(dir.path(), result.files)?
             assert result.diagnostics.draw(sources, result.lines) == expected.stderr
         }
+    }
+}
+
+test "a long string prefix folds to a single constant" {
+    provide { std.sys.Host } {
+        let path = classpath.ClassPath.open(std.os.env("JAVA_HOME")?, [], [])?
+        defer classpath.ClassPath.close(move path)
+        let prefix = "\"x\"+".repeat(4096)
+        let expected = "x".repeat(4096)
+        let text = "class Prefix { String value(String tail) { return $prefix tail; } }"
+        let single = "class Prefix { String value(String tail) { return \"$expected\" + tail; } }"
+        let folded = compile([Source { path: "Prefix.java", text }], mut path)?
+        let direct = compile([Source { path: "Prefix.java", text: single }], mut path)?
+        assert folded.diagnostics.errors == 0 && direct.diagnostics.errors == 0
+        assert folded.files.len() == 1 && direct.files.len() == 1
+        assert folded.files[0].bytes == direct.files[0].bytes
     }
 }

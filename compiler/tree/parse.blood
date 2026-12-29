@@ -481,10 +481,20 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             .Assign(t.kind(t.child(item, .Operator)), left, right)
         }
         .BinaryExpression => {
-            let left = p.expr(mut ctx, t.child(item, .Left))
-            let right = p.expr(mut ctx, t.child(item, .Right))
-            let operator = t.child(item, .Operator)
-            return add_expr(mut ctx.trees, Expr { pos: p.position(operator), kind: .Binary(t.kind(operator), left, right) })
+            let spine: Vec<jolt.Element> = []
+            let first = item
+            while t.kind(first) == .BinaryExpression {
+                spine.push(first)
+                first = t.child(first, .Left)
+            }
+            let left = p.expr(mut ctx, first)
+            let start = p.position(first).offset
+            while (try spine.pop()).ok() is .Some(node) {
+                let right = p.expr(mut ctx, t.child(node, .Right))
+                let operator = t.child(node, .Operator)
+                left = add_expr(mut ctx.trees, Expr { start, pos: p.position(operator), kind: .Binary(t.kind(operator), left, right) })
+            }
+            return left
         }
         .NameExpression => .Ident(p.identifier(t.child(item, .Identifier), mut ctx.symbols.names))
         .ParenthesizedExpression => {

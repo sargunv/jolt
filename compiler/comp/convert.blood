@@ -211,12 +211,41 @@ priv fn variable_subtype(types: Types, source: Type, target: u32) -> bool {
 // components. A primitive array itself still implements both marker interfaces.
 priv fn convertible(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, target: Type) -> bool
     needs { std.sys.Fs } fails { classpath.Error } {
+    let pending: Vec<ConversionStep> = []
+    if !conversion_step(mut symbols, mut path, source, target, mut pending)? { return false }
+    if pending.is_empty() { return true }
+    // A wildcard bound can refer back to its own type variable. A cycle
+    // alone is no proof of subtyping. Reuse completed sibling proofs.
+    let proven: Map<(Type, Type), bool> = Map.new()
+    while (try pending.pop()).ok() is .Some(step) {
+        let key = (step.source, step.target)
+        if step.finish { proven.insert(key, true); continue }
+        if proven.lookup(key) is .Some(done) {
+            if !done { return false }
+            continue
+        }
+        proven.insert(key, false)
+        pending.push(ConversionStep { source: step.source, target: step.target, finish: true })
+        if !conversion_step(mut symbols, mut path, step.source, step.target, mut pending)? { return false }
+    }
+    true
+}
+
+priv struct ConversionStep {
+    priv source: Type
+    priv target: Type
+    priv finish: bool = false
+}
+
+priv fn conversion_step(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, target: Type, mut pending: Vec<ConversionStep>) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
     if widens(source, target) { return true }
     if target.form != 0 && generic(symbols.types, target) is .Capture(_, wildcard, _) {
         let .Wildcard(.Super, bound) = generic(symbols.types, wildcard) else { return false }
         if target.rank > 255 - bound.rank { return false }
         let lower = Type { base: bound.base, form: bound.form, rank: target.rank + bound.rank }
-        return convertible(mut symbols, mut path, source, lower)?
+        pending.push(ConversionStep { source, target: lower })
+        return true
     }
     if type_variable(symbols.types, target) is .Some(variable) {
         return source.rank == target.rank && variable_subtype(symbols.types, source, variable)
@@ -230,16 +259,16 @@ priv fn convertible(mut symbols: Symbols, mut path: classpath.ClassPath, source:
     if symbols.names.text(to) == "java/lang/Object" { return true }
     if target.form != 0 && generic(symbols.types, target) is .Applied(_) {
         let site = as_super(mut symbols, mut path, source, to)?
-        return site != ERROR && compatible_arguments(mut symbols, mut path, site, target)?
+        return site != ERROR && compatible_arguments(symbols.types, site, target, mut pending)
     }
     let seen: Set<Name> = Set.new()
-    let pending: Vec<Name> = [start]
-    while (try pending.pop()).ok() is .Some(current) {
+    let bases: Vec<Name> = [start]
+    while (try bases.pop()).ok() is .Some(current) {
         if current == to { return true }
         if !seen.insert(current) || !complete(mut symbols, mut path, current)? { continue }
         let .Some(class) = symbols.classes.get_view(current) else { continue }
-        if class.parent is .Some(parent) { pending.push(parent) }
-        for item in class.interfaces { pending.push(item) }
+        if class.parent is .Some(parent) { bases.push(parent) }
+        for item in class.interfaces { bases.push(item) }
     }
     false
 }

@@ -76,35 +76,29 @@ priv fn project_type(mut symbols: Symbols, ty: Type) -> Type {
     Type { base: ty.base, rank: ty.rank, form: intern_form(mut symbols.types, .Applied(move values)) }
 }
 
-priv fn contains_argument(mut symbols: Symbols, mut path: classpath.ClassPath, target: Type, source: Type) -> bool
-    needs { std.sys.Fs } fails { classpath.Error } {
+priv fn contains_argument(types: Types, target: Type, source: Type, mut pending: Vec<ConversionStep>) -> bool {
     if target == source { return true }
     if target.form == 0 { return false }
-    let .Wildcard(variance, bound) = generic(symbols.types, target) else { return false }
+    let .Wildcard(variance, bound) = generic(types, target) else { return false }
     if variance == .Any { return true }
-    let arg = if source.form != 0 && generic(symbols.types, source) is .Capture(_, wildcard, _) { wildcard } else { source }
+    let arg = if source.form != 0 && generic(types, source) is .Capture(_, wildcard, _) { wildcard } else { source }
     let value = arg
-    if arg.form != 0 && generic(symbols.types, arg) is .Wildcard(other, ty) {
+    if arg.form != 0 && generic(types, arg) is .Wildcard(other, ty) {
         if variance != other { return false }
         value = ty
     }
-    if variance == .Extends { return convertible(mut symbols, mut path, value, bound)? }
-    convertible(mut symbols, mut path, bound, value)?
+    if variance == .Extends { pending.push(ConversionStep { source: value, target: bound }) }
+    else { pending.push(ConversionStep { source: bound, target: value }) }
+    true
 }
 
-priv fn compatible_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, target: Type) -> bool
-    needs { std.sys.Fs } fails { classpath.Error } {
-    let .Some(args) = type_arguments(symbols.types, source) else { return true }
-    let .Some(params) = type_arguments(symbols.types, target) else { return true }
+priv fn compatible_arguments(types: Types, source: Type, target: Type, mut pending: Vec<ConversionStep>) -> bool {
+    let .Some(args) = type_arguments(types, source) else { return true }
+    let .Some(params) = type_arguments(types, target) else { return true }
     if args.is_empty() || params.is_empty() { return true }
     if args.len() != params.len() { return false }
-    let count = args.len()
-    for i in 0..count {
-        let .Some(left) = type_arguments(symbols.types, source) else { return false }
-        let .Some(right) = type_arguments(symbols.types, target) else { return false }
-        let a = left[i]
-        let b = right[i]
-        if !contains_argument(mut symbols, mut path, b, a)? { return false }
+    for i in 0..args.len() {
+        if !contains_argument(types, params[i], args[i], mut pending) { return false }
     }
     true
 }
