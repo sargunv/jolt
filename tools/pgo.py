@@ -14,7 +14,27 @@ WORK = ROOT / "target/pgo"
 
 def run(*args: str | Path, **options) -> None:
     print("+", " ".join(map(str, args)), flush=True)
-    subprocess.run(args, cwd=ROOT, check=True, **options)
+    subprocess.run(args, check=True, **options)
+
+
+def prepare_workspace(work: Path) -> None:
+    """Stamp both builds without writing into the checkout."""
+    for file in ("workspace.blood", "package.lock"):
+        shutil.copy2(ROOT / file, work)
+    for package in ("src", "cli", "plugin"):
+        shutil.copytree(ROOT / package, work / package)
+    if shutil.which("git"):
+        result = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 0:
+            revision = result.stdout.strip()
+            (work / "cli/revision.blood").write_text(
+                f'namespace jolt_cli\n\npriv const REVISION: str = "{revision}"\n'
+            )
 
 
 def main() -> None:
@@ -34,19 +54,28 @@ def main() -> None:
         host = "aarch64"
     elif host == "amd64":
         host = "x86_64"
-    if target and not target.startswith(host + "-"):
-        run(*build, "-o", out / name)
-        return
 
     WORK.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=WORK) as directory:
         work = Path(directory)
+        prepare_workspace(work)
+        if target and not target.startswith(host + "-"):
+            run(*build, "-o", out / name, cwd=work)
+            return
+
         training = work / "java"
         profiles = work / "profiles"
         profiles.mkdir()
         # Train on the host libc. The LLVM profile runtime uses glibc-only
         # symbols, while the distributed Linux executable links musl statically.
-        run(*native, "--pgo", f"generate={profiles}", "-o", work / name)
+        run(
+            *native,
+            "--pgo",
+            f"generate={profiles}",
+            "-o",
+            work / name,
+            cwd=work,
+        )
         shutil.copytree(ROOT / "fixtures/java", training)
         run(
             work / name,
@@ -56,8 +85,11 @@ def main() -> None:
             "--threads",
             "1",
             training,
+            cwd=work,
             env={
                 **os.environ,
+                "HOME": str(work),
+                "XDG_CONFIG_HOME": str(work),
                 "LLVM_PROFILE_FILE": str(profiles / "jolt-%m-%p.profraw"),
             },
         )
@@ -66,10 +98,10 @@ def main() -> None:
             raise SystemExit("training wrote no profiles")
         profile = work / "jolt.profdata"
         run("llvm-profdata", "merge", "-o", profile, *raw)
-        run(*build, "--pgo", f"use={profile}", "-o", work / name)
+        run(*build, "--pgo", f"use={profile}", "-o", work / name, cwd=work)
         run(work / name, "--version")
         smoke = subprocess.run(
-            [work / name, "fmt", "-"],
+            [work / name, "fmt", "--no-config", "-"],
             input="class Smoke{}\n",
             text=True,
             check=True,
@@ -77,7 +109,7 @@ def main() -> None:
         )
         if smoke.stdout != "class Smoke {}\n":
             raise SystemExit(f"smoke test produced {smoke.stdout!r}")
-        shutil.copy2(work / name, out / name)
+        (work / name).replace(out / name)
         print(f"Built {out / name}")
 
 

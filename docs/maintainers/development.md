@@ -53,10 +53,11 @@ mise run jolt fmt --check .    # run the local CLI
 mise run dprint-with-jolt fmt  # run dprint with the local debug Wasm plugin
 ```
 
-The release build trains a native CLI on the Java fixtures with a single worker
-and uses the merged LLVM profile for the target build. Cross-architecture builds
-skip training. The plugin build runs `wasm-opt` and formats a Java file through
-dprint with a project setting.
+The release build stamps the short Git revision into a temporary copy of the
+workspace for `jolt --version`. It trains a native CLI on the Java fixtures with
+a single worker and uses the merged LLVM profile for the target build.
+Cross-architecture builds skip training. The plugin build runs `wasm-opt` and
+formats a Java file through dprint with a project setting.
 
 ```sh
 mise run build:jolt --mode release

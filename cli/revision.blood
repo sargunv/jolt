@@ -1,0 +1,4 @@
+namespace jolt_cli
+
+/// The release builder supplies the source revision in its private workspace.
+priv const REVISION: str = "unknown"

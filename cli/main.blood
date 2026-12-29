@@ -2,7 +2,7 @@ namespace jolt_cli
 
 priv fn execute(cwd: str, args: Vec<str>) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    let command = cli.parse_versioned<Command>("jolt", "jolt ${jolt.VERSION}", args) catch {
+    let command = cli.parse_versioned<Command>("jolt", "jolt ${jolt.VERSION} ($REVISION)", args) catch {
         u => return cli.report(move u)
     }
     try {
