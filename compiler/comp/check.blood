@@ -107,14 +107,7 @@ priv fn method_text(symbols: Symbols, method: MethodSymbol) -> str {
 priv fn display_method(symbols: Symbols, method: MethodSymbol, arguments: [Type], mut captures: Map<u32, u64>) -> str {
     let signature = ""
     let params = method.type_params
-    if params.start != params.end {
-        signature.push("<")
-        for i in params.start..params.end {
-            if i != params.start { signature.push(",") }
-            signature.push(symbols.names.text(symbols.types.variables[i.to_u64()].name))
-        }
-        signature.push(">")
-    }
+    if params.start != params.end { signature.push("<${type_parameter_list(symbols, params)}>") }
     signature.push("${symbols.names.text(method.name)}(")
     for i in 0..arguments.len() {
         if i != 0 { signature.push(",") }

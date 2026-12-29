@@ -1,0 +1,284 @@
+// /*
+//  * Copyright (c) 2012, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/DeferredAttr.java, comp/Infer.java
+
+namespace jolt_compiler
+
+// JLS 18.5.2.2. An implicitly typed lambda needs its input types before
+// its return expression can constrain the output. Keep these constraints
+// separate from attribution, which records captures and emits methods.
+priv struct Deferred {
+    priv inputs: Vec<u32> = []
+    priv outputs: Vec<u32> = []
+    priv formal: Type
+    priv value: Type
+}
+
+priv fn free_variables(types: Types, params: Parameters, ty: Type, mut found: Vec<u32>) {
+    if ty.form == 0 { return }
+    match generic(types, ty) {
+        .Variable(index) => {
+            if index >= params.start && index < params.end && !found.contains(index) { found.push(index) }
+        }
+        .Applied(args) => { for arg in args { free_variables(types, params, arg, mut found) } }
+        .Wildcard(_, bound) => free_variables(types, params, bound, mut found)
+        .Capture(_, _, _) => {}
+    }
+}
+
+priv fn result_hint(symbols: Symbols, trees: Trees, env: Env, lambda: Lambda, function: MethodType, id: ExprId) -> Type {
+    let expr = expression(trees, id)
+    if expr.ty != ERROR { return expr.ty }
+    if expr.kind is .Ident(name) {
+        for i in 0..lambda.params.len() {
+            if lambda.params[i].name == name { return function.params[i] }
+        }
+        if env.locals.lookup(name) is .Some(local) { return local.ty }
+        if symbols.classes.get_view(env.owner) is .Some(class) {
+            for field in class.fields { if field.name == name { return field.ty } }
+        }
+    }
+    ERROR
+}
+
+priv fn lambda_result(symbols: Symbols, trees: Trees, env: Env, lambda: Lambda, function: MethodType) -> Type {
+    match lambda.body {
+        .Expression(id, _) => result_hint(symbols, trees, env, lambda, function, id)
+        .Block(block) => {
+            let pending: Vec<Block> = [block]
+            while (try pending.pop()).ok() is .Some(body) {
+                for i in body.start..body.limit {
+                    match trees.statements[i.to_u64()].kind {
+                        .Return(.Some(id)) => {
+                            let ty = result_hint(symbols, trees, env, lambda, function, id)
+                            if ty != ERROR { return ty }
+                        }
+                        .If(_, yes, no) => { pending.push(yes); pending.push(no) }
+                        .Block(child) | .Loop(_, child, _) => pending.push(child)
+                        _ => {}
+                    }
+                }
+            }
+            ERROR
+        }
+    }
+}
+
+priv fn deferred_constraints(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, env: Env,
+    arg: ExprId, formal: Type, params: Parameters, mut bindings: Bindings) -> Option<Deferred>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let .Some(sam) = function_method(mut symbols, mut path, formal)? else { return .None }
+    let function = function_type(mut symbols, mut path, formal, sam)?
+    let item = Deferred { formal: function.result, value: ERROR }
+    free_variables(symbols.types, params, function.result, mut item.outputs)
+    let expr = expression(trees, arg)
+    match expr.kind {
+        .Lambda(index) => {
+            let lambda = trees.lambdas[index.to_u64()]
+            if lambda.params.len() != function.params.len() { return .None }
+            for i in 0..lambda.params.len() {
+                let param = lambda.params[i]
+                if param.inferred {
+                    free_variables(symbols.types, params, function.params[i], mut item.inputs)
+                } else {
+                    let log = Diagnostics {}
+                    let ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, param.ty, param.pos)?
+                    infer_type(mut symbols.names, symbols.types, params, function.params[i], ty, mut bindings)
+                }
+            }
+            item.value = lambda_result(symbols, trees, env, lambda, function)
+        }
+        .MethodReference(receiver, name) => {
+            let .Ident(simple) = expression(trees, receiver).kind else { return .None }
+            let log = Diagnostics {}
+            let .Some(owner) = find_class(mut symbols, mut path, mut log, env.owner, env.package, simple, expr.pos)? else { return .None }
+            let methods = methods_named(mut symbols, mut path, owner, name)?
+            if methods.len() != 1 { return .None }
+            let referenced = method_at(symbols.classes.values_view(), methods[0])
+            item.value = if symbols.names.text(name) == "<init>" { Type { base: .Class(owner) } } else { referenced.result }
+        }
+        _ => return .None
+    }
+    // Bounds link the inference variables on either side of U extends T.
+    // Neither can be fixed independently of the other.
+    let i = 0u64
+    while i < item.inputs.len() {
+        let input = item.inputs[i]
+        for index in params.start..params.end {
+            for bound in symbols.types.variables[index.to_u64()].bounds {
+                if type_variable(symbols.types, bound) is .Some(other) && other >= params.start && other < params.end {
+                    if input == index && !item.inputs.contains(other) { item.inputs.push(other) }
+                    if input == other && !item.inputs.contains(index) { item.inputs.push(index) }
+                }
+            }
+        }
+        i += 1
+    }
+    .Some(move item)
+}
+
+priv fn default_inference(types: Types, mut bindings: Bindings, index: u32) {
+    if bindings.values.contains(index) { return }
+    let variable = types.variables[index.to_u64()]
+    bindings.values.insert(index, Type { base: .Class(variable.erasure) })
+}
+
+priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, env: Env,
+    args: Arguments, mut chosen: Candidate, expanded: bool) needs { std.sys.Fs } fails { classpath.Error } {
+    let params = method_at(symbols.classes.values_view(), chosen.id).type_params
+    if params.start == params.end { return }
+    let pending: Vec<Deferred> = []
+    let bindings = Bindings {}
+    for i in args.start..args.end {
+        let arg = trees.arguments[i.to_u64()]
+        if !deferred(expression(trees, arg).kind) { continue }
+        let formal = parameter_type(chosen.ty, (i - args.start).to_u64(), expanded)
+        if deferred_constraints(mut symbols, mut path, trees, env, arg, formal, params, mut bindings)? is .Some(item) {
+            pending.push(move item)
+        }
+    }
+    // An input that no expression can produce is fixed by its upper
+    // bound. Each following round removes at least one constraint.
+    let outputs: Set<u32> = Set.new()
+    for item in pending {
+        for index in item.outputs { let _ = outputs.insert(index) }
+    }
+    for index in params.start..params.end {
+        if !outputs.contains(index) { default_inference(symbols.types, mut bindings, index) }
+    }
+    while !pending.is_empty() {
+        let next: Vec<Deferred> = []
+        let count = pending.len()
+        for item in move pending {
+            if item.inputs.any({ index => !bindings.values.contains(index) }) {
+                next.push(move item)
+                continue
+            }
+            let value = substitute(mut symbols.types, bindings, item.value)
+            infer_type(mut symbols.names, symbols.types, params, item.formal, value, mut bindings)
+        }
+        if next.len() == count { break }
+        pending = move next
+    }
+    for index in params.start..params.end { default_inference(symbols.types, mut bindings, index) }
+    for i in 0..chosen.ty.params.len() {
+        let ty = chosen.ty.params[i]
+        chosen.ty.params[i] = substitute(mut symbols.types, bindings, ty)
+    }
+    chosen.ty.result = substitute(mut symbols.types, bindings, chosen.ty.result)
+}
+
+priv fn invocation_arguments(symbols: Symbols, trees: Trees, args: Arguments, actual: [Type], pos: Position) -> str {
+    let lines = trees.lines[pos.file.to_u64()]
+    let line = lines.number(pos.offset)
+    let text = ""
+    for i in 0..actual.len() {
+        if i != 0 { text.push(",") }
+        if actual[i] != ERROR { text.push(type_text(symbols, actual[i])); continue }
+        let arg = trees.arguments[args.start.to_u64() + i]
+        let start = expression_start(expression(trees, arg))
+        let row = lines.number(start.offset)
+        let column = start.offset - lines.starts[row - 1] + 1
+        if row == line { text.push("@$column") } else { text.push("@$row:$column") }
+    }
+    text
+}
+
+priv fn type_parameter_list(symbols: Symbols, params: Parameters) -> str {
+    let names = ""
+    for i in params.start..params.end {
+        if i != params.start { names.push(",") }
+        names.push(symbols.names.text(symbols.types.variables[i.to_u64()].name))
+    }
+    names
+}
+
+priv fn check_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, args: Arguments, actual: [Type], candidate: Candidate, pos: Position, open: Option<u32>,
+    expanded: bool, implicit: bool, recovery: bool) needs { std.sys.Fs } fails { classpath.Error } {
+    for i in 0..actual.len() {
+        let arg = trees.arguments[args.start.to_u64() + i]
+        let formal = parameter_type(candidate.ty, i, expanded)
+        if actual[i] != ERROR {
+            if !recovery { adapt(mut trees, mut symbols.names, arg, formal) }
+            continue
+        }
+        let expr = expression(trees, arg)
+        let .Lambda(index) = expr.kind else {
+            attr_init(mut symbols, mut path, mut trees, mut log, mut env, arg, formal)?
+            continue
+        }
+        let problem: Option<LambdaFailure> = .None
+        let value = attr_lambda(mut symbols, mut path, mut trees, mut log, mut env, index, expr.pos, formal, mut problem, recovery)?
+        let .Some(failure) = problem else {
+            trees.expressions[arg.index.to_u64()] = Expr { pos: value.pos, start: expr.start, kind: value.kind, ty: value.ty }
+            continue
+        }
+        let method = method_at(symbols.classes.values_view(), candidate.id)
+        let params = method.type_params
+        let generic_method = params.start != params.end
+        let infer = generic_method && implicit
+        let lambda = trees.lambdas[index.to_u64()]
+        let deferred = !(failure.kind is .Parameters | .Missing(_)) && !lambda.params.is_empty() && lambda.params[0].inferred
+        let at = if deferred { Position { file: pos.file, offset: open ?? pos.offset } } else { pos }
+        let why = lambda_reason(symbols, failure)
+        let reason = if infer { "(compiler.misc.infer.no.conforming.assignment.exists: ${type_parameter_list(symbols, params)}, $why)" }
+            else if expanded { "(compiler.misc.varargs.argument.mismatch: $why)" }
+            else { "(compiler.misc.no.conforming.assignment.exists: $why)" }
+        if infer && deferred {
+            log.error(at, "prob.found.req", "cannot infer method type arguments for lambda", move reason)
+            return
+        }
+        let list = if generic_method { type_list(symbols, method.params) } else { type_list(symbols, candidate.ty.params) }
+        let text = invocation_arguments(symbols, trees, args, actual, at)
+        let name = symbols.names.text(method.name)
+        report_call_failure(mut log, symbols, at, candidate.id, "kindname.method", name, method_text(symbols, method), list, text, reason)
+        return
+    }
+}

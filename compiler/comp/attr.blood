@@ -39,6 +39,7 @@ priv struct Local {
 
 priv struct Env {
     priv lambda: bool = false
+    priv rejected: Option<LambdaFailure> = .None
     priv uses_this: bool = false
     priv free: Map<Name, Local> = Map.new()
     priv free_width: u16 = 0
@@ -80,7 +81,11 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             expr = attr_reference(mut symbols, mut path, mut trees, mut log, mut env, receiver, name, expr.pos, expected)?
         }
         .Lambda(index) => {
-            expr = attr_lambda(mut symbols, mut path, mut trees, mut log, mut env, index, expr.pos, expected)?
+            let problem: Option<LambdaFailure> = .None
+            expr = attr_lambda(mut symbols, mut path, mut trees, mut log, mut env, index, expr.pos, expected, mut problem)?
+            if problem is .Some(failure) {
+                log.error(failure.pos, "prob.found.req", "incompatible lambda expression", lambda_reason(symbols, failure))
+            }
         }
         .Closure(_, _) | .ReadTarget(_) => return expr.ty
         .Switch(index) => {
@@ -122,7 +127,8 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         .Literal(_) | .QualifiedConstant(_, _, _) | .CheckCast(_, _) | .RequireNonNull(_) | .Convert(_) | .Null | .Error | .Package(_) | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) | .CaptureParam(_) => return expr.ty
         .Cast(target, operand) => {
             let to = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, target, expr.pos)?
-            let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
+            let target_type = if deferred(expression(trees, operand).kind) { to } else { ERROR }
+            let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand, .Value, target_type)?
             if source == ERROR || to == ERROR { return ERROR }
             if reference(source) && reference(to) && source != to {
                 let name = if to.rank > 0 { field_descriptor(mut symbols.names, to) }
@@ -146,7 +152,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             } else {
                 let a = type_text(symbols, source)
                 let b = type_text(symbols, to)
-                log.error(expr.pos, "prob.found.req", "incompatible types: $a cannot be converted to $b",
+                log.error(expression(trees, operand).pos, "prob.found.req", "incompatible types: $a cannot be converted to $b",
                     "(compiler.misc.inconvertible.types: $a, $b)")
             }
         }
@@ -162,8 +168,8 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     a = unbox(mut trees, mut symbols.names, yes)
                     b = unbox(mut trees, mut symbols.names, no)
                 } else if reference(expected) {
-                    assign(mut trees, mut log, mut symbols, mut path, yes, expected)?
-                    assign(mut trees, mut log, mut symbols, mut path, no, expected)?
+                    assign_result(mut trees, mut log, mut symbols, mut path, mut env, yes, expected, .Conditional)?
+                    assign_result(mut trees, mut log, mut symbols, mut path, mut env, no, expected, .Conditional)?
                     a = expected
                     b = expected
                 }
@@ -698,7 +704,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                     let result = env.result
                     let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, .Value, result)?
                     if result == VOID { log.error(stmt.pos, "unexpected.ret.val", "unexpected return value") }
-                    else { assign(mut trees, mut log, mut symbols, mut path, id, env.result)? }
+                    else { assign_result(mut trees, mut log, mut symbols, mut path, mut env, id, result, .Return)? }
                 } else if env.result != VOID {
                     log.error(stmt.pos, "missing.ret.val", "missing return value")
                 }

@@ -93,7 +93,8 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         }
         if expected != ERROR { result = expected }
         for j in base..env.yields.len() {
-            assign(mut trees, mut log, mut symbols, mut path, env.yields[j], result)?
+            let id = env.yields[j]
+            assign_result(mut trees, mut log, mut symbols, mut path, mut env, id, result, .Switch)?
         }
         trees.switches[i].result = result
         env.yields.truncate(base)

@@ -148,8 +148,35 @@ priv fn convert(mut trees: Trees, id: ExprId, to: Type, target_context: bool = f
 
 priv fn assign(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols, mut path: classpath.ClassPath, id: ExprId, to: Type)
     needs { std.sys.Fs } fails { classpath.Error } {
+    if assignment(mut trees, mut log, mut symbols, mut path, id, to)? is .Some(problem) {
+        report_conversion(mut log, symbols, problem)
+    }
+}
+
+@derive(Copy)
+priv struct ConversionFailure {
+    priv pos: Position
+    priv source: Type
+    priv target: Type
+}
+
+priv fn conversion_reason(symbols: Symbols, problem: ConversionFailure) -> str {
+    let source = type_text(symbols, problem.source)
+    let target = type_text(symbols, problem.target)
+    let key = if numeric(problem.source) && numeric(problem.target) { "possible.loss.of.precision" } else { "inconvertible.types" }
+    "(compiler.misc.$key: $source, $target)"
+}
+
+priv fn report_conversion(mut log: Diagnostics, symbols: Symbols, problem: ConversionFailure) {
+    let source = type_text(symbols, problem.source)
+    let target = type_text(symbols, problem.target)
+    log.error(problem.pos, "prob.found.req", "incompatible types: $source cannot be converted to $target", conversion_reason(symbols, problem))
+}
+
+priv fn assignment(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols, mut path: classpath.ClassPath, id: ExprId, to: Type) -> Option<ConversionFailure>
+    needs { std.sys.Fs } fails { classpath.Error } {
     let expr = expression(trees, id)
-    if expr.ty == ERROR || to == ERROR { return }
+    if expr.ty == ERROR || to == ERROR { return .None }
     if expr.kind is .Type(_) {
         log.error(expr.pos, "cant.resolve.location", "expected a value")
     } else if convertible(mut symbols, mut path, expr.ty, to)? || fits(expr, to) {
@@ -160,12 +187,9 @@ priv fn assign(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols, mut
         convert(mut trees, id, unboxed(symbols.names, to))
         box_value(mut trees, mut symbols.names, id)
     } else {
-        let source = type_text(symbols, expr.ty)
-        let target = type_text(symbols, to)
-        let key = if numeric(expr.ty) && numeric(to) { "possible.loss.of.precision" } else { "inconvertible.types" }
-        log.error(expr.pos, "prob.found.req", "incompatible types: $source cannot be converted to $target",
-            "(compiler.misc.$key: $source, $target)")
+        return .Some(ConversionFailure { pos: expr.pos, source: expr.ty, target: to })
     }
+    .None
 }
 
 // JLS 4.10 and 5.1.5. Array covariance applies only to reference

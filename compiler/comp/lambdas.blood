@@ -81,7 +81,7 @@ priv fn function_method(mut symbols: Symbols, mut path: classpath.ClassPath, tar
 }
 
 priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut enclosing: Env, index: u32, pos: Position, target: Type) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
+    mut enclosing: Env, index: u32, pos: Position, target: Type, mut problem: Option<LambdaFailure>, recovery: bool = false) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
     let error = Expr { pos, kind: .Error }
     let .Some(sam) = function_method(mut symbols, mut path, target)? else {
         log.error(pos, "unexpected.lambda", "lambda requires a functional interface")
@@ -94,7 +94,7 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let result = method.result
     let lambda = trees.lambdas[index.to_u64()]
     if lambda.params.len() != method.params.len() {
-        log.error(pos, "prob.found.req", "incompatible parameter types in lambda expression", "(compiler.misc.incompatible.arg.types.in.lambda)")
+        problem = .Some(LambdaFailure { pos, kind: .Parameters })
         return error
     }
     let name = if enclosing.initializing.is_some() {
@@ -121,7 +121,7 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         let param = lambda.params[i]
         let ty = method.params[i]
         if !param.inferred && resolve_type(mut symbols, mut path, mut log, owner, env.package, param.ty, param.pos)? != ty {
-            log.error(pos, "prob.found.req", "incompatible parameter types in lambda expression", "(compiler.misc.incompatible.arg.types.in.lambda)")
+            problem = .Some(LambdaFailure { pos, kind: .Parameters })
         }
         param.ty = ty
         if duplicate_local(symbols.nests, env, param.name) { duplicate_variable(mut log, symbols, env, param) }
@@ -133,7 +133,7 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let body = match form {
         .Block(block) => {
             let returns = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
-            if result != VOID && !returns { log.error(pos, "missing.ret.stmt", "missing return statement") }
+            if result != VOID && !returns { problem = .Some(LambdaFailure { pos, kind: .Missing(result) }) }
             block
         }
         .Expression(id, at) => {
@@ -141,16 +141,19 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
                 let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)?
                 .Exec(id)
             } else {
-                attr_init(mut symbols, mut path, mut trees, mut log, mut env, id, result)?
+                let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, .Value, result)?
+                assign_result(mut trees, mut log, mut symbols, mut path, mut env, id, result, .Return)?
                 .Return(.Some(id))
             }
             finish_block(mut trees, [Statement { pos: at, kind }], pos, at)
         }
     }
-    check_thrown(mut symbols, mut path, mut log, [sam], env.thrown)?
+    if !recovery { check_thrown(mut symbols, mut path, mut log, [sam], env.thrown)? }
     let instance = env.uses_this
     let free_vars = move env.free
     leave_capture_scope(mut symbols.nests, mut enclosing)
+    if problem.is_none() { problem = env.rejected }
+    if problem.is_some() { return error }
     let start = trees.arguments.len().to_u32()
     let types: Vec<Type> = []
     let captured: Vec<Type> = []
@@ -227,4 +230,49 @@ priv fn lower_lambdas(mut symbols: Symbols, mut trees: Trees, mut decl: ClassDec
         decl.methods.push(move method.declaration)
         classes[index].methods.push(move method.symbol)
     }
+}
+
+// A lambda argument can fail conversion even when the invocation has a
+// unique candidate. Keep the return failure separate from diagnostics
+// inside the body until the enclosing call decides where to report it.
+@derive(Copy)
+priv enum ResultContext { Return, Conditional, Switch }
+
+@derive(Copy)
+priv enum LambdaFailureKind {
+    Parameters
+    Missing(Type)
+    Result(ResultContext, ConversionFailure)
+}
+
+@derive(Copy)
+priv struct LambdaFailure {
+    priv pos: Position
+    priv kind: LambdaFailureKind
+}
+
+priv fn assign_result(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols, mut path: classpath.ClassPath,
+    mut env: Env, id: ExprId, target: Type, context: ResultContext) needs { std.sys.Fs } fails { classpath.Error } {
+    let .Some(problem) = assignment(mut trees, mut log, mut symbols, mut path, id, target)? else { return }
+    if !env.lambda || env.result != target {
+        report_conversion(mut log, symbols, problem)
+    } else if env.rejected.is_none() {
+        env.rejected = .Some(LambdaFailure { pos: problem.pos, kind: .Result(context, problem) })
+    }
+}
+
+priv fn lambda_reason(symbols: Symbols, failure: LambdaFailure) -> str {
+    let reason = match failure.kind {
+        .Parameters => return "(compiler.misc.incompatible.arg.types.in.lambda)"
+        .Missing(ty) => "(compiler.misc.missing.ret.val: ${type_text(symbols, ty)})"
+        .Result(context, problem) => {
+            let why = conversion_reason(symbols, problem)
+            match context {
+                .Return => why
+                .Conditional => "(compiler.misc.incompatible.type.in.conditional: $why)"
+                .Switch => "(compiler.misc.incompatible.type.in.switch.expression: $why)"
+            }
+        }
+    }
+    "(compiler.misc.incompatible.ret.type.in.lambda: $reason)"
 }

@@ -78,6 +78,7 @@ priv fn Parser.modifiers(p: Parser, mut log: Diagnostics, item: jolt.Element) ->
     let (start, end) = p.tree.bounds(p.tree.child(item, .Modifiers))
     for i in start..end {
         let token = p.tree.slots[i].child
+        if p.tree.kind(item) == .LambdaParameter && p.tree.kind(token) == .Identifier { continue }
         let flag = modifier(p.tree.kind(token))
         if flag == 0 {
             p.unsupported(mut log, token)
@@ -381,13 +382,14 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
                 if t.kind(param) != .LambdaParameter { continue }
                 let id = t.child(param, .Name)
                 let ty = t.child(param, .Type)
+                let inferred = ty == .Empty
                 lambda.params.push(Parameter {
                     pos: p.position(id)
                     type_offset: p.position(ty).offset
                     name: p.identifier(id, mut ctx.symbols.names)
                     flags: p.modifiers(mut ctx.log, param)
-                    inferred: ty == .Empty
-                    ty: if ty == .Empty { ERROR } else { p.ty(mut ctx, ty) }
+                    inferred
+                    ty: if inferred { ERROR } else { p.ty(mut ctx, ty) }
                 })
             }
             let index = ctx.trees.lambdas.len().to_u32()
