@@ -168,6 +168,8 @@ priv fn binary(mut trees: Trees, mut log: Diagnostics, mut names: Names, mut exp
         }
         return
     }
+    a = unbox(mut trees, mut names, left)
+    b = unbox(mut trees, mut names, right)
     if a == BOOLEAN && b == BOOLEAN && op is .Amp | .Bar | .Caret | .AndAnd | .OrOr | .EqEq | .BangEq {
         expr.ty = BOOLEAN
     } else if integral(a) && integral(b) && op is .LShift | .RShift | .UnsignedRShift {

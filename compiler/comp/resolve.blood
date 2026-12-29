@@ -146,7 +146,10 @@ priv fn deferred(kind: ExprKind) -> bool {
     kind is .Lambda(_) | .MethodReference(_, _)
 }
 
-priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, caller: Name, id: MethodId, actual: [Type]) -> Applicability
+@derive(Copy, Eq)
+priv enum Phase { Strict, Loose }
+
+priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, caller: Name, id: MethodId, actual: [Type], phase: Phase = .Strict) -> Applicability
     needs { std.sys.Fs } fails { classpath.Error } {
     if method_at(symbols.classes.values_view(), id).params.len() != actual.len() { return .Arity }
     for i in 0..actual.len() {
@@ -155,7 +158,9 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, caller: 
             if function_method(mut symbols, mut path, formal)?.is_none() { return .Mismatch(ERROR, formal) }
             continue
         }
-        if !convertible(mut symbols, mut path, actual[i], formal)? { return .Mismatch(actual[i], formal) }
+        if convertible(mut symbols, mut path, actual[i], formal)? { continue }
+        if phase == .Loose && boxing_conversion(mut symbols, mut path, actual[i], formal)? { continue }
+        return .Mismatch(actual[i], formal)
     }
     let owner = symbols.classes.keys_view()[id.class]
     if !accessible(symbols, caller, owner, method_at(symbols.classes.values_view(), id).flags) { return .Hidden }
@@ -196,15 +201,19 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     }
     let failures: Vec<Applicability> = []
     let best: Option<MethodId> = .None
-    for id in candidates {
-        let result = applicable(mut symbols, mut path, caller, id, actual)?
-        failures.push(result)
-        if !(result is .Applicable) { continue }
-        if best is .Some(previous) {
-            if more_specific(mut symbols, mut path, previous, id)? { continue }
-            if !more_specific(mut symbols, mut path, id, previous)? { continue }
+    for phase in [Phase.Strict, .Loose] {
+        failures.clear()
+        for id in candidates {
+            let result = applicable(mut symbols, mut path, caller, id, actual, phase)?
+            failures.push(result)
+            if !(result is .Applicable) { continue }
+            if best is .Some(previous) {
+                if more_specific(mut symbols, mut path, previous, id)? { continue }
+                if !more_specific(mut symbols, mut path, id, previous)? { continue }
+            }
+            best = .Some(id)
         }
-        best = .Some(id)
+        if best.is_some() { break }
     }
     let .Some(chosen) = best else {
         report_no_method(mut log, symbols, pos, owner, name, actual, candidates, failures)
@@ -234,7 +243,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         let arg = trees.arguments[args.start.to_u64() + i]
         let formal = method_at(symbols.classes.values_view(), chosen).params[i]
         if actual[i] == ERROR { attr_init(mut symbols, mut path, mut trees, mut log, mut env, arg, formal)? }
-        else { convert(mut trees, arg, formal, true) }
+        else { adapt(mut trees, mut symbols.names, arg, formal) }
     }
     let method = method_at(symbols.classes.values_view(), chosen)
     let .Some(site) = symbols.classes.get_view(chosen.site) else { return .None }

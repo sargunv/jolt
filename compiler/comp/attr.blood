@@ -84,7 +84,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         .Closure(_, _) | .ReadTarget(_) => return expr.ty
         .Switch(index) => {
-            let _ = attr_switch(mut symbols, mut path, mut trees, mut log, mut env, index, true)?
+            let _ = attr_switch(mut symbols, mut path, mut trees, mut log, mut env, index, true, expected)?
             expr.ty = trees.switches[index.to_u64()].result
         }
         .Array(form, args, _) => {
@@ -130,6 +130,15 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 expr.ty = to
                 expr.kind = if source.base != .Null && convertible(mut symbols, mut path, source, to)? { .Convert(operand) }
                     else { .CheckCast(operand, name) }
+            } else if boxing_conversion(mut symbols, mut path, source, to)? {
+                adapt(mut trees, mut symbols.names, operand, to)
+                expr = expression(trees, operand)
+            } else if reference(source) && !reference(to) && unboxed(symbols.names, source) == source {
+                let ty = wrapper(mut symbols.names, to)
+                let .Class(name) = ty.base else { return ERROR }
+                let cast = add_expr(mut trees, Expr { pos: expr.pos, ty, kind: .CheckCast(operand, name) })
+                let _ = unbox(mut trees, mut symbols.names, cast)
+                expr = expression(trees, cast)
             } else if source == to || (numeric(source) && numeric(to)) {
                 convert(mut trees, operand, to)
                 expr = expression(trees, operand)
@@ -145,6 +154,19 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let a = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, yes)?
             let b = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, no)?
             if a == ERROR || b == ERROR { return ERROR }
+            if a != b {
+                let x = unboxed(symbols.names, a)
+                let y = unboxed(symbols.names, b)
+                if (numeric(x) && numeric(y)) || (x == BOOLEAN && y == BOOLEAN) {
+                    a = unbox(mut trees, mut symbols.names, yes)
+                    b = unbox(mut trees, mut symbols.names, no)
+                } else if reference(expected) {
+                    assign(mut trees, mut log, mut symbols, mut path, yes, expected)?
+                    assign(mut trees, mut log, mut symbols, mut path, no, expected)?
+                    a = expected
+                    b = expected
+                }
+            }
             expr.ty = if a == b { a }
                 else if numeric(a) && numeric(b) { conditional_type(expression(trees, yes), expression(trees, no)) }
                 else if convertible(mut symbols, mut path, a, b)? { b }
@@ -161,6 +183,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         .Unary(op, operand) => {
             let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
+            let _ = unbox(mut trees, mut symbols.names, operand)
             unary(mut trees, mut log, mut expr, op, operand)
         }
         .Binary(op, left, right) => {

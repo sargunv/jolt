@@ -154,6 +154,11 @@ priv fn assign(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols, mut
         log.error(expr.pos, "cant.resolve.location", "expected a value")
     } else if convertible(mut symbols, mut path, expr.ty, to)? || fits(expr, to) {
         convert(mut trees, id, to, true)
+    } else if boxing_conversion(mut symbols, mut path, expr.ty, to)? {
+        adapt(mut trees, mut symbols.names, id, to)
+    } else if reference(to) && fits(expr, unboxed(symbols.names, to)) {
+        convert(mut trees, id, unboxed(symbols.names, to))
+        box_value(mut trees, mut symbols.names, id)
     } else {
         let source = type_text(symbols, expr.ty)
         let target = type_text(symbols, to)

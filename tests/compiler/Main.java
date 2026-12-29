@@ -18,6 +18,7 @@ public class Main {
     new Closures().read().run();
     System.out.println(Updates.compute());
     System.out.println(Refs.compute("method"));
+    System.out.println(Boxing.compute() + Boxing.recover(2));
     System.out.println(Cleanup.nested("lock", 1) + Cleanup.calls);
     System.out.println(Constants.read(new Values()) + Constants.select(null) + Constants.call());
     System.out.println(ProtectedYield.choose(2));

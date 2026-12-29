@@ -29,11 +29,12 @@ namespace jolt_compiler
 // A switch expression introduces a yield target and hides enclosing
 // break/continue targets. A statement switch only intercepts break.
 priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut env: Env, index: u32, value: bool) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    mut env: Env, index: u32, value: bool, expected: Type = ERROR) -> bool needs { std.sys.Fs } fails { classpath.Error } {
     let i = index.to_u64()
     let selector = trees.switches[i].selector
     let pos = trees.switches[i].pos
-    let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, selector)?
+    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, selector)?
+    let ty = unbox(mut trees, mut symbols.names, selector)
     if !integral(ty) || ty == LONG {
         if ty != ERROR {
             log.report(Diagnostic { severity: .Unsupported, position: .Some(pos), key: "jolt.unsupported", message: "switch selector type" })
@@ -82,12 +83,15 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         for j in base..env.yields.len() {
             let t = expression(trees, env.yields[j]).ty
             if t == ERROR || t == result { continue }
+            let a = unboxed(symbols.names, result)
+            let b = unboxed(symbols.names, t)
             if result == ERROR || convertible(mut symbols, mut path, result, t)? { result = t }
-            else if numeric(result) && numeric(t) { result = promote(result, t) }
+            else if numeric(a) && numeric(b) { result = if a == b { a } else { promote(a, b) } }
             else if reference(result) && reference(t) && !convertible(mut symbols, mut path, t, result)? {
                 result = Type { base: .Class(symbols.names.intern("java/lang/Object")) }
             }
         }
+        if expected != ERROR { result = expected }
         for j in base..env.yields.len() {
             assign(mut trees, mut log, mut symbols, mut path, env.yields[j], result)?
         }

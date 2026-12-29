@@ -33,6 +33,7 @@ priv enum Assignment { Unassigned, Assigned, Maybe }
 
 @derive(Copy)
 priv struct Tracked {
+    priv binding: Option<(u16, Option<u64>)> = .None
     priv pos: Position
     priv name: Name
     priv is_final: bool
@@ -60,6 +61,25 @@ priv fn Flow.track(mut f: Flow, v: Parameter, assigned: bool, parameter: bool = 
     f.variables.push(Tracked { pos: v.pos, name: v.name, is_final: v.flags & FINAL != 0, parameter })
     f.state.push(if assigned { .Assigned } else { .Unassigned })
     index
+}
+
+// A declaration is in scope in its own initializer. Temporaries such as
+// a catch parameter inside a switch expression can reuse its lexical slot.
+priv fn Flow.bind_local(mut f: Flow, slot: u16, v: Parameter, assigned: bool, parameter: bool = false) {
+    let index = f.track(v, assigned, parameter)
+    let previous = f.locals.lookup(slot)
+    f.variables[index].binding = .Some((slot, previous))
+    f.locals.insert(slot, index)
+}
+
+priv fn Flow.leave(mut f: Flow, base: u64) {
+    while f.variables.len() > base {
+        let .Some(v) = (try f.variables.pop()).ok() else { break }
+        let .Some((slot, previous)) = v.binding else { continue }
+        if previous is .Some(index) { f.locals.insert(slot, index) }
+        else { let _ = f.locals.remove(slot) }
+    }
+    f.state.truncate(base)
 }
 
 priv fn Flow.read(mut f: Flow, mut log: Diagnostics, pos: Position, i: u64) {
@@ -210,8 +230,8 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
                 f.locals = move outer
             }
             .Declare(var, slot) => {
-                let index = f.track(var.variable, false)
-                f.locals.insert(slot, index)
+                let index = f.variables.len()
+                f.bind_local(slot, var.variable, false)
                 if var.init is .Some(init) {
                     f.expr(mut log, init)
                     f.state[index] = .Assigned
@@ -240,11 +260,10 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
                     let param = f.trees.tries[i].catches[j].parameter
                     let slot = f.trees.tries[i].catches[j].slot
                     f.state = entry.clone()
-                    let var = f.track(param, true)
-                    f.locals.insert(slot, var)
+                    let var = f.variables.len()
+                    f.bind_local(slot, param, true)
                     let stops = f.block(mut log, handler)
-                    f.variables.truncate(var)
-                    f.state.truncate(var)
+                    f.leave(var)
                     if !stops { exits.push(f.state.clone()) }
                 }
                 abrupt = !join_exits(mut f.state, mut exits, 0, false)
@@ -291,8 +310,7 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
         if abrupt { break }
     }
     if !shared {
-        f.variables.truncate(base)
-        f.state.truncate(base)
+        f.leave(base)
     }
     abrupt
 }
@@ -328,8 +346,7 @@ priv fn flow(mut log: Diagnostics, symbols: Symbols, trees: Trees, decl: ClassDe
         }
         let slot: u16 = if class.methods[i].lambda_captures.is_some() { 1 } else if method.flags & STATIC != 0 { 0 } else if ctor && enclosing_type(symbols.nests, decl.binary).is_some() { 2 } else { 1 }
         for p in method.params {
-            let index = f.track(p, true, true)
-            f.locals.insert(slot, index)
+            f.bind_local(slot, p, true, true)
             slot += slots(p.ty)
         }
         if !f.block(mut log, body) {
@@ -382,8 +399,7 @@ priv fn Flow.switch_flow(mut f: Flow, mut log: Diagnostics, index: u32, value: b
             falls = false
         }
     }
-    f.variables.truncate(entry.len())
-    f.state.truncate(entry.len())
+    f.leave(entry.len())
     if value { return !join_exits(mut f.state, mut f.yields, base, false) }
     if !fallback { f.breaks.push(move entry) }
     !join_exits(mut f.state, mut f.breaks, base, falls)
