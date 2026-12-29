@@ -62,7 +62,8 @@ priv fn first_top_level_colon_or(p: Parser, start: u64, ends: TokenSet) -> Kind 
         let kind = p.kind_at(index)
         match kind {
             .Eof => return kind
-            .LParen | .LBracket => {
+            // A switch guard can contain an anonymous class or another switch.
+            .LParen | .LBracket | .LBrace => {
                 index = p.table[index].bracket.to_u64()
                 continue
             }

@@ -64,6 +64,21 @@ priv fn emit_transfer(mut code: Code, mut pool: Pool, mut names: Names, trees: T
         .Yield(_) => code.yield_level
         _ => fail .Code
     }
+    // Branch before unwinding: each outcome can have different initialized
+    // locals, and a finally can replace either transfer.
+    if stmt.kind is .Yield(id) && code.yields.on_true is .Some(on_true) {
+        if expression(trees, id).kind is .Literal(.Integer(flag)) {
+            finish_transfer(mut code, mut pool, mut names, trees, stmt, result, level, VOID, .None, (flag != 0) == on_true)?
+            return
+        }
+        let no: Vec<u64> = []
+        let other = branch_if(mut code, mut pool, mut names, trees, id, false, mut no)?
+        finish_transfer(mut code, mut pool, mut names, trees, stmt, result, level, VOID, .None, on_true)?
+        if !other.is_empty() { code.locals = move other }
+        bind(mut code, no)
+        finish_transfer(mut code, mut pool, mut names, trees, stmt, result, level, VOID, .None, !on_true)?
+        return
+    }
     let base = code.locals.len()
     let ty = VOID
     let saved: Option<u16> = .None
@@ -84,6 +99,12 @@ priv fn emit_transfer(mut code: Code, mut pool: Pool, mut names: Names, trees: T
             }
         }
     }
+    finish_transfer(mut code, mut pool, mut names, trees, stmt, result, level, ty, saved, false)?
+    code.locals.truncate(base)
+}
+
+priv fn finish_transfer(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, stmt: Statement, result: Type,
+    level: u64, ty: Type, saved: Option<u16>, taken: bool) fails { Limit } {
     let pending: Vec<(Region, u64)> = []
     let replaced = false
     while code.regions.len() > level {
@@ -106,8 +127,9 @@ priv fn emit_transfer(mut code: Code, mut pool: Pool, mut names: Names, trees: T
         } else {
             let exits = forward(mut code)?
             if stmt.kind is .Yield(_) {
-                add_branches(mut code.yields, code.locals, move exits)
-                pop(mut code, slots(ty))?
+                if taken { add_branches(mut code.yields.taken, code.locals, move exits) }
+                else { add_branches(mut code.yields.fall, code.locals, move exits) }
+                if ty != VOID { pop(mut code, slots(ty))? }
                 for i in 0..code.spill.stack.len() { pop(mut code, slots(code.spill.stack[i].0))? }
             } else if stmt.kind is .Jump(name, step) {
                 let index = label_target(code, name)?
@@ -121,7 +143,6 @@ priv fn emit_transfer(mut code: Code, mut pool: Pool, mut names: Names, trees: T
         scope.gaps.push((gap, code.instructions.len()))
         code.regions.push(move scope)
     }
-    code.locals.truncate(base)
 }
 
 priv fn protect_segments(mut code: Code, start: u64, end: u64, target: u64, exception: u16, level: u64) -> u64 fails { Limit } {

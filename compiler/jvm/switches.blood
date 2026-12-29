@@ -77,7 +77,7 @@ priv fn patch_table(mut code: Code, table: SwitchTable, offsets: [u32], fallback
     }
 }
 
-priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, index: u32, result: Type) -> bool fails { Limit, Abrupt } {
+priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, index: u32, result: Type, on_true: Option<bool> = .None) -> (bool, Branches) fails { Limit, Abrupt } {
     let tree = trees.switches[index.to_u64()]
     let value = tree.result != VOID
     let base = code.locals.len()
@@ -89,6 +89,13 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
     let keys: Vec<(i32, u64)> = []
     let labels: Vec<Constant> = []
     for i in 0..tree.cases.len() {
+        for p in tree.cases[i].patterns {
+            let target = p.variable.ty
+            let name = if target.rank > 0 { field_descriptor(mut names, target) }
+                else if target.base is .Class(binary) { binary } else { fail .Code }
+            if !tree.cases[i].fallback { keys.push((labels.len().to_i32(), i)) }
+            labels.push(.Class(name))
+        }
         for label in tree.cases[i].labels {
             let expr = expression(trees, label)
             if expr.kind is .Null { keys.push((-1, i)); continue }
@@ -104,12 +111,14 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
     }
     if tree.dispatch != .Integral {
         emit_expr(mut code, mut pool, mut names, trees, tree.selector)?
-        if tree.cases.is_empty() {
+        if tree.cases.is_empty() || tree.dispatch == .Dynamic && !tree.nullable {
             emit(mut code, 0x59, 0, ty)?
             require_non_null(mut code, mut pool, mut names, ty)?
             drop_value(mut code, ty)?
+        }
+        if tree.cases.is_empty() {
             drop_value(mut code, ty)?
-            return false
+            return (false, Branches {})
         }
         let input = store_temp(mut code, ty)?
         let seed = if tree.dispatch == .String { std.u32.MAX } else { 0u32 }
@@ -130,10 +139,11 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
         reserve_local(mut code, tree.result, false)
         code.max_locals = std.num.max(code.max_locals, code.locals.len().to_u16())
     }
+    let restart = code.instructions.len()
     match tree.dispatch {
         .Integral => {
             emit_expr(mut code, mut pool, mut names, trees, tree.selector)?
-            if tree.cases.is_empty() { drop_value(mut code, INT)?; return false }
+            if tree.cases.is_empty() { drop_value(mut code, INT)?; return (false, Branches {}) }
         }
         .String => local_access(mut code, INT, base.to_u16() + 1, false)?
         .Dynamic => type_switch(mut code, mut pool, mut names, ty, base.to_u16(), move labels)?
@@ -141,13 +151,19 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
     let table = switch_table(mut code, move keys, tree.cases.len())?
     let level = if value { code.yield_level } else { code.break_level }
     if value { code.yield_level = code.regions.len() } else { code.break_level = code.regions.len() }
-    let outer = if value { std.mem.replace(mut code.yields, Branches {}) } else { std.mem.replace(mut code.breaks, Branches {}) }
+    let outer = if value { std.mem.replace(mut code.yields, YieldTargets { on_true }) }
+        else { YieldTargets { fall: std.mem.replace(mut code.breaks, Branches {}) } }
     let offsets: Vec<u32> = []
     let fallback = tree.cases.len()
     let entry = save_locals(code)
     let scope = code.locals.len()
     let mapping = code.mapping.changes.len()
     let abrupt = true
+    let first_arm = code.instructions.len()
+    let synthetic = tree.exhaustive && !tree.cases.any({ arm => arm.fallback })
+    let retried = false
+    let ordinal = 0u32
+    if synthetic { match_error(mut code, mut pool, mut names)? }
     for i in 0..tree.cases.len() {
         let arm = tree.cases[i]
         if arm.fallback { fallback = i }
@@ -155,18 +171,32 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
         for j in 0..entry.len() { code.locals[j] = entry[j] }
         for j in scope..code.locals.len() { code.locals[j] = ERROR }
         code.pending_frame = true
+        if tree.dispatch == .Dynamic {
+            for label in arm.labels {
+                if !(expression(trees, label).kind is .Null) { ordinal += 1 }
+            }
+            ordinal += arm.patterns.len().to_u32()
+            if !arm.patterns.is_empty() {
+                mark_line(mut code, line_number(trees, arm.pos))
+                if emit_case_test(mut code, mut pool, mut names, trees, arm, ty, base.to_u16(), restart, ordinal)? { retried = true }
+            }
+        }
         abrupt = emit_block(mut code, mut pool, mut names, trees, result, arm.body, !arm.rule)?
         if !abrupt && arm.rule && i + 1 < tree.cases.len() {
             let exits = forward(mut code)?
             add_branches(mut code.breaks, code.locals, move exits)
         }
     }
-    let exits = if value { std.mem.replace(mut code.yields, move outer) } else { std.mem.replace(mut code.breaks, move outer) }
+    let targets = if value { std.mem.replace(mut code.yields, move outer) }
+        else { YieldTargets { fall: std.mem.replace(mut code.breaks, move outer.fall) } }
+    let exits = move targets.fall
     if value { code.yield_level = level } else { code.break_level = level }
-    let live = !abrupt || fallback == tree.cases.len() || !exits.jumps.is_empty()
+    let unmatched = !synthetic && fallback == tree.cases.len()
+    let live = !abrupt || unmatched || !exits.jumps.is_empty() || !targets.taken.jumps.is_empty()
+    if retried { code.fixed = code.instructions.len() }
     join_here(mut code, exits.jumps)
     join_branches(mut code, exits, !abrupt)
-    if fallback == tree.cases.len() { merge_locals(mut code, entry) }
+    if unmatched { merge_locals(mut code, entry) }
     restore_slots(mut code, mapping)
     code.locals.truncate(scope)
     if value {
@@ -177,17 +207,21 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
                 code.stack.push(ty)
                 code.depth += slots(ty)
             }
-            code.stack.push(tree.result)
-            code.depth += slots(tree.result)
+            if on_true.is_none() {
+                code.stack.push(tree.result)
+                code.depth += slots(tree.result)
+            }
         }
         code.spill = move previous
     }
     code.locals.truncate(base)
-    let default_offset = if fallback < offsets.len() { offsets[fallback] } else { (code.instructions.len() - table.pc).to_u32() }
-    if fallback == tree.cases.len() {
+    let default_offset = if synthetic { (first_arm - table.pc).to_u32() }
+        else if fallback < offsets.len() { offsets[fallback] } else { (code.instructions.len() - table.pc).to_u32() }
+    if unmatched {
         resolve_pending(mut code, code.instructions.len())?
         code.pending_frame = true
     }
     patch_table(mut code, table, offsets, default_offset)
-    !live
+    targets.taken.locals.truncate(base)
+    (!live, move targets.taken)
 }

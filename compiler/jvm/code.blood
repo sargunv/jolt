@@ -96,6 +96,14 @@ priv fn label_target(code: Code, name: Name) -> u64 fails { Limit } {
     fail .Code
 }
 
+// A switch used as a condition has two destinations. A value switch
+// always joins at the following instruction with its result on the stack.
+priv struct YieldTargets {
+    priv on_true: Option<bool> = .None
+    priv fall: Branches = Branches {}
+    priv taken: Branches = Branches {}
+}
+
 priv struct Code {
     priv labels: Vec<LabelTarget> = []
     priv regions: Vec<Region> = []
@@ -105,7 +113,7 @@ priv struct Code {
     priv handlers: Vec<Handler> = []
     priv breaks: Branches = Branches {}
     priv continues: Branches = Branches {}
-    priv yields: Branches = Branches {}
+    priv yields: YieldTargets = YieldTargets {}
     priv instructions: std.bytes.Bytes = std.bytes.Bytes.new()
     priv max_locals: u16
     priv max_stack: u16 = 0

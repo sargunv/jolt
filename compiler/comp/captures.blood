@@ -71,7 +71,7 @@ priv fn captured_local(mut symbols: Symbols, mut trees: Trees, mut log: Diagnost
             log.error(pos, "non-static.cant.be.ref", "non-static variable $text referenced from a static context", "kindname.variable, $text")
             return .Some(Expr { pos, kind: .Error })
         }
-        if direct { record_capture(mut trees, local.pos, pos, env.lambda) }
+        if direct { record_capture(mut trees, local.pos, pos, if env.lambda { .Lambda } else { .Class }) }
         let ty = local.ty
         if local.value is .Some(value) { return .Some(Expr { pos, ty, kind: .Literal(value) }) }
         if env.lambda {
@@ -135,15 +135,15 @@ priv fn forward_captures(mut trees: Trees, pos: Position, captures: [Capture], a
 
 // Flow can find an assignment after the capture, or on another branch.
 // Retain the source use, excluding synthesized arguments that relay it.
-priv fn record_capture(mut trees: Trees, declaration: Position, pos: Position, lambda: bool) {
+priv fn record_capture(mut trees: Trees, declaration: Position, pos: Position, site: CaptureSite) {
     if trees.captured.index_of_opt(declaration) is .Some(index) {
         let uses = trees.captured.values_view_mut()
-        uses[index].push((pos, lambda))
-    } else { trees.captured.insert(declaration, [(pos, lambda)]) }
+        uses[index].push((pos, site))
+    } else { trees.captured.insert(declaration, [(pos, site)]) }
 }
 
-priv fn capture_error(mut log: Diagnostics, names: Names, pos: Position, name: Name, lambda: bool) {
+priv fn capture_error(mut log: Diagnostics, names: Names, pos: Position, name: Name, site: CaptureSite) {
     let text = names.text(name)
-    let kind = if lambda { "lambda" } else { "inner.cls" }
+    let kind = match site { .Lambda => "lambda", .Class => "inner.cls", .Guard => "guard" }
     log.error(pos, "cant.ref.non.effectively.final.var", "captured variable $text must be final or effectively final", "$text, (compiler.misc.$kind)")
 }

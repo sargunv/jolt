@@ -61,6 +61,10 @@ public class Main {
     System.out.println(Control.once(3));
     System.out.println(Switches.hash("Ea") + Switches.hash("FB") + Switches.hash("🚀"));
     System.out.println(Switches.nullable("yes") + Switches.nullable(null));
+    System.out.println(Switches.guarded("abc", "ab") + Switches.guarded("abc", null));
+    System.out.println(Switches.guarded(7, "x") + Switches.guarded(null, null));
+    System.out.println(Switches.nested(1) + Switches.nested(2));
+    System.out.println(Switches.guardedYield(1) + Switches.guardedYield(0));
     System.out.println(Control.fib(Control.sum(9)));
     System.out.println("漢字\0🚀");
   }

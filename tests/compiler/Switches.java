@@ -52,4 +52,39 @@ class Switches {
       case null, default -> 0;
     };
   }
+
+  static int guarded(Object value, Object prefix) {
+    return switch (value) {
+      case null -> -1;
+      case String s when prefix instanceof String p && s.startsWith(p) -> p.length();
+      case String _, Integer _ when prefix == null -> 5;
+      case Number n -> n.intValue();
+      case Object other -> 0;
+    };
+  }
+
+  static int nested(Object value) {
+    switch (value) {
+      case Number n when switch (n.intValue()) {
+        case 1 -> true;
+        default -> false;
+      }: return 1;
+      default: return 0;
+    }
+  }
+
+  static int guardedYield(int n) {
+    int result;
+    if (switch (n) {
+      case 1 -> {
+        try {
+          yield (result = n) > 0;
+        } finally {
+          n++;
+        }
+      }
+      default -> false;
+    }) return result;
+    return n;
+  }
 }

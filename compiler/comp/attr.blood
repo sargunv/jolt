@@ -41,6 +41,7 @@ priv struct Env {
     priv labels: Vec<(Name, bool)> = []
     priv label_boundary: u64 = 0
     priv jumps: Vec<Name> = []
+    priv guard_slot: Option<u16> = .None
     priv collecting: bool = false
     priv patterns: Vec<u32> = []
     priv compact: Option<Position> = .None
@@ -335,6 +336,9 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 if local.inferring {
                     inference_error(mut log, symbols.names, local.pos, name, "self.ref")
                     return ERROR
+                }
+                if !write && env.guard_slot is .Some(slot) && local.index < slot {
+                    record_capture(mut trees, local.pos, expr.pos, .Guard)
                 }
                 expr.kind = if !write && local.value is .Some(value) { .Literal(value) } else { .Local(local.index) }
                 expr.ty = local.ty

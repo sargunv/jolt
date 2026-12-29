@@ -885,11 +885,20 @@ priv fn Parser.constructor_body(p: Parser, mut ctx: Context, item: jolt.Element,
 priv fn Parser.case_label(p: Parser, mut ctx: Context, mut arm: Case, label: jolt.Element) {
     let t = p.tree
     if t.kind(t.child(label, .Keyword)) == .DefaultKw { arm.fallback = true }
+    let guard = t.child(label, .Guard)
+    if guard != .Empty { arm.guard = .Some(p.expr(mut ctx, t.child(guard, .Condition))) }
     let (a, b) = t.bounds(t.child(label, .Items))
     for i in a..b {
         let item = t.slots[i].child
         match t.kind(item) {
             .CaseConstant => arm.labels.push(p.expr(mut ctx, t.child(item, .Expression)))
+            .CasePattern => {
+                let pattern = t.child(item, .Pattern)
+                if t.kind(pattern) != .TypePattern { p.unsupported(mut ctx.log, pattern); continue }
+                let variable = p.parameter(mut ctx, pattern, true)
+                let unnamed = t.kind(t.child(pattern, .Name)) == .UnderscoreKw
+                arm.patterns.push(TypePattern { variable, unnamed })
+            }
             .DefaultKw => arm.fallback = true
             .Comma => {}
             _ => p.unsupported(mut ctx.log, item)

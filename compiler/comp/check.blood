@@ -155,6 +155,13 @@ priv fn check_bodies(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl) {
 }
 
 priv fn check_writable(mut log: Diagnostics, names: Names, env: Env, dest: Expr) {
+    if env.guard_slot is .Some(first) && dest.kind is .Ident(name) | .Select(_, name) {
+        if !(dest.kind is .Ident(_) && env.locals.get_view(name) is .Some(local) && local.index >= first) {
+            let text = names.text(name)
+            log.error(dest.pos, "cannot.assign.not.declared.guard", "cannot assign to $text in a guard", text.to_owned())
+            return
+        }
+    }
     if dest.kind is .Ident(name) && env.locals.get_view(name) is .Some(local) && local.readonly {
         let text = names.text(name)
         log.error(dest.pos, "cant.assign.val.to.var", "cannot assign a value to final variable $text", "final, $text")

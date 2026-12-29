@@ -162,7 +162,7 @@ priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
     let expr = expression(trees, id)
     match expr.kind {
         .Switch(index) => {
-            if emit_switch(mut code, mut pool, mut names, trees, index, VOID)? { fail Abrupt {} }
+            if emit_switch(mut code, mut pool, mut names, trees, index, VOID)?.0 { fail Abrupt {} }
         }
         .Concat(_, _) => emit_concat(mut code, mut pool, mut names, trees, id, expr.ty)?
         .Length(array) => {
@@ -540,7 +540,7 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
             abrupt = true
         }
         .Try(index) => abrupt = emit_try(mut code, mut pool, mut names, trees, index, result)?
-        .Switch(index) => abrupt = emit_switch(mut code, mut pool, mut names, trees, index, result)?
+        .Switch(index) => abrupt = emit_switch(mut code, mut pool, mut names, trees, index, result)?.0
         .Loop(condition, block, update, kind) => {
             let post = kind is .Do(_)
             let levels = (code.break_level, code.continue_level)
@@ -744,6 +744,12 @@ priv fn boolean_value(mut code: Code, mut pool: Pool, mut names: Names, trees: T
 // initialize a slot along the path that skipped it.
 priv fn branch_if(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId, on_true: bool, mut exits: Vec<u64>) -> Vec<Type> fails { Limit, Abrupt } {
     match expression(trees, id).kind {
+        .Switch(index) => {
+            let (stopped, branches) = emit_switch(mut code, mut pool, mut names, trees, index, VOID, .Some(on_true))?
+            if stopped { fail Abrupt {} }
+            exits.append_move(move branches.jumps)
+            return move branches.locals
+        }
         .Match(operand, index) => return branch_match(mut code, mut pool, mut names, trees, operand, trees.patterns[index.to_u64()], on_true, mut exits)?
         .Unary(.Bang, operand) => return branch_if(mut code, mut pool, mut names, trees, operand, !on_true, mut exits)?
         .Binary(op, left, right) if op is .AndAnd | .OrOr => {

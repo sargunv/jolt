@@ -36,13 +36,15 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, selector)?
     if source == ERROR { return false }
     let nullable = false
+    let patterns = false
     for arm in trees.switches[i].cases {
+        if !arm.patterns.is_empty() { patterns = true }
         for id in arm.labels {
             if expression(trees, id).kind is .Null { nullable = true }
         }
     }
     let ty = unboxed(symbols.names, source)
-    let dispatch: Dispatch = if nullable && reference(source) { .Dynamic }
+    let dispatch: Dispatch = if (nullable || patterns) && reference(source) { .Dynamic }
         else if is_string(symbols.names, source) { .String }
         else if integral(ty) && ty != LONG { .Integral }
         else {
@@ -50,6 +52,7 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             return false
         }
     trees.switches[i].dispatch = dispatch
+    trees.switches[i].nullable = nullable
     if dispatch == .Integral { let _ = unbox(mut trees, mut symbols.names, selector) }
     let saved = (env.breakable, env.continuable, env.has_break, env.yielding)
     env.breakable = !value
@@ -68,10 +71,13 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let seen: Set<Constant> = Set.new()
     let seen_null = false
     let fallback = false
-    let abrupt = false
+    let total = false
+    let covered: Set<Type> = Set.new()
+    let abrupt = true
     for j in 0..trees.switches[i].cases.len() {
         let at = trees.switches[i].cases[j].pos
         if trees.switches[i].cases[j].fallback {
+            if total { log.error(at, "unconditional.pattern.and.default", "unconditional pattern and default label") }
             if fallback { log.error(at, "duplicate.default.label", "duplicate default label") }
             fallback = true
         }
@@ -89,13 +95,26 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             } else if expr.ty != ERROR { log.error(expr.pos, "const.expr.req", "constant expression required") }
         }
         let body = trees.switches[i].cases[j].body
-        let shared = !trees.switches[i].cases[j].rule
+        let locals = env.locals.len()
+        let patterned = !trees.switches[i].cases[j].patterns.is_empty()
+        if patterned {
+            let falls = !abrupt && j > 0 && !trees.switches[i].cases[j - 1].rule
+            if attr_case(mut symbols, mut path, mut trees, mut log, mut env, i, j, source, mut covered, fallback, falls)? {
+                total = true
+                if j + 1 == trees.switches[i].cases.len() { trees.switches[i].cases[j].fallback = true }
+            }
+        }
+        let shared = !trees.switches[i].cases[j].rule && !patterned
         abrupt = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body, shared)?
+        if patterned { leave_locals(mut env, locals) }
         if trees.switches[i].cases[j].rule && !abrupt {
             if value { log.error(body.end, "rule.completes.normally", "switch rule completes without yielding a value") }
             env.has_break = true
         }
     }
+    trees.switches[i].exhaustive = total
+    fallback = fallback || total
+    if !value && patterns && !fallback { log.error(pos, "not.exhaustive.statement", "switch statement does not cover all possible input values") }
     if value {
         if !fallback { log.error(pos, "not.exhaustive", "switch expression does not cover all possible input values") }
         if base == env.yields.len() { log.error(pos, "switch.expression.no.result.expressions", "switch expression has no result expressions") }

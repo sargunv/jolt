@@ -53,10 +53,12 @@ priv struct Exits {
     priv breaks: Vec<Vec<Assignment>> = []
     priv continues: Vec<Vec<Assignment>> = []
     priv yields: Vec<Vec<Assignment>> = []
+    priv false_yields: Vec<Vec<Assignment>> = []
     priv returns: Vec<(Position, Vec<Assignment>)> = []
 }
 
 priv struct Flow {
+    priv conditional_yield: bool = false
     priv writes: u64 = 0
     priv exits: Exits = Exits {}
     priv trees: view Trees
@@ -119,7 +121,7 @@ priv fn Flow.write(mut f: Flow, mut log: Diagnostics, pos: Position, i: u64) {
     }
     if !v.is_final && !v.reported && (f.state[i] != .Unassigned || i < f.loop_base) &&
         f.trees.captured.get_view(v.pos) is .Some(uses) {
-        for (at, lambda) in uses { capture_error(mut log, f.names, at, v.name, lambda) }
+        for (at, site) in uses { capture_error(mut log, f.names, at, v.name, site) }
         f.variables[i].reported = true
     }
     f.writes += 1
@@ -206,6 +208,7 @@ priv fn Flow.condition(mut f: Flow, mut log: Diagnostics, id: ExprId) -> Vec<Ass
             join_assignments(mut other, left_false)
             return move other
         }
+        .Switch(index) => return f.switch_flow(mut log, index, true, true).1
         _ => f.value(mut log, id)
     }
     f.state.clone()
@@ -325,7 +328,7 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
                 abrupt = a && b
             }
             .Try(index) => abrupt = f.try_flow(mut log, index.to_u64())
-            .Switch(index) => abrupt = f.switch_flow(mut log, index, false)
+            .Switch(index) => abrupt = f.switch_flow(mut log, index, false).0
             .Throw(id) => { f.expr(mut log, id); abrupt = true }
             .Label(name, child, _) => {
                 let falls = !f.block(mut log, child, true)
@@ -338,7 +341,12 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
             .Break => { f.exits.breaks.push(f.state.clone()); abrupt = true }
             .Continue => { f.exits.continues.push(f.state.clone()); abrupt = true }
             .Yield(id) => {
-                f.expr(mut log, id)
+                if f.conditional_yield {
+                    let base = f.bind_patterns(id)
+                    let other = f.condition(mut log, id)
+                    f.leave(base)
+                    f.exits.false_yields.push(move other)
+                } else { f.expr(mut log, id) }
                 f.exits.yields.push(f.state.clone())
                 abrupt = true
             }
@@ -459,14 +467,17 @@ priv fn join_exits(mut state: Vec<Assignment>, mut exits: Vec<Vec<Assignment>>, 
     live
 }
 
-priv fn Flow.switch_flow(mut f: Flow, mut log: Diagnostics, index: u32, value: bool) -> bool {
+priv fn Flow.switch_flow(mut f: Flow, mut log: Diagnostics, index: u32, value: bool, condition: bool = false) -> (bool, Vec<Assignment>) {
     let i = index.to_u64()
     let selector = f.trees.switches[i].selector
     f.expr(mut log, selector)
     let entry = f.state.clone()
+    let outer = f.conditional_yield
+    if value { f.conditional_yield = condition }
+    let no = f.exits.false_yields.len()
     let base = if value { f.exits.yields.len() } else { f.exits.breaks.len() }
     let falls = false
-    let fallback = false
+    let fallback = f.trees.switches[i].exhaustive
     for j in 0..f.trees.switches[i].cases.len() {
         let body = f.trees.switches[i].cases[j].body
         fallback = fallback || f.trees.switches[i].cases[j].fallback
@@ -477,17 +488,35 @@ priv fn Flow.switch_flow(mut f: Flow, mut log: Diagnostics, index: u32, value: b
         for k in entry.len()..f.state.len() {
             if f.state[k] == .Assigned { f.state[k] = .Maybe }
         }
-        let shared = !f.trees.switches[i].cases[j].rule
+        let base = f.variables.len()
+        for k in 0..f.trees.switches[i].cases[j].patterns.len() {
+            let p = f.trees.switches[i].cases[j].patterns[k]
+            if !p.unnamed { f.bind_local(p.slot, p.variable, true) }
+        }
+        if f.trees.switches[i].cases[j].guard is .Some(guard) {
+            let _ = f.bind_patterns(guard)
+            let _ = f.condition(mut log, guard)
+        }
+        let shared = !f.trees.switches[i].cases[j].rule && f.trees.switches[i].cases[j].patterns.is_empty()
         falls = !f.block(mut log, body, shared)
+        if !shared { f.leave(base) }
         if falls && f.trees.switches[i].cases[j].rule {
             f.exits.breaks.push(f.state.clone())
             falls = false
         }
     }
     f.leave(entry.len())
-    if value { return !join_exits(mut f.state, mut f.exits.yields, base, false) }
+    if value {
+        f.conditional_yield = outer
+        let live = join_exits(mut f.state, mut f.exits.yields, base, false)
+        if condition {
+            let _ = join_exits(mut entry, mut f.exits.false_yields, no, false)
+            return (!live, move entry)
+        }
+        return (!live, [])
+    }
     if !fallback { f.exits.breaks.push(move entry) }
-    !join_exits(mut f.state, mut f.exits.breaks, base, falls)
+    (!join_exits(mut f.state, mut f.exits.breaks, base, falls), [])
 }
 
 // A catch or finally may run after any prefix of the protected block.
@@ -536,10 +565,12 @@ priv fn Flow.try_flow(mut f: Flow, mut log: Diagnostics, i: u64) -> bool {
     for state in mut pending.breaks { after_cleanup(mut state, f.state) }
     for state in mut pending.continues { after_cleanup(mut state, f.state) }
     for state in mut pending.yields { after_cleanup(mut state, f.state) }
+    for state in mut pending.false_yields { after_cleanup(mut state, f.state) }
     for exit in mut pending.returns { after_cleanup(mut exit.1, f.state) }
     f.exits.breaks.append_move(move pending.breaks)
     f.exits.continues.append_move(move pending.continues)
     f.exits.yields.append_move(move pending.yields)
+    f.exits.false_yields.append_move(move pending.false_yields)
     f.exits.returns.append_move(move pending.returns)
     after_cleanup(mut normal, f.state)
     f.state = move normal

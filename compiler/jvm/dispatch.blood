@@ -127,3 +127,71 @@ priv fn type_switch(mut code: Code, mut pool: Pool, mut names: Names, ty: Type, 
     local_access(mut code, INT, input + 1, false)?
     emit_dynamic(mut code, mut pool, names, move entry, name, descriptor, 2, INT)?
 }
+
+// A pattern switch can become non-exhaustive if a permitted class
+// changes after compilation. The synthetic default throws MatchException.
+priv fn match_error(mut code: Code, mut pool: Pool, mut names: Names) fails { Limit } {
+    let owner = names.intern("java/lang/MatchException")
+    let ctor = Constant.Method(owner, names.intern("<init>"), names.intern("(Ljava/lang/String;Ljava/lang/Throwable;)V"))
+    let index = pool.put(names, .Class(owner))?
+    let exception = Type { base: .Class(owner) }
+    code.pending_frame = true
+    emit(mut code, 0xbb, 0, exception)?
+    code.instructions.push_u16_be(index)
+    emit(mut code, 0x59, 0, exception)?
+    emit(mut code, 0x01, 0, Type { base: .Null })?
+    emit(mut code, 0x01, 0, Type { base: .Null })?
+    let method = pool.put(names, ctor)?
+    emit(mut code, 0xb7, 3, VOID)?
+    code.instructions.push_u16_be(method)
+    emit(mut code, 0xbf, 1, VOID)?
+}
+
+// The bootstrap chooses a matching type. If a guard fails, restart at
+// the next label without evaluating the selector again.
+priv fn emit_case_test(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, arm: Case,
+    ty: Type, input: u16, restart: u64, ordinal: u32) -> bool fails { Limit, Abrupt } {
+    let success: Vec<u64> = []
+    if arm.patterns.len() == 1 {
+        let p = arm.patterns[0]
+        if !p.unnamed {
+            local_access(mut code, ty, input, false)?
+            let target = p.variable.ty
+            if p.cast {
+                let name = if target.rank > 0 { field_descriptor(mut names, target) }
+                    else if target.base is .Class(binary) { binary } else { fail .Code }
+                let index = pool.put(names, .Class(name))?
+                emit(mut code, 0xc0, 1, target)?
+                code.instructions.push_u16_be(index)
+            }
+            let slot = store_temp(mut code, target)?
+            map_slot(mut code, p.slot, slot)
+        }
+        if arm.guard.is_none() { return false }
+    } else {
+        for j in 0..arm.patterns.len() {
+            local_access(mut code, ty, input, false)?
+            let _ = emit_test(mut code, mut pool, mut names, arm.patterns[j].variable.ty)?
+            let miss = jump(mut code, 0x99, 1)?
+            if j + 1 < arm.patterns.len() || arm.guard.is_none() { success.push(jump(mut code, 0xa7, 0)?) }
+            code.pending.push(miss)
+        }
+    }
+    let matched: Vec<Type> = []
+    if arm.guard is .Some(guard) {
+        let misses = std.mem.take(mut code.pending)
+        bind(mut code, success)
+        success.clear()
+        if trees.pattern_scopes.get_view(guard) is .Some(scope) { let _ = reserve_patterns(mut code, trees, scope)? }
+        matched = branch_if(mut code, mut pool, mut names, trees, guard, true, mut success)?
+        bind(mut code, misses)
+    }
+    mark_line(mut code, line_number(trees, arm.pos))
+    load_constant(mut code, mut pool, names, .Integer(ordinal), INT)?
+    local_access(mut code, INT, input + 1, true)?
+    let again = jump(mut code, 0xa7, 0)?
+    patch(mut code, again, restart)?
+    if !matched.is_empty() { code.locals = move matched }
+    bind(mut code, success)
+    true
+}

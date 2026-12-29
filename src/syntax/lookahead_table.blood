@@ -20,10 +20,13 @@ priv fn lookahead_table(source: str, tokens: [Token]) -> Vec<Ends> {
     let ends = Vec.filled(tokens.len(), Ends { bracket: last, annotations: last, modifiers: last })
     let parens: Vec<u64> = []
     let brackets: Vec<u64> = []
+    let braces: Vec<u64> = []
     for i in 0..eof {
         match tokens[i].kind {
             .LParen => parens.push(i)
             .LBracket => brackets.push(i)
+            .LBrace => braces.push(i)
+            .RBrace => if (try braces.pop()).ok() is .Some(open) { ends[open].bracket = (i + 1).to_u32() }
             .RParen => if (try parens.pop()).ok() is .Some(open) { ends[open].bracket = (i + 1).to_u32() }
             .RBracket => if (try brackets.pop()).ok() is .Some(open) { ends[open].bracket = (i + 1).to_u32() }
             _ => {}

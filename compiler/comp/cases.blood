@@ -1,0 +1,129 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2017, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Attr.java, comp/Check.java, comp/TransPatterns.java
+
+namespace jolt_compiler
+
+// JLS 14.11.1. Check a label against the supertypes it can match,
+// independently of the number of labels preceding it.
+priv fn dominated(mut symbols: Symbols, mut path: classpath.ClassPath, covered: Set<Type>, target: Type) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if covered.is_empty() { return false }
+    for rank in 0..target.rank {
+        for text in ["java/lang/Object", "java/lang/Cloneable", "java/io/Serializable"] {
+            if covered.contains(Type { base: .Class(symbols.names.intern(text)), rank }) { return true }
+        }
+    }
+    let .Class(name) = target.base else { return covered.contains(target) }
+    let order = hierarchy_order(mut symbols, mut path, name)?
+    for index in order {
+        let base = Base.Class(symbols.classes.keys_view()[index])
+        if covered.contains(Type { base, rank: target.rank }) { return true }
+    }
+    false
+}
+
+priv fn attr_case(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, i: u64, j: u64, source: Type, mut covered: Set<Type>, fallback: bool, falls: bool) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let total = false
+    let count = trees.switches[i].cases[j].patterns.len()
+    for k in 0..count {
+        let p = trees.switches[i].cases[j].patterns[k]
+        let v = p.variable
+        let pos = Position { file: v.pos.file, offset: v.type_offset }
+        let ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, v.ty, pos)?
+        check_instanceof(mut symbols, mut path, mut log, pos, source, ty)?
+        let target = Type { base: ty.base, rank: ty.rank }
+        if k > 0 && (!p.unnamed || !trees.switches[i].cases[j].patterns[0].unnamed) {
+            log.error(pos, "flows.through.from.pattern", "a pattern binding cannot be shared between alternatives")
+        } else if falls && !p.unnamed {
+            log.error(pos, "flows.through.to.pattern", "cannot fall through to a pattern binding")
+        } else if fallback || dominated(mut symbols, mut path, covered, target)? {
+            log.error(pos, "pattern.dominated", "case label is dominated by a preceding case")
+        }
+        p.variable.ty = ty
+        p.cast = !convertible(mut symbols, mut path, Type { base: source.base, rank: source.rank }, target)?
+        if !p.cast { total = true }
+        if !p.unnamed {
+            if env.slot == std.u16.MAX { log.error(pos, "limit.locals", "too many local variables"); return false }
+            p.slot = env.slot
+            env.slot += 1
+            if duplicate_local(symbols.nests, env, v.name) { duplicate_variable(mut log, symbols, env, v) }
+            else { env.locals.insert(v.name, Local { pos: v.pos, ty, index: p.slot, readonly: v.flags & FINAL != 0 }) }
+        }
+        trees.switches[i].cases[j].patterns[k] = p
+    }
+    if trees.switches[i].cases[j].guard is .Some(guard) {
+        let outer = (env.collecting, env.guard_slot)
+        let start = env.patterns.len()
+        let saved = env.slot
+        env.collecting = true
+        env.guard_slot = .Some(saved)
+        attr_condition(mut symbols, mut path, mut trees, mut log, mut env, guard)?
+        expose_patterns(mut env, trees, guard, true)
+        let end = env.slot
+        finish_patterns(mut env, mut trees, start, saved, guard, true)
+        env.slot = end
+        env.collecting = outer.0
+        env.guard_slot = outer.1
+        let condition = expression(trees, guard)
+        let .Literal(.Integer(value)) = condition.kind else { return false }
+        if value == 0 {
+            log.error(condition.pos, "guard.has.constant.expression.false", "guard is always false")
+            return false
+        }
+        trees.switches[i].cases[j].guard = .None
+    }
+    for pattern in trees.switches[i].cases[j].patterns {
+        let ty = pattern.variable.ty
+        let _ = covered.insert(Type { base: ty.base, rank: ty.rank })
+    }
+    total
+}

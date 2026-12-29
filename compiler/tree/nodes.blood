@@ -228,6 +228,8 @@ priv fn expression_start(expr: Expr) -> Position {
 }
 
 priv struct Case {
+    priv patterns: Vec<TypePattern> = []
+    priv guard: Option<ExprId> = .None
     priv pos: Position
     priv labels: Vec<ExprId> = []
     priv fallback: bool = false
@@ -240,6 +242,8 @@ priv enum Dispatch { Integral, String, Dynamic }
 
 priv struct Switch {
     priv dispatch: Dispatch = .Integral
+    priv nullable: bool = false
+    priv exhaustive: bool = false
     priv yields: Vec<ExprId> = []
     priv spill: bool = false
     priv end: Position
@@ -300,6 +304,7 @@ priv struct ForEach {
 
 @derive(Copy)
 priv struct TypePattern {
+    priv unnamed: bool = false
     priv variable: Parameter
     priv slot: u16 = 0
     priv cast: bool = false
@@ -311,6 +316,9 @@ priv struct PatternScope {
     priv statement: bool
 }
 
+@derive(Copy)
+priv enum CaptureSite { Lambda, Class, Guard }
+
 priv struct Trees {
     priv loop_labels: Map<Position, Name> = Map.new()
     priv patterns: Vec<TypePattern> = []
@@ -318,7 +326,7 @@ priv struct Trees {
     priv for_loops: Vec<ForEach> = []
     priv annotations: Annotations = Annotations {}
     priv witnesses: Map<ExprId, Vec<Type>> = Map.new()
-    priv captured: Map<Position, Vec<(Position, bool)>> = Map.new()
+    priv captured: Map<Position, Vec<(Position, CaptureSite)>> = Map.new()
     priv lambdas: Vec<Lambda> = []
     priv closures: Vec<Closure> = []
     priv initializer_throws: Map<ExprId, Vec<Thrown>> = Map.new()
