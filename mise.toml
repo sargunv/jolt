@@ -102,6 +102,7 @@ run = 'tools/wasm.sh "${usage_mode?}"'
 
 [tasks."bench:engine"]
 description = "Measure in-memory formatting latency and heap traffic on Spring"
+env.BLOOD_LTO = "thin"
 raw_args = true
 run = "blood run --release jolt_cli.benchmark.main --"
 

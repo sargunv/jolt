@@ -93,9 +93,9 @@ VITEPRESS_BASE=/jolt/ mise run docs:test
 <Benchmark />
 
 `mise run bench:engine` measures warm single-threaded latency and heap
-allocations on Spring Framework in memory. It repeats both runs with doc
-comments downgraded to ordinary comments so you can see the cost of doc-comment
-handling.
+allocations on Spring Framework in memory. It builds the engine with ThinLTO and
+no profile training. It repeats both runs with doc comments downgraded to
+ordinary comments so you can see the cost of doc-comment handling.
 
 `mise run bench` times end-to-end CLI and dprint runs on Spring Framework using
 the release builds. Pass `--compare` on a quiet machine to also time
