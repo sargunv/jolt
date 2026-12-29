@@ -115,7 +115,7 @@ priv fn unbox(mut trees: Trees, mut names: Names, id: ExprId) -> Type {
     let method = Member { owner, name: names.intern(spelling), descriptor: method_descriptor(mut names, [], ty), flags: PUBLIC }
     let receiver = add_expr(mut trees, expr)
     let args = Arguments { start: 0, end: 0 }
-    trees.expressions[id.index.to_u64()] = Expr { pos: expr.pos, ty, kind: .Invoke(.Some(receiver), method, args) }
+    trees.expressions[id.index.to_u64()] = Expr { pos: expression_start(expr), ty, kind: .Invoke(.Some(receiver), method, args) }
     ty
 }
 
@@ -128,7 +128,7 @@ priv fn box_value(mut trees: Trees, mut names: Names, id: ExprId) {
     let start = trees.arguments.len().to_u32()
     trees.arguments.push(value)
     let args = Arguments { start, end: start + 1 }
-    trees.expressions[id.index.to_u64()] = Expr { pos: expr.pos, ty, kind: .Invoke(.None, method, args) }
+    trees.expressions[id.index.to_u64()] = Expr { pos: expression_start(expr), ty, kind: .Invoke(.None, method, args) }
 }
 
 priv fn adapt(mut trees: Trees, mut names: Names, id: ExprId, to: Type) {

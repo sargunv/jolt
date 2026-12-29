@@ -136,7 +136,8 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             } else if reference(source) && !reference(to) && unboxed(symbols.names, source) == source {
                 let ty = wrapper(mut symbols.names, to)
                 let .Class(name) = ty.base else { return ERROR }
-                let cast = add_expr(mut trees, Expr { pos: expr.pos, ty, kind: .CheckCast(operand, name) })
+                let at = expression_start(expression(trees, operand))
+                let cast = add_expr(mut trees, Expr { pos: at, ty, kind: .CheckCast(operand, name) })
                 let _ = unbox(mut trees, mut symbols.names, cast)
                 expr = expression(trees, cast)
             } else if source == to || (numeric(source) && numeric(to)) {
@@ -389,14 +390,14 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let params = attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)?
             if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, expr.pos, params)? is .Some(method) {
                 record_throws(mut env, symbols, method.id, expr.pos)
-                let actual = args
+                let actual = method.args
                 let descriptor = method.descriptor
                 if enclosing_type(symbols.nests, owner) is .Some(outer) {
                     let first = if target is .New(_, .Some(receiver)) {
                         let ty = expression(trees, receiver).ty
                         add_expr(mut trees, Expr { pos: expr.pos, kind: .RequireNonNull(receiver), ty })
                     } else { enclosing_instance(mut symbols, mut trees, mut log, mut env, outer, expr.pos) }
-                    actual = prepend_argument(mut trees, first, args)
+                    actual = prepend_argument(mut trees, first, actual)
                 }
                 if !(target is .This) && symbols.nests.inner.contains(owner) {
                     actual = capture_arguments(mut symbols, mut trees, mut log, mut env, owner, expr.pos, actual)
@@ -425,7 +426,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 static_only = expression(trees, receiver).kind is .Type(_)
             }
             let params = attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)?
-            if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, expr.pos, params, target.is_none())? is .Some(method) {
+            if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, expr.pos, params, target.is_none(), .Some(open))? is .Some(method) {
                 let receiver = target
                 if target.is_none() && method.flags & STATIC == 0 { env.uses_this = true }
                 if target.is_none() && method.owner != env.owner && method.flags & STATIC == 0 {
@@ -443,7 +444,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 }
                 record_throws(mut env, symbols, method.id, Position { file: expr.pos.file, offset: open })
                 expr.pos.offset = open
-                expr.kind = .Invoke(receiver, Member { owner: method.owner, name, descriptor: method.descriptor, flags: method.flags, interface: method.interface }, args)
+                expr.kind = .Invoke(receiver, Member { owner: method.owner, name, descriptor: method.descriptor, flags: method.flags, interface: method.interface }, method.args)
                 expr.ty = method.result
             }
         }
@@ -575,7 +576,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
             }
             .Declare(var, _) => {
                 let v = var.variable
-                if env.locals.contains(v.name) {
+                if duplicate_local(symbols.nests, env, v.name) {
                     duplicate_variable(mut log, symbols, env, v)
                     continue
                 }

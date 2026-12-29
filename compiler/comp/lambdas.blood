@@ -102,7 +102,7 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         let method = symbols.classes.values_view()[class_index].methods[enclosing.method].name
         if symbols.names.text(method) == "<init>" { symbols.names.intern("new") } else { method }
     }
-    enter_capture_scope(mut symbols.nests, mut enclosing)
+    enter_capture_scope(mut symbols.nests, mut enclosing, true)
     let env = Env {
         declarations: enclosing.declarations
         owner
@@ -123,6 +123,7 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             log.error(pos, "prob.found.req", "incompatible parameter types in lambda expression", "(compiler.misc.incompatible.arg.types.in.lambda)")
         }
         param.ty = ty
+        if duplicate_local(symbols.nests, env, param.name) { duplicate_variable(mut log, symbols, env, param) }
         params.push(param)
         env.locals.insert(param.name, Local { pos: param.pos, ty, index: env.slot })
         env.slot += slots(ty)

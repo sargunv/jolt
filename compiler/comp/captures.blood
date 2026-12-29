@@ -27,17 +27,30 @@
 namespace jolt_compiler
 
 priv struct CaptureScope {
+    priv lambda: bool
     priv locals: Map<Name, Local>
     priv is_static: bool
 }
 
-priv fn enter_capture_scope(mut nests: Nests, mut env: Env) {
+priv fn enter_capture_scope(mut nests: Nests, mut env: Env, lambda: bool = false) {
     let locals = std.mem.replace(mut env.locals, Map.new())
-    nests.scopes.push(CaptureScope { locals: move locals, is_static: env.is_static && !env.lambda })
+    nests.scopes.push(CaptureScope { lambda, locals: move locals, is_static: env.is_static && !env.lambda })
 }
 
 priv fn leave_capture_scope(mut nests: Nests, mut env: Env) {
     if (try nests.scopes.pop()).ok() is .Some(scope) { env.locals = move scope.locals }
+}
+
+// A lambda shares the local namespace of the enclosing method. A class
+// starts a fresh one even if it can capture the same variables.
+priv fn duplicate_local(nests: Nests, env: Env, name: Name) -> bool {
+    if env.locals.contains(name) { return true }
+    for i in 0..nests.scopes.len() {
+        let scope = nests.scopes[nests.scopes.len() - 1 - i]
+        if !scope.lambda { break }
+        if scope.locals.contains(name) { return true }
+    }
+    false
 }
 
 // Free variables are recorded in first-use order. A nested class that

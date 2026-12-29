@@ -86,7 +86,7 @@ priv fn method_flags(mut log: Diagnostics, names: Names, method: MethodDecl, int
         }
     }
     check_flags(mut log, method.pos, flags, allowed)
-    (flags & allowed | implicit) & ~(STRICTFP | DEFAULT)
+    ((flags & allowed | implicit) & ~(STRICTFP | DEFAULT)) | if method.varargs { VARARGS } else { 0 }
 }
 
 priv fn warn_strictfp(mut log: Diagnostics, pos: Position, flags: u16) {
@@ -103,7 +103,11 @@ priv fn method_text(symbols: Symbols, method: MethodSymbol) -> str {
     let signature = "${symbols.names.text(method.name)}("
     for i in 0..method.params.len() {
         if i != 0 { signature.push(",") }
-        signature.push(type_text(symbols, method.params[i]))
+        let ty = method.params[i]
+        if method.flags & VARARGS != 0 && i + 1 == method.params.len() && ty.rank != 0 {
+            signature.push(type_text(symbols, component_type(ty)))
+            signature.push("...")
+        } else { signature.push(type_text(symbols, ty)) }
     }
     signature.push(")")
     signature

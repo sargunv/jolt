@@ -315,8 +315,14 @@ priv fn Parser.ty(p: Parser, mut ctx: Context, item: jolt.Element) -> Type {
 }
 
 priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element, negated: bool = false) -> ExprId {
-    let t = p.tree
     let pos = p.position(item)
+    let id = p.expression_tree(mut ctx, item, negated, pos)
+    ctx.trees.expressions[id.index.to_u64()].start = pos.offset
+    id
+}
+
+priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, negated: bool, pos: Position) -> ExprId {
+    let t = p.tree
     let kind: ExprKind = match t.kind(item) {
         .MethodReferenceExpression => {
             let qualifier = t.child(item, .Receiver)
@@ -578,12 +584,18 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
     for i in start..end {
         let param = t.slots[i].child
         if t.kind(param) == .Comma { continue }
-        if t.kind(param) != .FormalParameter || t.child(param, .Ellipsis) != .Empty {
+        if t.kind(param) != .FormalParameter {
             p.unsupported(mut ctx.log, param)
             continue
         }
         let id = t.child(param, .Name)
         let ty = p.ty(mut ctx, t.child(param, .Type))
+        if t.child(param, .Ellipsis) != .Empty {
+            if i + 1 < end { ctx.log.error(p.position(id), "varargs.must.be.last", "varargs parameter must be last") }
+            if ty.rank == 255 { ctx.log.error(p.position(id), "limit.dimensions", "array type has too many dimensions") }
+            else { ty.rank += 1 }
+            method.varargs = true
+        }
         method.params.push(Parameter {
             type_offset: p.position(t.child(param, .Type)).offset
             pos: p.position(id)

@@ -36,6 +36,7 @@ priv const SYNCHRONIZED: u16 = 0x0020
 priv const VOLATILE: u16 = 0x0040
 priv const BRIDGE: u16 = 0x0040
 priv const TRANSIENT: u16 = 0x0080
+priv const VARARGS: u16 = 0x0080
 priv const NATIVE: u16 = 0x0100
 priv const INTERFACE: u16 = 0x0200
 priv const ABSTRACT: u16 = 0x0400

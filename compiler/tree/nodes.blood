@@ -80,6 +80,7 @@ priv struct Thrown {
 }
 
 priv struct MethodDecl {
+    priv varargs: bool = false
     priv exceptions: Vec<Thrown> = []
     priv pos: Position
     priv result_offset: u32 = 0
@@ -191,9 +192,14 @@ priv enum ExprKind {
 
 @derive(Copy)
 priv struct Expr {
+    priv start: u32 = std.u32.MAX
     priv pos: Position
     priv kind: ExprKind
     priv ty: Type = ERROR
+}
+
+priv fn expression_start(expr: Expr) -> Position {
+    if expr.start == std.u32.MAX { expr.pos } else { Position { file: expr.pos.file, offset: expr.start } }
 }
 
 priv struct Case {
