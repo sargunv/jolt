@@ -1,0 +1,86 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Lower.java
+
+namespace jolt_compiler
+
+// Free variables are recorded in first-use order. A nested class that
+// allocates another local class may itself need to carry its captures.
+priv fn captured_local(mut symbols: Symbols, env: Env, name: Name, pos: Position) -> Option<Expr> {
+    let scopes = symbols.nests.scopes
+    for i in 0..scopes.len() {
+        let .Some(local) = scopes[scopes.len() - 1 - i].lookup(name) else { continue }
+        let ty = local.ty
+        if local.value is .Some(value) { return .Some(Expr { pos, ty, kind: .Literal(value) }) }
+        let .Some(index) = symbols.classes.index_of_opt(env.owner) else { return .None }
+        let entry = capture_field(mut symbols, index, env.owner, name, ty)
+        let kind: ExprKind = if env.constructor { .CaptureParam(entry.offset) } else { .Field(.None, entry.field) }
+        return .Some(Expr { pos, ty, kind })
+    }
+    .None
+}
+
+priv fn capture_field(mut symbols: Symbols, index: u64, owner: Name, name: Name, ty: Type) -> Capture {
+    let offset = 0u16
+    for entry in symbols.classes.values_view()[index].captures {
+        if name == entry.name { return entry }
+        offset += slots(entry.ty)
+    }
+    let spelling = "val\u{24}${symbols.names.text(name)}"
+    let field = Member { owner, name: symbols.names.intern(spelling), descriptor: field_descriptor(mut symbols.names, ty), flags: FINAL | SYNTHETIC }
+    let entry = Capture { name, ty, field, offset }
+    let classes = symbols.classes.values_view_mut()
+    classes[index].captures.push(entry)
+    entry
+}
+
+priv fn capture_arguments(mut symbols: Symbols, mut trees: Trees, env: Env, owner: Name, pos: Position, args: Arguments) -> Arguments {
+    let .Some(index) = symbols.classes.index_of_opt(owner) else { return args }
+    let n = symbols.classes.values_view()[index].captures.len()
+    if n == 0 { return args }
+    let start = trees.arguments.len().to_u32()
+    for i in args.start..args.end { trees.arguments.push(trees.arguments[i.to_u64()]) }
+    for i in 0..n {
+        let entry = symbols.classes.values_view()[index].captures[i]
+        let arg = if env.locals.lookup(entry.name) is .Some(local) {
+            Expr { pos, kind: .Local(local.index), ty: local.ty }
+        } else if captured_local(mut symbols, env, entry.name, pos) is .Some(expr) { expr }
+        else { continue }
+        let id = add_expr(mut trees, arg)
+        trees.arguments.push(id)
+    }
+    Arguments { start, end: trees.arguments.len().to_u32() }
+}
+
+priv fn forward_captures(mut trees: Trees, pos: Position, captures: [Capture], args: Arguments) -> Arguments {
+    if captures.is_empty() { return args }
+    let start = trees.arguments.len().to_u32()
+    for i in args.start..args.end { trees.arguments.push(trees.arguments[i.to_u64()]) }
+    for capture in captures {
+        let arg = add_expr(mut trees, Expr { pos, kind: .CaptureParam(capture.offset), ty: capture.ty })
+        trees.arguments.push(arg)
+    }
+    Arguments { start, end: trees.arguments.len().to_u32() }
+}

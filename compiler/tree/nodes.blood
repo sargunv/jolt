@@ -108,6 +108,7 @@ priv struct Statement {
 
 @derive(Copy)
 priv enum StatementKind {
+    LocalClass(u64)
     Try(u32)
     Switch(u32)
     Yield(ExprId)
@@ -178,6 +179,7 @@ priv enum ExprKind {
     Package(Name)
     Type(Name)
     Local(u16)
+    CaptureParam(u16)
     Field(Option<ExprId>, Member)
     Invoke(Option<ExprId>, Member, Arguments)
     Error

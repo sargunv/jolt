@@ -37,6 +37,7 @@ priv struct Local {
 }
 
 priv struct Env {
+    priv declarations: [ClassDecl] = []
     priv thrown: Vec<Thrown> = []
     priv breakable: bool = false
     priv continuable: bool = false
@@ -106,7 +107,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         .Length(_) => return INT
         .Concat(_, _) => return expr.ty
-        .Literal(_) | .QualifiedConstant(_, _, _) | .CheckCast(_, _) | .RequireNonNull(_) | .Convert(_) | .Null | .Error | .Package(_) | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) => return expr.ty
+        .Literal(_) | .QualifiedConstant(_, _, _) | .CheckCast(_, _) | .RequireNonNull(_) | .Convert(_) | .Null | .Error | .Package(_) | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) | .CaptureParam(_) => return expr.ty
         .Cast(target, operand) => {
             let to = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, target, expr.pos)?
             let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
@@ -218,11 +219,17 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 check_field_access(mut log, symbols.names, env, field, expr.pos, write)
                 expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, env.owner, field, .None, write)?
                 expr.ty = field.ty
+            } else if captured_local(mut symbols, env, name, expr.pos) is .Some(value) {
+                expr = value
             } else if outer_field(mut symbols, mut path, mut log, env.owner, name, expr.pos)? is .Some((outer, field)) {
                 let receiver: Option<ExprId> = if field.flags & STATIC != 0 { .None } else {
                     .Some(enclosing_instance(mut symbols, mut trees, mut log, env, outer, expr.pos))
                 }
                 expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, outer, field, receiver, write)?
+                if expr.kind is .Literal(_) && symbols.classes.index_of_opt(env.owner) is .Some(index) {
+                    let classes = symbols.classes.values_view_mut()
+                    classes[index].constant_owners.push(field.owner)
+                }
                 expr.ty = field.ty
             } else if imported_field(mut symbols, mut path, mut log, env.owner, name, expr.pos)? is .Some((owner, field)) {
                 expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, owner, field, .None, write)?
@@ -348,7 +355,11 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                         add_expr(mut trees, Expr { pos: expr.pos, kind: .RequireNonNull(receiver), ty })
                     } else { enclosing_instance(mut symbols, mut trees, mut log, env, outer, expr.pos) }
                     actual = prepend_argument(mut trees, first, args)
-                    descriptor = inner_descriptor(mut symbols.names, outer, descriptor)
+                }
+                if !(target is .This) && symbols.nests.inner.contains(owner) {
+                    actual = capture_arguments(mut symbols, mut trees, env, owner, expr.pos, actual)
+                    let captures = symbols.classes.values_view()[method.id.class].captures
+                    descriptor = constructor_descriptor(mut symbols.names, enclosing_type(symbols.nests, owner), captures, descriptor)
                 }
                 expr.kind = .Construct(Member { owner, name, descriptor, flags: method.flags }, actual)
                 expr.ty = if target is .New(_, _) { Type { base: .Class(owner) } } else { VOID }
@@ -420,13 +431,13 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                         initializers.push((field.flags & STATIC != 0, move thrown))
                     }
                 } else {
-                    let env = Env { owner: decl.binary, package: decl.package, initializing: .Some(field.offset), result: field.ty, is_static: field.flags & STATIC != 0 }
+                    let env = Env { declarations, owner: decl.binary, package: decl.package, initializing: .Some(field.offset), result: field.ty, is_static: field.flags & STATIC != 0 }
                     attr_init(mut symbols, mut path, mut trees, mut log, mut env, id, field.ty)?
                     if !env.thrown.is_empty() { initializers.push((env.is_static, move env.thrown)) }
                 }
             }
             .Initializer(is_static, body) => {
-                let env = Env { owner: decl.binary, package: decl.package, initializing: .Some(body.open), result: VOID, is_static, slot: if is_static { 0 } else { 1 } }
+                let env = Env { declarations, owner: decl.binary, package: decl.package, initializing: .Some(body.open), result: VOID, is_static, slot: if is_static { 0 } else { 1 } }
                 let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
                 if !env.thrown.is_empty() { initializers.push((is_static, move env.thrown)) }
             }
@@ -444,6 +455,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         let signature = class.methods[i]
         let is_static = signature.flags & STATIC != 0
         let env = Env {
+            declarations
             owner: decl.binary
             package: decl.package
             method: i
@@ -492,6 +504,7 @@ priv fn attr_condition(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
 // Return true when control cannot fall through the end of the block.
 priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, body: Block, shared: bool = false) -> bool
     needs { std.sys.Fs } fails { classpath.Error } {
+    let types = symbols.nests.local_types.len()
     let base = env.locals.len()
     let slot = env.slot
     let abrupt = false
@@ -500,6 +513,22 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
         if abrupt { log.error(stmt.pos, "unreachable.stmt", "unreachable statement"); break }
         match stmt.kind {
             .Block(block) | .Initializer(block) => abrupt = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
+            .LocalClass(child) => {
+                let decl = env.declarations[child]
+                let .Some(mut_info) = symbols.nests.inner.lookup(decl.binary) else { continue }
+                let inner = mut_info
+                inner.static_context = env.is_static
+                inner.early = env.early
+                if env.initializing.is_none() && symbols.classes.get_view(env.owner) is .Some(class) {
+                    let method = class.methods[env.method]
+                    inner.method = .Some((method.name, method.descriptor))
+                }
+                symbols.nests.inner.insert(decl.binary, inner)
+                symbols.nests.local_types.push((decl.simple, decl.binary))
+                symbols.nests.scopes.push(std.mem.replace(mut env.locals, Map.new()))
+                attribute(mut symbols, mut path, mut trees, mut log, env.declarations, child)?
+                env.locals = (try symbols.nests.scopes.pop()).ok() ?? Map.new()
+            }
             .Declare(var, _) => {
                 let v = var.variable
                 if env.locals.contains(v.name) {
@@ -613,6 +642,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
             .Empty => {}
         }
     }
+    symbols.nests.local_types.truncate(types)
     if !shared { end_scope(mut env, slot, base) }
     abrupt
 }

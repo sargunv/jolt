@@ -241,6 +241,10 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
         .Super => emit(mut code, 0x2a, 0, code.locals[0])?
         .Null => emit(mut code, 0x01, 0, Type { base: .Null })?
         .Update(_, _, _) | .Assign(_, _, _) => emit_assignment(mut code, mut pool, mut names, trees, expr, true)?
+        .CaptureParam(offset) => {
+            let slot = code.capture_base + offset
+            local_access(mut code, expr.ty, slot, false)?
+        }
         .Local(index) => {
             let slot = physical_slot(code, index)
             local_access(mut code, expr.ty, slot, false)?
@@ -317,17 +321,20 @@ priv fn line_number(trees: Trees, pos: Position) -> u64 {
     trees.lines[pos.file.to_u64()].number(pos.offset)
 }
 
-priv fn method_code(mut pool: Pool, mut names: Names, trees: Trees, owner: Name, method: MethodSymbol, body: Block, outer: Option<Name>) -> Code fails { Limit } {
+priv fn method_code(mut pool: Pool, mut names: Names, trees: Trees, owner: Name, method: MethodSymbol, body: Block, outer: Option<Name>, captures: [Capture]) -> Code fails { Limit } {
     let locals: u16 = if method.flags & STATIC == 0 { 1 } else { 0 }
     if outer.is_some() { locals += 1 }
     for param in method.params { locals += slots(param) }
-    let code = Code { max_locals: locals }
+    let code = Code { max_locals: locals, capture_base: locals }
+    for capture in captures { code.max_locals += slots(capture.ty) }
+    if code.max_locals > 255 { fail .Members }
     if method.flags & STATIC == 0 {
         let base: Base = if names.text(method.name) == "<init>" { .UninitializedThis(owner) } else { .Class(owner) }
         code.locals.push(Type { base })
     }
     if outer is .Some(name) { reserve_local(mut code, Type { base: .Class(name) }, true) }
     for param in method.params { reserve_local(mut code, param, true) }
+    for capture in captures { reserve_local(mut code, capture.ty, true) }
     code.initial_locals = frame_locals(code)
     if !emit_block(mut code, mut pool, mut names, trees, method.result, body, true)? {
         mark_line(mut code, line_number(trees, body.end))
@@ -376,7 +383,7 @@ priv struct Abrupt {}
 priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, result: Type, stmt: Statement) -> bool
     fails { Limit, Abrupt } {
     let abrupt = false
-    if !(stmt.kind is .Empty | .Block(_) | .Initializer(_)) &&
+    if !(stmt.kind is .Empty | .LocalClass(_) | .Block(_) | .Initializer(_)) &&
         !(!code.pending.is_empty() && stmt.kind is .Break | .Continue) {
         mark_line(mut code, line_number(trees, stmt.pos))
     }
@@ -473,7 +480,7 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
                 drop_value(mut code, expr.ty)?
             }
         }
-        .Empty => {}
+        .Empty | .LocalClass(_) => {}
     }
     abrupt
 }
@@ -559,6 +566,9 @@ priv fn emit_assignment(mut code: Code, mut pool: Pool, mut names: Names, trees:
 
 priv fn generate(mut names: Names, trees: Trees, decl: ClassDecl, class: ClassSymbol, nests: Nests) -> Vec<u8> fails { Limit } {
     let pool = Pool {}
+    // Lowering substitutes unqualified constants from enclosing scopes
+    // before generating any method, retaining each declaring type.
+    for owner in class.constant_owners { let _ = pool.put(names, .Class(owner))? }
     let flags = decl.flags & (PUBLIC | FINAL | ABSTRACT | INTERFACE)
     let info = ClassInfo { name: decl.binary, flags, source: decl.source, parent: class.parent }
     if flags & INTERFACE == 0 { info.flags |= SUPER }
@@ -572,6 +582,10 @@ priv fn generate(mut names: Names, trees: Trees, decl: ClassDecl, class: ClassSy
         if field.ty.base is .Class(name) { info.declared_types.push(name) }
         info.fields.push(FieldInfo { name: field.name, flags: field.flags, descriptor: field.descriptor, value: field.constant })
     }
+    for capture in class.captures {
+        let field = capture.field
+        info.fields.push(FieldInfo { name: field.name, flags: field.flags, descriptor: field.descriptor })
+    }
     if nests.outer_fields.lookup(decl.binary) is .Some(field) {
         info.fields.push(FieldInfo { name: field.name, flags: field.flags, descriptor: field.descriptor })
     }
@@ -582,17 +596,23 @@ priv fn generate(mut names: Names, trees: Trees, decl: ClassDecl, class: ClassSy
         }
         if method.result.base is .Class(name) { info.declared_types.push(name) }
         let item = MethodInfo { exceptions: method.exceptions.clone(), name: method.name, flags: method.flags, descriptor: method.descriptor }
-        let outer: Option<Name> = if names.text(method.name) == "<init>" { enclosing_type(nests, decl.binary) } else { .None }
-        if outer is .Some(name) {
-            item.descriptor = inner_descriptor(mut names, name, method.descriptor)
+        let ctor = names.text(method.name) == "<init>"
+        let outer: Option<Name> = if ctor { enclosing_type(nests, decl.binary) } else { .None }
+        let captures: [Capture] = class.captures[0..if ctor { class.captures.len() } else { 0 }]
+        if ctor {
+            item.descriptor = constructor_descriptor(mut names, outer, captures, method.descriptor)
+            if !captures.is_empty() { item.signature = .Some(method.descriptor) }
+        }
+        if outer.is_some() {
             let extra: u16 = if decl.flags & PRIVATE != 0 { SYNTHETIC } else { 0x8000 }
             item.parameter_flags.push(FINAL | extra)
             for p in decl.methods[i].params { item.parameter_flags.push(p.flags & FINAL) }
+            for _ in captures { item.parameter_flags.push(FINAL | SYNTHETIC) }
         } else if method.flags & BRIDGE != 0 {
             for _ in method.params { item.parameter_flags.push(SYNTHETIC) }
         }
         if decl.methods[i].body is .Some(body) {
-            item.code = .Some(method_code(mut pool, mut names, trees, decl.binary, method, body, outer)?)
+            item.code = .Some(method_code(mut pool, mut names, trees, decl.binary, method, body, outer, captures)?)
         }
         info.methods.push(move item)
     }

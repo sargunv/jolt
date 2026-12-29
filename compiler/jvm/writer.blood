@@ -35,6 +35,7 @@ priv struct FieldInfo {
 }
 
 priv struct MethodInfo {
+    priv signature: Option<Name> = .None
     priv exceptions: Vec<Name> = []
     priv parameter_flags: Vec<u16> = []
     priv flags: u16
@@ -130,6 +131,7 @@ priv fn Writer.members(mut w: Writer, mut names: Names, info: ClassInfo) fails {
         w.constant(names, .Utf8(method.name))?
         w.constant(names, .Utf8(method.descriptor))?
         let count: u16 = if method.code.is_some() { 1 } else { 0 }
+        if method.signature.is_some() { count += 1 }
         if !method.exceptions.is_empty() { count += 1 }
         if !method.parameter_flags.is_empty() { count += 1 }
         w.body.push_u16_be(count)
@@ -148,6 +150,11 @@ priv fn Writer.members(mut w: Writer, mut names: Names, info: ClassInfo) fails {
                 w.body.push_u16_be(0)
                 w.body.push_u16_be(flags)
             }
+            w.finish(at)
+        }
+        if method.signature is .Some(signature) {
+            let at = w.attribute(mut names, "Signature")?
+            w.constant(names, .Utf8(signature))?
             w.finish(at)
         }
     }
@@ -174,6 +181,14 @@ priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: N
     w.constant(names, .Utf8(info.source))?
     w.finish(at)
     let bootstrap = !w.pool.bootstraps.is_empty()
+    if nests.inner.lookup(info.name) is .Some(inner) && inner.local {
+        let at = w.attribute(mut names, "EnclosingMethod")?
+        w.constant(names, .Class(inner.owner))?
+        if inner.method is .Some((name, descriptor)) { w.constant(names, .NameAndType(name, descriptor))? }
+        else { w.body.push_u16_be(0) }
+        w.finish(at)
+        count += 1
+    }
     if w.nest(mut names, nests, info.name)? { count += 1 }
     if bootstrap { w.bootstrap_methods(mut names)?; count += 1 }
     if w.inner_classes(mut names, nests, info, bootstrap)? { count += 1 }
@@ -329,7 +344,7 @@ priv fn Writer.inner_classes(mut w: Writer, mut names: Names, nests: Nests, info
     for i in 0..entries.len() {
         let inner = entries.values_view()[i]
         w.constant(names, .Class(entries.keys_view()[i]))?
-        w.constant(names, .Class(inner.owner))?
+        if inner.local { w.body.push_u16_be(0) } else { w.constant(names, .Class(inner.owner))? }
         w.constant(names, .Utf8(inner.simple))?
         w.body.push_u16_be(inner.flags & (ACCESS | STATIC | FINAL | INTERFACE | ABSTRACT | SYNTHETIC))
     }

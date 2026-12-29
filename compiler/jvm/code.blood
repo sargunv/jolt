@@ -69,6 +69,7 @@ priv struct Code {
     priv locals: Vec<Type> = []
     priv stack: Vec<Type> = []
     priv depth: u16 = 0
+    priv capture_base: u16 = 0
     priv mapping: Vec<u16> = []
     priv spill: Spill = Spill {}
     priv has_blank: bool = false

@@ -49,6 +49,8 @@ priv struct MethodSymbol {
 }
 
 priv struct ClassSymbol {
+    priv constant_owners: Vec<Name> = []
+    priv captures: Vec<Capture> = []
     priv flags: u16
     priv name: Name
     priv parent: Option<Name>
@@ -81,13 +83,28 @@ priv struct Initializer {
 
 @derive(Copy)
 priv struct Inner {
+    priv local: bool = false
+    priv static_context: bool = false
+    priv early: bool = false
+    priv method: Option<(Name, Name)> = .None
     priv owner: Name
     priv host: Name
     priv simple: Name
     priv flags: u16
 }
 
+@derive(Copy)
+priv struct Capture {
+    priv name: Name
+    priv ty: Type
+    priv field: Member
+    priv offset: u16
+}
+
 priv struct Nests {
+    priv numbering: Map<(Name, Name), u32> = Map.new()
+    priv local_types: Vec<(Name, Name)> = []
+    priv scopes: Vec<Map<Name, Local>> = []
     priv outer_fields: Map<Name, Member> = Map.new()
     priv inner: Map<Name, Inner> = Map.new()
     priv members: Map<(Name, Name), Name> = Map.new()

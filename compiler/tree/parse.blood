@@ -28,6 +28,7 @@ namespace jolt_compiler
 
 @derive(Copy)
 priv struct Parser {
+    priv enclosing: Option<(Name, Name, Name)> = .None
     priv tree: view jolt.Tree
     priv file: u32
 }
@@ -138,29 +139,36 @@ priv fn Parser.has_entry(p: Parser, start: u64, end: u64, kind: jolt.Kind) -> bo
     false
 }
 
-priv fn Parser.class_decl(p: Parser, mut ctx: Context, item: jolt.Element, package: Name, source: Name, outer: Option<Name> = .None, in_interface: bool = false) {
-    let t = p.tree
-    let simple = p.identifier(t.child(item, .Name), mut ctx.symbols.names)
+priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, package: Name, source: Name, outer: Option<Name> = .None, in_interface: bool = false, local: bool = false) {
+    let t = parser.tree
+    let simple = parser.identifier(t.child(item, .Name), mut ctx.symbols.names)
     let binary = if outer is .Some(owner) {
-        let spelling = "${ctx.symbols.names.text(owner)}\u{24}${ctx.symbols.names.text(simple)}"
+        let number = ""
+        if local {
+            let next = (ctx.symbols.nests.numbering.lookup((owner, simple)) ?? 0) + 1
+            ctx.symbols.nests.numbering.insert((owner, simple), next)
+            number = "$next"
+        }
+        let spelling = "${ctx.symbols.names.text(owner)}\u{24}$number${ctx.symbols.names.text(simple)}"
         ctx.symbols.names.intern(spelling)
     } else { qualified(mut ctx.symbols.names, package, simple) }
     let interface = t.kind(item) == .InterfaceDeclaration
     let keyword: jolt.Field = if interface { .InterfaceKeyword } else { .ClassKeyword }
-    let pos = p.position(t.child(item, keyword))
-    let flags = p.modifiers(mut ctx.log, item)
+    let pos = parser.position(t.child(item, keyword))
+    let flags = parser.modifiers(mut ctx.log, item)
     if interface { flags |= INTERFACE | ABSTRACT }
     if outer is .Some(owner) {
         if in_interface { flags |= PUBLIC | STATIC }
         if interface { flags |= STATIC }
         let nests = ctx.symbols.nests
         let host = nest_host(nests, owner)
-        register_inner(mut ctx.symbols.nests, binary, Inner { owner, host, simple, flags })
+        register_inner(mut ctx.symbols.nests, binary, Inner { owner, host, simple, flags, local })
     }
     for field in [jolt.Field.TypeParameters, .Permits] {
         let clause = t.child(item, field)
-        if clause != .Empty { p.unsupported(mut ctx.log, clause) }
+        if clause != .Empty { parser.unsupported(mut ctx.log, clause) }
     }
+    let p = Parser { tree: t, file: parser.file, enclosing: .Some((binary, package, source)) }
     let decl = ClassDecl { pos, simple, binary, package, flags, source }
     for field in [jolt.Field.Extends, .Implements] {
         let (a, b) = t.bounds(t.child(t.child(item, field), .Types))
@@ -397,7 +405,8 @@ priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element, negated: bo
         .ThisExpression => {
             let qualifier = t.child(item, .Qualifier)
             if qualifier == .Empty { .This } else {
-                .Select(p.expr(mut ctx, qualifier), ctx.symbols.names.intern("this"))
+                let selected = ExprKind.Select(p.expr(mut ctx, qualifier), ctx.symbols.names.intern("this"))
+                return add_expr(mut ctx.trees, Expr { pos: p.position(t.child(item, .Dot)), kind: selected })
             }
         }
         .ObjectCreationExpression => {
@@ -448,6 +457,13 @@ priv fn Parser.statement(p: Parser, mut ctx: Context, mut items: Vec<Statement>,
     let pos = p.position(node)
     let kind: StatementKind = match t.kind(node) {
         .Block => .Block(p.block(mut ctx, node))
+        .LocalClassOrInterfaceDeclaration => {
+            let .Some((owner, package, source)) = p.enclosing else { p.unsupported(mut ctx.log, node); return }
+            let item = t.child(node, .Declaration)
+            if !(t.kind(item) is .ClassDeclaration | .InterfaceDeclaration) { p.unsupported(mut ctx.log, item); return }
+            p.class_decl(mut ctx, item, package, source, .Some(owner), false, true)
+            .LocalClass(ctx.classes.len() - 1)
+        }
         .LocalVariableDeclaration => {
             let vars: Vec<VarDecl> = []
             p.variables(mut ctx, node, mut vars)

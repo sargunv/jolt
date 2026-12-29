@@ -32,7 +32,7 @@ priv fn nest_host(nests: Nests, name: Name) -> Name {
 
 priv fn register_inner(mut nests: Nests, name: Name, inner: Inner) {
     nests.inner.insert(name, inner)
-    nests.members.insert((inner.owner, inner.simple), name)
+    if !inner.local { nests.members.insert((inner.owner, inner.simple), name) }
     if !nests.children.contains(inner.owner) { nests.children.insert(inner.owner, []) }
     if nests.children.index_of_opt(inner.owner) is .Some(index) {
         let children = nests.children.values_view_mut()
@@ -42,7 +42,7 @@ priv fn register_inner(mut nests: Nests, name: Name, inner: Inner) {
 
 priv fn enclosing_type(nests: Nests, name: Name) -> Option<Name> {
     let .Some(inner) = nests.inner.lookup(name) else { return .None }
-    if inner.flags & STATIC == 0 { .Some(inner.owner) } else { .None }
+    if !inner.static_context && inner.flags & STATIC == 0 { .Some(inner.owner) } else { .None }
 }
 
 priv fn outer_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, name: Name, pos: Position) -> Option<(Name, FieldSymbol)>
@@ -57,9 +57,11 @@ priv fn outer_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log
 
 priv fn enclosing_instance(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, env: Env, target: Name, pos: Position) -> ExprId {
     let scope = env.owner
+    if env.early && scope == target { early_reference(mut log, pos, "this") }
     let receiver = add_expr(mut trees, Expr { pos, kind: .Local(0), ty: Type { base: .Class(scope) } })
     while scope != target && !env.is_static {
         let .Some(outer) = enclosing_type(symbols.nests, scope) else { break }
+        if symbols.nests.inner.lookup(scope) is .Some(inner) && inner.early { early_reference(mut log, pos, "this") }
         let ty = Type { base: .Class(outer) }
         if env.constructor && scope == env.owner {
             receiver = add_expr(mut trees, Expr { pos, kind: .Local(1), ty })
@@ -81,9 +83,14 @@ priv fn enclosing_instance(mut symbols: Symbols, mut trees: Trees, mut log: Diag
     receiver
 }
 
-priv fn inner_descriptor(mut names: Names, outer: Name, descriptor: Name) -> Name {
-    let text = names.text(descriptor)
-    let signature = "(L${names.text(outer)};${text[1..text.len()]}"
+priv fn constructor_descriptor(mut names: Names, outer: Option<Name>, captures: [Capture], desc: Name) -> Name {
+    if outer.is_none() && captures.is_empty() { return desc }
+    let signature = "("
+    if outer is .Some(name) { descriptor(mut signature, names, Type { base: .Class(name) }) }
+    let text = names.text(desc)
+    signature.push(text[1..text.len() - 2])
+    for capture in captures { descriptor(mut signature, names, capture.ty) }
+    signature.push(")V")
     names.intern(signature)
 }
 
@@ -96,9 +103,11 @@ priv fn prepend_argument(mut trees: Trees, first: ExprId, args: Arguments) -> Ar
 
 // Every inner constructor accepts an enclosing instance. Only classes
 // that use it beyond construction need a synthetic field.
-priv fn lower_enclosing(symbols: Symbols, mut trees: Trees, mut decl: ClassDecl) {
-    let .Some(outer) = enclosing_type(symbols.nests, decl.binary) else { return }
-    let ty = Type { base: .Class(outer) }
+priv fn lower_enclosing(mut symbols: Symbols, mut trees: Trees, mut decl: ClassDecl) {
+    let outer = enclosing_type(symbols.nests, decl.binary)
+    let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
+    let captures = class.captures
+    if outer.is_none() && captures.is_empty() { return }
     for i in 0..decl.methods.len() {
         let method = decl.methods[i]
         if symbols.names.text(method.name) != "<init>" { continue }
@@ -106,9 +115,26 @@ priv fn lower_enclosing(symbols: Symbols, mut trees: Trees, mut decl: ClassDecl)
         let items: Vec<Statement> = []
         for j in body.start.to_u64()..body.limit.to_u64() {
             let stmt = trees.statements[j]
-            if stmt.kind is .Exec(id) && expression(trees, id).kind is .Construct(ctor, _) &&
-                expression(trees, id).ty == VOID && ctor.owner != decl.binary {
+            if stmt.kind is .Exec(id) && expression(trees, id).kind is .Construct(ctor, args) &&
+                expression(trees, id).ty == VOID {
                 let pos = method.pos
+                if ctor.owner == decl.binary {
+                    let delegated = ctor
+                    delegated.descriptor = constructor_descriptor(mut symbols.names, outer, captures, ctor.descriptor)
+                    let actual = forward_captures(mut trees, pos, captures, args)
+                    trees.expressions[id.index.to_u64()].kind = .Construct(delegated, actual)
+                    items.push(stmt)
+                    continue
+                }
+                for capture in captures {
+                    let ty = capture.ty
+                    let arg = add_expr(mut trees, Expr { pos, kind: .CaptureParam(capture.offset), ty })
+                    let lhs = add_expr(mut trees, Expr { pos, kind: .Field(.None, capture.field), ty })
+                    let init = add_expr(mut trees, Expr { pos, kind: .Assign(.Assign, lhs, arg), ty })
+                    items.push(Statement { pos, kind: .Exec(init) })
+                }
+                let .Some(name) = outer else { items.push(stmt); continue }
+                let ty = Type { base: .Class(name) }
                 let arg = add_expr(mut trees, Expr { pos, kind: .Local(1), ty })
                 let checked = add_expr(mut trees, Expr { pos, kind: .RequireNonNull(arg), ty })
                 let init = if symbols.nests.outer_fields.lookup(decl.binary) is .Some(field) {

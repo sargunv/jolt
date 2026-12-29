@@ -277,7 +277,7 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
                 }
                 abrupt = true
             }
-            .Empty => {}
+            .Empty | .LocalClass(_) => {}
         }
         if abrupt { break }
     }
