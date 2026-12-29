@@ -1,5 +1,6 @@
 Package {
     name: "jolt_plugin"
+    caps: []
     deps: [Dep { name: "jolt" }]
     ffi: Ffi {
         symbols: [

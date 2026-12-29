@@ -1,4 +1,6 @@
 Package {
     name: "jolt"
+    caps: []
+    test_caps: [.Env, .Fs, .Stdio, .Scheduler]
     deps: [Dep { name: "md", source: .Blood }]
 }
