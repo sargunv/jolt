@@ -62,7 +62,7 @@ priv fn attr_resources(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         }
         let .Class(owner) = ty.base else { continue }
         let empty = Arguments { start: 0, end: 0 }
-        let .Some(method) = find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, close, empty, v.pos, [])? else { continue }
+        let .Some(method) = find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, close, empty, v.pos, [], CallSite { receiver: ty })? else { continue }
         if env.slot > std.u16.MAX - 3 { log.error(v.pos, "limit.locals", "too many local variables"); break }
         let slot = env.slot
         env.slot += 1

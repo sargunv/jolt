@@ -259,10 +259,12 @@ priv struct Closure {
     priv name: Name
     priv descriptor: Name
     priv sam: Name
+    priv instantiated: Name
     priv implementation: Constant
 }
 
 priv struct Trees {
+    priv witnesses: Map<ExprId, Vec<Type>> = Map.new()
     priv captured: Map<Position, Vec<(Position, bool)>> = Map.new()
     priv lambdas: Vec<Lambda> = []
     priv closures: Vec<Closure> = []

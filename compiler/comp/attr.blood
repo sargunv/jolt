@@ -337,6 +337,11 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 }
                 expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, owner, field, .Some(receiver), write)?
                 expr.ty = field.ty
+                if field.ty.form != 0 {
+                    let bindings = member_bindings(mut symbols, mut path, site, field.owner)?
+                    let ty = substitute(mut symbols.types, bindings, field.ty)
+                    expr = specialized_read(mut symbols.names, mut trees, expr, ty, write)
+                }
             } else {
                 missing_member(mut log, symbols.names, expr.pos, "variable", name, owner)
             }
@@ -360,6 +365,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             expr.ty = Type { base: .Class(env.owner) }
         }
         .Constructor(target, args) => {
+            let site = Type { base: .Class(env.owner) }
             let owner = match target {
                 .New(ty, .Some(receiver)) => {
                     let site = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver)?
@@ -377,6 +383,10 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 .New(ty, .None) => {
                     let resolved = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, ty, expr.pos)?
                     let .Class(name) = resolved.base else { return ERROR }
+                    site = resolved
+                    if expected.base == resolved.base && type_arguments(symbols.types, resolved) is .Some(items) && items.is_empty() {
+                        site = expected
+                    }
                     name
                 }
                 .This => env.owner
@@ -388,7 +398,8 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             }
             let name = symbols.names.intern("<init>")
             let params = attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)?
-            if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, expr.pos, params)? is .Some(method) {
+            let call = call_site(mut symbols, mut path, mut log, mut trees, env, id, expr.pos, site, ERROR)?
+            if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, expr.pos, params, call)? is .Some(method) {
                 record_throws(mut env, symbols, method.id, expr.pos)
                 let actual = method.args
                 let descriptor = method.descriptor
@@ -405,7 +416,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     descriptor = constructor_descriptor(mut symbols.names, enclosing_type(symbols.nests, owner), captures, descriptor)
                 }
                 expr.kind = .Construct(Member { owner, name, descriptor, flags: method.flags }, actual)
-                expr.ty = if target is .New(_, _) { Type { base: .Class(owner) } } else { VOID }
+                expr.ty = if target is .New(_, _) { Type { base: .Class(owner), form: site.form } } else { VOID }
             }
         }
         .Call(target, name, args, open) => {
@@ -426,7 +437,9 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 static_only = expression(trees, receiver).kind is .Type(_)
             }
             let params = attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)?
-            if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, expr.pos, params, target.is_none(), .Some(open))? is .Some(method) {
+            let site = if target is .Some(receiver) { expression(trees, receiver).ty } else { Type { base: .Class(owner) } }
+            let call = call_site(mut symbols, mut path, mut log, mut trees, env, id, expr.pos, site, expected)?
+            if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, expr.pos, params, call, target.is_none(), .Some(open))? is .Some(method) {
                 let receiver = target
                 if target.is_none() && method.flags & STATIC == 0 { env.uses_this = true }
                 if target.is_none() && method.owner != env.owner && method.flags & STATIC == 0 {
@@ -445,7 +458,8 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 record_throws(mut env, symbols, method.id, Position { file: expr.pos.file, offset: open })
                 expr.pos.offset = open
                 expr.kind = .Invoke(receiver, Member { owner: method.owner, name, descriptor: method.descriptor, flags: method.flags, interface: method.interface }, method.args)
-                expr.ty = method.result
+                expr.ty = method_at(symbols.classes.values_view(), method.id).result
+                expr = specialized_read(mut symbols.names, mut trees, expr, method.result, false)
             }
         }
     }

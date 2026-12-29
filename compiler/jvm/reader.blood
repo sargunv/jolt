@@ -83,11 +83,7 @@ priv fn binary_name(mut names: Names, file: classpath.ClassFile, index: u16) -> 
     names.intern(text)
 }
 
-priv fn skip_attributes(mut input: classpath.Input) fails { Malformed } {
-    for _ in 0..input.u2()?.to_u64() { let _ = input.attribute()? }
-}
-
-priv fn read_binary(mut names: Names, expected: Name, bytes: [u8]) -> ClassSymbol fails { Malformed } {
+priv fn read_binary(mut names: Names, mut types: Types, expected: Name, bytes: [u8]) -> ClassSymbol fails { Malformed } {
     let file = classpath.ClassFile.read(bytes)?
     let input = file.declarations()
     let flags = input.u2()?
@@ -102,6 +98,7 @@ priv fn read_binary(mut names: Names, expected: Name, bytes: [u8]) -> ClassSymbo
         if interface == name { fail Malformed { at: 0 } }
         symbol.interfaces.push(interface)
     }
+    let signatures: Vec<(bool, u64, u16)> = []
     let remaining: u64 = 64 << 20
     for method in [false, true] {
         for _ in 0..input.u2()?.to_u64() {
@@ -115,7 +112,13 @@ priv fn read_binary(mut names: Names, expected: Name, bytes: [u8]) -> ClassSymbo
                 let entry = binary_method(mut names, access, member, text)?
                 for _ in 0..input.u2()?.to_u64() {
                     let (attr, data) = input.attribute()?
-                    if file.text(attr)? != "Exceptions" { continue }
+                    let kind = file.text(attr)?
+                    if kind == "Signature" {
+                        signatures.push((method, symbol.methods.len(), data.u2()?))
+                        data.end()?
+                        continue
+                    }
+                    if kind != "Exceptions" { continue }
                     for _ in 0..data.u2()?.to_u64() {
                         entry.exceptions.push(binary_name(mut names, file, data.u2()?)?)
                     }
@@ -126,7 +129,13 @@ priv fn read_binary(mut names: Names, expected: Name, bytes: [u8]) -> ClassSymbo
                 let field = binary_field(mut names, name, access, member, text)?
                 for _ in 0..input.u2()?.to_u64() {
                     let (attr, data) = input.attribute()?
-                    if file.text(attr)? != "ConstantValue" { continue }
+                    let kind = file.text(attr)?
+                    if kind == "Signature" {
+                        signatures.push((method, symbol.fields.len(), data.u2()?))
+                        data.end()?
+                        continue
+                    }
+                    if kind != "ConstantValue" { continue }
                     if field.constant.is_some() { fail Malformed { at: 0 } }
                     let value = file.literal(data.u2()?)?
                     data.end()?
@@ -144,7 +153,7 @@ priv fn read_binary(mut names: Names, expected: Name, bytes: [u8]) -> ClassSymbo
             }
         }
     }
-    skip_attributes(mut input)?
+    read_signatures(mut names, mut types, file, mut input, mut symbol, signatures, remaining)?
     input.end()?
     symbol
 }
@@ -154,7 +163,7 @@ priv fn complete(mut symbols: Symbols, mut path: classpath.ClassPath, name: Name
     if symbols.classes.contains(name) { return true }
     let binary = symbols.names.text(name).to_owned()
     let .Some(data) = path.load(binary)? else { return false }
-    let symbol = read_binary(mut symbols.names, name, data.bytes) catch {
+    let symbol = read_binary(mut symbols.names, mut symbols.types, name, data.bytes) catch {
         Malformed { at } => fail classpath.Error { message: "bad class file $binary.class at byte $at" }
     }
     symbols.classes.insert(name, move symbol)

@@ -138,6 +138,8 @@ priv fn methods_named(mut symbols: Symbols, mut path: classpath.ClassPath, owner
 @derive(Copy)
 priv enum Applicability {
     Applicable
+    Bound(Type, Type)
+    TypeArity
     Arity
     Mismatch(Type, Type)
     VarargMismatch(Type, Type)
@@ -156,18 +158,20 @@ priv fn variable_arity(method: MethodSymbol) -> bool {
     method.flags & VARARGS != 0 && !method.params.is_empty() && method.params[method.params.len() - 1].rank != 0
 }
 
-priv fn parameter_type(method: MethodSymbol, i: u64, expanded: bool) -> Type {
+priv fn parameter_type(method: MethodType, i: u64, expanded: bool) -> Type {
     let n = method.params.len()
     if expanded && i + 1 >= n { component_type(method.params[n - 1]) } else { method.params[i] }
 }
 
-priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, caller: Name, id: MethodId, actual: [Type], phase: Phase = .Strict) -> Applicability
+priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, caller: Name, entry: Candidate, actual: [Type], phase: Phase = .Strict) -> Applicability
     needs { std.sys.Fs } fails { classpath.Error } {
-    let n = method_at(symbols.classes.values_view(), id).params.len()
+    let id = entry.id
+    if !(entry.failure is .Applicable) { return entry.failure }
+    let n = entry.ty.params.len()
     let expanded = phase == .Variable
     if !expanded && n != actual.len() { return .Arity }
     for i in 0..actual.len() {
-        let formal = parameter_type(method_at(symbols.classes.values_view(), id), i, expanded)
+        let formal = parameter_type(entry.ty, i, expanded)
         if actual[i] == ERROR {
             if function_method(mut symbols, mut path, formal)?.is_none() { return .Mismatch(ERROR, formal) }
             continue
@@ -179,7 +183,7 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, caller: 
     }
     if expanded {
         if actual.len() + 1 < n { return .Arity }
-        let element = parameter_type(method_at(symbols.classes.values_view(), id), n - 1, true)
+        let element = parameter_type(entry.ty, n - 1, true)
         if element.base is .Class(name) && complete(mut symbols, mut path, name)? &&
             symbols.classes.get_view(name) is .Some(class) && !accessible(symbols, caller, name, class.flags) {
             return .InaccessibleElement(element, caller)
@@ -190,88 +194,91 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, caller: 
     .Applicable
 }
 
-priv fn more_specific(mut symbols: Symbols, mut path: classpath.ClassPath, a: MethodId, b: MethodId, expanded: bool = false) -> bool
+priv fn more_specific(mut symbols: Symbols, mut path: classpath.ClassPath, a: Candidate, b: Candidate, expanded: bool = false) -> bool
     needs { std.sys.Fs } fails { classpath.Error } {
-    let n = method_at(symbols.classes.values_view(), a).params.len()
-    let m = method_at(symbols.classes.values_view(), b).params.len()
+    let n = a.ty.params.len()
+    let m = b.ty.params.len()
     if !expanded && n != m { return false }
     for i in 0..std.num.max(n, m) {
-        let left = parameter_type(method_at(symbols.classes.values_view(), a), i, expanded)
-        let right = parameter_type(method_at(symbols.classes.values_view(), b), i, expanded)
+        let left = parameter_type(a.ty, i, expanded)
+        let right = parameter_type(b.ty, i, expanded)
         if !convertible(mut symbols, mut path, left, right)? { return false }
     }
     true
 }
 
 priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut env: Env, owner: Name, name: Name, args: Arguments, pos: Position, actual: [Type], unqualified: bool = false, open: Option<u32> = .None) -> Option<Selected>
+    mut env: Env, owner: Name, name: Name, args: Arguments, pos: Position, actual: [Type], call: CallSite, unqualified: bool = false, open: Option<u32> = .None) -> Option<Selected>
     needs { std.sys.Fs } fails { classpath.Error } {
     let caller = env.owner
     for i in 0..actual.len() {
         if actual[i] == ERROR && !deferred(expression(trees, trees.arguments[args.start.to_u64() + i]).kind) { return .None }
     }
-    let candidates = methods_named(mut symbols, mut path, owner, name)?
+    let ids = methods_named(mut symbols, mut path, owner, name)?
     let scope = owner
-    while unqualified && candidates.is_empty() && symbols.nests.inner.lookup(scope) is .Some(inner) {
+    while unqualified && ids.is_empty() && symbols.nests.inner.lookup(scope) is .Some(inner) {
         scope = inner.owner
-        candidates = methods_named(mut symbols, mut path, scope, name)?
+        ids = methods_named(mut symbols, mut path, scope, name)?
     }
-    if candidates.is_empty() && unqualified {
+    if ids.is_empty() && unqualified {
         for site in static_imports(symbols, pos.file, name) {
             let imported = methods_named(mut symbols, mut path, site, name)?
             for id in imported {
-                if method_at(symbols.classes.values_view(), id).flags & STATIC != 0 { candidates.push(id) }
+                if method_at(symbols.classes.values_view(), id).flags & STATIC != 0 { ids.push(id) }
             }
         }
     }
+    let candidates: Vec<Candidate> = []
+    for id in ids { candidates.push(candidate(mut symbols, mut path, id, call, actual)?) }
     let failures: Vec<Applicability> = []
-    let best: Option<MethodId> = .None
+    let best: Option<u64> = .None
     let expanded = false
     for phase in [Phase.Strict, .Loose, .Variable] {
         expanded = phase == .Variable
         for i in 0..candidates.len() {
-            let id = candidates[i]
+            let id = candidates[i].id
             if expanded && !variable_arity(method_at(symbols.classes.values_view(), id)) { continue }
-            let result = applicable(mut symbols, mut path, caller, id, actual, phase)?
+            let result = applicable(mut symbols, mut path, caller, candidates[i], actual, phase)?
             if phase == .Strict { failures.push(result) } else { failures[i] = result }
             if !(result is .Applicable) { continue }
             if best is .Some(previous) {
-                if more_specific(mut symbols, mut path, previous, id, expanded)? { continue }
-                if !more_specific(mut symbols, mut path, id, previous, expanded)? { continue }
+                if more_specific(mut symbols, mut path, candidates[previous], candidates[i], expanded)? { continue }
+                if !more_specific(mut symbols, mut path, candidates[i], candidates[previous], expanded)? { continue }
             }
-            best = .Some(id)
+            best = .Some(i)
         }
         if best.is_some() { break }
     }
-    let .Some(chosen) = best else {
+    let .Some(winner) = best else {
         let at = pos
         if failures.len() == 1 && failures[0] is .InaccessibleElement(_, _) && open is .Some(offset) { at.offset = offset }
         report_no_method(mut log, symbols, at, owner, name, actual, candidates, failures)
         return .None
     }
+    let chosen = candidates[winner].id
     // A later overload can dominate several earlier incomparable choices.
     // A unique winner must dominate every other applicable signature.
     for i in 0..candidates.len() {
         if !(failures[i] is .Applicable) { continue }
-        let other = candidates[i]
-        if more_specific(mut symbols, mut path, chosen, other, expanded)? {
-            if chosen.site == other.site || chosen.class == other.class || !more_specific(mut symbols, mut path, other, chosen, expanded)? { continue }
+        let other = candidates[i].id
+        if more_specific(mut symbols, mut path, candidates[winner], candidates[i], expanded)? {
+            if chosen.site == other.site || chosen.class == other.class || !more_specific(mut symbols, mut path, candidates[i], candidates[winner], expanded)? { continue }
         }
-        let (left, right) = ambiguous_pair(mut symbols, mut path, candidates, failures, chosen, other, expanded)?
-        report_ambiguity(mut log, symbols, pos, name, left, right)
+        let (left, right) = ambiguous_pair(mut symbols, mut path, candidates, failures, winner, i, expanded)?
+        report_ambiguity(mut log, symbols, pos, name, candidates[left].id, candidates[right].id)
         // Attribute the recovery candidate so errors in a lambda body
         // remain visible even when the invocation is ambiguous.
         for j in 0..actual.len() {
             if actual[j] != ERROR { continue }
             let arg = trees.arguments[args.start.to_u64() + j]
-            let formal = parameter_type(method_at(symbols.classes.values_view(), left), j, expanded)
+            let formal = parameter_type(candidates[left].ty, j, expanded)
             attr_init(mut symbols, mut path, mut trees, mut log, mut env, arg, formal)?
         }
         return .None
     }
     for i in 0..actual.len() {
         let arg = trees.arguments[args.start.to_u64() + i]
-        let formal = parameter_type(method_at(symbols.classes.values_view(), chosen), i, expanded)
+        let formal = parameter_type(candidates[winner].ty, i, expanded)
         if actual[i] == ERROR { attr_init(mut symbols, mut path, mut trees, mut log, mut env, arg, formal)? }
         else { adapt(mut trees, mut symbols.names, arg, formal) }
     }
@@ -280,8 +287,8 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     if !accessible(symbols, caller, chosen.site, site.flags) {
         check_site(mut log, symbols, caller, chosen.site, symbols.classes.keys_view()[chosen.class], pos, method_text(symbols, method))
     }
-    let packed = if expanded { pack_arguments(mut symbols.names, mut trees, pos, method, args) } else { args }
-    .Some(Selected { args: packed, id: chosen, owner: chosen.site, descriptor: method.descriptor, flags: method.flags, result: method.result, interface: site.flags & INTERFACE != 0 })
+    let packed = if expanded { pack_arguments(mut symbols.names, mut trees, pos, candidates[winner].ty, args) } else { args }
+    .Some(Selected { args: packed, id: chosen, owner: chosen.site, descriptor: method.descriptor, flags: method.flags, result: candidates[winner].ty.result, interface: site.flags & INTERFACE != 0 })
 }
 
 priv fn type_list(symbols: Symbols, types: [Type]) -> str {
@@ -295,7 +302,7 @@ priv fn type_list(symbols: Symbols, types: [Type]) -> str {
 }
 
 priv fn report_no_method(mut log: Diagnostics, symbols: Symbols, pos: Position, owner: Name, name: Name,
-    actual: [Type], candidates: [MethodId], failures: [Applicability]) {
+    actual: [Type], candidates: [Candidate], failures: [Applicability]) {
     let names = symbols.names
     let ctor = names.text(name) == "<init>"
     let kind = if ctor { "kindname.constructor" } else { "kindname.method" }
@@ -310,10 +317,12 @@ priv fn report_no_method(mut log: Diagnostics, symbols: Symbols, pos: Position, 
     }
     let reasons = ""
     for i in 0..candidates.len() {
-        let method = method_at(symbols.classes.values_view(), candidates[i])
+        let method = method_at(symbols.classes.values_view(), candidates[i].id)
         let signature = method_text(symbols, method).replace("<init>", where)
         let reason = match failures[i] {
             .Applicable => continue
+            .TypeArity => "(compiler.misc.wrong.number.type.args)"
+            .Bound(value, limit) => "(compiler.misc.explicit.param.do.not.conform.to.bounds: ${type_text(symbols, value)}, ${type_text(symbols, limit)})"
             .Arity => "(compiler.misc.arg.length.mismatch)"
             .InaccessibleElement(ty, caller) => {
                 let element = type_text(symbols, ty)
@@ -337,8 +346,20 @@ priv fn report_no_method(mut log: Diagnostics, symbols: Symbols, pos: Position, 
             }
         }
         if candidates.len() == 1 {
-            let formal = type_list(symbols, method.params)
-            log.error(pos, "cant.apply.symbol", "cannot apply $signature to $args", "$kind, $what, $formal, $args, kindname.class, $where, $reason")
+            let formal = if method.type_params.start != method.type_params.end { type_list(symbols, method.params) }
+                else { type_list(symbols, candidates[i].ty.params) }
+            let owner = symbols.classes.values_view()[candidates[i].id.class]
+            let site = class_text(symbols, owner.name)
+            let tag = if owner.flags & INTERFACE != 0 { "interface" } else { "class" }
+            if owner.type_params.start != owner.type_params.end {
+                site.push("<")
+                for j in owner.type_params.start..owner.type_params.end {
+                    if j != owner.type_params.start { site.push(",") }
+                    site.push(symbols.names.text(symbols.types.variables[j.to_u64()].name))
+                }
+                site.push(">")
+            }
+            log.error(pos, "cant.apply.symbol", "cannot apply $signature to $args", "$kind, $what, $formal, $args, kindname.$tag, $site, $reason")
             return
         }
         if i != 0 { reasons.push(",") }
@@ -349,26 +370,25 @@ priv fn report_no_method(mut log: Diagnostics, symbols: Symbols, pos: Position, 
 
 // javac searches each declaring scope in reverse declaration order.
 // Only an ambiguous overload set needs the full maximal-candidate scan.
-priv fn ambiguous_pair(mut symbols: Symbols, mut path: classpath.ClassPath, candidates: [MethodId],
-    failures: [Applicability], chosen: MethodId, other: MethodId, expanded: bool) -> (MethodId, MethodId) needs { std.sys.Fs } fails { classpath.Error } {
-    let first: Option<MethodId> = .None
+priv fn ambiguous_pair(mut symbols: Symbols, mut path: classpath.ClassPath, candidates: [Candidate],
+    failures: [Applicability], chosen: u64, other: u64, expanded: bool) -> (u64, u64) needs { std.sys.Fs } fails { classpath.Error } {
+    let first: Option<u64> = .None
     let start = 0u64
     while start < candidates.len() {
         let end = start + 1
-        while end < candidates.len() && candidates[end].class == candidates[start].class { end += 1 }
+        while end < candidates.len() && candidates[end].id.class == candidates[start].id.class { end += 1 }
         for j in 0..end - start {
             let i = end - 1 - j
             if !(failures[i] is .Applicable) { continue }
-            let id = candidates[i]
             let dominated = for k in 0..candidates.len() {
                 if k == i || !(failures[k] is .Applicable) { continue }
-                if more_specific(mut symbols, mut path, candidates[k], id, expanded)? && !more_specific(mut symbols, mut path, id, candidates[k], expanded)? {
+                if more_specific(mut symbols, mut path, candidates[k], candidates[i], expanded)? && !more_specific(mut symbols, mut path, candidates[i], candidates[k], expanded)? {
                     break true
                 }
             } else { false }
             if dominated { continue }
-            if first is .Some(previous) { return (id, previous) }
-            first = .Some(id)
+            if first is .Some(previous) { return (i, previous) }
+            first = .Some(i)
         }
         start = end
     }
@@ -389,7 +409,7 @@ priv fn report_ambiguity(mut log: Diagnostics, symbols: Symbols, pos: Position, 
 
 // The synthetic array reuses the contiguous tail of the original
 // argument list. Its elements already have their invocation conversions.
-priv fn pack_arguments(mut names: Names, mut trees: Trees, pos: Position, method: MethodSymbol, args: Arguments) -> Arguments {
+priv fn pack_arguments(mut names: Names, mut trees: Trees, pos: Position, method: MethodType, args: Arguments) -> Arguments {
     let fixed = method.params.len() - 1
     let ty = method.params[fixed]
     let element = component_type(ty)

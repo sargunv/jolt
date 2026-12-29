@@ -53,13 +53,13 @@ namespace jolt_compiler
 // A type-qualified reference may be a static call or an unbound
 // instance call. Only the latter consumes the first function parameter
 // as a receiver. A bound receiver is evaluated at the capture site.
-priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, caller: Name, site: Type, name: Name, sam: MethodId, bound: bool)
+priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, caller: Name, site: Type, name: Name, params: [Type], bound: bool)
     -> Option<MethodId> needs { std.sys.Fs } fails { classpath.Error } {
     let .Class(owner) = site.base else { return .None }
     let constructor = symbols.names.text(name) == "<init>"
-    let params = method_at(symbols.classes.values_view(), sam).params.clone()
     let candidates = methods_named(mut symbols, mut path, owner, name)?
-    let best: Option<MethodId> = .None
+    let best: Option<Candidate> = .None
+    let call = CallSite { receiver: site }
     for id in candidates {
         let method = method_at(symbols.classes.values_view(), id)
         let shared = method.flags & STATIC != 0
@@ -67,15 +67,16 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, ca
         let unbound = !bound && !shared && !constructor
         if unbound && (params.is_empty() || !convertible(mut symbols, mut path, params[0], site)?) { continue }
         let start = if unbound { 1u64 } else { 0u64 }
-        if !(applicable(mut symbols, mut path, caller, id, params[start..params.len()])? is .Applicable) { continue }
+        let entry = candidate(mut symbols, mut path, id, call, params[start..params.len()])?
+        if !(applicable(mut symbols, mut path, caller, entry, params[start..params.len()])? is .Applicable) { continue }
         if best is .Some(previous) {
-            if method_at(symbols.classes.values_view(), previous).params.len() != params.len() - start { return .None }
-            if more_specific(mut symbols, mut path, previous, id)? { continue }
-            if !more_specific(mut symbols, mut path, id, previous)? { return .None }
+            if previous.ty.params.len() != params.len() - start { return .None }
+            if more_specific(mut symbols, mut path, previous, entry)? { continue }
+            if !more_specific(mut symbols, mut path, entry, previous)? { return .None }
         }
-        best = .Some(id)
+        best = .Some(move entry)
     }
-    best
+    if best is .Some(entry) { .Some(entry.id) } else { .None }
 }
 
 priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env,
@@ -88,13 +89,14 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let is_this = expression(trees, receiver).kind is .This
     let site = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
     let bound = !(expression(trees, receiver).kind is .Type(_))
-    let .Some(chosen) = reference_method(mut symbols, mut path, env.owner, site, name, sam, bound)? else {
+    let function_type = function_type(mut symbols, mut path, target, sam)?
+    let .Some(chosen) = reference_method(mut symbols, mut path, env.owner, site, name, function_type.params, bound)? else {
         log.error(pos, "invalid.mref", "invalid method reference")
         return error
     }
     let constructor = symbols.names.text(name) == "<init>"
     let result = if constructor { site } else { method_at(symbols.classes.values_view(), chosen).result }
-    let required = method_at(symbols.classes.values_view(), sam).result
+    let required = function_type.result
     if required != VOID && !convertible(mut symbols, mut path, result, required)? {
         log.error(pos, "prob.found.req", "incompatible return type in method reference")
         return error
@@ -125,8 +127,9 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let interface = owner.flags & INTERFACE != 0
     let kind: u8 = if constructor { 8 } else if method.flags & STATIC != 0 { 6 } else if interface { 9 } else { 5 }
     let implementation = Constant.Handle(owner.name, name, method.descriptor, kind, interface)
+    let instantiated = method_descriptor(mut symbols.names, function_type.params, required)
     let function = method_at(symbols.classes.values_view(), sam)
     let ordinal = trees.closures.len().to_u32()
-    trees.closures.push(Closure { name: function.name, descriptor, sam: function.descriptor, implementation })
+    trees.closures.push(Closure { name: function.name, descriptor, instantiated, sam: function.descriptor, implementation })
     Expr { pos, ty: target, kind: .Closure(ordinal, args) }
 }

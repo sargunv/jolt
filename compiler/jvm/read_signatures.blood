@@ -1,0 +1,172 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: jvm/ClassReader.java
+
+namespace jolt_compiler
+
+// Class files put the class signature after the members whose types use
+// its parameters. Decode those member signatures only after the class.
+priv struct SignatureReader {
+    priv text: str
+    priv at: u64 = 0
+    priv owner: Parameters = Parameters {}
+    priv params: Parameters = Parameters {}
+}
+
+priv fn SignatureReader.take(mut r: SignatureReader, tag: u8) -> bool {
+    if r.at == r.text.len() || r.text.byte(r.at) != tag { return false }
+    r.at += 1
+    true
+}
+
+priv fn SignatureReader.expect(mut r: SignatureReader, tag: u8) fails { Malformed } {
+    if !r.take(tag) { fail Malformed { at: r.at } }
+}
+
+priv fn SignatureReader.name(mut r: SignatureReader, mut names: Names, delimiter: str) -> Name fails { Malformed } {
+    let end = r.text.find_from(delimiter, r.at) ?? r.text.len()
+    if end == r.at || end == r.text.len() { fail Malformed { at: r.at } }
+    let name = names.intern(r.text[r.at..end])
+    r.at = end + 1
+    name
+}
+
+priv fn SignatureReader.ty(mut r: SignatureReader, mut names: Names, mut types: Types, depth: u64 = 0) -> Type fails { Malformed } {
+    let start = r.at
+    while r.take('[') {}
+    if depth > 256 || r.at - start > 255 { fail Malformed { at: r.at } }
+    let rank = (r.at - start).to_u8()
+    if r.take('T') {
+        let name = r.name(mut names, ";")?
+        for scope in [r.params, r.owner] {
+            for i in scope.start..scope.end {
+                if types.variables[i.to_u64()].name != name { continue }
+                let ty = variable_type(mut types, i)
+                ty.rank = rank
+                return ty
+            }
+        }
+        // An inner class may refer to a parameter of an enclosing
+        // declaration outside the class file being completed.
+        return Type { base: .Class(names.intern("java/lang/Object")), rank }
+    }
+    if !r.take('L') {
+        r.at = start
+        return read_type(mut names, r.text, mut r.at, true)?
+    }
+    let binary = ""
+    let form = 0u32
+    loop {
+        let segment = r.at
+        while r.at < r.text.len() && !(r.text.byte(r.at) is ';' | '<' | '.') { r.at += 1 }
+        if segment == r.at { fail Malformed { at: r.at } }
+        binary.push(r.text[segment..r.at])
+        if r.take('<') {
+            let args: Vec<Type> = []
+            while !r.take('>') {
+                let variance: Option<Variance> = if r.take('*') { .Some(.Any) }
+                    else if r.take('+') { .Some(.Extends) }
+                    else if r.take('-') { .Some(.Super) } else { .None }
+                if variance is .Some(v) {
+                    let object = Type { base: .Class(names.intern("java/lang/Object")) }
+                    let bound = if v == .Any { object } else { r.ty(mut names, mut types, depth + 1)? }
+                    let wildcard = intern_form(mut types, .Wildcard(v, bound))
+                    args.push(Type { base: object.base, form: wildcard })
+                } else { args.push(r.ty(mut names, mut types, depth + 1)?) }
+            }
+            form = intern_form(mut types, .Applied(move args))
+        }
+        if !r.take('.') { break }
+        binary.push("\u{24}")
+    }
+    r.expect(';')?
+    Type { base: .Class(names.intern(binary)), rank, form }
+}
+
+priv fn SignatureReader.formals(mut r: SignatureReader, mut names: Names, mut types: Types) fails { Malformed } {
+    if !r.take('<') { return }
+    let object = names.intern("java/lang/Object")
+    let start = types.variables.len().to_u32()
+    r.params = Parameters { start, end: start }
+    while !r.take('>') {
+        let name = r.name(mut names, ":")?
+        let pos = Position { file: 0, offset: 0 }
+        let index = types.variables.len()
+        types.variables.push(TypeVariable { name, pos, erasure: object })
+        r.params.end += 1
+        let _ = r.take(':')
+        loop {
+            let bound = r.ty(mut names, mut types)?
+            let .Class(base) = bound.base else { fail Malformed { at: r.at } }
+            if types.variables[index].bounds.is_empty() { types.variables[index].erasure = base }
+            types.variables[index].bounds.push(bound)
+            if !r.take(':') { break }
+        }
+    }
+}
+
+priv fn SignatureReader.method(mut r: SignatureReader, mut names: Names, mut types: Types, mut entry: MethodSymbol) fails { Malformed } {
+    r.formals(mut names, mut types)?
+    r.expect('(')?
+    let params: Vec<Type> = []
+    while !r.take(')') { params.push(r.ty(mut names, mut types)?) }
+    let result = r.ty(mut names, mut types)?
+    while r.take('^') { let _ = r.ty(mut names, mut types)? }
+    if r.at != r.text.len() { fail Malformed { at: r.at } }
+    entry.type_params = r.params
+    // Synthetic constructor arguments can be absent from the signature.
+    if params.len() == entry.params.len() { entry.params = move params }
+    entry.result = result
+}
+
+priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.ClassFile, mut input: classpath.Input,
+    mut symbol: ClassSymbol, signatures: [(bool, u64, u16)], budget: u64) fails { Malformed } {
+    let remaining = budget
+    for _ in 0..input.u2()?.to_u64() {
+        let (attr, data) = input.attribute()?
+        if file.text(attr)? != "Signature" { continue }
+        let r = SignatureReader { text: file.text(data.u2()?)? }
+        data.end()?
+        r.formals(mut names, mut types)?
+        symbol.type_params = r.params
+        while r.at < r.text.len() {
+            let ty = r.ty(mut names, mut types)?
+            symbol.bases.push(ty)
+        }
+    }
+    for (method, index, signature) in signatures {
+        let text = file.text(signature)?
+        if text.len() > remaining { fail Malformed { at: 0 } }
+        remaining -= text.len()
+        let r = SignatureReader { text: move text, owner: symbol.type_params }
+        if method {
+            r.method(mut names, mut types, mut symbol.methods[index])?
+        } else {
+            let ty = r.ty(mut names, mut types)?
+            if r.at != r.text.len() { fail Malformed { at: r.at } }
+            symbol.fields[index].ty = ty
+        }
+    }
+}

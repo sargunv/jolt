@@ -56,7 +56,7 @@ priv fn emit_closure(mut code: Code, mut pool: Pool, mut names: Names, closure: 
     let signature = names.intern("(Ljava/lang/invoke/MethodHandles\u{24}Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;")
     let entry = Bootstrap {
         handle: .Handle(factory, name, signature, 6, false)
-        arguments: [.MethodType(closure.sam), closure.implementation, .MethodType(closure.sam)]
+        arguments: [.MethodType(closure.sam), closure.implementation, .MethodType(closure.instantiated)]
     }
     let index = bootstrap(mut pool, move entry)?
     let constant = pool.put(names, .InvokeDynamic(index, closure.name, closure.descriptor))?

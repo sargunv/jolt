@@ -89,7 +89,8 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     }
     let owner = enclosing.owner
     let .Some(class_index) = symbols.classes.index_of_opt(owner) else { return error }
-    let method = method_at(symbols.classes.values_view(), sam)
+    let method = function_type(mut symbols, mut path, target, sam)?
+    let instantiated = method_descriptor(mut symbols.names, method.params, method.result)
     let result = method.result
     let lambda = trees.lambdas[index.to_u64()]
     if lambda.params.len() != method.params.len() {
@@ -118,7 +119,7 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let params: Vec<Parameter> = []
     for i in 0..lambda.params.len() {
         let param = lambda.params[i]
-        let ty = method_at(symbols.classes.values_view(), sam).params[i]
+        let ty = method.params[i]
         if !param.inferred && resolve_type(mut symbols, mut path, mut log, owner, env.package, param.ty, param.pos)? != ty {
             log.error(pos, "prob.found.req", "incompatible parameter types in lambda expression", "(compiler.misc.incompatible.arg.types.in.lambda)")
         }
@@ -178,7 +179,7 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let interface = symbols.classes.values_view()[class_index].flags & INTERFACE != 0
     let implementation = Constant.Handle(owner, name, descriptor, if !instance { 6 } else if interface { 9 } else { 5 }, interface)
     let method = method_at(symbols.classes.values_view(), sam)
-    let closure = Closure { name: method.name, descriptor: factory, sam: method.descriptor, implementation }
+    let closure = Closure { name: method.name, descriptor: factory, instantiated, sam: method.descriptor, implementation }
     let ordinal = trees.closures.len().to_u32()
     trees.closures.push(closure)
     let declaration = MethodDecl { pos, flags, name, result, params: move params, body: .Some(body) }

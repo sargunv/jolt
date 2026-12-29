@@ -1,0 +1,232 @@
+// /*
+//  * Copyright (c) 2003, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: code/Types.java, comp/Infer.java
+
+namespace jolt_compiler
+
+// A use of a generic member has a source type at the receiver site and
+// the original JVM descriptor at its declaration. Never mutate the latter.
+priv struct Bindings {
+    priv values: Map<u32, Type> = Map.new()
+}
+
+priv fn type_arguments(types: Types, ty: Type) -> Option<[Type]> from { types } {
+    if ty.form != 0 && generic(types, ty) is .Applied(args) { return .Some(args.view_of()) }
+    .None
+}
+
+priv fn bind_arguments(mut bindings: Bindings, params: Parameters, args: [Type]) {
+    if args.len() != (params.end - params.start).to_u64() { return }
+    for i in 0..args.len() { bindings.values.insert(params.start + i.to_u32(), args[i]) }
+}
+
+priv fn substitute(mut types: Types, bindings: Bindings, ty: Type) -> Type {
+    if ty.form == 0 || bindings.values.is_empty() { return ty }
+    let result = ty
+    match generic(types, ty) {
+        .Variable(index) => {
+            let .Some(bound) = bindings.values.lookup(index) else { return ty }
+            if ty.rank > 255 - bound.rank { return ERROR }
+            result = bound
+            result.rank += ty.rank
+        }
+        .Wildcard(variance, bound) => {
+            let value = substitute(mut types, bindings, bound)
+            if value != bound { result.form = intern_form(mut types, .Wildcard(variance, value)) }
+        }
+        .Applied(args) => {
+            let values = args.clone()
+            for i in 0..values.len() {
+                let arg = values[i]
+                values[i] = substitute(mut types, bindings, arg)
+            }
+            result.form = intern_form(mut types, .Applied(move values))
+        }
+    }
+    result
+}
+
+priv fn member_bindings(mut symbols: Symbols, mut path: classpath.ClassPath, site: Type, owner: Name) -> Bindings
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let .Some(class) = symbols.classes.get_view(owner) else { return Bindings {} }
+    if class.type_params.start == class.type_params.end { return Bindings {} }
+    let seen: Set<Name> = Set.new()
+    let pending: Vec<Type> = [site]
+    while (try pending.pop()).ok() is .Some(ty) {
+        let .Class(name) = ty.base else { continue }
+        if !seen.insert(name) || !complete(mut symbols, mut path, name)? { continue }
+        let .Some(entry) = symbols.classes.get_view(name) else { continue }
+        let bindings = Bindings {}
+        if type_arguments(symbols.types, ty) is .Some(args) { bind_arguments(mut bindings, entry.type_params, args) }
+        if name == owner { return move bindings }
+        if !entry.bases.is_empty() {
+            for base in entry.bases { pending.push(substitute(mut symbols.types, bindings, base)) }
+        } else {
+            if entry.parent is .Some(parent) { pending.push(Type { base: .Class(parent) }) }
+            for parent in entry.interfaces { pending.push(Type { base: .Class(parent) }) }
+        }
+    }
+    Bindings {}
+}
+
+priv struct MethodType {
+    priv params: Vec<Type> = []
+    priv result: Type
+}
+
+priv fn instantiate(mut types: Types, method: MethodSymbol, bindings: Bindings) -> MethodType {
+    let params: Vec<Type> = []
+    for ty in method.params { params.push(substitute(mut types, bindings, ty)) }
+    MethodType { params: move params, result: substitute(mut types, bindings, method.result) }
+}
+
+// The instantiated descriptor of a functional interface uses the ground
+// target type. Its erased descriptor remains the first metafactory argument.
+priv fn function_type(mut symbols: Symbols, mut path: classpath.ClassPath, target: Type, sam: MethodId) -> MethodType
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let owner = symbols.classes.keys_view()[sam.class]
+    let bindings = member_bindings(mut symbols, mut path, target, owner)?
+    let args = bindings.values.values_view_mut()
+    for i in 0..args.len() {
+        let arg = args[i]
+        if arg.form != 0 && generic(symbols.types, arg) is .Wildcard(_, bound) { args[i] = bound }
+    }
+    instantiate(mut symbols.types, method_at(symbols.classes.values_view(), sam), bindings)
+}
+
+priv struct CallSite {
+    priv receiver: Type = ERROR
+    priv expected: Type = ERROR
+    priv explicit: Vec<Type> = []
+}
+
+priv struct Candidate {
+    priv id: MethodId
+    priv ty: MethodType
+    priv failure: Applicability = .Applicable
+}
+
+priv fn infer_arguments(types: Types, params: Parameters, formal: Type, actual: Type, mut values: Bindings) {
+    if actual == ERROR || actual.base == .Null || formal.form == 0 || actual.rank < formal.rank { return }
+    match generic(types, formal) {
+        .Variable(index) => {
+            if index < params.start || index >= params.end || values.values.contains(index) { return }
+            let item = actual
+            item.rank -= formal.rank
+            values.values.insert(index, item)
+        }
+        .Wildcard(_, bound) => infer_arguments(types, params, bound, actual, mut values)
+        .Applied(args) => {
+            if formal.base != actual.base || formal.rank != actual.rank { return }
+            let .Some(items) = type_arguments(types, actual) else { return }
+            if items.len() != args.len() { return }
+            for i in 0..args.len() { infer_arguments(types, params, args[i], items[i], mut values) }
+        }
+    }
+}
+
+priv fn infer_type(mut names: Names, types: Types, params: Parameters, formal: Type, actual: Type, mut values: Bindings) {
+    if actual == ERROR || formal.form == 0 { return }
+    let ty = if reference(actual) { actual } else { wrapper(mut names, actual) }
+    infer_arguments(types, params, formal, ty, mut values)
+}
+
+priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: MethodId, call: CallSite, actual: [Type]) -> Candidate
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let owner = symbols.classes.keys_view()[id.class]
+    let bindings = member_bindings(mut symbols, mut path, call.receiver, owner)?
+    let method = method_at(symbols.classes.values_view(), id)
+    let params = method.type_params
+    let failure = Applicability.Applicable
+    if params.start != params.end {
+        if !call.explicit.is_empty() {
+            if call.explicit.len() != (params.end - params.start).to_u64() { failure = .TypeArity }
+            bind_arguments(mut bindings, params, call.explicit)
+        } else {
+            infer_type(mut symbols.names, symbols.types, params, method.result, call.expected, mut bindings)
+            for i in 0..std.num.min(actual.len(), method.params.len()) {
+                let formal = method.params[i]
+                let expanded = variable_arity(method) && i + 1 == method.params.len() && actual[i].rank < formal.rank
+                infer_type(mut symbols.names, symbols.types, params, if expanded { component_type(formal) } else { formal }, actual[i], mut bindings)
+            }
+        }
+        for index in params.start..params.end {
+            let .Some(value) = bindings.values.lookup(index) else { continue }
+            for i in 0..symbols.types.variables[index.to_u64()].bounds.len() {
+                let bound = symbols.types.variables[index.to_u64()].bounds[i]
+                let limit = substitute(mut symbols.types, bindings, bound)
+                if !convertible(mut symbols, mut path, value, limit)? { failure = .Bound(value, limit) }
+            }
+        }
+    }
+    let ty = instantiate(mut symbols.types, method_at(symbols.classes.values_view(), id), bindings)
+    Candidate { id, ty: move ty, failure }
+}
+
+priv fn call_site(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, mut trees: Trees,
+    env: Env, id: ExprId, pos: Position, receiver: Type, expected: Type) -> CallSite
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let call = CallSite { receiver, expected }
+    if trees.witnesses.remove(id) is .Some(args) {
+        for arg in args {
+            call.explicit.push(resolve_type(mut symbols, mut path, mut log, env.owner, env.package, arg, pos)?)
+        }
+    }
+    call
+}
+
+priv fn specialized_read(mut names: Names, mut trees: Trees, expr: Expr, ty: Type, write: bool) -> Expr {
+    let value = expr
+    value.ty = ty
+    if write || (ty.base == expr.ty.base && ty.rank == expr.ty.rank) { return value }
+    let name = if ty.rank != 0 { field_descriptor(mut names, ty) }
+        else if ty.base is .Class(name) { name } else { return value }
+    value.kind = .CheckCast(add_expr(mut trees, expr), name)
+    value
+}

@@ -313,12 +313,7 @@ priv fn Parser.ty(p: Parser, mut ctx: Context, item: jolt.Element) -> Type {
                 if t.kind(segment) != .ClassTypeSegmentNode { continue }
                 let list = t.child(segment, .TypeArguments)
                 if list != .Empty {
-                    let args: Vec<Type> = []
-                    let (a, b) = t.bounds(t.child(list, .Arguments))
-                    for j in a..b {
-                        let arg = t.slots[j].child
-                        if t.kind(arg) == .TypeArgument { args.push(p.ty(mut ctx, t.child(arg, .Type))) }
-                    }
+                    let args = p.type_arguments(mut ctx, list)
                     form = intern_form(mut ctx.symbols.types, .Applied(move args))
                 }
                 let name = p.qualified_name(t.child(segment, .Name), mut ctx.symbols.names)
@@ -496,7 +491,9 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             let outer: Option<ExprId> = if qualifier == .Empty { .None } else { .Some(p.expr(mut ctx, qualifier)) }
             let ty = p.ty(mut ctx, t.child(item, .Type))
             let create = ExprKind.Constructor(.New(ty, outer), p.args(mut ctx, item))
-            return add_expr(mut ctx.trees, Expr { pos: p.position(t.child(item, .NewKeyword)), kind: create })
+            let id = add_expr(mut ctx.trees, Expr { pos: p.position(t.child(item, .NewKeyword)), kind: create })
+            p.witnesses(mut ctx, id, t.child(item, .ConstructorTypeArguments))
+            return id
         }
         .MethodInvocationExpression => {
             let form = t.child(item, .Form)
@@ -506,7 +503,9 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             let at = if receiver == .Empty { pos } else { p.position(t.child(form, .Dot)) }
             let args = p.args(mut ctx, form)
             let open = p.position(t.child(t.child(form, .Arguments), .OpenParen))
-            return add_expr(mut ctx.trees, Expr { pos: at, kind: .Call(target, name, args, open.offset) })
+            let id = add_expr(mut ctx.trees, Expr { pos: at, kind: .Call(target, name, args, open.offset) })
+            p.witnesses(mut ctx, id, t.child(form, .TypeArguments))
+            return id
         }
         _ => {
             p.unsupported(mut ctx.log, item)
@@ -736,6 +735,7 @@ priv fn Parser.constructor_body(p: Parser, mut ctx: Context, item: jolt.Element,
             let target: ConstructorTarget = if t.kind(t.child(entry, .Target)) == .ThisKw { .This } else { .Super }
             let args = p.args(mut ctx, entry)
             let call = add_expr(mut ctx.trees, Expr { pos: at, kind: .Constructor(target, args) })
+            p.witnesses(mut ctx, call, t.child(entry, .TypeArguments))
             items.push(Statement { pos: p.position(entry), kind: .Exec(call) })
         } else { p.statement(mut ctx, mut items, t.child(entry, .Item)) }
     }
@@ -920,4 +920,21 @@ priv fn Parser.type_parameters(p: Parser, mut ctx: Context, item: jolt.Element) 
         ctx.symbols.types.variables[start.to_u64() + i].bounds = move bounds
     }
     Parameters { start, end: ctx.symbols.types.variables.len().to_u32() }
+}
+
+priv fn Parser.type_arguments(p: Parser, mut ctx: Context, list: jolt.Element) -> Vec<Type> {
+    let t = p.tree
+    let args: Vec<Type> = []
+    let (a, b) = t.bounds(t.child(list, .Arguments))
+    for j in a..b {
+        let arg = t.slots[j].child
+        if t.kind(arg) == .TypeArgument { args.push(p.ty(mut ctx, t.child(arg, .Type))) }
+    }
+    args
+}
+
+priv fn Parser.witnesses(p: Parser, mut ctx: Context, id: ExprId, list: jolt.Element) {
+    if list == .Empty { return }
+    let args = p.type_arguments(mut ctx, list)
+    ctx.trees.witnesses.insert(id, move args)
 }
