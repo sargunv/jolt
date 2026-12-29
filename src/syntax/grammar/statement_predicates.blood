@@ -75,8 +75,13 @@ priv fn first_top_level_colon_or(p: Parser, start: u64, ends: TokenSet) -> Kind 
                 following_label = true
             }
             .Question => {
-                let next = p.kind_at(index + 1)
-                if !(next is .ExtendsKw | .SuperKw | .Comma) && !is_gt_family(next) { conditionals += 1 }
+                let wildcard = match p.kind_at(index + 1) {
+                    .ExtendsKw | .Comma => true
+                    // A conditional's true operand can start with super.m or super::m.
+                    .SuperKw => !(p.kind_at(index + 2) is .Dot | .DoubleColon)
+                    next => is_gt_family(next)
+                }
+                if !wildcard { conditionals += 1 }
             }
             .Colon if conditionals > 0 => conditionals -= 1
             .Colon => return kind

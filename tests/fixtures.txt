@@ -328,6 +328,7 @@ syntax/parser/diagnoses-misplaced-explicit-constructor-invocations.java
 syntax/parser/diagnoses-misplaced-receiver-parameter.java
 syntax/parser/diagnoses-missing-class-body.java
 syntax/parser/disambiguates-parenthesized-expression-from-reference-cast.java
+syntax/parser/disambiguates-super-in-conditionals-and-wildcards.java
 syntax/parser/disambiguates-when-in-switch-labels--invalid-guard.java
 syntax/parser/disambiguates-when-in-switch-labels.java
 syntax/parser/instanceof-forms-have-dedicated-expression-nodes.java
