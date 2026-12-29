@@ -48,6 +48,7 @@ priv struct Env {
     priv locals: Map<Name, Local> = Map.new()
     priv initializing: Option<u32> = .None
     priv early: bool = false
+    priv constructor: bool = false
     priv method: u64 = 0
     priv slot: u16 = 0
     priv result: Type
@@ -56,7 +57,7 @@ priv struct Env {
 
 priv fn missing_member(mut log: Diagnostics, names: Names, pos: Position, kind: str, name: Name, owner: Name) {
     let what = names.text(name)
-    let where = names.text(owner).to_owned().replace("/", ".")
+    let where = names.text(owner).to_owned().replace("/", ".").replace("\u{24}", ".")
     log.error(pos, "cant.resolve.location", "cannot find symbol: $what",
         "kindname.$kind, $what, , , (compiler.misc.location: kindname.class, $where, null)")
 }
@@ -74,7 +75,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             expr.ty = trees.switches[index.to_u64()].result
         }
         .Array(form, args, _) => {
-            expr.ty = resolve_type(mut symbols, mut path, mut log, env.package, expr.ty, expr.pos)?
+            expr.ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, expr.ty, expr.pos)?
             if expr.ty.rank == 0 {
                 log.error(expr.pos, "illegal.initializer.for.type", "array initializer requires an array type")
                 return ERROR
@@ -105,9 +106,9 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         .Length(_) => return INT
         .Concat(_, _) => return expr.ty
-        .Literal(_) | .QualifiedConstant(_, _, _) | .CheckCast(_, _) | .Convert(_) | .Null | .Error | .Package(_) | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) => return expr.ty
+        .Literal(_) | .QualifiedConstant(_, _, _) | .CheckCast(_, _) | .RequireNonNull(_) | .Convert(_) | .Null | .Error | .Package(_) | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) => return expr.ty
         .Cast(target, operand) => {
-            let to = resolve_type(mut symbols, mut path, mut log, env.package, target, expr.pos)?
+            let to = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, target, expr.pos)?
             let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
             if source == ERROR || to == ERROR { return ERROR }
             if reference(source) && reference(to) && source != to {
@@ -213,14 +214,20 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 }
                 expr.kind = if !write && local.value is .Some(value) { .Literal(value) } else { .Local(local.index) }
                 expr.ty = local.ty
-            } else if find_field(mut symbols, mut path, env.owner, name)? is .Some(field) {
+            } else if find_field(mut symbols, mut path, mut log, env.owner, name, expr.pos)? is .Some(field) {
                 check_field_access(mut log, symbols.names, env, field, expr.pos, write)
                 expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, env.owner, field, .None, write)?
+                expr.ty = field.ty
+            } else if outer_field(mut symbols, mut path, mut log, env.owner, name, expr.pos)? is .Some((outer, field)) {
+                let receiver: Option<ExprId> = if field.flags & STATIC != 0 { .None } else {
+                    .Some(enclosing_instance(mut symbols, mut trees, mut log, env, outer, expr.pos))
+                }
+                expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, outer, field, receiver, write)?
                 expr.ty = field.ty
             } else if imported_field(mut symbols, mut path, mut log, env.owner, name, expr.pos)? is .Some((owner, field)) {
                 expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, owner, field, .None, write)?
                 expr.ty = field.ty
-            } else if find_class(mut symbols, mut path, mut log, env.package, name, expr.pos)? is .Some(binary) {
+            } else if find_class(mut symbols, mut path, mut log, env.owner, env.package, name, expr.pos)? is .Some(binary) {
                 expr.kind = .Type(binary)
                 expr.ty = Type { base: .Class(binary) }
             } else if usage == .Receiver {
@@ -255,9 +262,22 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 log.error(expr.pos, "cant.deref", "cannot dereference primitive")
                 return ERROR
             }
-            if find_field(mut symbols, mut path, owner, name)? is .Some(field) {
+            if expression(trees, receiver).kind is .Type(_) {
+                if symbols.names.text(name) == "this" {
+                    let outer = enclosing_instance(mut symbols, mut trees, mut log, env, owner, expr.pos)
+                    trees.expressions[id.index.to_u64()] = expression(trees, outer)
+                    return site
+                }
+                if symbols.nests.members.lookup((owner, name)) is .Some(binary) {
+                    let ty = Type { base: .Class(binary) }
+                    trees.expressions[id.index.to_u64()] = Expr { pos: expr.pos, ty, kind: .Type(binary) }
+                    return ty
+                }
+            }
+            if find_field(mut symbols, mut path, mut log, owner, name, expr.pos)? is .Some(field) {
+                check_site(mut log, symbols, env.owner, owner, field.owner, expr.pos, symbols.names.text(name))
                 if self_write && env.early { check_field_access(mut log, symbols.names, env, field, expr.pos, true) }
-                if !accessible(symbols.names, env.owner, owner, field.flags) {
+                if !accessible(symbols, env.owner, owner, field.flags) {
                     let what = symbols.names.text(name)
                     let access = modifiers_text(field.flags & ACCESS)
                     let where = symbols.names.text(owner).to_owned().replace("/", ".")
@@ -291,8 +311,21 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         .Constructor(target, args) => {
             let owner = match target {
-                .New(ty) => {
-                    let resolved = resolve_type(mut symbols, mut path, mut log, env.package, ty, expr.pos)?
+                .New(ty, .Some(receiver)) => {
+                    let site = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver)?
+                    let .Class(outer) = site.base else { return ERROR }
+                    let .Class(simple) = ty.base else { return ERROR }
+                    let .Some(binary) = symbols.nests.members.lookup((outer, simple)) else {
+                        missing_member(mut log, symbols.names, expr.pos, "class", simple, outer)
+                        return ERROR
+                    }
+                    if enclosing_type(symbols.nests, binary).is_none() {
+                        log.error(expr.pos, "qualified.new.of.static.class", "qualified new of static class")
+                    }
+                    binary
+                }
+                .New(ty, .None) => {
+                    let resolved = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, ty, expr.pos)?
                     let .Class(name) = resolved.base else { return ERROR }
                     name
                 }
@@ -307,8 +340,18 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let params = attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)?
             if find_method(mut symbols, mut path, mut trees, mut log, env.owner, owner, name, args, expr.pos, params)? is .Some(method) {
                 record_throws(mut env, symbols, method.id, expr.pos)
-                expr.kind = .Construct(Member { owner, name, descriptor: method.descriptor, flags: method.flags }, args)
-                expr.ty = if target is .New(_) { Type { base: .Class(owner) } } else { VOID }
+                let actual = args
+                let descriptor = method.descriptor
+                if enclosing_type(symbols.nests, owner) is .Some(outer) {
+                    let first = if target is .New(_, .Some(receiver)) {
+                        let ty = expression(trees, receiver).ty
+                        add_expr(mut trees, Expr { pos: expr.pos, kind: .RequireNonNull(receiver), ty })
+                    } else { enclosing_instance(mut symbols, mut trees, mut log, env, outer, expr.pos) }
+                    actual = prepend_argument(mut trees, first, args)
+                    descriptor = inner_descriptor(mut symbols.names, outer, descriptor)
+                }
+                expr.kind = .Construct(Member { owner, name, descriptor, flags: method.flags }, actual)
+                expr.ty = if target is .New(_, _) { Type { base: .Class(owner) } } else { VOID }
             }
         }
         .Call(target, name, args, open) => {
@@ -330,7 +373,11 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             }
             let params = attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)?
             if find_method(mut symbols, mut path, mut trees, mut log, env.owner, owner, name, args, expr.pos, params, target.is_none())? is .Some(method) {
-                if target.is_none() && env.early && method.flags & STATIC == 0 {
+                let receiver = target
+                if target.is_none() && method.owner != env.owner && method.flags & STATIC == 0 {
+                    receiver = .Some(enclosing_instance(mut symbols, mut trees, mut log, env, method.owner, expr.pos))
+                }
+                if receiver.is_none() && env.early && method.flags & STATIC == 0 {
                     let signature = "${symbols.names.text(name)}("
                     if !params.is_empty() { signature.push(type_list(symbols.names, params)) }
                     signature.push(")")
@@ -341,7 +388,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 }
                 record_throws(mut env, symbols, method.id, Position { file: expr.pos.file, offset: open })
                 expr.pos.offset = open
-                expr.kind = .Invoke(target, Member { owner: method.owner, name, descriptor: method.descriptor, flags: method.flags, interface: method.interface }, args)
+                expr.kind = .Invoke(receiver, Member { owner: method.owner, name, descriptor: method.descriptor, flags: method.flags, interface: method.interface }, args)
                 expr.ty = method.result
             }
         }
@@ -353,8 +400,9 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     expr.ty
 }
 
-priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, decl: ClassDecl)
+priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, declarations: [ClassDecl], declaration: u64)
     needs { std.sys.Fs } fails { classpath.Error } {
+    let decl = declarations[declaration]
     check_bodies(mut log, symbols, decl)
     for def in decl.definitions {
         match def {
@@ -373,10 +421,15 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 let env = Env { owner: decl.binary, package: decl.package, initializing: .Some(body.open), result: VOID, is_static, slot: if is_static { 0 } else { 1 } }
                 let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
             }
-            .Method(_) => {}
+            .Member(_) | .Method(_) => {}
         }
     }
-    for i in 0..decl.methods.len() {
+    for def in decl.definitions {
+        if def is .Member(child) {
+            attribute(mut symbols, mut path, mut trees, mut log, declarations, child)?
+            continue
+        }
+        let .Method(i) = def else { continue }
         let method = decl.methods[i]
         let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
         let signature = class.methods[i]
@@ -388,8 +441,9 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             result: signature.result
             is_static
             early: symbols.names.text(method.name) == "<init>"
+            constructor: symbols.names.text(method.name) == "<init>"
         }
-        let slot: u16 = if is_static { 0 } else { 1 }
+        let slot: u16 = if is_static { 0 } else if env.constructor && enclosing_type(symbols.nests, decl.binary).is_some() { 2 } else { 1 }
         for j in 0..method.params.len() {
             let p = method.params[j]
             let ty = signature.params[j]
@@ -433,7 +487,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                     continue
                 }
                 let ty = if v.inferred { ERROR } else {
-                    resolve_type(mut symbols, mut path, mut log, env.package, v.ty, Position { file: v.pos.file, offset: v.type_offset })?
+                    resolve_type(mut symbols, mut path, mut log, env.owner, env.package, v.ty, Position { file: v.pos.file, offset: v.type_offset })?
                 }
                 let local = Local {
                     ty

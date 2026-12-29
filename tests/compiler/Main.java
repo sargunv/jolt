@@ -12,6 +12,7 @@ public class Main {
     System.out.println(widen(42));
     Operators.print(0);
     System.out.println(Resources.count());
+    System.out.println(Next.read());
     System.out.println(Constants.read(new Values()) + Constants.select(null) + Constants.call());
     System.out.println(ProtectedYield.choose(2));
     System.out.println(Cleanup.divide(args, 0) + Cleanup.divide(args, 7) + Cleanup.count(8L));

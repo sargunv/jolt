@@ -48,6 +48,7 @@ priv struct Supertype {
 
 @derive(Copy)
 priv enum Definition {
+    Member(u64)
     Method(u64)
     Field(u64)
     Initializer(bool, Block)
@@ -140,7 +141,7 @@ priv struct Member {
 
 @derive(Copy)
 priv enum ConstructorTarget {
-    New(Type)
+    New(Type, Option<ExprId>)
     This
     Super
 }
@@ -154,6 +155,7 @@ priv enum ExprKind {
     Literal(Constant)
     QualifiedConstant(ExprId, bool, Constant)
     CheckCast(ExprId, Name)
+    RequireNonNull(ExprId)
     Cast(Type, ExprId)
     Conditional(ExprId, ExprId, ExprId, bool)
     Unary(jolt.Kind, ExprId)

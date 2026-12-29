@@ -196,6 +196,12 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
             }
             emit(mut code, opcode + family(expr.ty), slots(expr.ty) + slots(rhs), expr.ty)?
         }
+        .RequireNonNull(operand) => {
+            emit_expr(mut code, mut pool, mut names, trees, operand)?
+            emit(mut code, 0x59, 0, expr.ty)?
+            require_non_null(mut code, mut pool, mut names, expr.ty)?
+            drop_value(mut code, expr.ty)?
+        }
         .CheckCast(operand, name) => {
             emit_expr(mut code, mut pool, mut names, trees, operand)?
             let index = pool.put(names, .Class(name))?
@@ -206,12 +212,7 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
             emit_expr(mut code, mut pool, mut names, trees, receiver)?
             let ty = expression(trees, receiver).ty
             if !is_static {
-                let owner = names.intern("java/util/Objects")
-                let name = names.intern("requireNonNull")
-                let desc = names.intern("(Ljava/lang/Object;)Ljava/lang/Object;")
-                let index = pool.put(names, .Method(owner, name, desc))?
-                emit(mut code, 0xb8, 1, ty)?
-                code.instructions.push_u16_be(index)
+                require_non_null(mut code, mut pool, mut names, ty)?
             }
             drop_value(mut code, ty)?
             load_constant(mut code, mut pool, names, value, expr.ty)?
@@ -316,14 +317,16 @@ priv fn line_number(trees: Trees, pos: Position) -> u64 {
     trees.lines[pos.file.to_u64()].number(pos.offset)
 }
 
-priv fn method_code(mut pool: Pool, mut names: Names, trees: Trees, owner: Name, method: MethodSymbol, body: Block) -> Code fails { Limit } {
+priv fn method_code(mut pool: Pool, mut names: Names, trees: Trees, owner: Name, method: MethodSymbol, body: Block, outer: Option<Name>) -> Code fails { Limit } {
     let locals: u16 = if method.flags & STATIC == 0 { 1 } else { 0 }
+    if outer.is_some() { locals += 1 }
     for param in method.params { locals += slots(param) }
     let code = Code { max_locals: locals }
     if method.flags & STATIC == 0 {
         let base: Base = if names.text(method.name) == "<init>" { .UninitializedThis(owner) } else { .Class(owner) }
         code.locals.push(Type { base })
     }
+    if outer is .Some(name) { reserve_local(mut code, Type { base: .Class(name) }, true) }
     for param in method.params { reserve_local(mut code, param, true) }
     code.initial_locals = frame_locals(code)
     if !emit_block(mut code, mut pool, mut names, trees, method.result, body, true)? {
@@ -554,31 +557,46 @@ priv fn emit_assignment(mut code: Code, mut pool: Pool, mut names: Names, trees:
     }
 }
 
-priv fn generate(mut names: Names, trees: Trees, decl: ClassDecl, class: ClassSymbol) -> Vec<u8> fails { Limit } {
+priv fn generate(mut names: Names, trees: Trees, decl: ClassDecl, class: ClassSymbol, nests: Nests) -> Vec<u8> fails { Limit } {
     let pool = Pool {}
     let flags = decl.flags & (PUBLIC | FINAL | ABSTRACT | INTERFACE)
     let info = ClassInfo { name: decl.binary, flags, source: decl.source, parent: class.parent }
     if flags & INTERFACE == 0 { info.flags |= SUPER }
+    if decl.flags & PROTECTED != 0 { info.flags |= PUBLIC }
     for interface in class.interfaces { info.interfaces.push(interface) }
     for i in 0..class.fields.len() {
         let field = class.fields[i]
         if field.flags & STATIC != 0 && field.constant.is_some() && decl.fields[i].init is .Some(id) {
             constant_refs(mut pool, names, trees, id)?
         }
+        if field.ty.base is .Class(name) { info.declared_types.push(name) }
         info.fields.push(FieldInfo { name: field.name, flags: field.flags, descriptor: field.descriptor, value: field.constant })
+    }
+    if nests.outer_fields.lookup(decl.binary) is .Some(field) {
+        info.fields.push(FieldInfo { name: field.name, flags: field.flags, descriptor: field.descriptor })
     }
     for i in 0..class.methods.len() {
         let method = class.methods[i]
+        for ty in method.params {
+            if ty.base is .Class(name) { info.declared_types.push(name) }
+        }
+        if method.result.base is .Class(name) { info.declared_types.push(name) }
         let item = MethodInfo { exceptions: method.exceptions.clone(), name: method.name, flags: method.flags, descriptor: method.descriptor }
-        if method.flags & BRIDGE != 0 {
+        let outer: Option<Name> = if names.text(method.name) == "<init>" { enclosing_type(nests, decl.binary) } else { .None }
+        if outer is .Some(name) {
+            item.descriptor = inner_descriptor(mut names, name, method.descriptor)
+            let extra: u16 = if decl.flags & PRIVATE != 0 { SYNTHETIC } else { 0x8000 }
+            item.parameter_flags.push(FINAL | extra)
+            for p in decl.methods[i].params { item.parameter_flags.push(p.flags & FINAL) }
+        } else if method.flags & BRIDGE != 0 {
             for _ in method.params { item.parameter_flags.push(SYNTHETIC) }
         }
         if decl.methods[i].body is .Some(body) {
-            item.code = .Some(method_code(mut pool, mut names, trees, decl.binary, method, body)?)
+            item.code = .Some(method_code(mut pool, mut names, trees, decl.binary, method, body, outer)?)
         }
         info.methods.push(move item)
     }
-    write_class(mut names, move pool, info)?
+    write_class(mut names, move pool, info, nests)?
 }
 
 // Leave conditions as branches until the context needs a boolean value.
@@ -662,4 +680,13 @@ priv fn constant_refs(mut pool: Pool, names: Names, trees: Trees, id: ExprId) fa
             }
         }
     }
+}
+
+priv fn require_non_null(mut code: Code, mut pool: Pool, mut names: Names, ty: Type) fails { Limit } {
+    let owner = names.intern("java/util/Objects")
+    let name = names.intern("requireNonNull")
+    let desc = names.intern("(Ljava/lang/Object;)Ljava/lang/Object;")
+    let index = pool.put(names, .Method(owner, name, desc))?
+    emit(mut code, 0xb8, 1, ty)?
+    code.instructions.push_u16_be(index)
 }

@@ -44,6 +44,7 @@ priv struct MethodInfo {
 }
 
 priv struct ClassInfo {
+    priv declared_types: Vec<Name> = []
     priv flags: u16
     priv name: Name
     priv parent: Option<Name>
@@ -154,7 +155,7 @@ priv fn Writer.members(mut w: Writer, mut names: Names, info: ClassInfo) fails {
 
 /// Instruction operands have already reserved their pool slots. Write
 /// the declarations next, then prepend the resulting constant pool.
-priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo) -> Vec<u8> fails { Limit } {
+priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: Nests) -> Vec<u8> fails { Limit } {
     let w = Writer { pool: move pool }
     w.body.push_u16_be(info.flags)
     w.constant(names, .Class(info.name))?
@@ -166,11 +167,17 @@ priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo) -> Vec<u
     w.count(info.interfaces.len())?
     for interface in info.interfaces { w.constant(names, .Class(interface))? }
     w.members(mut names, info)?
-    w.body.push_u16_be(if w.pool.bootstraps.is_empty() { 1 } else { 3 })
+    let count_at = w.body.len()
+    w.body.push_u16_be(0)
+    let count = 1u16
     let at = w.attribute(mut names, "SourceFile")?
     w.constant(names, .Utf8(info.source))?
     w.finish(at)
-    if !w.pool.bootstraps.is_empty() { w.bootstrap_methods(mut names)? }
+    let bootstrap = !w.pool.bootstraps.is_empty()
+    if w.nest(mut names, nests, info.name)? { count += 1 }
+    if bootstrap { w.bootstrap_methods(mut names)?; count += 1 }
+    if w.inner_classes(mut names, nests, info, bootstrap)? { count += 1 }
+    w.body.put_u16_be(count_at, count)
     let out = std.bytes.Bytes.new()
     out.push_u32_be(0xcafebabe)
     out.push_u16_be(0)
@@ -260,16 +267,72 @@ priv fn Writer.bootstrap_methods(mut w: Writer, mut names: Names) fails { Limit 
         for arg in entry.arguments { w.constant(names, arg)? }
     }
     w.finish(at)
+}
 
-    // The bootstrap method descriptor refers to MethodHandles.Lookup.
-    let inner = w.attribute(mut names, "InnerClasses")?
-    let lookup = names.intern("java/lang/invoke/MethodHandles\u{24}Lookup")
-    let outer = names.intern("java/lang/invoke/MethodHandles")
-    let simple = names.intern("Lookup")
-    w.body.push_u16_be(1)
-    w.constant(names, .Class(lookup))?
-    w.constant(names, .Class(outer))?
-    w.constant(names, .Utf8(simple))?
-    w.body.push_u16_be(PUBLIC | STATIC | FINAL)
-    w.finish(inner)
+priv fn Writer.nest(mut w: Writer, mut names: Names, nests: Nests, name: Name) -> bool fails { Limit } {
+    if nests.inner.lookup(name) is .Some(inner) {
+        let at = w.attribute(mut names, "NestHost")?
+        w.constant(names, .Class(inner.host))?
+        w.finish(at)
+        return true
+    }
+    if !nests.children.contains(name) { return false }
+    let at = w.attribute(mut names, "NestMembers")?
+    let count = w.body.len()
+    w.body.push_u16_be(0)
+    let pending: Vec<Name> = [name]
+    let size = 0u64
+    while (try pending.pop()).ok() is .Some(current) {
+        if current != name {
+            w.constant(names, .Class(current))?
+            size += 1
+        }
+        if nests.children.get_view(current) is .Some(children) {
+            for child in children { pending.push(child) }
+        }
+    }
+    if size > 65535 { fail .Members }
+    w.body.put_u16_be(count, size.to_u16())
+    w.finish(at)
+    true
+}
+
+priv fn enter_inner(nests: Nests, mut entries: Map<Name, Inner>, name: Name) {
+    if entries.contains(name) { return }
+    let .Some(inner) = nests.inner.lookup(name) else { return }
+    enter_inner(nests, mut entries, inner.owner)
+    entries.insert(name, inner)
+}
+
+// JVMS 4.7.6. Record each referenced inner class once, in pool order,
+// with its enclosing class first. A descriptor can also be the sole
+// reference to an inner type.
+priv fn Writer.inner_classes(mut w: Writer, mut names: Names, nests: Nests, info: ClassInfo, bootstrap: bool) -> bool fails { Limit } {
+    let entries: Map<Name, Inner> = Map.new()
+    if !nests.inner.is_empty() {
+        for key in w.pool.indices.keys_view() {
+            if key is .Class(name) { enter_inner(nests, mut entries, name) }
+        }
+        if nests.children.get_view(info.name) is .Some(children) {
+            for i in 0..children.len() { enter_inner(nests, mut entries, children[children.len() - 1 - i]) }
+        }
+        for name in info.declared_types { enter_inner(nests, mut entries, name) }
+    }
+    if bootstrap {
+        let lookup = names.intern("java/lang/invoke/MethodHandles\u{24}Lookup")
+        let owner = names.intern("java/lang/invoke/MethodHandles")
+        entries.insert(lookup, Inner { owner, host: owner, simple: names.intern("Lookup"), flags: PUBLIC | STATIC | FINAL })
+    }
+    if entries.is_empty() { return false }
+    let at = w.attribute(mut names, "InnerClasses")?
+    w.count(entries.len())?
+    for i in 0..entries.len() {
+        let inner = entries.values_view()[i]
+        w.constant(names, .Class(entries.keys_view()[i]))?
+        w.constant(names, .Class(inner.owner))?
+        w.constant(names, .Utf8(inner.simple))?
+        w.body.push_u16_be(inner.flags & (ACCESS | STATIC | FINAL | INTERFACE | ABSTRACT | SYNTHETIC))
+    }
+    w.finish(at)
+    true
 }

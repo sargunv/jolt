@@ -138,19 +138,25 @@ priv fn Parser.has_entry(p: Parser, start: u64, end: u64, kind: jolt.Kind) -> bo
     false
 }
 
-priv fn Parser.class_decl(p: Parser, mut ctx: Context, item: jolt.Element, package: Name, source: Name) {
+priv fn Parser.class_decl(p: Parser, mut ctx: Context, item: jolt.Element, package: Name, source: Name, outer: Option<Name> = .None, in_interface: bool = false) {
     let t = p.tree
     let simple = p.identifier(t.child(item, .Name), mut ctx.symbols.names)
-    let prefix = ctx.symbols.names.text(package)
-    let binary = if prefix.is_empty() { simple } else {
-        let spelling = "$prefix/${ctx.symbols.names.text(simple)}"
+    let binary = if outer is .Some(owner) {
+        let spelling = "${ctx.symbols.names.text(owner)}\u{24}${ctx.symbols.names.text(simple)}"
         ctx.symbols.names.intern(spelling)
-    }
+    } else { qualified(mut ctx.symbols.names, package, simple) }
     let interface = t.kind(item) == .InterfaceDeclaration
     let keyword: jolt.Field = if interface { .InterfaceKeyword } else { .ClassKeyword }
     let pos = p.position(t.child(item, keyword))
     let flags = p.modifiers(mut ctx.log, item)
     if interface { flags |= INTERFACE | ABSTRACT }
+    if outer is .Some(owner) {
+        if in_interface { flags |= PUBLIC | STATIC }
+        if interface { flags |= STATIC }
+        let nests = ctx.symbols.nests
+        let host = nest_host(nests, owner)
+        register_inner(mut ctx.symbols.nests, binary, Inner { owner, host, simple, flags })
+    }
     for field in [jolt.Field.TypeParameters, .Permits] {
         let clause = t.child(item, field)
         if clause != .Empty { p.unsupported(mut ctx.log, clause) }
@@ -177,6 +183,10 @@ priv fn Parser.class_decl(p: Parser, mut ctx: Context, item: jolt.Element, packa
     for i in start..end {
         let member = t.slots[i].child
         match t.kind(member) {
+            .ClassDeclaration | .InterfaceDeclaration => {
+                p.class_decl(mut ctx, member, package, source, .Some(binary), interface)
+                decl.definitions.push(.Member(ctx.classes.len() - 1))
+            }
             .ConstructorDeclaration => {
                 if p.identifier(t.child(member, .Name), mut ctx.symbols.names) != simple {
                     ctx.log.error(p.position(member), "invalid.meth.decl.ret.type.req", "invalid method declaration; return type required")
@@ -385,13 +395,17 @@ priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element, negated: bo
             .Super
         }
         .ThisExpression => {
-            if t.child(item, .Qualifier) != .Empty { p.unsupported(mut ctx.log, item) }
-            .This
+            let qualifier = t.child(item, .Qualifier)
+            if qualifier == .Empty { .This } else {
+                .Select(p.expr(mut ctx, qualifier), ctx.symbols.names.intern("this"))
+            }
         }
         .ObjectCreationExpression => {
-            if t.child(item, .Qualifier) != .Empty || t.child(item, .Body) != .Empty { p.unsupported(mut ctx.log, item) }
+            if t.child(item, .Body) != .Empty { p.unsupported(mut ctx.log, item) }
+            let qualifier = t.child(item, .Qualifier)
+            let outer: Option<ExprId> = if qualifier == .Empty { .None } else { .Some(p.expr(mut ctx, qualifier)) }
             let ty = p.ty(mut ctx, t.child(item, .Type))
-            .Constructor(.New(ty), p.args(mut ctx, item))
+            .Constructor(.New(ty, outer), p.args(mut ctx, item))
         }
         .MethodInvocationExpression => {
             let form = t.child(item, .Form)

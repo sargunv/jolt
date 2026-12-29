@@ -317,7 +317,7 @@ priv fn flow(mut log: Diagnostics, symbols: Symbols, trees: Trees, decl: ClassDe
                 f.fields.insert(v.name, index)
             }
         }
-        let slot: u16 = if method.flags & STATIC != 0 { 0 } else { 1 }
+        let slot: u16 = if method.flags & STATIC != 0 { 0 } else if ctor && enclosing_type(symbols.nests, decl.binary).is_some() { 2 } else { 1 }
         for p in method.params {
             let index = f.track(p, true, true)
             f.locals.insert(slot, index)

@@ -48,7 +48,7 @@ priv fn lower_initializers(mut symbols: Symbols, mut trees: Trees, mut decl: Cla
                 let id = add_expr(mut trees, Expr { pos, kind: .Assign(.Assign, left, right), ty: field.ty })
                 (is_static, Statement { pos, kind: .Exec(id) })
             }
-            .Method(_) => continue
+            .Member(_) | .Method(_) => continue
         }
         if is_static { shared.push(stmt) } else { instance.push(stmt) }
     }

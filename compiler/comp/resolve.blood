@@ -26,21 +26,51 @@
 
 namespace jolt_compiler
 
-priv fn find_field(mut symbols: Symbols, mut path: classpath.ClassPath, owner: Name, name: Name) -> Option<FieldSymbol>
+priv fn class_text(symbols: Symbols, owner: Name) -> str {
+    if symbols.nests.inner.lookup(owner) is .Some(inner) {
+        return "${class_text(symbols, inner.owner)}.${symbols.names.text(inner.simple)}"
+    }
+    symbols.names.text(owner).to_owned().replace("/", ".")
+}
+
+priv fn check_site(mut log: Diagnostics, symbols: Symbols, caller: Name, site: Name, owner: Name, pos: Position, member: view str) {
+    let .Some(class) = symbols.classes.get_view(site) else { return }
+    if accessible(symbols, caller, site, class.flags) { return }
+    let where = class_text(symbols, owner)
+    log.error(pos, "not.def.access.class.intf.cant.access", "$member is defined in an inaccessible class or interface", "$member, $where")
+}
+
+// A declaration hides all fields above it on its own inheritance path.
+// Visit superclass first, then interfaces in source order, once per type.
+priv fn find_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, name: Name, pos: Position) -> Option<FieldSymbol>
     needs { std.sys.Fs } fails { classpath.Error } {
-    let current = owner
+    let pending: Vec<Name> = [owner]
     let seen: Set<Name> = Set.new()
-    while seen.insert(current) && complete(mut symbols, mut path, current)? {
-        let .Some(symbol) = symbols.classes.get_view(current) else { break }
+    let found: Option<FieldSymbol> = .None
+    while (try pending.pop()).ok() is .Some(current) {
+        if !seen.insert(current) || !complete(mut symbols, mut path, current)? { continue }
+        let .Some(symbol) = symbols.classes.get_view(current) else { continue }
+        let declared = false
         for field in symbol.fields {
             if field.name != name { continue }
-            if owner != current && field.flags & PRIVATE != 0 { continue }
-            return .Some(field)
+            declared = true
+            if owner != current && field.flags & PRIVATE != 0 { break }
+            if found is .Some(other) {
+                let a = class_text(symbols, other.owner)
+                let b = class_text(symbols, current)
+                let text = symbols.names.text(name)
+                log.error(pos, "ref.ambiguous", "reference to $text is ambiguous",
+                    "$text, kindname.variable, $text, $a, kindname.variable, $text, $b")
+                return found
+            }
+            found = .Some(field)
+            break
         }
-        let .Some(parent) = symbol.parent else { break }
-        current = parent
+        if declared { continue }
+        for i in 0..symbol.interfaces.len() { pending.push(symbol.interfaces[symbol.interfaces.len() - i - 1]) }
+        if symbol.parent is .Some(parent) { pending.push(parent) }
     }
-    .None
+    found
 }
 
 @derive(Copy)
@@ -68,9 +98,10 @@ priv fn method_at(classes: [ClassSymbol], id: MethodId) -> view MethodSymbol fro
     method
 }
 
-priv fn accessible(names: Names, caller: Name, owner: Name, flags: u16) -> bool {
+priv fn accessible(symbols: Symbols, caller: Name, owner: Name, flags: u16) -> bool {
     if caller == owner || flags & PUBLIC != 0 { return true }
-    if flags & PRIVATE != 0 { return false }
+    if flags & PRIVATE != 0 { return nest_host(symbols.nests, caller) == nest_host(symbols.nests, owner) }
+    let names = symbols.names
     let a = names.text(caller)
     let b = names.text(owner)
     a[0..a.rfind("/") ?? 0] == b[0..b.rfind("/") ?? 0]
@@ -118,7 +149,7 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, caller: 
         if !convertible(mut symbols, mut path, actual[i], formal)? { return .Mismatch(actual[i], formal) }
     }
     let owner = symbols.classes.keys_view()[id.class]
-    if !accessible(symbols.names, caller, owner, method_at(symbols.classes.values_view(), id).flags) { return .Hidden }
+    if !accessible(symbols, caller, owner, method_at(symbols.classes.values_view(), id).flags) { return .Hidden }
     .Applicable
 }
 
@@ -138,6 +169,11 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     needs { std.sys.Fs } fails { classpath.Error } {
     for arg in actual { if arg == ERROR { return .None } }
     let candidates = methods_named(mut symbols, mut path, owner, name)?
+    let scope = owner
+    while unqualified && candidates.is_empty() && symbols.nests.inner.lookup(scope) is .Some(inner) {
+        scope = inner.owner
+        candidates = methods_named(mut symbols, mut path, scope, name)?
+    }
     if candidates.is_empty() && unqualified {
         for site in static_imports(symbols, pos.file, name) {
             let imported = methods_named(mut symbols, mut path, site, name)?
@@ -185,6 +221,9 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         convert(mut trees, arg, method.params[i], true)
     }
     let .Some(site) = symbols.classes.get_view(chosen.site) else { return .None }
+    if !accessible(symbols, caller, chosen.site, site.flags) {
+        check_site(mut log, symbols, caller, chosen.site, symbols.classes.keys_view()[chosen.class], pos, method_text(symbols.names, method))
+    }
     .Some(Selected { id: chosen, owner: chosen.site, descriptor: method.descriptor, flags: method.flags, result: method.result, interface: site.flags & INTERFACE != 0 })
 }
 

@@ -48,7 +48,7 @@ priv fn enter(mut ctx: Context) {
     for i in 0..ctx.classes.len() {
         let decl = ctx.classes[i]
         let _ = ctx.symbols.packages.insert(decl.package)
-        if decl.flags & PUBLIC != 0 {
+        if decl.flags & PUBLIC != 0 && !ctx.symbols.nests.inner.contains(decl.binary) {
             let simple = ctx.symbols.names.text(decl.simple)
             if ctx.symbols.names.text(decl.source) != "$simple.java" {
                 let kind = if decl.flags & INTERFACE != 0 { "interface" } else { "class" }
@@ -93,24 +93,33 @@ pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation 
         for decl in ctx.classes {
             member_enter(mut ctx.symbols, mut path, mut ctx.log, decl)?
         }
-        for i in 0..ctx.classes.len() {
-            attribute(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, ctx.classes[i])?
+        // Parsing stores a nest in postorder. Attribute its members in
+        // source order, then write the entire nest before the next root.
+        let first = 0u64
+        for root in 0..ctx.classes.len() {
+            if ctx.symbols.nests.inner.contains(ctx.classes[root].binary) { continue }
+            attribute(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, ctx.classes, root)?
+            let start = first
+            first = root + 1
             if ctx.log.errors != 0 { continue }
-            lower_initializers(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
-            let decl = ctx.classes[i]
-            let .Some(class) = ctx.symbols.classes.get_view(decl.binary) else { continue }
-            flow(mut ctx.log, ctx.symbols, ctx.trees, decl, class)
-            if ctx.log.errors != 0 { continue }
-            add_bridges(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.classes[i])?
-            let decl = ctx.classes[i]
-            let .Some(class) = ctx.symbols.classes.get_view(decl.binary) else { continue }
-            let bytes = generate(mut ctx.symbols.names, ctx.trees, decl, class) catch {
-                Limit.Pool => { ctx.log.error(decl.pos, "limit.pool", "too many constants"); break }
-                Limit.Utf8 => { ctx.log.error(decl.pos, "limit.string", "constant string too long"); break }
-                Limit.Members => { ctx.log.error(decl.pos, "limit.members", "too many members"); break }
-                Limit.Code | Limit.Stack => { ctx.log.error(decl.pos, "limit.code", "code too large"); break }
+            for i in start..first {
+                lower_initializers(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
+                let decl = ctx.classes[i]
+                let .Some(class) = ctx.symbols.classes.get_view(decl.binary) else { continue }
+                flow(mut ctx.log, ctx.symbols, ctx.trees, decl, class)
+                if ctx.log.errors != 0 { continue }
+                lower_enclosing(ctx.symbols, mut ctx.trees, mut ctx.classes[i])
+                add_bridges(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.classes[i])?
+                let decl = ctx.classes[i]
+                let .Some(class) = ctx.symbols.classes.get_view(decl.binary) else { continue }
+                let bytes = generate(mut ctx.symbols.names, ctx.trees, decl, class, ctx.symbols.nests) catch {
+                    Limit.Pool => { ctx.log.error(decl.pos, "limit.pool", "too many constants"); break }
+                    Limit.Utf8 => { ctx.log.error(decl.pos, "limit.string", "constant string too long"); break }
+                    Limit.Members => { ctx.log.error(decl.pos, "limit.members", "too many members"); break }
+                    Limit.Code | Limit.Stack => { ctx.log.error(decl.pos, "limit.code", "code too large"); break }
+                }
+                files.push(ClassFile { name: ctx.symbols.names.text(decl.binary).to_owned(), bytes: move bytes })
             }
-            files.push(ClassFile { name: ctx.symbols.names.text(decl.binary).to_owned(), bytes: move bytes })
         }
     }
     Compilation { files: move files, diagnostics: move ctx.log, lines: move ctx.trees.lines }

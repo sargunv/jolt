@@ -79,7 +79,23 @@ priv struct Initializer {
     priv expr: ExprId
 }
 
+@derive(Copy)
+priv struct Inner {
+    priv owner: Name
+    priv host: Name
+    priv simple: Name
+    priv flags: u16
+}
+
+priv struct Nests {
+    priv outer_fields: Map<Name, Member> = Map.new()
+    priv inner: Map<Name, Inner> = Map.new()
+    priv members: Map<(Name, Name), Name> = Map.new()
+    priv children: Map<Name, Vec<Name>> = Map.new()
+}
+
 priv struct Symbols {
+    priv nests: Nests = Nests {}
     priv constants: Map<(Name, Name), Initializer> = Map.new()
     priv imports: Vec<Imports> = []
     priv packages: Set<Name> = Set.new()

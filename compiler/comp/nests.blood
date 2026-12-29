@@ -1,0 +1,124 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Enter.java, comp/Lower.java
+
+namespace jolt_compiler
+
+priv fn nest_host(nests: Nests, name: Name) -> Name {
+    if nests.inner.lookup(name) is .Some(inner) { inner.host } else { name }
+}
+
+priv fn register_inner(mut nests: Nests, name: Name, inner: Inner) {
+    nests.inner.insert(name, inner)
+    nests.members.insert((inner.owner, inner.simple), name)
+    if !nests.children.contains(inner.owner) { nests.children.insert(inner.owner, []) }
+    if nests.children.index_of_opt(inner.owner) is .Some(index) {
+        let children = nests.children.values_view_mut()
+        children[index].push(name)
+    }
+}
+
+priv fn enclosing_type(nests: Nests, name: Name) -> Option<Name> {
+    let .Some(inner) = nests.inner.lookup(name) else { return .None }
+    if inner.flags & STATIC == 0 { .Some(inner.owner) } else { .None }
+}
+
+priv fn outer_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, name: Name, pos: Position) -> Option<(Name, FieldSymbol)>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let scope = owner
+    while symbols.nests.inner.lookup(scope) is .Some(inner) {
+        scope = inner.owner
+        if find_field(mut symbols, mut path, mut log, scope, name, pos)? is .Some(field) { return .Some((scope, field)) }
+    }
+    .None
+}
+
+priv fn enclosing_instance(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, env: Env, target: Name, pos: Position) -> ExprId {
+    let scope = env.owner
+    let receiver = add_expr(mut trees, Expr { pos, kind: .Local(0), ty: Type { base: .Class(scope) } })
+    while scope != target && !env.is_static {
+        let .Some(outer) = enclosing_type(symbols.nests, scope) else { break }
+        let ty = Type { base: .Class(outer) }
+        if env.constructor && scope == env.owner {
+            receiver = add_expr(mut trees, Expr { pos, kind: .Local(1), ty })
+        } else {
+            let depth = 0u64
+            let parent = outer
+            while enclosing_type(symbols.nests, parent) is .Some(next) { parent = next; depth += 1 }
+            let name = symbols.names.intern("this\u{24}$depth")
+            let field = Member { owner: scope, name, descriptor: field_descriptor(mut symbols.names, ty), flags: FINAL | SYNTHETIC }
+            symbols.nests.outer_fields.insert(scope, field)
+            receiver = add_expr(mut trees, Expr { pos, kind: .Field(.Some(receiver), field), ty })
+        }
+        scope = outer
+    }
+    if env.is_static || scope != target {
+        let name = symbols.names.text(target).to_owned().replace("/", ".")
+        log.error(pos, "non-static.cant.be.ref", "no enclosing instance of $name is available", "kindname.variable, this")
+    }
+    receiver
+}
+
+priv fn inner_descriptor(mut names: Names, outer: Name, descriptor: Name) -> Name {
+    let text = names.text(descriptor)
+    let signature = "(L${names.text(outer)};${text[1..text.len()]}"
+    names.intern(signature)
+}
+
+priv fn prepend_argument(mut trees: Trees, first: ExprId, args: Arguments) -> Arguments {
+    let start = trees.arguments.len().to_u32()
+    trees.arguments.push(first)
+    for i in args.start..args.end { trees.arguments.push(trees.arguments[i.to_u64()]) }
+    Arguments { start, end: trees.arguments.len().to_u32() }
+}
+
+// Every inner constructor accepts an enclosing instance. Only classes
+// that use it beyond construction need a synthetic field.
+priv fn lower_enclosing(symbols: Symbols, mut trees: Trees, mut decl: ClassDecl) {
+    let .Some(outer) = enclosing_type(symbols.nests, decl.binary) else { return }
+    let ty = Type { base: .Class(outer) }
+    for i in 0..decl.methods.len() {
+        let method = decl.methods[i]
+        if symbols.names.text(method.name) != "<init>" { continue }
+        let .Some(body) = method.body else { continue }
+        let items: Vec<Statement> = []
+        for j in body.start.to_u64()..body.limit.to_u64() {
+            let stmt = trees.statements[j]
+            if stmt.kind is .Exec(id) && expression(trees, id).kind is .Construct(ctor, _) &&
+                expression(trees, id).ty == VOID && ctor.owner != decl.binary {
+                let pos = method.pos
+                let arg = add_expr(mut trees, Expr { pos, kind: .Local(1), ty })
+                let checked = add_expr(mut trees, Expr { pos, kind: .RequireNonNull(arg), ty })
+                let init = if symbols.nests.outer_fields.lookup(decl.binary) is .Some(field) {
+                    let lhs = add_expr(mut trees, Expr { pos, kind: .Field(.None, field), ty })
+                    add_expr(mut trees, Expr { pos, kind: .Assign(.Assign, lhs, checked), ty })
+                } else { checked }
+                items.push(Statement { pos, kind: .Exec(init) })
+            }
+            items.push(stmt)
+        }
+        decl.methods[i].body = .Some(finish_block(mut trees, move items, opening(body), body.end))
+    }
+}

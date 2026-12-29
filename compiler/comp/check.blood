@@ -53,7 +53,7 @@ priv fn check_flags(mut log: Diagnostics, pos: Position, flags: u16, allowed: u1
         return
     }
     for (a, b) in [
-        (ABSTRACT, PRIVATE | STATIC | DEFAULT),
+        (if allowed & INTERFACE == 0 { ABSTRACT } else { 0 }, PRIVATE | STATIC | DEFAULT),
         (STATIC | PRIVATE, DEFAULT),
         (ABSTRACT | INTERFACE, FINAL | NATIVE | SYNCHRONIZED),
         (PUBLIC, PRIVATE | PROTECTED),
