@@ -26,23 +26,6 @@ priv fn assert_lossless(tree: Tree) {
     if tree.diagnostics.is_empty() { assert !tree.nodes[tree.root().to_u64()].recovery }
 }
 
-priv fn java_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let paths: Vec<str> = []
-    let pending: Vec<str> = [root.clone()]
-    while (try pending.pop()).ok() is .Some(dir) {
-        for entry in std.sys.Fs.list(dir)? {
-            if entry.kind == .Dir {
-                pending.push("$dir/${entry.name}")
-            } else if entry.kind == .File && entry.name.ends_with(".java") {
-                paths.push("$dir/${entry.name}")
-            }
-        }
-    }
-    assert !paths.is_empty()
-    paths.sort()
-    move paths
-}
-
 test "the repository and imported Java fixtures parse losslessly" {
     provide { std.sys.Host } {
         for root in [

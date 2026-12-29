@@ -1,0 +1,8 @@
+namespace jolt.hunt
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.sys.Process.ignore_sigpipe()
+        jolt.run_hunt(std.os.args())?
+    }
+}

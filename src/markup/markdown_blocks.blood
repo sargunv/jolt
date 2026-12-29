@@ -147,7 +147,7 @@ priv fn Blocks.batch(mut b: Blocks, m: MdText, batch: md.Batch, mut inlines: md.
                 b.html.read_lines(m, range, mut f)
                 if !(b.html.lex is .Text) { b.open_tag = true }
             }
-            .Para { .. } | .Heading { .. } => {
+            .Para { .. } | .Heading { .. } | .Table { .. } => {
                 let fill = top && event is .Para { .. } && !b.html.exact()
                 let para = Paragraph { range }
                 inline_atoms(m, mut para, mut b.html, mut inlines, mut f)

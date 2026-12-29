@@ -3,7 +3,7 @@ namespace jolt
 priv fn md_space(b: u8) -> bool { tab_space(b) || newline(b) }
 
 @derive(Copy, Eq)
-priv enum Destination { None, Angle, Plain }
+priv enum Destination { None, Angle, Plain, Title(u8) }
 
 /// Do not wrap inside a possible link, including unresolved reference
 /// links, or after an unmatched opening delimiter.
@@ -11,6 +11,7 @@ priv enum Destination { None, Angle, Plain }
 priv struct LinkScan {
     priv brackets: u64 = 0
     priv destination: Destination = .None
+    priv parens: u64 = 0
     priv tag: bool = false
     priv code: u64 = 0
 }
@@ -32,10 +33,20 @@ priv fn LinkScan.scan(mut p: LinkScan, word: str) {
         at += 1
         if p.code > 0 { continue }
         if p.tag { p.tag = b != '>'; continue }
-        if p.destination == .Angle {
+        if p.destination != .None && b == '\\' { at += 1; continue }
+        if p.destination is .Title(delimiter) {
+            if b == delimiter { p.destination = .Plain }
+        } else if p.destination == .Angle {
             if b == '>' { p.destination = .Plain }
         } else if p.destination == .Plain {
-            if b == ')' { p.destination = .None }
+            // Each call starts after whitespace. A title can contain a
+            // closing parenthesis and spaces that must stay inside it.
+            if at == 1 && p.parens == 0 && b is '"' | '\'' | '(' {
+                p.destination = .Title(if b == '(' { ')' } else { b })
+            } else if b == '(' { p.parens += 1 }
+            else if b == ')' {
+                if p.parens == 0 { p.destination = .None } else { p.parens -= 1 }
+            }
         } else {
             match b {
                 '\\' => at += 1
