@@ -104,23 +104,24 @@ priv fn drop_value(mut code: Code, ty: Type) fails { Limit } {
     if width > 0 { emit(mut code, if width == 1 { 0x57 } else { 0x58 }, width, VOID)? }
 }
 
-priv fn emit_expr(mut code: Code, mut pool: Pool, names: Names, trees: Trees, id: ExprId) fails { Limit } {
+priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId) fails { Limit } {
     let expr = expression(trees, id)
     match expr.kind {
+        .Concat(_, _) => emit_concat(mut code, mut pool, mut names, trees, id, expr.ty)?
         .Length(array) => {
-            emit_expr(mut code, mut pool, names, trees, array)?
+            emit_expr(mut code, mut pool, mut names, trees, array)?
             emit(mut code, 0xbe, 1, INT)?
         }
         .Index(array, index) => {
-            emit_expr(mut code, mut pool, names, trees, array)?
-            emit_expr(mut code, mut pool, names, trees, index)?
+            emit_expr(mut code, mut pool, mut names, trees, array)?
+            emit_expr(mut code, mut pool, mut names, trees, index)?
             emit(mut code, 0x2e + array_family(expr.ty), 2, expr.ty)?
         }
-        .Array(form, args, name) => emit_array(mut code, mut pool, names, trees, expr.ty, form, args, name)?
+        .Array(form, args, name) => emit_array(mut code, mut pool, mut names, trees, expr.ty, form, args, name)?
         .Literal(value) => load_constant(mut code, mut pool, names, value, expr.ty)?
-        .Unary(.Bang, _) => boolean_value(mut code, mut pool, names, trees, id)?
+        .Unary(.Bang, _) => boolean_value(mut code, mut pool, mut names, trees, id)?
         .Unary(op, operand) => {
-            emit_expr(mut code, mut pool, names, trees, operand)?
+            emit_expr(mut code, mut pool, mut names, trees, operand)?
             let width = slots(expr.ty)
             if op == .Minus { emit(mut code, 0x74 + family(expr.ty), width, expr.ty)? }
             if op == .Tilde {
@@ -130,10 +131,10 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, names: Names, trees: Trees, id
             }
         }
         .Binary(op, _, _) if comparison(op) || op is .AndAnd | .OrOr =>
-            boolean_value(mut code, mut pool, names, trees, id)?
+            boolean_value(mut code, mut pool, mut names, trees, id)?
         .Binary(op, left, right) => {
-            emit_expr(mut code, mut pool, names, trees, left)?
-            emit_expr(mut code, mut pool, names, trees, right)?
+            emit_expr(mut code, mut pool, mut names, trees, left)?
+            emit_expr(mut code, mut pool, mut names, trees, right)?
             let rhs = expression(trees, right).ty
             if op is .LShift | .RShift | .UnsignedRShift && rhs == LONG {
                 emit(mut code, 0x88, 2, INT)?
@@ -156,7 +157,7 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, names: Names, trees: Trees, id
             emit(mut code, opcode + family(expr.ty), slots(expr.ty) + slots(rhs), expr.ty)?
         }
         .Convert(operand) => {
-            emit_expr(mut code, mut pool, names, trees, operand)?
+            emit_expr(mut code, mut pool, mut names, trees, operand)?
             let source = expression(trees, operand).ty
             let a = family(source)
             let b = family(expr.ty)
@@ -166,14 +167,14 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, names: Names, trees: Trees, id
             }
         }
         .Null => emit(mut code, 0x01, 0, Type { base: .Null })?
-        .Update(_, _, _) | .Assign(_, _, _) => emit_assignment(mut code, mut pool, names, trees, expr, true)?
+        .Update(_, _, _) | .Assign(_, _, _) => emit_assignment(mut code, mut pool, mut names, trees, expr, true)?
         .Local(index) => {
             let slot = physical_slot(code, index)?
             local_access(mut code, expr.ty, slot, false)?
         }
         .Field(target, field) => {
             let is_static = field.flags & STATIC != 0
-            emit_receiver(mut code, mut pool, names, trees, target, is_static)?
+            emit_receiver(mut code, mut pool, mut names, trees, target, is_static)?
             let index = pool.put(names, .Field(field.owner, field.name, field.descriptor))?
             emit(mut code, if is_static { 0xb2 } else { 0xb4 }, if is_static { 0 } else { 1 }, expr.ty)?
             code.instructions.push_u16_be(index)
@@ -188,7 +189,7 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, names: Names, trees: Trees, id
                 code.instructions.push_u16_be(index)
                 emit(mut code, 0x59, 0, uninitialized)?
             }
-            let consumed = 1 + emit_arguments(mut code, mut pool, names, trees, args)?
+            let consumed = 1 + emit_arguments(mut code, mut pool, mut names, trees, args)?
             let index = pool.put(names, .Method(method.owner, method.name, method.descriptor))?
             emit(mut code, 0xb7, consumed, VOID)?
             code.instructions.push_u16_be(index)
@@ -200,8 +201,8 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, names: Names, trees: Trees, id
         }
         .Invoke(target, method, args) => {
             let is_static = method.flags & STATIC != 0
-            emit_receiver(mut code, mut pool, names, trees, target, is_static)?
-            let consumed = emit_arguments(mut code, mut pool, names, trees, args)?
+            emit_receiver(mut code, mut pool, mut names, trees, target, is_static)?
+            let consumed = emit_arguments(mut code, mut pool, mut names, trees, args)?
             if !is_static { consumed += 1 }
             let reference: Constant = if method.interface {
                 .InterfaceMethod(method.owner, method.name, method.descriptor)
@@ -219,25 +220,25 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, names: Names, trees: Trees, id
     }
 }
 
-priv fn emit_arguments(mut code: Code, mut pool: Pool, names: Names, trees: Trees, args: Arguments) -> u16 fails { Limit } {
+priv fn emit_arguments(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, args: Arguments) -> u16 fails { Limit } {
     let consumed = 0u16
     for arg in arguments(trees, args) {
-        emit_expr(mut code, mut pool, names, trees, arg)?
+        emit_expr(mut code, mut pool, mut names, trees, arg)?
         consumed += slots(expression(trees, arg).ty)
     }
     consumed
 }
 
-priv fn emit_receiver(mut code: Code, mut pool: Pool, names: Names, trees: Trees, target: Option<ExprId>, is_static: bool) fails { Limit } {
+priv fn emit_receiver(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, target: Option<ExprId>, is_static: bool) fails { Limit } {
     if target is .Some(receiver) {
         let expr = expression(trees, receiver)
         if expr.kind is .Type(_) { return }
-        emit_expr(mut code, mut pool, names, trees, receiver)?
+        emit_expr(mut code, mut pool, mut names, trees, receiver)?
         if is_static { drop_value(mut code, expr.ty)? }
     } else if !is_static { emit(mut code, 0x2a, 0, code.locals[0])? }
 }
 
-priv fn method_code(mut pool: Pool, names: Names, trees: Trees, lines: Lines, owner: Name, method: MethodSymbol, body: Block) -> Code fails { Limit } {
+priv fn method_code(mut pool: Pool, mut names: Names, trees: Trees, lines: Lines, owner: Name, method: MethodSymbol, body: Block) -> Code fails { Limit } {
     let locals: u16 = if method.flags & STATIC == 0 { 1 } else { 0 }
     for param in method.params { locals += slots(param) }
     let code = Code { max_locals: locals }
@@ -247,14 +248,14 @@ priv fn method_code(mut pool: Pool, names: Names, trees: Trees, lines: Lines, ow
     }
     for param in method.params { reserve_local(mut code, param, true) }
     code.initial_locals = frame_locals(code)
-    if !emit_block(mut code, mut pool, names, trees, lines, method.result, body)? {
+    if !emit_block(mut code, mut pool, mut names, trees, lines, method.result, body)? {
         mark_line(mut code, lines.number(body.end.offset))
         emit(mut code, 0xb1, 0, VOID)?
     }
     code
 }
 
-priv fn emit_block(mut code: Code, mut pool: Pool, names: Names, trees: Trees, lines: Lines, result: Type, body: Block) -> bool fails { Limit } {
+priv fn emit_block(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, lines: Lines, result: Type, body: Block) -> bool fails { Limit } {
     let base = code.locals.len()
     let abrupt = false
     for i in body.start.to_u64()..body.limit.to_u64() {
@@ -262,11 +263,11 @@ priv fn emit_block(mut code: Code, mut pool: Pool, names: Names, trees: Trees, l
         let stmt = trees.statements[i]
         if !(stmt.kind is .Empty | .Block(_) | .Initializer(_)) { mark_line(mut code, lines.number(stmt.pos.offset)) }
         match stmt.kind {
-            .Block(block) => abrupt = emit_block(mut code, mut pool, names, trees, lines, result, block)?
+            .Block(block) => abrupt = emit_block(mut code, mut pool, mut names, trees, lines, result, block)?
             .Initializer(block) => {
                 let saved = code.local_offset
                 code.local_offset = (code.locals.len() - 1).to_u16()
-                abrupt = emit_block(mut code, mut pool, names, trees, lines, result, block)?
+                abrupt = emit_block(mut code, mut pool, mut names, trees, lines, result, block)?
                 code.local_offset = saved
             }
             .Declare(var, index) => {
@@ -275,27 +276,27 @@ priv fn emit_block(mut code: Code, mut pool: Pool, names: Names, trees: Trees, l
                 if slot > std.u16.MAX - slots(ty) { fail .Code }
                 code.max_locals = std.num.max(code.max_locals, slot + slots(ty))
                 if var.init is .Some(init) {
-                    emit_expr(mut code, mut pool, names, trees, init)?
+                    emit_expr(mut code, mut pool, mut names, trees, init)?
                     local_access(mut code, ty, slot, true)?
                 }
                 reserve_local(mut code, ty, var.init.is_some())
             }
             .If(cond, yes, no) => {
                 if expression(trees, cond).kind is .Literal(.Integer(n)) {
-                    abrupt = emit_block(mut code, mut pool, names, trees, lines, result, if n == 0 { no } else { yes })?
+                    abrupt = emit_block(mut code, mut pool, mut names, trees, lines, result, if n == 0 { no } else { yes })?
                     continue
                 }
                 let otherwise: Vec<u64> = []
-                branch_if(mut code, mut pool, names, trees, cond, false, mut otherwise)?
+                branch_if(mut code, mut pool, mut names, trees, cond, false, mut otherwise)?
                 let entry = save_locals(code)
-                let then_abrupt = emit_block(mut code, mut pool, names, trees, lines, result, yes)?
+                let then_abrupt = emit_block(mut code, mut pool, mut names, trees, lines, result, yes)?
                 let done: Vec<u64> = []
                 if !then_abrupt && no.start != no.limit { done.push(jump(mut code, 0xa7, 0)?) }
                 let then_locals: Vec<Type> = if entry.is_empty() { [] } else {
                     std.mem.replace(mut code.locals, move entry)
                 }
                 bind(mut code, otherwise)
-                let else_abrupt = emit_block(mut code, mut pool, names, trees, lines, result, no)?
+                let else_abrupt = emit_block(mut code, mut pool, mut names, trees, lines, result, no)?
                 if !then_abrupt && !then_locals.is_empty() {
                     if else_abrupt { code.locals = move then_locals }
                     else { merge_locals(mut code, then_locals) }
@@ -308,11 +309,11 @@ priv fn emit_block(mut code: Code, mut pool: Pool, names: Names, trees: Trees, l
                 code.pending_frame = true
                 let done: Vec<u64> = []
                 if condition is .Some(cond) && !(expression(trees, cond).kind is .Literal(.Integer(1))) {
-                    branch_if(mut code, mut pool, names, trees, cond, false, mut done)?
+                    branch_if(mut code, mut pool, mut names, trees, cond, false, mut done)?
                 }
                 let entry = save_locals(code)
-                if !emit_block(mut code, mut pool, names, trees, lines, result, block)? {
-                    let _ = emit_block(mut code, mut pool, names, trees, lines, result, update)?
+                if !emit_block(mut code, mut pool, mut names, trees, lines, result, block)? {
+                    let _ = emit_block(mut code, mut pool, mut names, trees, lines, result, update)?
                     resolve_pending(mut code, head)?
                     let back = jump(mut code, 0xa7, 0)?
                     patch(mut code, back, head)?
@@ -324,15 +325,15 @@ priv fn emit_block(mut code: Code, mut pool: Pool, names: Names, trees: Trees, l
             .Exec(id) => {
                 let expr = expression(trees, id)
                 if expr.kind is .Update(_, _, _) | .Assign(_, _, _) {
-                    emit_assignment(mut code, mut pool, names, trees, expr, false)?
+                    emit_assignment(mut code, mut pool, mut names, trees, expr, false)?
                 } else {
-                    emit_expr(mut code, mut pool, names, trees, id)?
+                    emit_expr(mut code, mut pool, mut names, trees, id)?
                     drop_value(mut code, expr.ty)?
                 }
             }
             .Return(value) => {
                 if value is .Some(id) {
-                    emit_expr(mut code, mut pool, names, trees, id)?
+                    emit_expr(mut code, mut pool, mut names, trees, id)?
                     emit(mut code, 0xac + family(result), slots(result), VOID)?
                 } else { emit(mut code, 0xb1, 0, VOID)? }
                 abrupt = true
@@ -350,7 +351,7 @@ priv fn emit_block(mut code: Code, mut pool: Pool, names: Names, trees: Trees, l
     abrupt
 }
 
-priv fn emit_assignment(mut code: Code, mut pool: Pool, names: Names, trees: Trees, expr: Expr, needed: bool) fails { Limit } {
+priv fn emit_assignment(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, expr: Expr, needed: bool) fails { Limit } {
     match expr.kind {
         .Update(operand, delta, prefix) => {
             let .Local(index) = expression(trees, operand).kind else { fail .Code }
@@ -377,12 +378,12 @@ priv fn emit_assignment(mut code: Code, mut pool: Pool, names: Names, trees: Tre
         .Assign(_, left, right) => {
             let target = expression(trees, left).kind
             if target is .Index(array, index) {
-                emit_expr(mut code, mut pool, names, trees, array)?
-                emit_expr(mut code, mut pool, names, trees, index)?
+                emit_expr(mut code, mut pool, mut names, trees, array)?
+                emit_expr(mut code, mut pool, mut names, trees, index)?
             } else if target is .Field(receiver, field) {
-                emit_receiver(mut code, mut pool, names, trees, receiver, field.flags & STATIC != 0)?
+                emit_receiver(mut code, mut pool, mut names, trees, receiver, field.flags & STATIC != 0)?
             }
-            emit_expr(mut code, mut pool, names, trees, right)?
+            emit_expr(mut code, mut pool, mut names, trees, right)?
             let width = slots(expr.ty)
             let instance = if target is .Field(_, field) { field.flags & STATIC == 0 } else { false }
             if needed {
@@ -429,7 +430,7 @@ priv fn generate(mut names: Names, trees: Trees, decl: ClassDecl, class: ClassSy
         let method = class.methods[i]
         let item = MethodInfo { name: method.name, flags: method.flags, descriptor: method.descriptor }
         if decl.methods[i].body is .Some(body) {
-            item.code = .Some(method_code(mut pool, names, trees, lines, decl.binary, method, body)?)
+            item.code = .Some(method_code(mut pool, mut names, trees, lines, decl.binary, method, body)?)
         }
         info.methods.push(move item)
     }
@@ -437,9 +438,9 @@ priv fn generate(mut names: Names, trees: Trees, decl: ClassDecl, class: ClassSy
 }
 
 // Leave conditions as branches until the context needs a boolean value.
-priv fn boolean_value(mut code: Code, mut pool: Pool, names: Names, trees: Trees, id: ExprId) fails { Limit } {
+priv fn boolean_value(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId) fails { Limit } {
     let no: Vec<u64> = []
-    branch_if(mut code, mut pool, names, trees, id, false, mut no)?
+    branch_if(mut code, mut pool, mut names, trees, id, false, mut no)?
     emit(mut code, 0x04, 0, INT)?
     let done = jump(mut code, 0xa7, 0)?
     pop(mut code, 1)?
@@ -448,17 +449,17 @@ priv fn boolean_value(mut code: Code, mut pool: Pool, names: Names, trees: Trees
     bind(mut code, [done])
 }
 
-priv fn branch_if(mut code: Code, mut pool: Pool, names: Names, trees: Trees, id: ExprId, on_true: bool, mut exits: Vec<u64>) fails { Limit } {
+priv fn branch_if(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId, on_true: bool, mut exits: Vec<u64>) fails { Limit } {
     match expression(trees, id).kind {
-        .Unary(.Bang, operand) => branch_if(mut code, mut pool, names, trees, operand, !on_true, mut exits)?
+        .Unary(.Bang, operand) => branch_if(mut code, mut pool, mut names, trees, operand, !on_true, mut exits)?
         .Binary(op, left, right) if op is .AndAnd | .OrOr => {
             let skip: Vec<u64> = []
             if on_true == (op == .OrOr) {
-                branch_if(mut code, mut pool, names, trees, left, on_true, mut exits)?
+                branch_if(mut code, mut pool, mut names, trees, left, on_true, mut exits)?
             } else {
-                branch_if(mut code, mut pool, names, trees, left, !on_true, mut skip)?
+                branch_if(mut code, mut pool, mut names, trees, left, !on_true, mut skip)?
             }
-            branch_if(mut code, mut pool, names, trees, right, on_true, mut exits)?
+            branch_if(mut code, mut pool, mut names, trees, right, on_true, mut exits)?
             bind(mut code, skip)
         }
         .Binary(op, left, right) if comparison(op) => {
@@ -471,12 +472,12 @@ priv fn branch_if(mut code: Code, mut pool: Pool, names: Names, trees: Trees, id
                 _ => 5
             }
             if !on_true { predicate ^= 1 }
-            emit_expr(mut code, mut pool, names, trees, left)?
+            emit_expr(mut code, mut pool, mut names, trees, left)?
             let ty = expression(trees, left).ty
             if family(ty) == 0 && expression(trees, right).kind is .Literal(.Integer(0)) {
                 exits.push(jump(mut code, 0x99 + predicate, 1)?)
             } else {
-                emit_expr(mut code, mut pool, names, trees, right)?
+                emit_expr(mut code, mut pool, mut names, trees, right)?
                 if family(ty) == 0 {
                     exits.push(jump(mut code, 0x9f + predicate, 2)?)
                 } else {
@@ -490,7 +491,7 @@ priv fn branch_if(mut code: Code, mut pool: Pool, names: Names, trees: Trees, id
             }
         }
         _ => {
-            emit_expr(mut code, mut pool, names, trees, id)?
+            emit_expr(mut code, mut pool, mut names, trees, id)?
             exits.push(jump(mut code, if on_true { 0x9a } else { 0x99 }, 1)?)
         }
     }

@@ -7,7 +7,7 @@ test "source compilation matches javac and passes JVM verification" {
         let sources: Vec<Source> = []
         let cmd = std.sys.command("javac")
         cmd.args = ["-proc:none", "-d", dir.path()]
-        for file in ["Example.java", "Main.java", "Operators.java", "Control.java", "Counter.java", "Initializers.java", "Blank.java", "Overloads.java", "Arrays.java"] {
+        for file in ["Example.java", "Main.java", "Operators.java", "Control.java", "Counter.java", "Initializers.java", "Blank.java", "Overloads.java", "Arrays.java", "Strings.java"] {
             let path = "tests/compiler/$file"
             cmd.args.push(path.clone())
             sources.push(Source { path, text: std.sys.Fs.read_text(path)? })
@@ -17,7 +17,7 @@ test "source compilation matches javac and passes JVM verification" {
         defer classpath.ClassPath.close(move path)
         let result = compile(sources, mut path)?
         assert result.diagnostics.errors == 0
-        assert result.files.len() == 12
+        assert result.files.len() == 13
         for file in result.files {
             let expected = std.sys.Fs.read(dir.join("${file.name}.class")?)?
             assert file.bytes == expected

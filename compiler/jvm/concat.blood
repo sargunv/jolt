@@ -1,0 +1,120 @@
+// /*
+//  * Copyright (c) 2015, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: jvm/StringConcat.java
+
+namespace jolt_compiler
+
+priv struct Recipe {
+    priv units: Vec<u16> = []
+    priv constants: Vec<Constant> = []
+    priv params: Vec<Type> = []
+    priv width: u16 = 0
+}
+
+priv fn concat_call(mut code: Code, mut pool: Pool, mut names: Names, move recipe: Recipe, ty: Type) fails { Limit } {
+    let name = names.intern("makeConcatWithConstants")
+    let desc = method_descriptor(mut names, recipe.params, ty)
+    let factory = names.intern("java/lang/invoke/StringConcatFactory")
+    let signature = names.intern("(Ljava/lang/invoke/MethodHandles\u{24}Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;")
+    let args: Vec<Constant> = [string_constant(mut names, move recipe.units)]
+    args.append_move(move recipe.constants)
+    let entry = Bootstrap { handle: .Handle(factory, name, signature, 6, false), arguments: move args }
+    let index = bootstrap(mut pool, move entry)?
+    let constant = pool.put(names, .InvokeDynamic(index, name, desc))?
+    emit(mut code, 0xba, recipe.width, ty)?
+    code.instructions.push_u16_be(constant)
+    code.instructions.push_u16_be(0)
+}
+
+priv fn eager_string(names: Names, ty: Type) -> bool {
+    if ty.rank != 0 { return true }
+    let .Class(name) = ty.base else { return false }
+    match names.text(name) {
+        "java/lang/String" | "java/lang/Boolean" | "java/lang/Byte" | "java/lang/Character" |
+        "java/lang/Short" | "java/lang/Integer" | "java/lang/Long" | "java/lang/Float" | "java/lang/Double" => false
+        _ => true
+    }
+}
+
+// StringConcatFactory reserves U+0001 for dynamic arguments and U+0002
+// for detached constants. An object conversion can have side effects and
+// must run before evaluating the following operand.
+priv fn emit_concat(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId, ty: Type) fails { Limit } {
+    let pending: Vec<ExprId> = [id]
+    let recipe = Recipe {}
+    let chunks = 1u16
+    let width = 0u16
+    while (try pending.pop()).ok() is .Some(arg) {
+        let e = expression(trees, arg)
+        if e.kind is .Concat(left, right) {
+            pending.push(right)
+            pending.push(left)
+            continue
+        }
+        if width + slots(e.ty) >= 200 {
+            concat_call(mut code, mut pool, mut names, move recipe, ty)?
+            recipe = Recipe {}
+            chunks += 1
+            width = 0
+        }
+        width += slots(e.ty)
+        let start = recipe.units.len()
+        if append_constant(mut recipe.units, names, e) {
+            for i in start..recipe.units.len() {
+                if recipe.units[i] is 1 | 2 {
+                    let detached = recipe.units.view_of()[start..recipe.units.len()].to_vec()
+                    recipe.constants.push(string_constant(mut names, move detached))
+                    recipe.units.truncate(start)
+                    recipe.units.push(2)
+                    break
+                }
+            }
+            continue
+        }
+        emit_expr(mut code, mut pool, mut names, trees, arg)?
+        let param = e.ty
+        if eager_string(names, e.ty) {
+            let .Class(string) = ty.base else { fail .Code }
+            let name = names.intern("valueOf")
+            let desc = names.intern("(Ljava/lang/Object;)Ljava/lang/String;")
+            let index = pool.put(names, .Method(string, name, desc))?
+            emit(mut code, 0xb8, 1, ty)?
+            code.instructions.push_u16_be(index)
+            param = ty
+        }
+        recipe.units.push(1)
+        recipe.params.push(param)
+        recipe.width += slots(param)
+    }
+    concat_call(mut code, mut pool, mut names, move recipe, ty)?
+    if chunks > 1 {
+        let join = Recipe { width: chunks }
+        for _ in 0..chunks {
+            join.units.push(1)
+            join.params.push(ty)
+        }
+        concat_call(mut code, mut pool, mut names, move join, ty)?
+    }
+}

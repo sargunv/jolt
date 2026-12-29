@@ -100,7 +100,7 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
                     flags
                     ty
                     descriptor: field_descriptor(mut symbols.names, ty)
-                    position: .Some(var.pos)
+                    offset: .Some(var.pos.offset)
                     initialized: decl.fields[i].init.is_some()
                 })
             }

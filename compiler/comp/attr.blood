@@ -37,7 +37,7 @@ priv struct Env {
     priv owner: Name
     priv package: Name
     priv locals: Map<Name, Local> = Map.new()
-    priv initializing: Option<Position> = .None
+    priv initializing: Option<u32> = .None
     priv early: bool = false
     priv method: u64 = 0
     priv slot: u16 = 0
@@ -87,6 +87,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             expr.ty = component_type(ty)
         }
         .Length(_) => return INT
+        .Concat(_, _) => return expr.ty
         .Literal(_) | .Convert(_) | .Null | .Error | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) => return expr.ty
         .Unary(op, operand) => {
             let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, operand)?
@@ -95,7 +96,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         .Binary(op, left, right) => {
             let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, left)?
             let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, right)?
-            binary(mut trees, mut log, mut expr, op, left, right)
+            binary(mut trees, mut log, mut symbols.names, mut expr, op, left, right)
         }
         .Assign(op, left, right) => {
             check_writable(mut log, symbols.names, env, expression(trees, left))
@@ -130,7 +131,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 }
                 let load = add_expr(mut trees, expression(trees, left))
                 let operation = Expr { pos: expr.pos, kind: .Binary(operator, load, right) }
-                binary(mut trees, mut log, mut operation, operator, load, right)
+                binary(mut trees, mut log, mut symbols.names, mut operation, operator, load, right)
                 value = add_expr(mut trees, operation)
                 expr.kind = .Assign(.Assign, left, value)
             }
@@ -263,7 +264,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 let .Some(id) = decl.fields[i].init else { continue }
                 let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
                 let field = symbols.classes.values_view()[index].fields[i]
-                let env = Env { owner: decl.binary, package: decl.package, initializing: field.position, result: field.ty, is_static: field.flags & STATIC != 0 }
+                let env = Env { owner: decl.binary, package: decl.package, initializing: field.offset, result: field.ty, is_static: field.flags & STATIC != 0 }
                 attr_init(mut symbols, mut path, mut trees, mut log, env, id, field.ty)?
                 let constant_type = numeric(field.ty) || field.ty == BOOLEAN ||
                     (field.ty.rank == 0 && field.ty.base is .Class(name) && symbols.names.text(name) == "java/lang/String")
@@ -273,7 +274,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 }
             }
             .Initializer(is_static, body) => {
-                let env = Env { owner: decl.binary, package: decl.package, initializing: .Some(opening(body)), result: VOID, is_static, slot: if is_static { 0 } else { 1 } }
+                let env = Env { owner: decl.binary, package: decl.package, initializing: .Some(body.open), result: VOID, is_static, slot: if is_static { 0 } else { 1 } }
                 let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
             }
             .Method(_) => {}

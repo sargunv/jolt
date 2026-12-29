@@ -28,13 +28,13 @@ namespace jolt_compiler
 
 @derive(Copy)
 priv struct FieldSymbol {
-    priv flags: u16
+    priv constant: Option<Constant> = .None
     priv name: Name
     priv descriptor: Name
     priv ty: Type
-    priv position: Option<Position> = .None
+    priv offset: Option<u32> = .None
+    priv flags: u16
     priv initialized: bool = false
-    priv constant: Option<Constant> = .None
 }
 
 priv struct MethodSymbol {

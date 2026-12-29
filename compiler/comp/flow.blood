@@ -122,7 +122,7 @@ priv fn Flow.expr(mut f: Flow, mut log: Diagnostics, id: ExprId) {
                 f.expr(mut log, arg)
             }
         }
-        .Index(array, index) => {
+        .Index(array, index) | .Concat(array, index) => {
             f.expr(mut log, array)
             f.expr(mut log, index)
         }

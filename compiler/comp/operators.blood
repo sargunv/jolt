@@ -145,10 +145,21 @@ priv fn unary(mut trees: Trees, mut log: Diagnostics, mut expr: Expr, op: jolt.K
     expr.kind = .Literal(folded)
 }
 
-priv fn binary(mut trees: Trees, mut log: Diagnostics, mut expr: Expr, op: jolt.Kind, left: ExprId, right: ExprId) {
+priv fn binary(mut trees: Trees, mut log: Diagnostics, mut names: Names, mut expr: Expr, op: jolt.Kind, left: ExprId, right: ExprId) {
     let a = expression(trees, left).ty
     let b = expression(trees, right).ty
     if a == ERROR || b == ERROR { return }
+    if op == .Plus && (is_string(names, a) || is_string(names, b)) && a != VOID && b != VOID {
+        expr.ty = if is_string(names, a) { a } else { b }
+        expr.kind = .Concat(left, right)
+        if expression(trees, left).kind is .Literal(_) && expression(trees, right).kind is .Literal(_) {
+            let units: Vec<u16> = []
+            if append_constant(mut units, names, expression(trees, left)) && append_constant(mut units, names, expression(trees, right)) {
+                expr.kind = .Literal(string_constant(mut names, move units))
+            }
+        }
+        return
+    }
     if a == BOOLEAN && b == BOOLEAN && op is .Amp | .Bar | .Caret | .AndAnd | .OrOr | .EqEq | .BangEq {
         expr.ty = BOOLEAN
     } else if integral(a) && integral(b) && op is .LShift | .RShift | .UnsignedRShift {
@@ -169,4 +180,24 @@ priv fn binary(mut trees: Trees, mut log: Diagnostics, mut expr: Expr, op: jolt.
     let .Literal(x) = expression(trees, left).kind else { return }
     let .Literal(y) = expression(trees, right).kind else { return }
     if x is .Integer(_) | .Long(_) && fold_integer(op, x, y) is .Some(value) { expr.kind = .Literal(value) }
+}
+
+priv fn is_string(names: Names, ty: Type) -> bool {
+    ty.rank == 0 && ty.base is .Class(name) && names.text(name) == "java/lang/String"
+}
+
+priv fn append_constant(mut units: Vec<u16>, names: Names, expr: Expr) -> bool {
+    match expr.kind {
+        .Null => std.utf16.utf8_to_utf16_into("null", mut units)
+        .Literal(.String(name)) => std.utf16.utf8_to_utf16_into(names.text(name), mut units)
+        .Literal(.StringUnits(i)) => {
+            for unit in names.isolated.keys_view()[i.to_u64()] { units.push(unit) }
+        }
+        .Literal(.Integer(n)) if expr.ty.base == .Char => units.push(n.to_u16())
+        .Literal(.Integer(n)) if expr.ty == BOOLEAN => std.utf16.utf8_to_utf16_into(if n == 0 { "false" } else { "true" }, mut units)
+        .Literal(.Integer(n)) => std.utf16.utf8_to_utf16_into("${n.cast_signed()}", mut units)
+        .Literal(.Long(n)) => std.utf16.utf8_to_utf16_into("${n.cast_signed()}", mut units)
+        _ => return false
+    }
+    true
 }

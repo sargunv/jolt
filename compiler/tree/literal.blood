@@ -103,8 +103,7 @@ priv fn decoded_literal(mut names: Names, kind: jolt.Kind, raw: str, pos: Positi
                 expr.kind = .Literal(.Integer(units[0].to_u32()))
                 expr.ty = Type { base: .Char }
             } else {
-                let value = std.utf16.utf16_to_utf8_strict(units)?
-                expr.kind = .Literal(.String(names.intern(value)))
+                expr.kind = .Literal(string_constant(mut names, move units))
                 expr.ty = Type { base: .Class(names.intern("java/lang/String")) }
             }
         }

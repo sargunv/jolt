@@ -38,12 +38,12 @@ priv fn array_family(ty: Type) -> u8 {
     }
 }
 
-priv fn emit_array(mut code: Code, mut pool: Pool, names: Names, trees: Trees, ty: Type, form: ArrayKind, args: Arguments, class_name: Option<Name>)
+priv fn emit_array(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, ty: Type, form: ArrayKind, args: Arguments, class_name: Option<Name>)
     fails { Limit } {
     let component = component_type(ty)
     let values = arguments(trees, args)
     let dimensions: u16 = if form == .Dimensions {
-        emit_arguments(mut code, mut pool, names, trees, args)?
+        emit_arguments(mut code, mut pool, mut names, trees, args)?
     } else {
         load_constant(mut code, mut pool, names, .Integer(values.len().to_u32()), INT)?
         1
@@ -72,7 +72,7 @@ priv fn emit_array(mut code: Code, mut pool: Pool, names: Names, trees: Trees, t
         for i in 0..values.len() {
             emit(mut code, 0x59, 0, ty)?
             load_constant(mut code, mut pool, names, .Integer(i.to_u32()), INT)?
-            emit_expr(mut code, mut pool, names, trees, values[i])?
+            emit_expr(mut code, mut pool, mut names, trees, values[i])?
             emit(mut code, 0x4f + array_family(component), 2 + slots(component), VOID)?
         }
     }

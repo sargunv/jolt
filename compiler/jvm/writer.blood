@@ -139,10 +139,11 @@ priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo) -> Vec<u
     w.count(info.interfaces.len())?
     for interface in info.interfaces { w.constant(names, .Class(interface))? }
     w.members(mut names, info)?
-    w.body.push_u16_be(1)
+    w.body.push_u16_be(if w.pool.bootstraps.is_empty() { 1 } else { 3 })
     let at = w.attribute(mut names, "SourceFile")?
     w.constant(names, .Utf8(info.source))?
     w.finish(at)
+    if !w.pool.bootstraps.is_empty() { w.bootstrap_methods(mut names)? }
     let out = std.bytes.Bytes.new()
     out.push_u32_be(0xcafebabe)
     out.push_u16_be(0)
@@ -216,4 +217,32 @@ priv fn Writer.stack_maps(mut w: Writer, mut names: Names, code: Code) fails { L
         }
     }
     w.finish(at)
+}
+
+priv fn Writer.bootstrap_methods(mut w: Writer, mut names: Names) fails { Limit } {
+    let at = w.attribute(mut names, "BootstrapMethods")?
+    let table = std.mem.replace(mut w.pool.bootstraps, Map.new())
+    // javac reserves every static argument before the bootstrap handles.
+    for entry in table.keys_view() {
+        for arg in entry.arguments { let _ = w.pool.put(names, arg)? }
+    }
+    w.count(table.len())?
+    for entry in table.keys_view() {
+        w.constant(names, entry.handle)?
+        w.count(entry.arguments.len())?
+        for arg in entry.arguments { w.constant(names, arg)? }
+    }
+    w.finish(at)
+
+    // The bootstrap method descriptor refers to MethodHandles.Lookup.
+    let inner = w.attribute(mut names, "InnerClasses")?
+    let lookup = names.intern("java/lang/invoke/MethodHandles\u{24}Lookup")
+    let outer = names.intern("java/lang/invoke/MethodHandles")
+    let simple = names.intern("Lookup")
+    w.body.push_u16_be(1)
+    w.constant(names, .Class(lookup))?
+    w.constant(names, .Class(outer))?
+    w.constant(names, .Utf8(simple))?
+    w.body.push_u16_be(PUBLIC | STATIC | FINAL)
+    w.finish(inner)
 }

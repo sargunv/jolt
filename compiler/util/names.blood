@@ -59,6 +59,7 @@ pub struct Name {
 
 pub struct Names {
     priv table: Map<str, ()> = Map.new()
+    priv isolated: Map<Vec<u16>, ()> = Map.new()
 }
 
 pub fn Names.intern(mut names: Names, spelling: view str) -> Name from {} {
@@ -72,4 +73,16 @@ pub fn Names.intern(mut names: Names, spelling: view str) -> Name from {} {
 
 pub fn Names.text(names: Names, name: Name) -> view str from { names } {
     names.table.keys_view()[name.index.to_u64()]
+}
+
+// Java permits isolated UTF-16 surrogates in a string. Ordinary values
+// share interned text with names and descriptors in the constant pool.
+priv fn string_constant(mut names: Names, move units: Vec<u16>) -> Constant {
+    if (try std.utf16.utf16_to_utf8_strict(units)).ok() is .Some(text) {
+        return .String(names.intern(text))
+    }
+    if names.isolated.index_of_opt(units) is .Some(index) { return .StringUnits(index.to_u32()) }
+    let index = names.isolated.len().to_u32()
+    names.isolated.insert(move units, ())
+    .StringUnits(index)
 }
