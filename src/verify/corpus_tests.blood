@@ -1,0 +1,86 @@
+namespace jolt
+
+priv fn expects_diagnostics(path: str) -> bool {
+    let name = path.strip_prefix("syntax/parser/") ?? ""
+    name.starts_with("diagnoses-") || name.starts_with("recovers-") ||
+        name == "disambiguates-when-in-switch-labels--invalid-guard.java"
+}
+
+priv fn report_failures(path: str, width: u32, failures: [Failure]) -> bool needs { std.sys.Stdio } {
+    for failure in failures {
+        std.sys.Stdio.eprintln("$path (w$width): ${failure.check}\n${failure.detail}")
+    }
+    !failures.is_empty()
+}
+
+priv fn snapshot_section(mut out: str, name: str, content: str) {
+    if !out.is_empty() { out.push("\n") }
+    out.push("$name:\n")
+    if content.is_empty() { out.push("<empty>") } else { out.push(content) }
+    if !out.ends_with("\n") { out.push("\n") }
+}
+
+priv fn format_snapshot(tree: Tree, output: str, recovery: bool) -> str {
+    let out = ""
+    if recovery { snapshot_section(mut out, "input", tree.source) }
+    snapshot_section(mut out, "formatted", output)
+    let diagnostics = ""
+    if tree.diagnostics.is_empty() { diagnostics.push("(none)\n") }
+    for d in tree.diagnostics {
+        diagnostics.push("code=${d.code} range=${d.span.start}..${d.span.end} message=${d.message}\n")
+    }
+    snapshot_section(mut out, "diagnostics", diagnostics)
+    out.replace("\r\n", "\n")
+}
+
+test "Java layout and recovery match the formatter snapshots and pass the oracle" {
+    provide { std.sys.Host } {
+        let root = "crates/jolt_formatter/tests/snapshots"
+        let failed = false
+        let cases = 0u64
+        let recoveries = 0u64
+        for path in java_files("fixtures/java")? {
+            let name = path.strip_prefix("fixtures/java/")?
+            if name.starts_with("syntax/lexer/") { continue }
+            let source = std.sys.Fs.read_text(path)?
+            let tree = parse(source)
+            let recovery = name.starts_with("syntax/recovery/")
+            let expected = expects_diagnostics(name)
+            if !recovery && expected != !tree.diagnostics.is_empty() {
+                std.sys.Stdio.eprintln("unexpected diagnostics for $path")
+                failed = true
+            }
+            for width in [40u32, 80u32, 120u32] {
+                if recovery && width != 80 { continue }
+                let v = verify(tree, FormatOptions { line_width: width })
+                if report_failures(path, width, v.failures) { failed = true }
+                if expected || width != 80 { continue }
+                let relative: view str = if recovery { name["syntax/recovery/".len()..name.len()] } else { name }
+                let key = relative.strip_suffix(".java")?.replace("/", "__").replace("-", "_")
+                let prefix = if recovery { "recovery_snapshots" } else { "corpus" }
+                let snapshot = std.sys.Fs.read_text("$root/${prefix}__$key.snap")?
+                let start = snapshot.find(if recovery { "input:\n" } else { "formatted:\n" })?
+                if snapshot[start..] != format_snapshot(tree, v.output, recovery) {
+                    std.sys.Stdio.eprintln("snapshot differs for $path")
+                    failed = true
+                }
+                if recovery { recoveries += 1 } else { cases += 1 }
+            }
+        }
+        assert cases > 0 && recoveries > 0 && !failed
+    }
+}
+
+test "upstream formatter suites and CommonMark examples pass the oracle" {
+    provide { std.sys.Host } {
+        let failed = false
+        for suite in ["google-java-format", "palantir-java-format", "prettier-java", "commonmark-spec"] {
+            for path in java_files("tools/import/.imports/$suite/input")? {
+                let source = std.sys.Fs.read_text(path)?
+                let v = verify(parse(source), FormatOptions {})
+                if report_failures(path, 80, v.failures) { failed = true }
+            }
+        }
+        assert !failed
+    }
+}

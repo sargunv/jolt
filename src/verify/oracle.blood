@@ -1,0 +1,79 @@
+namespace jolt
+
+priv struct Failure {
+    priv check: str
+    priv detail: str
+}
+
+priv struct Verification {
+    priv output: str
+    priv failures: Vec<Failure> = []
+    priv before_docs: Vec<str> = []
+    priv after_docs: Vec<str> = []
+}
+
+priv fn render_tree(t: Tree, options: FormatOptions) -> str {
+    let output = ""
+    let complete = format_parsed(t, options, { chunk => output.push(chunk); true })
+    assert complete
+    move output
+}
+
+priv fn diagnostic_codes(t: Tree) -> Vec<str> {
+    let codes = [d.code.clone() for d in t.diagnostics]
+    codes.sort()
+    move codes
+}
+
+priv fn Verification.compare(mut v: Verification, check: str, before: [str], after: [str]) {
+    if std.slice.eq(before, after) { return }
+    let missing: Vec<str> = []
+    let added: Vec<str> = []
+    let i = 0u64
+    let j = 0u64
+    while i < before.len() || j < after.len() {
+        if j == after.len() || (i < before.len() && before[i] < after[j]) {
+            missing.push(before[i].clone())
+            i += 1
+        } else if i == before.len() || after[j] < before[i] {
+            added.push(after[j].clone())
+            j += 1
+        } else { i += 1; j += 1 }
+    }
+    let detail = "missing: ${std.text.join(missing, ", ")}\nadded: ${std.text.join(added, ", ")}"
+    v.failures.push(Failure { check: check.clone(), detail: move detail })
+}
+
+/// Validate the representation independently of the layout rules. Files
+/// with parser errors have a token and diagnostic contract instead of a
+/// tree contract. Only well-formed inputs participate in JDK comparisons.
+priv fn verify(t: Tree, options: FormatOptions) -> Verification {
+    let output = render_tree(t, options)
+    let after = parse(output)
+    let v = Verification { output: "" }
+    if t.diagnostics.is_empty() {
+        if !after.diagnostics.is_empty() {
+            let codes = std.text.join(diagnostic_codes(after), ", ")
+            v.failures.push(Failure { check: "reparse-dirty", detail: "$codes\n$output" })
+        }
+        if !same_structure(t, after) {
+            v.failures.push(Failure { check: "structure-changed", detail: "--- input\n${t.source}\n--- formatted\n$output" })
+        }
+    } else {
+        v.compare("diagnostics-changed", diagnostic_codes(t), diagnostic_codes(after))
+        v.compare("tokens-changed", significant_tokens(t), significant_tokens(after))
+    }
+    let left = inventory(t)
+    let right = inventory(after)
+    v.compare("comments-changed", left.comments, right.comments)
+    if left.clean && !std.slice.eq(left.docs, right.docs) {
+        v.before_docs = move left.docs
+        v.after_docs = move right.docs
+    }
+    let repeated = render_tree(after, options)
+    if repeated != output {
+        v.failures.push(Failure { check: "not-idempotent", detail: "--- first\n$output--- second\n$repeated" })
+    }
+    v.output = move output
+    move v
+}

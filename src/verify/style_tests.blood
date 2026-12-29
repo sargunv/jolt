@@ -1,0 +1,71 @@
+namespace jolt
+
+priv fn example_output(text: str) -> str {
+    let options = FormatOptions {}
+    let indent = " ".repeat(options.indent_width.to_u64())
+    let wrapper = "void example() {\n"
+    let source = wrapper.clone()
+    for line in text.lines() {
+        if !line.is_empty() { source.push(indent) }
+        source.push(line)
+        source.push("\n")
+    }
+    source.push("}\n")
+    let method = parse(source)
+    if !method.diagnostics.is_empty() {
+        let file = parse(text)
+        assert file.diagnostics.is_empty()
+        return render_tree(file, options)
+    }
+    options.line_width += options.indent_width
+    let output = render_tree(method, options)
+    assert output.starts_with(wrapper) && output.ends_with("}\n")
+    let body = ""
+    for line in output[wrapper.len()..output.len() - 2].lines() {
+        if line.starts_with(indent) { body.push(line[indent.len()..line.len()]) } else { body.push(line) }
+        body.push("\n")
+    }
+    move body
+}
+
+test "Java examples in the style guide match the formatter" {
+    provide { std.sys.Host } {
+        let markdown = std.sys.Fs.read_text("docs/guides/style.md")?
+        let lines = markdown.lines()
+        let index = 0u64
+        let cases = 0u64
+        let pending: Option<str> = .None
+        let failed = false
+        while index < lines.len() {
+            let line = lines[index]
+            index += 1
+            let ticks = line.skip_bytes(0, { b => b == '`' })
+            if ticks < 3 || !line[ticks..line.len()].starts_with("java") { continue }
+            let fence = line[0..ticks]
+            let title = line[ticks + 4..line.len()].trim_view()
+            let start = index
+            let body = ""
+            while index < lines.len() && lines[index] != fence {
+                body.push(lines[index])
+                body.push("\n")
+                index += 1
+            }
+            assert index < lines.len()
+            index += 1
+            if title == "[Input]" {
+                assert pending.is_none()
+                pending = .Some(move body)
+                continue
+            }
+            let expected = std.mem.replace(mut pending, .None)
+            if expected.is_some() { assert title == "[Output]" }
+            let actual = if expected is .Some(input) { example_output(input) } else { example_output(body) }
+            if actual != body {
+                failed = true
+                std.sys.Stdio.eprintln("style.md line $start\nexpected\n$body\nformatted\n$actual")
+            }
+            cases += 1
+        }
+        assert cases > 0 && pending.is_none() && !failed
+    }
+}
