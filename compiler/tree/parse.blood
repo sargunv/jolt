@@ -650,8 +650,20 @@ priv fn Parser.statement(p: Parser, mut ctx: Context, mut items: Vec<Statement>,
         .SwitchStatement => .Switch(p.switch_tree(mut ctx, node, false))
         .ThrowStatement => .Throw(p.expr(mut ctx, t.child(node, .Expression)))
         .YieldStatement => .Yield(p.expr(mut ctx, t.child(node, .Expression)))
-        .BreakStatement if t.child(node, .Label) == .Empty => .Break
-        .ContinueStatement if t.child(node, .Label) == .Empty => .Continue
+        .LabeledStatement => {
+            let name = p.identifier(t.child(node, .Label), mut ctx.symbols.names)
+            let body = t.child(node, .Body)
+            let loop_label = t.kind(body) is .ForStatement | .WhileStatement | .DoStatement
+            let inner: Vec<Statement> = []
+            p.statement(mut ctx, mut inner, body)
+            .Label(name, finish_block(mut ctx.trees, move inner, pos, pos), loop_label)
+        }
+        .BreakStatement | .ContinueStatement => {
+            let label = t.child(node, .Label)
+            let step = t.kind(node) == .ContinueStatement
+            if label != .Empty { .Jump(p.identifier(label, mut ctx.symbols.names), step) }
+            else if step { .Continue } else { .Break }
+        }
         .ReturnStatement => {
             let value = t.child(node, .Expression)
             .Return(if value == .Empty { .None } else { .Some(p.expr(mut ctx, value)) })

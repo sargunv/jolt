@@ -42,7 +42,14 @@ priv struct Tracked {
     priv last_write: u64 = 0
 }
 
+priv struct NamedExit {
+    priv name: Name
+    priv step: bool
+    priv state: Vec<Assignment>
+}
+
 priv struct Exits {
+    priv named: Vec<NamedExit> = []
     priv breaks: Vec<Vec<Assignment>> = []
     priv continues: Vec<Vec<Assignment>> = []
     priv yields: Vec<Vec<Assignment>> = []
@@ -320,6 +327,14 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
             .Try(index) => abrupt = f.try_flow(mut log, index.to_u64())
             .Switch(index) => abrupt = f.switch_flow(mut log, index, false)
             .Throw(id) => { f.expr(mut log, id); abrupt = true }
+            .Label(name, child, _) => {
+                let falls = !f.block(mut log, child, true)
+                abrupt = !f.join_label(name, false, falls)
+            }
+            .Jump(name, step) => {
+                f.exits.named.push(NamedExit { name, step, state: f.state.clone() })
+                abrupt = true
+            }
             .Break => { f.exits.breaks.push(f.state.clone()); abrupt = true }
             .Continue => { f.exits.continues.push(f.state.clone()); abrupt = true }
             .Yield(id) => {
@@ -338,6 +353,7 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
                 let entry = if !post && cond is .Some(id) { f.condition(mut log, id) } else { f.state.clone() }
                 let falls = !f.block(mut log, inner)
                 let reaches = join_exits(mut f.state, mut f.exits.continues, steps, falls)
+                if f.trees.loop_labels.lookup(s.pos) is .Some(name) { reaches = f.join_label(name, true, reaches) }
                 if reaches {
                     let _ = f.block(mut log, update)
                     if post && cond is .Some(id) { entry = f.condition(mut log, id) }
@@ -515,6 +531,8 @@ priv fn Flow.try_flow(mut f: Flow, mut log: Diagnostics, i: u64) -> bool {
     // A finally that cannot complete normally discards all pending
     // transfers. Otherwise its assignments apply to each path separately.
     if f.block(mut log, last) { return true }
+    for exit in mut pending.named { after_cleanup(mut exit.state, f.state) }
+    f.exits.named.append_move(move pending.named)
     for state in mut pending.breaks { after_cleanup(mut state, f.state) }
     for state in mut pending.continues { after_cleanup(mut state, f.state) }
     for state in mut pending.yields { after_cleanup(mut state, f.state) }
@@ -532,4 +550,18 @@ priv fn after_cleanup(mut state: Vec<Assignment>, cleanup: [Assignment]) {
     for i in 0..std.num.min(state.len(), cleanup.len()) {
         if cleanup[i] == .Assigned || state[i] == .Unassigned { state[i] = cleanup[i] }
     }
+}
+
+priv fn Flow.join_label(mut f: Flow, name: Name, step: bool, falls: bool) -> bool {
+    let live = falls
+    let pending = std.mem.take(mut f.exits.named)
+    for exit in move pending {
+        if exit.name != name || exit.step != step { f.exits.named.push(move exit); continue }
+        for i in 0..f.state.len() {
+            if !live { f.state[i] = exit.state[i] }
+            else { f.state[i] = joined(f.state[i], exit.state[i]) }
+        }
+        live = true
+    }
+    live
 }

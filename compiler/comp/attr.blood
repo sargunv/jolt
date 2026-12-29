@@ -38,6 +38,9 @@ priv struct Local {
 }
 
 priv struct Env {
+    priv labels: Vec<(Name, bool)> = []
+    priv label_boundary: u64 = 0
+    priv jumps: Vec<Name> = []
     priv collecting: bool = false
     priv patterns: Vec<u32> = []
     priv compact: Option<Position> = .None
@@ -699,7 +702,7 @@ priv fn attr_condition(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
 
 // A lexical block owns the tail of the local scope and its JVM slots.
 // Return true when control cannot fall through the end of the block.
-priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, body: Block, shared: bool = false) -> bool
+priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, body: Block, shared: bool = false, labels: Option<u64> = .None) -> bool
     needs { std.sys.Fs } fails { classpath.Error } {
     let types = symbols.nests.local_types.len()
     let outer = env.collecting
@@ -787,7 +790,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 expose_patterns(mut env, trees, cond, false)
                 let b = attr_block(mut symbols, mut path, mut trees, mut log, mut env, no)?
                 leave_locals(mut env, locals)
-                if a != b { preserve_patterns(mut env, mut trees, cond, b) }
+                if a != b && !crossed_label(env, labels) { preserve_patterns(mut env, mut trees, cond, b) }
                 if !nested { finish_patterns(mut env, mut trees, start, saved, cond, true) }
                 abrupt = a && b
             }
@@ -801,6 +804,30 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 if ty != ERROR && !convertible(mut symbols, mut path, ty, throwable)? {
                     assign(mut trees, mut log, mut symbols, mut path, id, throwable)?
                 }
+                abrupt = true
+            }
+            .Label(name, inner, loop_label) => {
+                let at = env.labels.len()
+                if env.labels.any({ entry => entry.0 == name }) {
+                    let text = symbols.names.text(name)
+                    log.error(stmt.pos, "label.already.in.use", "label $text already in use", text.to_owned())
+                }
+                env.labels.push((name, loop_label))
+                let start = env.jumps.len()
+                let stopped = attr_block(mut symbols, mut path, mut trees, mut log, mut env, inner, true, .Some(labels ?? at))?
+                if loop_label { label_loop(mut trees, inner, name) }
+                env.labels.truncate(at)
+                let exits = false
+                let kept = start
+                for j in start..env.jumps.len() {
+                    if env.jumps[j] == name { exits = true }
+                    else { env.jumps[kept] = env.jumps[j]; kept += 1 }
+                }
+                env.jumps.truncate(kept)
+                abrupt = stopped && !exits
+            }
+            .Jump(name, step) => {
+                check_jump(mut env, mut log, symbols.names, stmt.pos, name, step)
                 abrupt = true
             }
             .Break => {
@@ -843,7 +870,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 abrupt = !exits.breaks && (abrupt || post && !exits.reaches_test)
                 if condition is .Some(cond) {
                     leave_locals(mut env, locals)
-                    if !exits.breaks { preserve_patterns(mut env, mut trees, cond, false) }
+                    if !exits.breaks && !crossed_label(env, labels) { preserve_patterns(mut env, mut trees, cond, false) }
                     finish_patterns(mut env, mut trees, start, saved, cond, true)
                 }
             }

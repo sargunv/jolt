@@ -461,8 +461,8 @@ priv struct Abrupt {}
 priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, result: Type, stmt: Statement) -> bool
     fails { Limit, Abrupt } {
     let abrupt = false
-    if !(stmt.kind is .Empty | .LocalClass(_) | .Block(_) | .Initializer(_)) &&
-        !(!code.pending.is_empty() && stmt.kind is .Break | .Continue) {
+    if !(stmt.kind is .Empty | .LocalClass(_) | .Block(_) | .Initializer(_) | .Label(_, _, _)) &&
+        !(!code.pending.is_empty() && stmt.kind is .Break | .Continue | .Jump(_, _)) {
         mark_line(mut code, line_number(trees, stmt.pos))
     }
     let root: Option<ExprId> = match stmt.kind {
@@ -513,7 +513,7 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
             let then_locals: Vec<Type> = if entry.is_empty() { [] } else {
                 std.mem.replace(mut code.locals, move entry)
             }
-            bind(mut code, otherwise)
+            join_here(mut code, otherwise)
             let else_abrupt = emit_block(mut code, mut pool, mut names, trees, result, no)?
             if !then_abrupt && !then_locals.is_empty() {
                 if else_abrupt { code.locals = move then_locals }
@@ -527,7 +527,15 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
             emit(mut code, 0xbf, 1, VOID)?
             abrupt = true
         }
-        .Break | .Continue | .Yield(_) | .Return(_) => {
+        .Label(name, inner, _) => {
+            code.labels.push(LabelTarget { name, level: code.regions.len() })
+            let stopped = emit_block(mut code, mut pool, mut names, trees, result, inner, true)?
+            let label = code.labels.pop() catch { NotFound {} => fail .Code }
+            join_branches(mut code, label.breaks, !stopped)
+            join_here(mut code, label.breaks.jumps)
+            abrupt = stopped && label.breaks.jumps.is_empty()
+        }
+        .Break | .Continue | .Jump(_, _) | .Yield(_) | .Return(_) => {
             emit_transfer(mut code, mut pool, mut names, trees, stmt, result)?
             abrupt = true
         }
@@ -551,6 +559,11 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
             code.break_level = levels.0
             code.continue_level = levels.1
             let next = std.mem.replace(mut code.continues, move continues)
+            if trees.loop_labels.lookup(stmt.pos) is .Some(name) {
+                let index = label_target(code, name)?
+                let named = std.mem.replace(mut code.labels[index].continues, Branches {})
+                add_branches(mut next, named.locals, move named.jumps)
+            }
             let post_exit = false
             if falls || !next.jumps.is_empty() {
                 join_branches(mut code, next, falls)

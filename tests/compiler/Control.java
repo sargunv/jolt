@@ -48,4 +48,26 @@ class Control {
     } while (count > 1);
     return last + count;
   }
+
+  static int labeled(Object input) {
+    int sum = 0;
+    check: if (!(input instanceof String s)) {
+      break check;
+    } else {
+      sum = s.length();
+    }
+    outer: for (int i = 0; i < 4; i++) {
+      try {
+        for (int j = 0; j < 3; j++) {
+          if (i == 1) continue outer;
+          if (i == 3) break outer;
+          sum += j;
+        }
+      } finally {
+        sum++;
+      }
+    }
+    int s = sum;
+    return s;
+  }
 }

@@ -101,7 +101,7 @@ priv fn lambda_result(symbols: Symbols, trees: Trees, env: Env, lambda: Lambda, 
                         }
                         .If(_, yes, no) => { pending.push(yes); pending.push(no) }
                         .ForEach(index) => pending.push(trees.for_loops[index.to_u64()].body)
-                        .Block(child) | .Loop(_, child, _, _) => pending.push(child)
+                        .Block(child) | .Label(_, child, _) | .Loop(_, child, _, _) => pending.push(child)
                         _ => {}
                     }
                 }

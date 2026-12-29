@@ -81,7 +81,23 @@ priv fn join_branches(mut code: Code, branches: Branches, falls: bool) {
     }
 }
 
+priv struct LabelTarget {
+    priv name: Name
+    priv level: u64
+    priv breaks: Branches = Branches {}
+    priv continues: Branches = Branches {}
+}
+
+priv fn label_target(code: Code, name: Name) -> u64 fails { Limit } {
+    for i in 0..code.labels.len() {
+        let index = code.labels.len() - 1 - i
+        if code.labels[index].name == name { return index }
+    }
+    fail .Code
+}
+
 priv struct Code {
+    priv labels: Vec<LabelTarget> = []
     priv regions: Vec<Region> = []
     priv break_level: u64 = 0
     priv continue_level: u64 = 0

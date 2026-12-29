@@ -133,6 +133,8 @@ priv enum StatementKind {
     Throw(ExprId)
     Break
     Continue
+    Label(Name, Block, bool)
+    Jump(Name, bool)
     Block(Block)
     Initializer(Block)
     Declare(VarDecl, u16)
@@ -306,6 +308,7 @@ priv struct PatternScope {
 }
 
 priv struct Trees {
+    priv loop_labels: Map<Position, Name> = Map.new()
     priv patterns: Vec<TypePattern> = []
     priv pattern_scopes: Map<ExprId, PatternScope> = Map.new()
     priv for_loops: Vec<ForEach> = []

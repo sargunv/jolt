@@ -45,8 +45,10 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     env.breakable = !value
     env.has_break = false
     let base = env.yields.len()
+    let boundary = env.label_boundary
     let outer_target = env.yield_target
     if value {
+        env.label_boundary = env.labels.len()
         env.yield_target = expected
         env.continuable = false
         env.yielding = true
@@ -103,6 +105,7 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         }
         trees.switches[i].result = result
         env.yields.truncate(base)
+        env.label_boundary = boundary
         env.yield_target = outer_target
     }
     end_scope(mut env, slot, scope)

@@ -1,0 +1,67 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Attr.java, comp/Flow.java
+
+namespace jolt_compiler
+
+// An abrupt arm does not establish a binding after a labeled statement
+// when a break reaches the same point without matching the pattern.
+priv fn crossed_label(env: Env, labels: Option<u64>) -> bool {
+    let .Some(first) = labels else { return false }
+    for i in first..env.labels.len() {
+        let name = env.labels[i].0
+        if env.jumps.contains(name) { return true }
+    }
+    false
+}
+
+priv fn check_jump(mut env: Env, mut log: Diagnostics, names: Names, pos: Position, name: Name, step: bool) {
+    let text = names.text(name)
+    for j in 0..env.labels.len() {
+        let i = env.labels.len() - 1 - j
+        let (label, loop_label) = env.labels[i]
+        if label != name { continue }
+        if i < env.label_boundary {
+            if step { log.error(pos, "continue.outside.switch.expression", "attempt to continue out of a switch expression") }
+            else { log.error(pos, "break.outside.switch.expression", "attempt to break out of a switch expression") }
+        } else if step && !loop_label {
+            log.error(pos, "not.loop.label", "not a loop label: $text", text.to_owned())
+        } else if step { env.has_continue = true }
+        else { env.jumps.push(name) }
+        return
+    }
+    log.error(pos, "undef.label", "undefined label: $text", text.to_owned())
+}
+
+// A lowered for statement has a block for its initializer. A continue
+// targets the loop at its end, skipping the initializer.
+priv fn label_loop(mut trees: Trees, body: Block, name: Name) {
+    if body.start == body.limit { return }
+    let target = trees.statements[body.start.to_u64()]
+    if target.kind is .Block(scope) && scope.limit > scope.start {
+        target = trees.statements[scope.limit.to_u64() - 1]
+    }
+    if target.kind is .Loop(_, _, _, _) { trees.loop_labels.insert(target.pos, name) }
+}

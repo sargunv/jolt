@@ -154,6 +154,7 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
         env.slot -= 1
         return abrupt
     }
+    let jumps = env.jumps.len()
     let outer = std.mem.replace(mut env.thrown, [])
     let scope = env.locals.len()
     let slot = env.slot
@@ -219,7 +220,13 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
     }
     env.thrown = move outer
     if trees.tries[i].cleanup is .Some(cleanup) {
-        if attr_block(mut symbols, mut path, mut trees, mut log, mut env, cleanup)? { return true }
+        let pending = env.jumps.len()
+        if attr_block(mut symbols, mut path, mut trees, mut log, mut env, cleanup)? {
+            // An abrupt finally replaces transfers from the protected code.
+            for j in pending..env.jumps.len() { env.jumps[jumps + j - pending] = env.jumps[j] }
+            env.jumps.truncate(jumps + env.jumps.len() - pending)
+            return true
+        }
     }
     for site in raised {
         if !covered(mut symbols, mut path, site.ty, caught)? { env.thrown.push(site) }
