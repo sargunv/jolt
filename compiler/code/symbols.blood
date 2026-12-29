@@ -60,6 +60,7 @@ priv struct LambdaMethod {
 }
 
 priv struct ClassSymbol {
+    priv bridges: Vec<(MethodId, MethodId)> = []
     priv bound_checks: Vec<(Type, ArgumentSite)> = []
     priv retention: Retention = .Binary
     priv targets: u16 = ON_DECLARATION

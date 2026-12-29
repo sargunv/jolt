@@ -529,6 +529,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     }
     check_annotation_contracts(mut symbols, mut log, trees.annotations, decl)
     check_bodies(mut log, symbols, decl)
+    check_overrides(mut symbols, mut path, mut log, decl)?
     let .Some(class_index) = symbols.classes.index_of_opt(decl.binary) else { return }
     // Check bounds only after every source declaration has its supertypes.
     let entries = symbols.classes.values_view_mut()

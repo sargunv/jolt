@@ -1,5 +1,26 @@
 namespace jolt_compiler
 
+// javac can write complete classes even when a later declaration fails.
+// Compare the entire output set for both accepted and rejected sources.
+priv fn check_files(root: str, files: [ClassFile]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pending: Vec<str> = [root.clone()]
+    let count = 0u64
+    while (try pending.pop()).ok() is .Some(dir) {
+        for entry in std.sys.Fs.list(dir)? {
+            if entry.kind == .Dir { pending.push("$dir/${entry.name}") }
+            else if entry.name.ends_with(".class") { count += 1 }
+        }
+    }
+    assert files.len() == count
+    let seen: Set<str> = Set.new()
+    for file in files {
+        assert seen.insert(file.name.clone())
+        let path = "$root/${file.name}.class"
+        assert file.bytes == std.sys.Fs.read(path)?
+        std.sys.Fs.write(path, file.bytes)?
+    }
+}
+
 test "source compilation matches javac and passes JVM verification" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
@@ -17,11 +38,7 @@ test "source compilation matches javac and passes JVM verification" {
         defer classpath.ClassPath.close(move path)
         let result = compile(sources, mut path)?
         assert result.diagnostics.errors == 0
-        assert result.files.len() == 68
-        for file in result.files {
-            let expected = std.sys.Fs.read(dir.join("${file.name}.class")?)?
-            assert file.bytes == expected
-        }
+        check_files(dir.path(), result.files)?
         let run = std.sys.command("java")
         run.args = ["-Xverify:all", "-cp", dir.path(), "Main"]
         let _ = std.sys.Process.run(run)?
@@ -30,9 +47,9 @@ test "source compilation matches javac and passes JVM verification" {
 
 test "invalid programs match javac diagnostics in order and location" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        for fixture in ["Assignment", "Inference", "Exceptions", "InitializerFailure", "Capture", "Ambiguous", "Erasure", "Wildcards", "Deferred", "Annotations", "Records", "Conditional", "Component", "Header", "Unrelated", "EnumClashes", "Iteration", "Bounds"] {
+        for fixture in ["Assignment", "Inference", "Exceptions", "InitializerFailure", "Capture", "Ambiguous", "Erasure", "Wildcards", "Deferred", "Annotations", "Records", "Conditional", "Component", "Header", "Unrelated", "EnumClashes", "Iteration", "Bounds", "Contracts"] {
+            let dir = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move dir)
             let file = "tests/compiler/errors/$fixture.java"
             let sources = [Source { path: file.clone(), text: std.sys.Fs.read_text(file)? }]
             let cmd = std.sys.command("javac")
@@ -42,7 +59,7 @@ test "invalid programs match javac diagnostics in order and location" {
             let path = classpath.ClassPath.open(std.os.env("JAVA_HOME")?, [], [])?
             defer classpath.ClassPath.close(move path)
             let result = compile(sources, mut path)?
-            assert result.files.is_empty()
+            check_files(dir.path(), result.files)?
             assert result.diagnostics.draw(sources, result.lines) == expected.stderr
         }
     }

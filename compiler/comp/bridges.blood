@@ -22,7 +22,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/TransTypes.java
+// OpenJDK 25.0.3: comp/TransTypes.java, comp/Check.java
 
 namespace jolt_compiler
 
@@ -77,7 +77,15 @@ priv fn bridge_order(mut symbols: Symbols, mut path: classpath.ClassPath, owner:
     order
 }
 
-priv fn add_bridges(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut decl: ClassDecl)
+// An inherited method and an overriding method must be compared at the
+// same site, even when their declarations have different erasures.
+priv fn override_key(mut types: Types, mut names: Names, method: MethodSymbol, bindings: Bindings) -> Name {
+    if bindings.values.is_empty() || method.params.is_empty() { return method.parameter_key }
+    let specialized = instantiate(mut types, method, bindings)
+    method_descriptor(mut names, specialized.params, VOID)
+}
+
+priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, decl: ClassDecl)
     needs { std.sys.Fs } fails { classpath.Error } {
     let order = bridge_order(mut symbols, mut path, decl.binary)?
     if order.is_empty() { return }
@@ -85,7 +93,7 @@ priv fn add_bridges(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     // Source<String>.copy(T) the override key is copy(String), while the
     // JVM still invokes the bridge through copy(Object).
     let substitutions: Vec<Bindings> = []
-    let site = Type { base: .Class(decl.binary) }
+    let site = self_type(mut symbols, decl.binary)
     for index in order {
         let name = symbols.classes.keys_view()[index]
         substitutions.push(member_bindings(mut symbols, mut path, site, name)?)
@@ -94,35 +102,62 @@ priv fn add_bridges(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let owner = classes[order[0]]
     let implementations: Map<(Name, Name), MethodId> = Map.new()
     let emitted: Set<(Name, Name)> = Set.new()
-    for index in order {
+    let defaults: Set<(Name, Name)> = Set.new()
+    for j in 0..order.len() {
+        let index = order[j]
         let class = classes[index]
-        if index != order[0] && class.flags & INTERFACE != 0 { continue }
         for i in 0..class.methods.len() {
             let method = class.methods[i]
             if method.flags & (PRIVATE | STATIC) != 0 { continue }
             if index == order[0] || method.flags & BRIDGE != 0 {
                 let _ = emitted.insert((method.name, method.descriptor))
             }
-            let key = (method.name, method.parameter_key)
-            if method.flags & SYNTHETIC == 0 && !implementations.contains(key) {
+            if method.flags & SYNTHETIC != 0 { continue }
+            let key = (method.name, override_key(mut symbols.types, mut symbols.names, method, substitutions[j]))
+            if index != order[0] && class.flags & INTERFACE != 0 {
+                if method.flags & ABSTRACT == 0 { let _ = defaults.insert(key) }
+            } else if !implementations.contains(key) {
                 implementations.insert(key, MethodId { site: class.name, class: index, index: i })
             }
         }
     }
-    let extra: Vec<MethodSymbol> = []
+    let bridges: Vec<(MethodId, MethodId)> = []
+    let concrete = decl.flags & (ABSTRACT | INTERFACE) == 0
     for j in 1..order.len() {
         let index = order[j]
         let class = classes[index]
         for i in 0..class.methods.len() {
-            let method = class.methods[class.methods.len() - 1 - i]
+            let n = class.methods.len() - 1 - i
+            let method = class.methods[n]
             if method.flags & (PRIVATE | STATIC | SYNTHETIC) != 0 || symbols.names.text(method.name) == "<init>" { continue }
-            let key = if substitutions[j].values.is_empty() || method.params.is_empty() { method.parameter_key }
-                else {
-                    let specialized = instantiate(mut symbols.types, method, substitutions[j])
-                    method_descriptor(mut symbols.names, specialized.params, VOID)
-                }
-            let .Some(id) = implementations.get_view((method.name, key)) else { continue }
+            let key = (method.name, override_key(mut symbols.types, mut symbols.names, method, substitutions[j]))
+            let selected = implementations.lookup(key)
+            if concrete && method.flags & ABSTRACT != 0 && !defaults.contains(key) &&
+                !(selected is .Some(impl_id) && method_at(classes, impl_id).flags & ABSTRACT == 0) {
+                let text = class_text(symbols, owner.name)
+                let parent = class_text(symbols, class.name)
+                let signature = method_text(symbols, method)
+                log.error(decl.pos, "does.not.override.abstract", "$text does not implement $signature in $parent",
+                    "$text, $signature, $parent")
+                concrete = false
+            }
+            let .Some(id) = selected else { continue }
             let target = method_at(classes, id)
+            if id.class == order[0] && method.params.len() == target.params.len() {
+                // Erasing a generic signature is a subsignature. Adding
+                // type arguments to an inherited raw parameter is not.
+                for k in 0..method.params.len() {
+                    if method.params[k].form != 0 || type_arguments(symbols.types, target.params[k]).is_none() { continue }
+                    let text = class_text(symbols, owner.name)
+                    let parent = class_text(symbols, class.name)
+                    let name = symbols.names.text(method.name)
+                    let actual = type_list(symbols, target.params)
+                    let inherited = type_list(symbols, method.params)
+                    log.error(decl.methods[id.index].pos, "name.clash.same.erasure.no.override", "name clash in $text",
+                        "$name, $actual, $text, $name, $inherited, $parent")
+                    break
+                }
+            }
             // Reflection needs a public declaring class to invoke a method
             // inherited unchanged from a package-private superclass.
             let expose = id.class == index && owner.flags & PUBLIC != 0 && class.flags & PUBLIC == 0 &&
@@ -130,26 +165,41 @@ priv fn add_bridges(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             if !expose && (target.descriptor == method.descriptor || id.class == index) { continue }
             if target.result != method.result && (!reference(target.result) || !reference(method.result)) { continue }
             if !emitted.insert((method.name, method.descriptor)) { continue }
-            let body = bridge_body(mut trees, mut symbols.names, decl.start, owner.name, owner.parent, owner.flags & INTERFACE != 0, method, target, id.class != order[0])
-            let flags = (target.flags & ACCESS) | SYNTHETIC | BRIDGE
-            let bridge = MethodDecl { name: method.name, flags, result: method.result, pos: decl.pos, body: .Some(body) }
-            if id.class == order[0] {
-                let original = decl.methods[id.index]
-                bridge.annotations = original.annotations
-                bridge.params = original.params.clone()
-            }
-            decl.methods.push(move bridge)
-            extra.push(MethodSymbol {
-                name: method.name
-                flags
-                parameter_key: method.parameter_key
-                descriptor: method.descriptor
-                params: method.params.clone()
-                exceptions: method.exceptions.clone()
-                result: method.result
-            })
+            bridges.push((MethodId { site: class.name, class: index, index: n }, id))
         }
     }
     let entries = symbols.classes.values_view_mut()
-    for method in move extra { entries[order[0]].methods.push(move method) }
+    entries[order[0]].bridges = move bridges
+}
+
+priv fn add_bridges(mut symbols: Symbols, mut trees: Trees, mut decl: ClassDecl) {
+    let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
+    let classes = symbols.classes.values_view()
+    let owner = classes[index]
+    if owner.bridges.is_empty() { return }
+    let extra: Vec<MethodSymbol> = []
+    for (contract, id) in owner.bridges {
+        let method = method_at(classes, contract)
+        let target = method_at(classes, id)
+        let body = bridge_body(mut trees, mut symbols.names, decl.start, owner.name, owner.parent, owner.flags & INTERFACE != 0, method, target, id.class != index)
+        let flags = (target.flags & ACCESS) | SYNTHETIC | BRIDGE
+        let bridge = MethodDecl { name: method.name, flags, result: method.result, pos: decl.pos, body: .Some(body) }
+        if id.class == index {
+            let original = decl.methods[id.index]
+            bridge.annotations = original.annotations
+            bridge.params = original.params.clone()
+        }
+        decl.methods.push(move bridge)
+        extra.push(MethodSymbol {
+            name: method.name
+            flags
+            parameter_key: method.parameter_key
+            descriptor: method.descriptor
+            params: method.params.clone()
+            exceptions: method.exceptions.clone()
+            result: method.result
+        })
+    }
+    let entries = symbols.classes.values_view_mut()
+    for method in move extra { entries[index].methods.push(move method) }
 }

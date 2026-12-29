@@ -119,7 +119,7 @@ pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation 
             if ctx.log.errors != 0 { continue }
             for i in start..first {
                 lower_enclosing(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
-                add_bridges(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.classes[i])?
+                add_bridges(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
                 let decl = ctx.classes[i]
                 let .Some(class) = ctx.symbols.classes.get_view(decl.binary) else { continue }
                 let bytes = generate(mut ctx.symbols.names, ctx.symbols.types, ctx.trees, decl, class, ctx.symbols.nests) catch {
