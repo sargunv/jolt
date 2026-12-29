@@ -72,6 +72,7 @@ priv struct VarDecl {
 
 @derive(Copy)
 priv struct Thrown {
+    priv resource: Option<Name> = .None
     priv variable: Option<Name> = .None
     priv pos: Position
     priv ty: Type
@@ -213,6 +214,8 @@ priv struct Catch {
 }
 
 priv struct TryTree {
+    priv resources: Vec<VarDecl> = []
+    priv body_only: bool = false
     priv monitor: Option<ExprId> = .None
     priv body: Block
     priv catches: Vec<Catch> = []

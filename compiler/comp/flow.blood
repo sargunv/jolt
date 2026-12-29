@@ -228,8 +228,15 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
                 if !abrupt { exits.push(f.state.clone()) }
                 for j in 0..f.trees.tries[i].catches.len() {
                     let handler = f.trees.tries[i].catches[j].body
+                    let param = f.trees.tries[i].catches[j].parameter
+                    let slot = f.trees.tries[i].catches[j].slot
                     f.state = entry.clone()
-                    if !f.block(mut log, handler) { exits.push(f.state.clone()) }
+                    let var = f.track(param, true)
+                    f.locals.insert(slot, var)
+                    let stops = f.block(mut log, handler)
+                    f.variables.truncate(var)
+                    f.state.truncate(var)
+                    if !stops { exits.push(f.state.clone()) }
                 }
                 abrupt = !join_exits(mut f.state, mut exits, 0, false)
                 if f.trees.tries[i].cleanup is .Some(cleanup) { abrupt = f.block(mut log, cleanup) || abrupt }

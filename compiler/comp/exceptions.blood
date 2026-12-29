@@ -56,6 +56,11 @@ priv fn check_thrown(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
         } else { false }
         if handled { continue }
         let text = type_text(symbols.names, site.ty)
+        if site.resource is .Some(resource) {
+            let name = symbols.names.text(resource)
+            log.error(site.pos, "unreported.exception.implicit.close", "unreported exception $text from closing $name", "$text, $name")
+            continue
+        }
         let key = if implicit { "unreported.exception.default.constructor" } else { "unreported.exception.need.to.catch.or.throw" }
         log.error(site.pos, key, "unreported exception $text must be caught or declared to be thrown", move text)
     }
@@ -141,7 +146,14 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
         return abrupt
     }
     let outer = std.mem.replace(mut env.thrown, [])
+    let scope = env.locals.len()
+    let slot = env.slot
+    let resources = attr_resources(mut symbols, mut path, mut trees, mut log, mut env, i)?
     let abrupt = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
+    end_scope(mut env, slot, scope)
+    if !resources.is_empty() {
+        trees.tries[i].body = lower_resources(mut symbols.names, mut trees, resources, body)
+    }
     let raised = std.mem.replace(mut env.thrown, [])
     let caught: Vec<Type> = []
     let pending: Vec<Thrown> = []

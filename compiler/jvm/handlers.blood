@@ -217,6 +217,7 @@ priv fn emit_try(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees,
             abrupt = false
         }
     }
+    if tree.body_only { code.regions.truncate(level) }
     if code.regions.len() > level {
         if handlers && !(code.regions[level].cleanup is .Catch) {
             let target = code.instructions.len()

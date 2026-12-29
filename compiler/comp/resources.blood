@@ -1,0 +1,155 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Lower.java, comp/Attr.java
+
+namespace jolt_compiler
+
+priv struct Resource {
+    priv declaration: VarDecl
+    priv slot: u16
+    priv close: Member
+    priv nonnull: bool
+}
+
+// Attribute initializers left to right, then the implicit close calls.
+// A variable access is evaluated once into an unnamed local.
+priv fn attr_resources(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, index: u64) -> Vec<Resource> needs { std.sys.Fs } fails { classpath.Error } {
+    let resources: Vec<Resource> = []
+    let count = trees.tries[index].resources.len()
+    if count == 0 { return resources }
+    let close = symbols.names.intern("close")
+    let exceptions: Vec<Thrown> = []
+    for j in 0..count {
+        let var = trees.tries[index].resources[j]
+        let .Some(init) = var.init else { continue }
+        let v = var.variable
+        let named = v.flags & SYNTHETIC == 0
+        let nonnull = expression(trees, init).kind is .Constructor(.New(_), _)
+        let ty = if v.inferred { infer_local(mut symbols, mut path, mut trees, mut log, mut env, var)? } else {
+            let t = resolve_type(mut symbols, mut path, mut log, env.package, v.ty, Position { file: v.pos.file, offset: v.type_offset })?
+            attr_init(mut symbols, mut path, mut trees, mut log, mut env, init, t)?
+            t
+        }
+        if ty == ERROR { continue }
+        if !subclass_of(mut symbols, mut path, ty, "java/lang/AutoCloseable")? {
+            let text = type_text(symbols.names, ty)
+            log.error(v.pos, "prob.found.req", "$text cannot be used as a resource",
+                "(compiler.misc.try.not.applicable.to.type: (compiler.misc.inconvertible.types: $text, java.lang.AutoCloseable))")
+            continue
+        }
+        let .Class(owner) = ty.base else { continue }
+        let empty = Arguments { start: 0, end: 0 }
+        let .Some(method) = find_method(mut symbols, mut path, mut trees, mut log, env.owner, owner, close, empty, v.pos, [])? else { continue }
+        if env.slot > std.u16.MAX - 3 { log.error(v.pos, "limit.locals", "too many local variables"); break }
+        let slot = env.slot
+        env.slot += 1
+        if named {
+            if env.locals.contains(v.name) { duplicate_variable(mut log, symbols, env, v); continue }
+            env.locals.insert(v.name, Local { ty, index: slot, readonly: true })
+        }
+        for exception in method_at(symbols.classes.values_view(), method.id).exceptions {
+            exceptions.push(Thrown { ty: Type { base: .Class(exception) }, pos: v.pos, resource: if named { .Some(v.name) } else { .None } })
+        }
+        let decl = var
+        decl.variable.ty = ty
+        let member = Member { name: close, owner, descriptor: method.descriptor, flags: method.flags, interface: method.interface }
+        resources.push(Resource { declaration: decl, slot, close: member, nonnull })
+    }
+    env.thrown.append_move(move exceptions)
+    resources
+}
+
+priv fn synthetic_catch(pos: Position, name: Name, ty: Type, slot: u16, body: Block) -> Catch {
+    let parameter = Parameter { pos, type_offset: pos.offset, name, ty, flags: FINAL | SYNTHETIC }
+    Catch { pos, parameter, slot, body, alternatives: [Thrown { pos, ty }] }
+}
+
+priv fn try_statement(mut trees: Trees, pos: Position, move tree: TryTree) -> Statement {
+    let index = trees.tries.len().to_u32()
+    trees.tries.push(move tree)
+    Statement { pos, kind: .Try(index) }
+}
+
+priv fn guarded_close(mut trees: Trees, pos: Position, condition: Option<ExprId>, action: Statement) -> Block {
+    let block = finish_block(mut trees, [action], pos, pos)
+    let .Some(test_id) = condition else { return block }
+    let empty = finish_block(mut trees, [], pos, pos)
+    finish_block(mut trees, [Statement { pos, kind: .If(test_id, block, empty) }], pos, pos)
+}
+
+// JLS 14.20.3. Each resource protects the rest of the declaration list
+// and the original body. Only the exceptional path suppresses a close
+// failure. The normal close call is outside the protected interval.
+priv fn lower_resources(mut names: Names, mut trees: Trees, resources: [Resource], body: Block) -> Block {
+    let throwable = names.intern("java/lang/Throwable")
+    let exception = Type { base: .Class(throwable) }
+    let suppress = Member {
+        name: names.intern("addSuppressed")
+        owner: throwable
+        descriptor: names.intern("(Ljava/lang/Throwable;)V")
+        flags: PUBLIC | FINAL
+    }
+    let pos = resources[0].declaration.start
+    let end = body.end
+    let inner = body
+    for j in 0..resources.len() {
+        let resource = resources[resources.len() - j - 1]
+        let slot = resource.slot
+        let var = resource.declaration
+        let ty = var.variable.ty
+        let local = add_expr(mut trees, Expr { pos, ty, kind: .Local(slot) })
+        let condition: Option<ExprId> = if resource.nonnull { .None } else {
+            let nil = add_expr(mut trees, Expr { pos, kind: .Null, ty: Type { base: .Null } })
+            .Some(add_expr(mut trees, Expr { pos, kind: .Binary(.BangEq, local, nil), ty: BOOLEAN }))
+        }
+        let empty = Arguments { start: 0, end: 0 }
+        let call = add_expr(mut trees, Expr { pos: end, ty: VOID, kind: .Invoke(.Some(local), resource.close, empty) })
+        let normal = guarded_close(mut trees, end, condition, Statement { pos: end, kind: .Exec(call) })
+
+        let primary = add_expr(mut trees, Expr { pos, ty: exception, kind: .Local(slot + 1) })
+        let secondary = add_expr(mut trees, Expr { pos, ty: exception, kind: .Local(slot + 2) })
+        let start = trees.arguments.len().to_u32()
+        trees.arguments.push(secondary)
+        let args = Arguments { start, end: start + 1 }
+        let add = add_expr(mut trees, Expr { pos, ty: VOID, kind: .Invoke(.Some(primary), suppress, args) })
+        let handler = finish_block(mut trees, [Statement { pos, kind: .Exec(add) }], pos, pos)
+        let failure = synthetic_catch(pos, names.intern("<suppressed>"), exception, slot + 2, handler)
+        let close = add_expr(mut trees, Expr { pos, ty: VOID, kind: .Invoke(.Some(local), resource.close, empty) })
+        let attempt = finish_block(mut trees, [Statement { pos, kind: .Exec(close) }], pos, pos)
+        let action = try_statement(mut trees, pos, TryTree { body: attempt, cleanup: .None, catches: [move failure] })
+        let exceptional = guarded_close(mut trees, pos, condition, action)
+        let rethrow = finish_block(mut trees, [
+            Statement { pos, kind: .Block(exceptional) },
+            Statement { pos, kind: .Throw(primary) }
+        ], pos, pos)
+        let caught = synthetic_catch(pos, names.intern("<primary>"), exception, slot + 1, rethrow)
+        let guarded = try_statement(mut trees, pos, TryTree { body: inner, catches: [move caught], cleanup: .Some(normal), body_only: true })
+        inner = finish_block(mut trees, [
+            Statement { pos: var.start, kind: .Declare(var, slot) }, guarded
+        ], pos, end)
+    }
+    inner
+}

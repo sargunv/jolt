@@ -453,7 +453,7 @@ priv fn Parser.statement(p: Parser, mut ctx: Context, mut items: Vec<Statement>,
             }
             return
         }
-        .TryStatement | .SynchronizedStatement => .Try(p.try_tree(mut ctx, node))
+        .TryStatement | .TryWithResourcesStatement | .SynchronizedStatement => .Try(p.try_tree(mut ctx, node))
         .SwitchStatement => .Switch(p.switch_tree(mut ctx, node, false))
         .ThrowStatement => .Throw(p.expr(mut ctx, t.child(node, .Expression)))
         .YieldStatement => .Yield(p.expr(mut ctx, t.child(node, .Expression)))
@@ -667,7 +667,7 @@ priv fn Parser.switch_tree(p: Parser, mut ctx: Context, item: jolt.Element, valu
     if value {
         for i in before..ctx.trees.tries.len() {
             let guarded = ctx.trees.tries[i]
-            if guarded.monitor.is_some() || guarded.body.start < guarded.body.limit &&
+            if guarded.monitor.is_some() || !guarded.resources.is_empty() || guarded.body.start < guarded.body.limit &&
                 (guarded.cleanup.is_some() || !guarded.catches.is_empty()) {
                 tree.spill = true
                 break
@@ -698,6 +698,28 @@ priv fn Parser.try_tree(p: Parser, mut ctx: Context, item: jolt.Element) -> u32 
     let body = p.block(mut ctx, t.child(item, .Body))
     let tree = TryTree { body, cleanup: .None }
     if t.kind(item) == .SynchronizedStatement { tree.monitor = .Some(p.expr(mut ctx, t.child(item, .Expression))) }
+    let (start, limit) = t.bounds(t.child(t.child(item, .Resources), .Resources))
+    for i in start..limit {
+        let resource = t.slots[i].child
+        if t.kind(resource) != .Resource { continue }
+        let node = t.child(resource, .Value)
+        let declared = t.kind(node) == .ResourceVariableDeclaration
+        let token = t.child(node, .Name)
+        let type_node = t.child(node, .Type)
+        let inferred = !declared || t.kind(type_node) == .Identifier
+        let init = if declared { t.child(t.child(node, .Initializer), .Value) } else { t.child(node, .Expression) }
+        let id = p.expr(mut ctx, init)
+        let pos = if declared { p.position(token) } else { expression(ctx.trees, id).pos }
+        let variable = Parameter {
+            pos
+            type_offset: if declared { p.position(type_node).offset } else { pos.offset }
+            inferred
+            name: if declared { p.identifier(token, mut ctx.symbols.names) } else { ctx.symbols.names.intern("<resource>") }
+            flags: if declared { FINAL } else { FINAL | SYNTHETIC }
+            ty: if inferred { ERROR } else { p.ty(mut ctx, type_node) }
+        }
+        tree.resources.push(VarDecl { start: p.position(node), variable, init: .Some(id) })
+    }
     let (a, b) = t.bounds(t.child(item, .Catches))
     for i in a..b {
         let clause = t.slots[i].child
