@@ -72,6 +72,7 @@ priv struct VarDecl {
 
 @derive(Copy)
 priv struct Thrown {
+    priv variable: Option<Name> = .None
     priv pos: Position
     priv ty: Type
 }
@@ -105,6 +106,7 @@ priv struct Statement {
 
 @derive(Copy)
 priv enum StatementKind {
+    Try(u32)
     Switch(u32)
     Yield(ExprId)
     Throw(ExprId)
@@ -200,7 +202,22 @@ priv struct Switch {
     priv result: Type = VOID
 }
 
+priv struct Catch {
+    priv pos: Position
+    priv parameter: Parameter
+    priv alternatives: Vec<Thrown> = []
+    priv body: Block
+}
+
+priv struct TryTree {
+    priv monitor: Option<ExprId> = .None
+    priv body: Block
+    priv catches: Vec<Catch> = []
+    priv cleanup: Option<Block>
+}
+
 priv struct Trees {
+    priv tries: Vec<TryTree> = []
     priv switches: Vec<Switch> = []
     priv lines: Vec<Lines> = []
     priv statements: Vec<Statement> = []

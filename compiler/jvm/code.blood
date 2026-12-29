@@ -32,7 +32,28 @@ priv struct Line {
     priv number: u16
 }
 
+@derive(Copy)
+priv struct Handler {
+    priv start: u16
+    priv end: u16
+    priv target: u16
+    priv exception: u16
+}
+
+@derive(Copy)
+priv enum Cleanup { Finally(Block), Monitor(u16) }
+
+priv struct Region {
+    priv cleanup: Cleanup
+    priv gaps: Vec<(u64, u64)> = []
+}
+
 priv struct Code {
+    priv regions: Vec<Region> = []
+    priv break_level: u64 = 0
+    priv continue_level: u64 = 0
+    priv yield_level: u64 = 0
+    priv handlers: Vec<Handler> = []
     priv breaks: Vec<u64> = []
     priv continues: Vec<u64> = []
     priv yields: Vec<u64> = []

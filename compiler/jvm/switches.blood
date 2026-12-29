@@ -81,6 +81,8 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
     }
     let (pc, at, patches) = switch_table(mut code, trees, tree)?
     let value = tree.result != VOID
+    let level = if value { code.yield_level } else { code.break_level }
+    if value { code.yield_level = code.regions.len() } else { code.break_level = code.regions.len() }
     let outer = if value { std.mem.replace(mut code.yields, []) } else { std.mem.replace(mut code.breaks, []) }
     let offsets: Vec<u32> = []
     let fallback = tree.cases.len()
@@ -99,6 +101,7 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
         }
     }
     let exits = if value { std.mem.replace(mut code.yields, move outer) } else { std.mem.replace(mut code.breaks, move outer) }
+    if value { code.yield_level = level } else { code.break_level = level }
     let live = !abrupt || fallback == tree.cases.len() || !exits.is_empty()
     // The last exit can fall through to the join unless another label
     // already identifies the current position.

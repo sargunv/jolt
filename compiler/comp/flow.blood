@@ -218,6 +218,22 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block) -> bool {
                 else if !a { f.join(then_state) }
                 abrupt = a && b
             }
+            .Try(index) => {
+                let i = index.to_u64()
+                if f.trees.tries[i].monitor is .Some(monitor) { f.expr(mut log, monitor) }
+                let entry = f.state.clone()
+                let block = f.trees.tries[i].body
+                abrupt = f.block(mut log, block)
+                let exits: Vec<Vec<Assignment>> = []
+                if !abrupt { exits.push(f.state.clone()) }
+                for j in 0..f.trees.tries[i].catches.len() {
+                    let handler = f.trees.tries[i].catches[j].body
+                    f.state = entry.clone()
+                    if !f.block(mut log, handler) { exits.push(f.state.clone()) }
+                }
+                abrupt = !join_exits(mut f.state, mut exits, 0, false)
+                if f.trees.tries[i].cleanup is .Some(cleanup) { abrupt = f.block(mut log, cleanup) || abrupt }
+            }
             .Switch(index) => abrupt = f.switch_flow(mut log, index, false)
             .Throw(id) => { f.expr(mut log, id); abrupt = true }
             .Break => { f.breaks.push(f.state.clone()); abrupt = true }

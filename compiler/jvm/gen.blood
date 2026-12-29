@@ -301,6 +301,13 @@ priv fn method_code(mut pool: Pool, mut names: Names, trees: Trees, owner: Name,
         mark_line(mut code, line_number(trees, body.end))
         emit(mut code, 0xb1, 0, VOID)?
     }
+    if !code.handlers.is_empty() {
+        // A one-byte handler prologue consists solely of astore_n. It
+        // cannot throw and needs no separate exception table entry.
+        let targets: Set<u16> = Set.new()
+        for h in code.handlers { let _ = targets.insert(h.target) }
+        code.handlers.retain { h => h.end - h.start != 1 || !targets.contains(h.start) }
+    }
     code
 }
 
@@ -361,18 +368,16 @@ priv fn emit_block(mut code: Code, mut pool: Pool, mut names: Names, trees: Tree
                 emit(mut code, 0xbf, 1, VOID)?
                 abrupt = true
             }
-            .Break | .Continue | .Yield(_) => {
-                if stmt.kind is .Yield(id) { emit_expr(mut code, mut pool, mut names, trees, id)? }
-                let exits = forward(mut code)?
-                if stmt.kind is .Yield(id) {
-                    code.yields.append_move(move exits)
-                    pop(mut code, slots(expression(trees, id).ty))?
-                } else if stmt.kind is .Break { code.breaks.append_move(move exits) }
-                else { code.continues.append_move(move exits) }
+            .Break | .Continue | .Yield(_) | .Return(_) => {
+                emit_transfer(mut code, mut pool, mut names, trees, stmt, result)?
                 abrupt = true
             }
+            .Try(index) => abrupt = emit_try(mut code, mut pool, mut names, trees, index, result)?
             .Switch(index) => abrupt = emit_switch(mut code, mut pool, mut names, trees, index, result)?
             .Loop(condition, block, update) => {
+                let levels = (code.break_level, code.continue_level)
+                code.break_level = code.regions.len()
+                code.continue_level = code.regions.len()
                 let breaks = std.mem.replace(mut code.breaks, [])
                 let continues = std.mem.replace(mut code.continues, [])
                 let head = code.instructions.len()
@@ -383,6 +388,8 @@ priv fn emit_block(mut code: Code, mut pool: Pool, mut names: Names, trees: Tree
                 }
                 let entry = save_locals(code)
                 let falls = !emit_block(mut code, mut pool, mut names, trees, result, block)?
+                code.break_level = levels.0
+                code.continue_level = levels.1
                 let next = std.mem.replace(mut code.continues, move continues)
                 if falls || !next.is_empty() {
                     bind(mut code, next)
@@ -405,14 +412,6 @@ priv fn emit_block(mut code: Code, mut pool: Pool, mut names: Names, trees: Tree
                     drop_value(mut code, expr.ty)?
                 }
             }
-            .Return(value) => {
-                if value is .Some(id) {
-                    emit_expr(mut code, mut pool, mut names, trees, id)?
-                    mark_line(mut code, line_number(trees, stmt.pos))
-                    emit(mut code, 0xac + family(result), slots(result), VOID)?
-                } else { emit(mut code, 0xb1, 0, VOID)? }
-                abrupt = true
-            }
             .Empty => {}
         }
     }
@@ -431,6 +430,19 @@ priv fn emit_assignment(mut code: Code, mut pool: Pool, mut names: Names, trees:
         .Update(operand, delta, prefix) => {
             let .Local(index) = expression(trees, operand).kind else { fail .Code }
             let slot = physical_slot(code, index)?
+            if expr.ty != INT {
+                let ty = promote(INT, expr.ty)
+                local_access(mut code, expr.ty, slot, false)?
+                let dup: u8 = if slots(ty) == 2 { 0x5c } else { 0x59 }
+                if needed && !prefix { emit(mut code, dup, 0, expr.ty)? }
+                load_constant(mut code, mut pool, names, convert_constant(.Integer(1), ty.base), ty)?
+                let op: u8 = if delta < 0 { 0x64 } else { 0x60 }
+                emit(mut code, op + family(ty), 2 * slots(ty), ty)?
+                coerce(mut code, ty, expr.ty)?
+                if needed && prefix { emit(mut code, dup, 0, expr.ty)? }
+                local_access(mut code, expr.ty, slot, true)?
+                return
+            }
             if needed && !prefix { local_access(mut code, INT, slot, false)? }
             if delta < -32768 || delta > 32767 {
                 local_access(mut code, INT, slot, false)?

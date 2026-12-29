@@ -1,0 +1,232 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: jvm/Gen.java
+
+namespace jolt_compiler
+
+// A return value crossing a finally block must survive arbitrary code,
+// including another return. A monitor exit alone leaves the stack intact.
+priv fn store_temp(mut code: Code, ty: Type) -> u16 fails { Limit } {
+    let slot = code.locals.len()
+    if slot + slots(ty).to_u64() > 65535 { fail .Code }
+    local_access(mut code, ty, slot.to_u16(), true)?
+    reserve_local(mut code, ty, true)
+    code.max_locals = std.num.max(code.max_locals, code.locals.len().to_u16())
+    slot.to_u16()
+}
+
+// An exception inside finally must escape its own protected scope.
+// For synchronized blocks the monitor exit itself is protected.
+priv fn run_cleanup(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, cleanup: Cleanup, result: Type) -> (u64, bool) fails { Limit } {
+    match cleanup {
+        .Finally(block) => {
+            let gap = code.instructions.len()
+            let abrupt = emit_block(mut code, mut pool, mut names, trees, result, block)?
+            (gap, abrupt)
+        }
+        .Monitor(slot) => {
+            local_access(mut code, code.locals[slot.to_u64()], slot, false)?
+            emit(mut code, 0xc3, 1, VOID)?
+            (code.instructions.len(), false)
+        }
+    }
+}
+
+priv fn emit_transfer(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, stmt: Statement, result: Type) fails { Limit } {
+    let level = match stmt.kind {
+        .Return(_) => 0u64
+        .Break => code.break_level
+        .Continue => code.continue_level
+        .Yield(_) => code.yield_level
+        _ => fail .Code
+    }
+    let base = code.locals.len()
+    let ty = VOID
+    let saved: Option<u16> = .None
+    if stmt.kind is .Return(.Some(id)) | .Yield(id) {
+        ty = expression(trees, id).ty
+        emit_expr(mut code, mut pool, mut names, trees, id)?
+        for i in level..code.regions.len() {
+            if code.regions[i].cleanup is .Finally(_) {
+                saved = .Some(store_temp(mut code, ty)?)
+                break
+            }
+        }
+    }
+    let pending: Vec<(Region, u64)> = []
+    let replaced = false
+    while code.regions.len() > level {
+        let scope = code.regions.pop() catch { NotFound {} => fail .Code }
+        let (gap, abrupt) = run_cleanup(mut code, mut pool, mut names, trees, scope.cleanup, result)?
+        pending.push((move scope, gap))
+        if abrupt { replaced = true; break }
+    }
+    if !replaced {
+        if !pending.is_empty() || stmt.kind is .Return(_) { mark_line(mut code, line_number(trees, stmt.pos)) }
+        if saved is .Some(slot) { local_access(mut code, ty, slot, false)? }
+        if stmt.kind is .Return(_) {
+            if ty == VOID { emit(mut code, 0xb1, 0, VOID)? }
+            else { emit(mut code, 0xac + family(ty), slots(ty), VOID)? }
+        } else {
+            let exits = forward(mut code)?
+            if stmt.kind is .Yield(_) {
+                code.yields.append_move(move exits)
+                pop(mut code, slots(ty))?
+            } else if stmt.kind is .Break { code.breaks.append_move(move exits) }
+            else { code.continues.append_move(move exits) }
+        }
+    }
+    while (try pending.pop()).ok() is .Some((scope, gap)) {
+        scope.gaps.push((gap, code.instructions.len()))
+        code.regions.push(move scope)
+    }
+    code.locals.truncate(base)
+}
+
+priv fn protect(mut code: Code, start: u64, end: u64, target: u64, exception: u16, level: u64) fails { Limit } {
+    if end > 65535 || target >= 65535 { fail .Code }
+    let at = start
+    if level < code.regions.len() {
+        for (a, b) in code.regions[level].gaps {
+            if a >= end { break }
+            if at < a { code.handlers.push(Handler { start: at.to_u16(), end: a.to_u16(), target: target.to_u16(), exception }) }
+            at = b
+        }
+    }
+    if at < end { code.handlers.push(Handler { start: at.to_u16(), end: end.to_u16(), target: target.to_u16(), exception }) }
+}
+
+priv fn handler_entry(mut code: Code, entry: [Type], ty: Type) fails { Limit } {
+    if code.depth != 0 { fail .Stack }
+    code.locals.clear()
+    for local in entry { code.locals.push(local) }
+    code.stack.push(ty)
+    code.depth = 1
+    code.max_stack = std.num.max(code.max_stack, 1)
+    code.pending_frame = true
+}
+
+priv fn normal_exit(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, level: u64, result: Type,
+    end: Position, branch: bool, mut exits: Vec<u64>) -> bool fails { Limit } {
+    let scope: Option<Region> = if code.regions.len() > level { (try code.regions.pop()).ok() } else { .None }
+    let (gap, abrupt) = if scope is .Some(scope) {
+        run_cleanup(mut code, mut pool, mut names, trees, scope.cleanup, result)?
+    } else { (0u64, false) }
+    if branch && !abrupt {
+        mark_line(mut code, line_number(trees, end))
+        let next = forward(mut code)?
+        exits.append_move(move next)
+    }
+    if move scope is .Some(scope) {
+        scope.gaps.push((gap, code.instructions.len()))
+        code.regions.push(move scope)
+    }
+    abrupt
+}
+
+priv fn emit_try(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, index: u32, result: Type) -> bool fails { Limit } {
+    let tree = trees.tries[index.to_u64()]
+    let level = code.regions.len()
+    let base = code.locals.len()
+    let last = tree.body.end
+    if !tree.catches.is_empty() { last = tree.catches[tree.catches.len() - 1].body.end }
+    if tree.monitor is .Some(monitor) {
+        let ty = expression(trees, monitor).ty
+        emit_expr(mut code, mut pool, mut names, trees, monitor)?
+        emit(mut code, 0x59, 0, ty)?
+        let slot = store_temp(mut code, ty)?
+        emit(mut code, 0xc2, 1, VOID)?
+        code.regions.push(Region { cleanup: .Monitor(slot) })
+    } else if tree.cleanup is .Some(block) {
+        code.regions.push(Region { cleanup: .Finally(block) })
+        last = block.end
+    }
+    let start = code.instructions.len()
+    let entry = code.locals.clone()
+    let abrupt = emit_block(mut code, mut pool, mut names, trees, result, tree.body)?
+    let end = code.instructions.len()
+    let handlers = end > start || tree.monitor.is_some()
+    let exits: Vec<u64> = []
+    let locals: Vec<Type> = []
+    if !abrupt {
+        if tree.monitor.is_some() { mark_line(mut code, line_number(trees, tree.body.end)) }
+        abrupt = normal_exit(mut code, mut pool, mut names, trees, level, result, last, handlers, mut exits)?
+        if !abrupt { locals = code.locals.clone() }
+    }
+    for i in 0..tree.catches.len() {
+        if !handlers { break }
+        let arm = tree.catches[i]
+        let target = code.instructions.len()
+        for caught in arm.alternatives {
+            let .Class(name) = caught.ty.base else { fail .Code }
+            let exception = pool.put(names, .Class(name))?
+            protect(mut code, start, end, target, exception, level)?
+        }
+        handler_entry(mut code, entry, arm.parameter.ty)?
+        mark_line(mut code, line_number(trees, arm.pos))
+        let _ = store_temp(mut code, arm.parameter.ty)?
+        let stops = emit_block(mut code, mut pool, mut names, trees, result, arm.body)?
+        code.locals.truncate(entry.len())
+        if !stops {
+            let branch = tree.cleanup.is_some() || i + 1 < tree.catches.len()
+            if normal_exit(mut code, mut pool, mut names, trees, level, result, last, branch, mut exits)? { continue }
+            if !abrupt { merge_locals(mut code, locals) }
+            locals = code.locals.clone()
+            abrupt = false
+        }
+    }
+    if code.regions.len() > level {
+        if handlers {
+            let target = code.instructions.len()
+            let ty = Type { base: .Class(names.intern("java/lang/Throwable")) }
+            handler_entry(mut code, entry, ty)?
+            let first = if tree.cleanup is .Some(block) && block.start < block.limit {
+                trees.statements[block.start.to_u64()].pos
+            } else { last }
+            mark_line(mut code, line_number(trees, first))
+            while code.locals.len() < code.max_locals.to_u64() { code.locals.push(ERROR) }
+            let slot = store_temp(mut code, ty)?
+            let scope = code.regions.pop() catch { NotFound {} => fail .Code }
+            let (gap, stops) = run_cleanup(mut code, mut pool, mut names, trees, scope.cleanup, result)?
+            code.regions.push(move scope)
+            protect(mut code, start, gap, target, 0, level)?
+            if !stops {
+                mark_line(mut code, line_number(trees, last))
+                local_access(mut code, ty, slot, false)?
+                emit(mut code, 0xbf, 1, VOID)?
+            }
+        }
+        code.regions.truncate(level)
+    }
+    code.locals = if abrupt { move entry } else { move locals }
+    code.locals.truncate(base)
+    if !exits.is_empty() {
+        // The handler ranges fix the join position even when the next
+        // instruction is a back edge.
+        for branch in exits { patch(mut code, branch, code.instructions.len())? }
+        code.pending_frame = true
+    }
+    abrupt
+}

@@ -50,14 +50,158 @@ priv fn check_thrown(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
     owner: u64, method: u64, thrown: [Thrown], implicit: bool) needs { std.sys.Fs } fails { classpath.Error } {
     for site in thrown {
         if unchecked(mut symbols, mut path, site.ty)? { continue }
-        let handled = false
-        for i in 0..symbols.classes.values_view()[owner].methods[method].exceptions.len() {
+        let handled = for i in 0..symbols.classes.values_view()[owner].methods[method].exceptions.len() {
             let name = symbols.classes.values_view()[owner].methods[method].exceptions[i]
-            if convertible(mut symbols, mut path, site.ty, Type { base: .Class(name) })? { handled = true; break }
-        }
+            if convertible(mut symbols, mut path, site.ty, Type { base: .Class(name) })? { break true }
+        } else { false }
         if handled { continue }
         let text = type_text(symbols.names, site.ty)
         let key = if implicit { "unreported.exception.default.constructor" } else { "unreported.exception.need.to.catch.or.throw" }
         log.error(site.pos, key, "unreported exception $text must be caught or declared to be thrown", move text)
     }
+}
+
+priv fn covered(mut symbols: Symbols, mut path: classpath.ClassPath, ty: Type, types: [Type]) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    for other in types {
+        if convertible(mut symbols, mut path, ty, other)? { return true }
+    }
+    false
+}
+
+priv fn catch_type(mut symbols: Symbols, mut path: classpath.ClassPath, a: Type, b: Type) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if a == ERROR { return b }
+    let current = a
+    let seen: Set<Name> = Set.new()
+    while current.base is .Class(name) && seen.insert(name) {
+        if convertible(mut symbols, mut path, b, current)? { return current }
+        if !complete(mut symbols, mut path, name)? { break }
+        let .Some(class) = symbols.classes.get_view(name) else { break }
+        let .Some(parent) = class.parent else { break }
+        current = Type { base: .Class(parent) }
+    }
+    Type { base: .Class(symbols.names.intern("java/lang/Throwable")) }
+}
+
+priv fn check_catch(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, clause: Position,
+    caught: Thrown, previous: [Type], raised: [Thrown], mut precise: Vec<Type>) needs { std.sys.Fs } fails { classpath.Error } {
+    let ty = caught.ty
+    if covered(mut symbols, mut path, ty, previous)? {
+        let name = type_text(symbols.names, ty)
+        log.error(clause, "except.already.caught", "exception $name has already been caught", move name)
+        return
+    }
+    let matches: Vec<Type> = []
+    let reachable = false
+    for site in raised {
+        let narrow = convertible(mut symbols, mut path, site.ty, ty)?
+        if !narrow && !convertible(mut symbols, mut path, ty, site.ty)? { continue }
+        let actual = if narrow { site.ty } else { ty }
+        if matches.contains(actual) { continue }
+        matches.push(actual)
+        if !covered(mut symbols, mut path, actual, previous)? {
+            reachable = true
+            precise.push(actual)
+        }
+    }
+    if reachable || unchecked(mut symbols, mut path, ty)? { return }
+    let runtime = Type { base: .Class(symbols.names.intern("java/lang/RuntimeException")) }
+    let error = Type { base: .Class(symbols.names.intern("java/lang/Error")) }
+    if convertible(mut symbols, mut path, runtime, ty)? || convertible(mut symbols, mut path, error, ty)? { return }
+    if matches.is_empty() {
+        let name = type_text(symbols.names, ty)
+        log.error(caught.pos, "except.never.thrown.in.try", "exception $name is never thrown in the try body", move name)
+    } else {
+        let key = if matches.len() == 1 { "compiler.warn.unreachable.catch" } else { "compiler.warn.unreachable.catch.1" }
+        log.report(Diagnostic {
+            severity: .Warning
+            position: .Some(clause)
+            key
+            arguments: type_list(symbols.names, matches)
+            message: "unreachable catch clause"
+        })
+    }
+}
+
+priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, index: u32) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    let i = index.to_u64()
+    let body = trees.tries[i].body
+    if trees.tries[i].monitor is .Some(monitor) {
+        let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, monitor)?
+        if ty != ERROR && !reference(ty) {
+            let object = Type { base: .Class(symbols.names.intern("java/lang/Object")) }
+            assign(mut trees, mut log, mut symbols, mut path, monitor, object)?
+        }
+        if env.slot == std.u16.MAX { log.error(body.end, "limit.locals", "too many local variables"); return false }
+        env.slot += 1
+        let abrupt = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
+        env.slot -= 1
+        return abrupt
+    }
+    let outer = std.mem.replace(mut env.thrown, [])
+    let abrupt = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
+    let raised = std.mem.replace(mut env.thrown, [])
+    let caught: Vec<Type> = []
+    let pending: Vec<Thrown> = []
+    for j in 0..trees.tries[i].catches.len() {
+        let pos = trees.tries[i].catches[j].pos
+        let param = trees.tries[i].catches[j].parameter
+        let precise: Vec<Type> = []
+        let alternatives: Vec<Type> = []
+        let common = ERROR
+        for k in 0..trees.tries[i].catches[j].alternatives.len() {
+            let item = trees.tries[i].catches[j].alternatives[k]
+            let ty = resolve_type(mut symbols, mut path, mut log, env.package, item.ty, item.pos)?
+            if ty == ERROR { continue }
+            trees.tries[i].catches[j].alternatives[k].ty = ty
+            common = catch_type(mut symbols, mut path, common, ty)?
+            for previous in alternatives {
+                let below = convertible(mut symbols, mut path, ty, previous)?
+                if below || convertible(mut symbols, mut path, previous, ty)? {
+                    let a = type_text(symbols.names, if below { ty } else { previous })
+                    let b = type_text(symbols.names, if below { previous } else { ty })
+                    log.error(item.pos, "multicatch.types.must.be.disjoint", "multi-catch alternatives must be disjoint", "$a, $b")
+                }
+            }
+            check_catch(mut symbols, mut path, mut log, pos, Thrown { pos: item.pos, ty }, caught, raised, mut precise)?
+            alternatives.push(ty)
+        }
+        let alternatives_count = alternatives.len()
+        caught.append_move(move alternatives)
+        trees.tries[i].catches[j].parameter.ty = common
+        if env.locals.contains(param.name) {
+            duplicate_variable(mut log, symbols, env, param)
+            continue
+        }
+        if env.slot == std.u16.MAX { log.error(pos, "limit.locals", "too many local variables"); break }
+        env.locals.insert(param.name, Local { ty: common, index: env.slot, readonly: param.flags & FINAL != 0 })
+        env.slot += 1
+        let handler = trees.tries[i].catches[j].body
+        abrupt = attr_block(mut symbols, mut path, mut trees, mut log, mut env, handler)? && abrupt
+        env.slot -= 1
+        let assigned = env.locals.get_view(param.name) is .Some(local) && local.assigned
+        let _ = env.locals.remove(param.name)
+        // JLS 11.2.2 narrows a rethrow only for an effectively final catch
+        // parameter. A write later in the block matters here too.
+        for site in env.thrown {
+            if site.variable == .Some(param.name) && !assigned {
+                for k in 0..precise.len() {
+                    let ty = if alternatives_count > 1 { precise[precise.len() - 1 - k] } else { precise[k] }
+                    pending.push(Thrown { pos: site.pos, ty })
+                }
+            } else { pending.push(site) }
+        }
+        env.thrown.clear()
+    }
+    env.thrown = move outer
+    if trees.tries[i].cleanup is .Some(cleanup) {
+        if attr_block(mut symbols, mut path, mut trees, mut log, mut env, cleanup)? { return true }
+    }
+    for site in raised {
+        if !covered(mut symbols, mut path, site.ty, caught)? { env.thrown.push(site) }
+    }
+    env.thrown.append_move(move pending)
+    abrupt
 }

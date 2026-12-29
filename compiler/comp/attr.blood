@@ -31,6 +31,7 @@ priv struct Local {
     priv ty: Type
     priv index: u16
     priv readonly: bool = false
+    priv assigned: bool = false
     priv value: Option<Constant> = .None
     priv inferring: Option<Position> = .None
 }
@@ -149,6 +150,10 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         .Assign(op, left, right) => {
             check_writable(mut log, symbols.names, env, expression(trees, left))
+            if expression(trees, left).kind is .Ident(name) && env.locals.index_of_opt(name) is .Some(index) {
+                let locals = env.locals.values_view_mut()
+                locals[index].assigned = true
+            }
             let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, left, if op == .Assign { .Store } else { .Value })?
             let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, right)?
             let destination = expression(trees, left).kind
@@ -190,7 +195,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         .Update(operand, _, _) => {
             check_writable(mut log, symbols.names, env, expression(trees, operand))
             expr.ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
-            if expr.ty != INT || !(expression(trees, operand).kind is .Local(_)) {
+            if !numeric(expr.ty) || !(expression(trees, operand).kind is .Local(_)) {
                 log.report(Diagnostic { severity: .Unsupported, position: .Some(expr.pos), key: "jolt.unsupported", message: "unsupported increment or decrement" })
             }
         }
@@ -466,9 +471,11 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 abrupt = a && b
             }
             .Switch(index) => abrupt = attr_switch(mut symbols, mut path, mut trees, mut log, mut env, index, false)?
+            .Try(index) => abrupt = attr_try(mut symbols, mut path, mut trees, mut log, mut env, index)?
             .Throw(id) => {
+                let variable: Option<Name> = if expression(trees, id).kind is .Ident(name) { .Some(name) } else { .None }
                 let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)?
-                if ty != ERROR && ty.base != .Null { env.thrown.push(Thrown { pos: stmt.pos, ty }) }
+                if ty != ERROR && ty.base != .Null { env.thrown.push(Thrown { pos: stmt.pos, ty, variable }) }
                 let throwable = Type { base: .Class(symbols.names.intern("java/lang/Throwable")) }
                 if ty != ERROR && !convertible(mut symbols, mut path, ty, throwable)? {
                     assign(mut trees, mut log, mut symbols, mut path, id, throwable)?

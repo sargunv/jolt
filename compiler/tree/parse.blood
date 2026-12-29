@@ -453,6 +453,7 @@ priv fn Parser.statement(p: Parser, mut ctx: Context, mut items: Vec<Statement>,
             }
             return
         }
+        .TryStatement | .SynchronizedStatement => .Try(p.try_tree(mut ctx, node))
         .SwitchStatement => .Switch(p.switch_tree(mut ctx, node, false))
         .ThrowStatement => .Throw(p.expr(mut ctx, t.child(node, .Expression)))
         .YieldStatement => .Yield(p.expr(mut ctx, t.child(node, .Expression)))
@@ -664,5 +665,57 @@ priv fn Parser.switch_tree(p: Parser, mut ctx: Context, item: jolt.Element, valu
     }
     let index = ctx.trees.switches.len().to_u32()
     ctx.trees.switches.push(move tree)
+    index
+}
+
+priv fn Parser.type_position(p: Parser, item: jolt.Element) -> Position {
+    let (a, b) = p.tree.bounds(p.tree.child(item, .Segments))
+    if b >= a + 3 { return p.position(p.tree.slots[b - 2].child) }
+    if b > a {
+        let name = p.tree.child(p.tree.slots[a].child, .Name)
+        if p.tree.kind(name) == .QualifiedName {
+            let (start, end) = p.tree.bounds(p.tree.child(name, .RemainingSegments))
+            if end >= start + 3 { return p.position(p.tree.slots[end - 2].child) }
+            return p.position(p.tree.child(name, .FirstDot))
+        }
+    }
+    p.position(item)
+}
+
+priv fn Parser.try_tree(p: Parser, mut ctx: Context, item: jolt.Element) -> u32 {
+    let t = p.tree
+    let body = p.block(mut ctx, t.child(item, .Body))
+    let tree = TryTree { body, cleanup: .None }
+    if t.kind(item) == .SynchronizedStatement { tree.monitor = .Some(p.expr(mut ctx, t.child(item, .Expression))) }
+    let (a, b) = t.bounds(t.child(item, .Catches))
+    for i in a..b {
+        let clause = t.slots[i].child
+        let param = t.child(clause, .Parameter)
+        let types = t.child(t.child(param, .Types), .Types)
+        let multi = t.kind(types) == .UnionType
+        let first = if multi { t.child(types, .FirstType) } else { types }
+        let token = t.child(param, .Name)
+        let parameter = Parameter {
+            name: p.identifier(token, mut ctx.symbols.names)
+            pos: p.position(token)
+            flags: p.modifiers(mut ctx.log, param) | if multi { FINAL } else { 0 }
+            type_offset: p.position(first).offset
+            ty: p.ty(mut ctx, first)
+        }
+        let arm = Catch { pos: p.position(clause), parameter, body: p.block(mut ctx, t.child(clause, .Body)) }
+        arm.alternatives.push(Thrown { pos: if multi { p.type_position(first) } else { arm.pos }, ty: parameter.ty })
+        if multi {
+            let (start, end) = t.bounds(t.child(types, .RemainingTypes))
+            for j in start..end {
+                let other = t.slots[j].child
+                if other is .Node(_) { arm.alternatives.push(Thrown { pos: p.type_position(other), ty: p.ty(mut ctx, other) }) }
+            }
+        }
+        tree.catches.push(move arm)
+    }
+    let cleanup = t.child(item, .Finally)
+    if cleanup != .Empty { tree.cleanup = .Some(p.block(mut ctx, t.child(cleanup, .Body))) }
+    let index = ctx.trees.tries.len().to_u32()
+    ctx.trees.tries.push(move tree)
     index
 }

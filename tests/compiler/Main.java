@@ -11,6 +11,7 @@ public class Main {
   public static void main(String[] args) {
     System.out.println(widen(42));
     Operators.print(0);
+    System.out.println(Cleanup.divide(args, 0) + Cleanup.divide(args, 7) + Cleanup.count(8L));
     System.out.println(Switches.choose(32) + Switches.dense(2) + Switches.scan(7));
     System.out.println(Numeric.bits(true, false, Long.MAX_VALUE));
     System.out.println(new Child().value());

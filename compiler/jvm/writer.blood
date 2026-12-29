@@ -87,7 +87,13 @@ priv fn Writer.code(mut w: Writer, mut names: Names, code: Code) fails { Limit }
     w.body.push_u16_be(code.max_locals)
     w.body.push_u32_be(code.instructions.len().to_u32())
     w.body.push_bytes(code.instructions)
-    w.body.push_u16_be(0) // exception_table_length
+    w.count(code.handlers.len())?
+    for handler in code.handlers {
+        w.body.push_u16_be(handler.start)
+        w.body.push_u16_be(handler.end)
+        w.body.push_u16_be(handler.target)
+        w.body.push_u16_be(handler.exception)
+    }
     let attributes: u16 = if code.lines.is_empty() { 0 } else { 1 }
     if !code.frames.is_empty() { attributes += 1 }
     w.body.push_u16_be(attributes)
