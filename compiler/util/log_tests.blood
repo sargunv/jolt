@@ -3,7 +3,7 @@ namespace jolt_compiler
 test "diagnostic columns count UTF-16 units, expand tabs and treat CRLF as one break" {
     let source = Source { path: "p/Example.java", text: "a\rb\r\n\t𝄞λ?\n" }
     let lines = Lines.of(source.text)
-    let offset = source.text.find("?")?
+    let offset = source.text.find("?")?.to_u32()
     let here = lines.location(source.text, offset)
     assert here.byte_column == 7
     assert here.text == "\t𝄞λ?"

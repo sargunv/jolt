@@ -36,27 +36,27 @@ pub struct Source {
 @derive(Copy, Eq, Hash)
 pub struct Position {
     pub file: u32
-    pub offset: u64
+    pub offset: u32
 }
 
 pub struct Lines {
-    priv starts: Vec<u64>
+    priv starts: Vec<u32>
 }
 
 pub fn Lines.of(text: str) -> Lines {
-    let starts: Vec<u64> = [0]
+    let starts: Vec<u32> = [0]
     let pos = 0u64
     while pos < text.len() {
         let at = std.bytes.find_byte2(text, pos, text.len(), 10, 13)
         if at == text.len() { break }
         pos = at + 1
         if text.byte(at) == '\r' && pos < text.len() && text.byte(pos) == '\n' { pos += 1 }
-        starts.push(pos)
+        starts.push(pos.to_u32())
     }
     Lines { starts: move starts }
 }
 
-pub fn Lines.number(lines: Lines, offset: u64) -> u64 {
+pub fn Lines.number(lines: Lines, offset: u32) -> u64 {
     lines.starts.view_of().partition_point { start => start <= offset }
 }
 
@@ -68,12 +68,12 @@ pub struct Location {
     pub text: view str
 }
 
-pub fn Lines.location(lines: Lines, text: str, offset: u64) -> Location from { text } {
+pub fn Lines.location(lines: Lines, text: str, offset: u32) -> Location from { text } {
     let line = lines.number(offset)
-    let start = lines.starts[line - 1]
-    let end = lines.starts.get(line) ?? text.len()
+    let start = lines.starts[line - 1].to_u64()
+    let end = if line < lines.starts.len() { lines.starts[line].to_u64() } else { text.len() }
     while end > start && text.byte(end - 1) is '\r' | '\n' { end -= 1 }
-    let point = text.floor_char_boundary(std.num.min(offset, end))
+    let point = text.floor_char_boundary(std.num.min(offset.to_u64(), end))
     let column = 0u64
     for c in text[start..point].chars() {
         if c == '\t' { column += 8 - column % 8 }

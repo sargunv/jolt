@@ -46,7 +46,7 @@ pub fn Code.line(mut code: Code, number: u64) {
     let pc = code.instructions.len()
     if pc > 65535 || number == 0 || number > 65535 { return }
     let n = code.lines.len()
-    if n != 0 && code.lines[n - 1].pc.to_u64() == pc { let _ = try code.lines.pop() }
+    if n != 0 && code.lines[n - 1].pc.to_u64() == pc { code.lines.truncate(n - 1) }
     let count = code.lines.len()
     if count != 0 && code.lines[count - 1].number.to_u64() == number { return }
     code.lines.push(Line { pc: pc.to_u16(), number: number.to_u16() })

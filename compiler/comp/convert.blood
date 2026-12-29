@@ -1,0 +1,119 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2021, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Check.java, comp/ConstFold.java
+
+namespace jolt_compiler
+
+// JLS 5.1.2. In particular neither short nor byte widens to char.
+priv fn widens(from_ty: Type, to: Type) -> bool {
+    if from_ty == to { return true }
+    if from_ty.base == .Null { return to.rank > 0 || to.base is .Class(_) }
+    if from_ty.rank != 0 || to.rank != 0 { return false }
+    match from_ty.base {
+        .Byte => to.base is .Short | .Int | .Long | .Float | .Double
+        .Char | .Short => to.base is .Int | .Long | .Float | .Double
+        .Int => to.base is .Long | .Float | .Double
+        .Long => to.base is .Float | .Double
+        .Float => to.base == .Double
+        _ => false
+    }
+}
+
+priv fn fits(expr: Expr, to: Type) -> bool {
+    if to.rank != 0 || !(expr.ty.base is .Byte | .Char | .Short | .Int) { return false }
+    let .Literal(.Integer(bits)) = expr.kind else { return false }
+    let n = bits.cast_signed()
+    match to.base {
+        .Byte => n >= -128 && n <= 127
+        .Short => n >= -32768 && n <= 32767
+        .Char => n >= 0 && n <= 65535
+        _ => false
+    }
+}
+
+priv fn convert_constant(value: Constant, to: Base) -> Constant {
+    match value {
+        .Integer(bits) => match to {
+            .Long => .Long(bits.cast_signed().to_i64().cast_unsigned())
+            .Float => .Float(bits.cast_signed().to_f32().to_bits())
+            .Double => .Double(bits.cast_signed().to_f64().to_bits())
+            _ => value
+        }
+        .Long(bits) => match to {
+            .Float => .Float(bits.cast_signed().to_f32().to_bits())
+            .Double => .Double(bits.cast_signed().to_f64().to_bits())
+            _ => value
+        }
+        .Float(bits) if to == .Double => .Double(std.f32.from_bits(bits).to_f64().to_bits())
+        _ => value
+    }
+}
+
+// Each expression has a single use. Preserve its original type on the
+// operand so loads and calls still use their declared widths.
+priv fn convert(mut trees: Trees, id: ExprId, to: Type) {
+    let expr = expression(trees, id)
+    if expr.ty == to || expr.ty == ERROR { return }
+    let kind: ExprKind = if expr.kind is .Literal(value) {
+        .Literal(convert_constant(value, to.base))
+    } else { .Convert(add_expr(mut trees, expr)) }
+    trees.expressions[id.index.to_u64()] = Expr { pos: expr.pos, ty: to, kind }
+}
+
+priv fn assign(mut trees: Trees, mut log: Diagnostics, id: ExprId, to: Type) {
+    let expr = expression(trees, id)
+    if expr.ty == ERROR || to == ERROR { return }
+    if expr.kind is .Type(_) {
+        log.error(expr.pos, "cant.resolve.location", "expected a value")
+    } else if widens(expr.ty, to) || fits(expr, to) {
+        convert(mut trees, id, to)
+    } else {
+        log.error(expr.pos, "prob.found.req", "incompatible types")
+    }
+}

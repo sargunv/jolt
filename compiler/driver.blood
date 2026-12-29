@@ -37,38 +37,35 @@ pub struct Compilation {
     pub lines: Vec<Lines>
 }
 
-priv struct ClassDecl {
-    priv pos: Position
-    priv simple: Name
-    priv binary: Name
-    priv flags: u16
-    priv source: Name
-}
-
 priv struct Context {
-    priv names: Names = Names {}
+    priv symbols: Symbols = Symbols {}
+    priv trees: Trees = Trees {}
     priv log: Diagnostics = Diagnostics {}
     priv classes: Vec<ClassDecl> = []
     priv lines: Vec<Lines> = []
-    priv symbols: Map<Name, u32> = Map.new()
 }
 
 priv fn enter(mut ctx: Context) {
     for i in 0..ctx.classes.len() {
         let decl = ctx.classes[i]
         if decl.flags & PUBLIC != 0 {
-            let simple = ctx.names.text(decl.simple)
-            if ctx.names.text(decl.source) != "$simple.java" {
+            let simple = ctx.symbols.names.text(decl.simple)
+            if ctx.symbols.names.text(decl.source) != "$simple.java" {
                 let kind = if decl.flags & INTERFACE != 0 { "interface" } else { "class" }
                 ctx.log.error(decl.pos, "class.public.should.be.in.file",
                     "$kind $simple is public, should be declared in a file named $simple.java", "kindname.$kind, $simple")
             }
         }
-        if ctx.symbols.contains(decl.binary) {
-            let name = ctx.names.text(decl.binary).to_owned().replace("/", ".")
+        if ctx.symbols.classes.contains(decl.binary) {
+            let name = ctx.symbols.names.text(decl.binary).to_owned().replace("/", ".")
             ctx.log.error(decl.pos, "duplicate.class", "duplicate class: $name", move name)
         } else {
-            ctx.symbols.insert(decl.binary, i.to_u32())
+            let parent = ctx.symbols.names.intern("java/lang/Object")
+            ctx.symbols.classes.insert(decl.binary, ClassSymbol {
+                name: decl.binary
+                flags: decl.flags
+                parent: .Some(parent)
+            })
         }
     }
 }
@@ -77,21 +74,31 @@ pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation 
     path.unnamed()
     let ctx = Context {}
     for i in 0..sources.len() {
+        if sources[i].text.len() > std.u32.MAX.to_u64() {
+            fail classpath.Error { message: "source file too large: ${sources[i].path}" }
+        }
         ctx.lines.push(Lines.of(sources[i].text))
         parse_unit(mut ctx, i.to_u32(), sources[i])
     }
     if ctx.log.errors == 0 { enter(mut ctx) }
     let files: Vec<ClassFile> = []
     if ctx.log.errors == 0 && !ctx.classes.is_empty() {
-        if path.load("java/lang/Object")?.is_none() { fail classpath.Error { message: "missing java.lang.Object" } }
+        let object = ctx.symbols.names.intern("java/lang/Object")
+        if !complete(mut ctx.symbols, mut path, object)? { fail classpath.Error { message: "missing java.lang.Object" } }
         for decl in ctx.classes {
-            let bytes = generate(mut ctx.names, decl, ctx.lines[decl.pos.file.to_u64()]) catch {
+            member_enter(mut ctx.symbols, mut path, mut ctx.log, decl)?
+        }
+        for decl in ctx.classes {
+            attribute(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, decl)?
+            if ctx.log.errors != 0 { continue }
+            let .Some(class) = ctx.symbols.classes.get_view(decl.binary) else { continue }
+            let bytes = generate(mut ctx.symbols.names, ctx.trees, decl, class, ctx.lines[decl.pos.file.to_u64()]) catch {
                 Limit.Pool => { ctx.log.error(decl.pos, "limit.pool", "too many constants"); break }
                 Limit.Utf8 => { ctx.log.error(decl.pos, "limit.string", "constant string too long"); break }
                 Limit.Members => { ctx.log.error(decl.pos, "limit.members", "too many members"); break }
                 Limit.Code | Limit.Stack => { ctx.log.error(decl.pos, "limit.code", "code too large"); break }
             }
-            files.push(ClassFile { name: ctx.names.text(decl.binary).to_owned(), bytes: move bytes })
+            files.push(ClassFile { name: ctx.symbols.names.text(decl.binary).to_owned(), bytes: move bytes })
         }
     }
     Compilation { files: move files, diagnostics: move ctx.log, lines: move ctx.lines }

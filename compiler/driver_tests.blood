@@ -1,25 +1,29 @@
 namespace jolt_compiler
 
-test "source compilation matches javac across packages, interfaces and escaped class names" {
+test "source compilation matches javac and passes JVM verification" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let source = Source {
-            path: dir.join("Example.java")?
-            text: "package a.b;\npublic class Example {}\ninterface I {}\nabstract class Ab\\u0063 {}\n"
-        }
-        std.sys.write_text(source.path, source.text)?
+        let sources: Vec<Source> = []
         let cmd = std.sys.command("javac")
-        cmd.args = ["-proc:none", "-d", dir.path(), source.path.clone()]
+        cmd.args = ["-proc:none", "-d", dir.path()]
+        for file in ["Example.java", "Main.java"] {
+            let path = "tests/compiler/$file"
+            cmd.args.push(path.clone())
+            sources.push(Source { path, text: std.sys.Fs.read_text(path)? })
+        }
         let _ = std.sys.Process.run(cmd)?
         let path = classpath.ClassPath.open(std.os.env("JAVA_HOME")?, [], [])?
         defer classpath.ClassPath.close(move path)
-        let result = compile([source], mut path)?
+        let result = compile(sources, mut path)?
         assert result.diagnostics.errors == 0
-        assert result.files.len() == 3
+        assert result.files.len() == 4
         for file in result.files {
             let expected = std.sys.Fs.read(dir.join("${file.name}.class")?)?
             assert file.bytes == expected
         }
+        let run = std.sys.command("java")
+        run.args = ["-Xverify:all", "-cp", dir.path(), "Main"]
+        let _ = std.sys.Process.run(run)?
     }
 }

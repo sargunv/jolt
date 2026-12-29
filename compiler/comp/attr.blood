@@ -1,0 +1,178 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Attr.java
+
+namespace jolt_compiler
+
+@derive(Copy)
+priv struct Local {
+    priv ty: Type
+    priv index: u16
+}
+
+priv struct Env {
+    priv owner: Name
+    priv package: Name
+    priv locals: Map<Name, Local> = Map.new()
+    priv result: Type
+    priv is_static: bool
+}
+
+priv fn missing_member(mut log: Diagnostics, names: Names, pos: Position, kind: str, name: Name, owner: Name) {
+    let what = names.text(name)
+    let where = names.text(owner).to_owned().replace("/", ".")
+    log.error(pos, "cant.resolve.location", "cannot find symbol: $what",
+        "kindname.$kind, $what, , , (compiler.misc.location: kindname.class, $where, null)")
+}
+
+priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, env: Env, id: ExprId) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let expr = expression(trees, id)
+    match expr.kind {
+        .Literal(_) | .Convert(_) | .Null | .Error | .Type(_) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) => return expr.ty
+        .Ident(name) => {
+            if env.locals.get_view(name) is .Some(local) {
+                expr.kind = .Local(local.index)
+                expr.ty = local.ty
+            } else if find_field(mut symbols, mut path, env.owner, name)? is .Some(field) {
+                if env.is_static && field.flags & STATIC == 0 {
+                    log.error(expr.pos, "non-static.cant.be.ref", "non-static field referenced from a static context")
+                }
+                expr.kind = .Field(.None, Member { owner: env.owner, name, descriptor: field.descriptor, flags: field.flags })
+                expr.ty = field.ty
+            } else if find_class(mut symbols, mut path, env.package, name)? is .Some(binary) {
+                expr.kind = .Type(binary)
+                expr.ty = Type { base: .Class(binary) }
+            } else {
+                missing_member(mut log, symbols.names, expr.pos, "variable", name, env.owner)
+            }
+        }
+        .Select(receiver, name) => {
+            let site = attr_expr(mut symbols, mut path, mut trees, mut log, env, receiver)?
+            if site == ERROR { return ERROR }
+            let .Class(owner) = site.base else {
+                log.error(expr.pos, "cant.deref", "cannot dereference primitive")
+                return ERROR
+            }
+            if find_field(mut symbols, mut path, owner, name)? is .Some(field) {
+                if field.flags & STATIC == 0 && expression(trees, receiver).kind is .Type(_) {
+                    log.error(expr.pos, "non-static.cant.be.ref", "non-static field referenced from a static context")
+                }
+                expr.kind = .Field(.Some(receiver), Member { owner, name, descriptor: field.descriptor, flags: field.flags })
+                expr.ty = field.ty
+            } else {
+                missing_member(mut log, symbols.names, expr.pos, "variable", name, owner)
+            }
+        }
+        .Call(target, name, args) => {
+            let owner = env.owner
+            let static_only = env.is_static
+            if target is .Some(receiver) {
+                let site = attr_expr(mut symbols, mut path, mut trees, mut log, env, receiver)?
+                if site == ERROR { return ERROR }
+                let .Class(binary) = site.base else {
+                    log.error(expr.pos, "cant.deref", "cannot dereference primitive")
+                    return ERROR
+                }
+                owner = binary
+                static_only = expression(trees, receiver).kind is .Type(_)
+            }
+            let params: Vec<Type> = []
+            for i in args.start..args.end {
+                let arg = trees.arguments[i.to_u64()]
+                params.push(attr_expr(mut symbols, mut path, mut trees, mut log, env, arg)?)
+            }
+            if find_method(mut symbols, mut path, owner, name, params)? is .Some(method) {
+                if static_only && method.flags & STATIC == 0 {
+                    log.error(expr.pos, "non-static.cant.be.ref", "non-static method referenced from a static context")
+                }
+                expr.kind = .Invoke(target, Member { owner, name, descriptor: method.descriptor, flags: method.flags }, args)
+                expr.ty = method.result
+            } else {
+                missing_member(mut log, symbols.names, expr.pos, "method", name, owner)
+            }
+        }
+    }
+    trees.expressions[id.index.to_u64()] = expr
+    expr.ty
+}
+
+priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, decl: ClassDecl)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    for i in 0..decl.fields.len() {
+        let .Some(id) = decl.fields[i].init else { continue }
+        let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
+        let field = class.fields[i]
+        let env = Env { owner: decl.binary, package: decl.package, result: field.ty, is_static: field.flags & STATIC != 0 }
+        let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)?
+        assign(mut trees, mut log, id, field.ty)
+        let expr = expression(trees, id)
+        if field.flags & (STATIC | FINAL) != (STATIC | FINAL) || !(expr.kind is .Literal(_)) {
+            log.report(Diagnostic { severity: .Unsupported, position: .Some(expr.pos), key: "jolt.unsupported", message: "unsupported field initializer" })
+        }
+    }
+    for i in 0..decl.methods.len() {
+        let method = decl.methods[i]
+        let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
+        let signature = class.methods[i]
+        let is_static = signature.flags & STATIC != 0
+        let env = Env { owner: decl.binary, package: decl.package, result: signature.result, is_static }
+        let slot: u16 = if is_static { 0 } else { 1 }
+        for j in 0..method.params.len() {
+            let p = method.params[j]
+            let ty = signature.params[j]
+            if env.locals.contains(p.name) { log.error(p.pos, "already.defined", "duplicate parameter") }
+            env.locals.insert(p.name, Local { ty, index: slot })
+            slot += slots(ty)
+            if slot > 255 { log.error(method.pos, "limit.parameters", "too many parameters"); break }
+        }
+        let .Some(body) = method.body else {
+            if signature.flags & (NATIVE | ABSTRACT) == 0 {
+                log.error(method.pos, "missing.meth.body.or.decl.abstract", "missing method body, or declare abstract")
+            }
+            continue
+        }
+        let returns = false
+        for stmt in body.statements {
+            if returns { log.error(stmt.pos, "unreachable.stmt", "unreachable statement"); break }
+            match stmt.kind {
+                .Exec(id) => { let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)? }
+                .Return(value) => {
+                    if value is .Some(id) {
+                        let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)?
+                        if env.result == VOID {
+                            log.error(stmt.pos, "unexpected.ret.val", "unexpected return value")
+                        } else { assign(mut trees, mut log, id, env.result) }
+                    } else if env.result != VOID {
+                        log.error(stmt.pos, "missing.ret.val", "missing return value")
+                    }
+                    returns = true
+                }
+                .Empty => {}
+            }
+        }
+        if !returns && env.result != VOID { log.error(body.end, "missing.ret.stmt", "missing return statement") }
+    }
+}

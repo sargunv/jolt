@@ -1,0 +1,137 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2019, 2020, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: jvm/ClassReader.java, jvm/PoolReader.java
+
+namespace jolt_compiler
+
+// Read declarations without loading classes mentioned in their signatures.
+// Resolving a referenced type here can recursively complete its own owner.
+priv fn binary_field(mut names: Names, flags: u16, name: Name, text: str) -> FieldSymbol fails { Malformed } {
+    let at = 0u64
+    let ty = read_type(mut names, text, mut at, false)?
+    if at != text.len() { fail Malformed { at } }
+    FieldSymbol { flags, name, ty, descriptor: names.intern(text) }
+}
+
+priv fn binary_method(mut names: Names, flags: u16, name: Name, text: str) -> MethodSymbol fails { Malformed } {
+    if !text.starts_with("(") { fail Malformed { at: 0 } }
+    let at = 1u64
+    let params: Vec<Type> = []
+    let width: u16 = if flags & STATIC == 0 { 1 } else { 0 }
+    while at < text.len() && text.byte(at) != ')' {
+        let ty = read_type(mut names, text, mut at, false)?
+        width += slots(ty)
+        if width > 255 { fail Malformed { at } }
+        params.push(ty)
+    }
+    if at == text.len() { fail Malformed { at } }
+    at += 1
+    let result = read_type(mut names, text, mut at, true)?
+    if at != text.len() { fail Malformed { at } }
+    MethodSymbol { flags, name, descriptor: names.intern(text), params: move params, result }
+}
+
+priv fn binary_name(mut names: Names, file: classpath.ClassFile, index: u16) -> Name fails { Malformed } {
+    let text = file.symbol(index, 7)?
+    if !classpath.valid_name(text) { fail Malformed { at: 0 } }
+    names.intern(text)
+}
+
+priv fn skip_attributes(mut input: classpath.Input) fails { Malformed } {
+    for _ in 0..input.u2()?.to_u64() { let _ = input.attribute()? }
+}
+
+priv fn read_binary(mut names: Names, expected: Name, bytes: [u8]) -> ClassSymbol fails { Malformed } {
+    let file = classpath.ClassFile.read(bytes)?
+    let input = file.declarations()
+    let flags = input.u2()?
+    let name = binary_name(mut names, file, input.u2()?)?
+    if name != expected { fail Malformed { at: 0 } }
+    let parent_index = input.u2()?
+    let parent: Option<Name> = if parent_index == 0 { .None } else { .Some(binary_name(mut names, file, parent_index)?) }
+    if parent == .Some(name) { fail Malformed { at: 0 } }
+    let symbol = ClassSymbol { flags, name, parent }
+    for _ in 0..input.u2()?.to_u64() {
+        let interface = binary_name(mut names, file, input.u2()?)?
+        if interface == name { fail Malformed { at: 0 } }
+        symbol.interfaces.push(interface)
+    }
+    let remaining: u64 = 64 << 20
+    for method in [false, true] {
+        for _ in 0..input.u2()?.to_u64() {
+            let access = input.u2()?
+            let id = file.text(input.u2()?)?
+            let text = file.text(input.u2()?)?
+            if id.len() + text.len() > remaining { fail Malformed { at: 0 } }
+            remaining -= id.len() + text.len()
+            let member = names.intern(id)
+            if method {
+                symbol.methods.push(binary_method(mut names, access, member, text)?)
+            } else {
+                symbol.fields.push(binary_field(mut names, access, member, text)?)
+            }
+            skip_attributes(mut input)?
+        }
+    }
+    skip_attributes(mut input)?
+    input.end()?
+    symbol
+}
+
+priv fn complete(mut symbols: Symbols, mut path: classpath.ClassPath, name: Name) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if symbols.classes.contains(name) { return true }
+    let binary = symbols.names.text(name).to_owned()
+    let .Some(data) = path.load(binary)? else { return false }
+    let symbol = read_binary(mut symbols.names, name, data.bytes) catch {
+        Malformed { at } => fail classpath.Error { message: "bad class file $binary.class at byte $at" }
+    }
+    symbols.classes.insert(name, move symbol)
+    true
+}

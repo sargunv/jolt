@@ -1,0 +1,107 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2003, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Enter.java, comp/MemberEnter.java
+
+namespace jolt_compiler
+
+priv fn field_descriptor(mut names: Names, ty: Type) -> Name {
+    let text = ""
+    descriptor(mut text, names, ty)
+    names.intern(text)
+}
+
+priv fn method_descriptor(mut names: Names, params: [Type], result: Type) -> Name {
+    let text = "("
+    for param in params { descriptor(mut text, names, param) }
+    text.push(")")
+    descriptor(mut text, names, result)
+    names.intern(text)
+}
+
+priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, package: Name, ty: Type, pos: Position) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let .Class(name) = ty.base else { return ty }
+    if find_class(mut symbols, mut path, package, name)? is .Some(binary) {
+        return Type { base: .Class(binary), rank: ty.rank }
+    }
+    let simple = symbols.names.text(name)
+    log.error(pos, "cant.resolve", "cannot find class $simple", "kindname.class, $simple, , ")
+    ERROR
+}
+
+priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, decl: ClassDecl)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let fields: Vec<FieldSymbol> = []
+    let methods: Vec<MethodSymbol> = []
+    let interface = decl.flags & INTERFACE != 0
+    for field in decl.fields {
+        let var = field.variable
+        let ty = resolve_type(mut symbols, mut path, mut log, decl.package, var.ty, var.pos)?
+        let flags = if interface { var.flags | PUBLIC | STATIC | FINAL } else { var.flags }
+        fields.push(FieldSymbol { name: var.name, flags, ty, descriptor: field_descriptor(mut symbols.names, ty) })
+    }
+    for method in decl.methods {
+        let params: Vec<Type> = []
+        for param in method.params {
+            params.push(resolve_type(mut symbols, mut path, mut log, decl.package, param.ty, param.pos)?)
+        }
+        let result = resolve_type(mut symbols, mut path, mut log, decl.package, method.result, method.pos)?
+        let signature = method_descriptor(mut symbols.names, params, result)
+        let flags = method.flags
+        if interface && flags & PRIVATE == 0 { flags |= PUBLIC }
+        if interface && method.body.is_none() { flags |= ABSTRACT }
+        methods.push(MethodSymbol { name: method.name, flags, descriptor: signature, params: move params, result })
+    }
+    let index = symbols.classes.index_of(decl.binary) catch {
+        NotFound {} => fail classpath.Error { message: "missing source class at member entry" }
+    }
+    let entries = symbols.classes.values_view_mut()
+    entries[index].fields = move fields
+    entries[index].methods = move methods
+}

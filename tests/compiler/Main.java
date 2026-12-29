@@ -1,0 +1,15 @@
+public class Main {
+  static final long L = 0xffffffff;
+  static final byte B = 127;
+  static final char C = 65535;
+  static final double D = 42L;
+
+  static long widen(int n) {
+    return n;
+  }
+
+  public static void main(String[] args) {
+    System.out.println(widen(42));
+    System.out.println("漢字\0🚀");
+  }
+}

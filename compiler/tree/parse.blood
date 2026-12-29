@@ -34,7 +34,7 @@ priv struct Parser {
 
 priv fn Parser.position(p: Parser, item: jolt.Element) -> Position {
     let start = if p.tree.first(item) is .Some(token) { p.tree.token(token).span.start } else { p.tree.source.len() }
-    Position { file: p.file, offset: start }
+    Position { file: p.file, offset: start.to_u32() }
 }
 
 priv fn Parser.identifier(p: Parser, item: jolt.Element, mut names: Names) -> Name {
@@ -89,11 +89,11 @@ priv fn Parser.modifiers(p: Parser, mut log: Diagnostics, item: jolt.Element) ->
 }
 
 priv fn Parser.syntax_error(p: Parser, mut log: Diagnostics, d: jolt.Diagnostic) {
-    let pos = Position { file: p.file, offset: d.span.start }
+    let pos = Position { file: p.file, offset: d.span.start.to_u32() }
     let message = d.message
     if d.code == "java.parse.expected_syntax" || message == "unexpected token in expression" {
         let prev = p.tree.tokens.view_of().partition_point { t => t.span.start < d.span.start }
-        let end = if prev == 0 { pos } else { Position { file: p.file, offset: p.tree.tokens[prev - 1].span.end } }
+        let end = if prev == 0 { pos } else { Position { file: p.file, offset: p.tree.tokens[prev - 1].span.end.to_u32() } }
         if message.starts_with("expected `") {
             if (try message.find_from("`", 10)).ok() is .Some(close) {
                 let token = message[10..close]
@@ -133,11 +133,11 @@ priv fn Parser.syntax_error(p: Parser, mut log: Diagnostics, d: jolt.Diagnostic)
 
 priv fn Parser.class_decl(p: Parser, mut ctx: Context, item: jolt.Element, package: Name, source: Name) {
     let t = p.tree
-    let simple = p.identifier(t.child(item, .Name), mut ctx.names)
-    let prefix = ctx.names.text(package)
+    let simple = p.identifier(t.child(item, .Name), mut ctx.symbols.names)
+    let prefix = ctx.symbols.names.text(package)
     let binary = if prefix.is_empty() { simple } else {
-        let spelling = "$prefix/${ctx.names.text(simple)}"
-        ctx.names.intern(spelling)
+        let spelling = "$prefix/${ctx.symbols.names.text(simple)}"
+        ctx.symbols.names.intern(spelling)
     }
     let interface = t.kind(item) == .InterfaceDeclaration
     let keyword: jolt.Field = if interface { .InterfaceKeyword } else { .ClassKeyword }
@@ -148,13 +148,19 @@ priv fn Parser.class_decl(p: Parser, mut ctx: Context, item: jolt.Element, packa
         let clause = t.child(item, field)
         if clause != .Empty { p.unsupported(mut ctx.log, clause) }
     }
+    let decl = ClassDecl { pos, simple, binary, package, flags, source }
     let body = t.child(item, .Body)
     let (start, end) = t.bounds(t.child(body, .Members))
     for i in start..end {
         let member = t.slots[i].child
-        if t.kind(member) != .EmptyDeclaration { p.unsupported(mut ctx.log, member) }
+        match t.kind(member) {
+            .MethodDeclaration => decl.methods.push(p.method(mut ctx, member))
+            .FieldDeclaration => p.fields(mut ctx, member, mut decl)
+            .EmptyDeclaration => {}
+            _ => p.unsupported(mut ctx.log, member)
+        }
     }
-    ctx.classes.push(ClassDecl { pos, simple, binary, flags, source })
+    ctx.classes.push(move decl)
 }
 
 priv fn parse_unit(mut ctx: Context, file: u32, source: Source) {
@@ -163,16 +169,194 @@ priv fn parse_unit(mut ctx: Context, file: u32, source: Source) {
     for d in tree.diagnostics { p.syntax_error(mut ctx.log, d) }
     if !tree.diagnostics.is_empty() { return }
     let filename = std.path.file_name_in(std.path.host_flavor(), source.path) ?? source.path.clone()
-    let name = ctx.names.intern(filename)
-    let package = ctx.names.intern("")
+    let name = ctx.symbols.names.intern(filename)
+    let package = ctx.symbols.names.intern("")
     let (start, end) = tree.bounds(tree.field(tree.root(), .Items))
     for i in start..end {
         let item = tree.slots[i].child
         match tree.kind(item) {
-            .PackageDeclaration => package = p.qualified_name(tree.child(item, .Name), mut ctx.names)
+            .PackageDeclaration => package = p.qualified_name(tree.child(item, .Name), mut ctx.symbols.names)
             .ClassDeclaration | .InterfaceDeclaration => p.class_decl(mut ctx, item, package, name)
             .EmptyDeclaration => {}
             _ => p.unsupported(mut ctx.log, item)
         }
+    }
+}
+
+priv fn Parser.dimensions(p: Parser, mut log: Diagnostics, ty: Type, item: jolt.Element) -> Type {
+    let (start, end) = p.tree.bounds(p.tree.child(item, .Dimensions))
+    let rank = end - start + ty.rank.to_u64()
+    if rank > 255 {
+        log.error(p.position(item), "limit.dimensions", "array type has too many dimensions")
+        return ERROR
+    }
+    Type { base: ty.base, rank: rank.to_u8() }
+}
+
+priv fn Parser.ty(p: Parser, mut ctx: Context, item: jolt.Element) -> Type {
+    let t = p.tree
+    let base: Base = match t.kind(item) {
+        .VoidType => .Void
+        .PrimitiveType => match t.kind(t.child(item, .Keyword)) {
+            .IntKw => .Int
+            .BooleanKw => .Boolean
+            .LongKw => .Long
+            .ByteKw => .Byte
+            .CharKw => .Char
+            .ShortKw => .Short
+            .DoubleKw => .Double
+            .FloatKw => .Float
+            _ => .Error
+        }
+        .ClassType => {
+            let text = ""
+            let (start, end) = t.bounds(t.child(item, .Segments))
+            for i in start..end {
+                let segment = t.slots[i].child
+                if t.kind(segment) != .ClassTypeSegmentNode { continue }
+                if t.child(segment, .TypeArguments) != .Empty { p.unsupported(mut ctx.log, segment) }
+                let name = p.qualified_name(t.child(segment, .Name), mut ctx.symbols.names)
+                if !text.is_empty() { text.push("/") }
+                text.push(ctx.symbols.names.text(name))
+            }
+            .Class(ctx.symbols.names.intern(text))
+        }
+        .ArrayType => {
+            let element = p.ty(mut ctx, t.child(item, .ElementType))
+            return p.dimensions(mut ctx.log, element, item)
+        }
+        _ => {
+            p.unsupported(mut ctx.log, item)
+            .Error
+        }
+    }
+    Type { base }
+}
+
+priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element) -> ExprId {
+    let t = p.tree
+    let pos = p.position(item)
+    let kind: ExprKind = match t.kind(item) {
+        .LiteralExpression => {
+            let token = t.child(item, .Literal)
+            let .Token(index) = token else { return add_expr(mut ctx.trees, Expr { pos, kind: .Error }) }
+            let raw = t.token(index).span.text(t.source)
+            let expr = literal(mut ctx.symbols.names, t.kind(token), raw, pos) catch {
+                Malformed { .. } => {
+                    if t.kind(token) == .IntegerLiteral {
+                        ctx.log.error(pos, "int.number.too.large", "integer number too large")
+                    } else { p.unsupported(mut ctx.log, token) }
+                    Expr { pos, kind: .Error }
+                }
+            }
+            return add_expr(mut ctx.trees, expr)
+        }
+        .NameExpression => .Ident(p.identifier(t.child(item, .Identifier), mut ctx.symbols.names))
+        .ParenthesizedExpression => return p.expr(mut ctx, t.child(item, .Expression))
+        .FieldAccessExpression => {
+            let receiver = p.expr(mut ctx, t.child(item, .Receiver))
+            let name = p.identifier(t.child(item, .Name), mut ctx.symbols.names)
+            .Select(receiver, name)
+        }
+        .MethodInvocationExpression => {
+            let form = t.child(item, .Form)
+            let receiver = t.child(form, .Receiver)
+            let target: Option<ExprId> = if receiver == .Empty { .None } else { .Some(p.expr(mut ctx, receiver)) }
+            let name = p.identifier(t.child(form, .Name), mut ctx.symbols.names)
+            let args = t.child(t.child(form, .Arguments), .Arguments)
+            let (start, end) = t.bounds(args)
+            let ids: Vec<ExprId> = []
+            for i in start..end {
+                let arg = t.slots[i].child
+                if arg is .Node(_) { ids.push(p.expr(mut ctx, arg)) }
+            }
+            let first = ctx.trees.arguments.len().to_u32()
+            ctx.trees.arguments.append_move(move ids)
+            .Call(target, name, Arguments { start: first, end: ctx.trees.arguments.len().to_u32() })
+        }
+        _ => {
+            p.unsupported(mut ctx.log, item)
+            .Error
+        }
+    }
+    add_expr(mut ctx.trees, Expr { pos, kind })
+}
+
+priv fn Parser.block(p: Parser, mut ctx: Context, item: jolt.Element) -> Block {
+    let t = p.tree
+    let block = Block { end: p.position(t.child(item, .CloseBrace)) }
+    let (start, end) = t.bounds(t.child(item, .Statements))
+    for i in start..end {
+        let node = t.child(t.slots[i].child, .Item)
+        let kind: StatementKind = match t.kind(node) {
+            .ExpressionStatement => .Exec(p.expr(mut ctx, t.child(node, .Expression)))
+            .ReturnStatement => {
+                let value = t.child(node, .Expression)
+                .Return(if value == .Empty { .None } else { .Some(p.expr(mut ctx, value)) })
+            }
+            .EmptyStatement => .Empty
+            _ => {
+                p.unsupported(mut ctx.log, node)
+                continue
+            }
+        }
+        block.statements.push(Statement { pos: p.position(node), kind })
+    }
+    block
+}
+
+priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> MethodDecl {
+    let t = p.tree
+    let token = t.child(item, .Name)
+    let name = p.identifier(token, mut ctx.symbols.names)
+    let flags = p.modifiers(mut ctx.log, item)
+    let result = p.ty(mut ctx, t.child(item, .ReturnType))
+    let method = MethodDecl {
+        pos: p.position(token)
+        name
+        flags
+        result: p.dimensions(mut ctx.log, result, item)
+    }
+    let (start, end) = t.bounds(t.child(item, .Parameters))
+    for i in start..end {
+        let param = t.slots[i].child
+        if t.kind(param) == .Comma { continue }
+        if t.kind(param) != .FormalParameter || t.child(param, .Ellipsis) != .Empty {
+            p.unsupported(mut ctx.log, param)
+            continue
+        }
+        let id = t.child(param, .Name)
+        let ty = p.ty(mut ctx, t.child(param, .Type))
+        method.params.push(Parameter {
+            pos: p.position(id)
+            name: p.identifier(id, mut ctx.symbols.names)
+            flags: p.modifiers(mut ctx.log, param)
+            ty: p.dimensions(mut ctx.log, ty, param)
+        })
+    }
+    let body = t.child(item, .Body)
+    if t.kind(body) == .Block { method.body = .Some(p.block(mut ctx, body)) }
+    if t.child(item, .Throws) != .Empty || t.child(item, .TypeParameters) != .Empty { p.unsupported(mut ctx.log, item) }
+    method
+}
+
+priv fn Parser.fields(p: Parser, mut ctx: Context, item: jolt.Element, mut decl: ClassDecl) {
+    let t = p.tree
+    let flags = p.modifiers(mut ctx.log, item)
+    let ty = p.ty(mut ctx, t.child(item, .Type))
+    let (start, end) = t.bounds(t.child(item, .Declarators))
+    for i in start..end {
+        let var = t.slots[i].child
+        if t.kind(var) != .VariableDeclarator { continue }
+        let token = t.child(var, .Name)
+        let variable = Parameter {
+            pos: p.position(token)
+            name: p.identifier(token, mut ctx.symbols.names)
+            flags
+            ty: p.dimensions(mut ctx.log, ty, var)
+        }
+        let value = t.child(t.child(var, .Initializer), .Value)
+        let init: Option<ExprId> = if value == .Empty { .None } else { .Some(p.expr(mut ctx, value)) }
+        decl.fields.push(FieldDecl { variable, init })
     }
 }
