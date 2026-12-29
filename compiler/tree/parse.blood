@@ -641,6 +641,25 @@ priv fn Parser.statement(p: Parser, mut ctx: Context, mut items: Vec<Statement>,
         }
         .ForStatement => {
             let form = t.child(node, .Form)
+            if t.kind(form) == .EnhancedForStatement {
+                let param = t.child(form, .Variable)
+                let ty = t.child(param, .Type)
+                let id = t.child(param, .Name)
+                let inferred = t.kind(ty) == .Identifier
+                let base = if inferred { ERROR } else { p.ty(mut ctx, ty) }
+                let variable = Parameter {
+                    annotations: p.annotations(mut ctx, param),
+                    pos: p.position(id), type_offset: p.type_position(ty).offset,
+                    name: p.identifier(id, mut ctx.symbols.names), flags: p.modifiers(mut ctx.log, param),
+                    inferred, ty: p.dimensions(mut ctx.log, base, param)
+                }
+                let iterable = p.expr(mut ctx, t.child(form, .Iterable))
+                let body = p.block(mut ctx, t.child(form, .Body))
+                let index = ctx.trees.for_loops.len().to_u32()
+                ctx.trees.for_loops.push(ForEach { variable, iterable, body })
+                items.push(Statement { pos, kind: .ForEach(index) })
+                return
+            }
             if t.kind(form) != .BasicForStatement { p.unsupported(mut ctx.log, form); return }
             // The initializer's variables are in scope through the update.
             let scope: Vec<Statement> = []

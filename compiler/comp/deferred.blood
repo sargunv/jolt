@@ -100,6 +100,7 @@ priv fn lambda_result(symbols: Symbols, trees: Trees, env: Env, lambda: Lambda, 
                             if ty != ERROR { return ty }
                         }
                         .If(_, yes, no) => { pending.push(yes); pending.push(no) }
+                        .ForEach(index) => pending.push(trees.for_loops[index.to_u64()].body)
                         .Block(child) | .Loop(_, child, _) => pending.push(child)
                         _ => {}
                     }

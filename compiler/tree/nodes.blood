@@ -134,6 +134,7 @@ priv enum StatementKind {
     Initializer(Block)
     Declare(VarDecl, u16)
     If(ExprId, Block, Block)
+    ForEach(u32)
     Loop(Option<ExprId>, Block, Block)
     Exec(ExprId)
     Return(Option<ExprId>)
@@ -276,7 +277,15 @@ priv struct Closure {
     priv implementation: Constant
 }
 
+@derive(Copy)
+priv struct ForEach {
+    priv variable: Parameter
+    priv iterable: ExprId
+    priv body: Block
+}
+
 priv struct Trees {
+    priv for_loops: Vec<ForEach> = []
     priv annotations: Annotations = Annotations {}
     priv witnesses: Map<ExprId, Vec<Type>> = Map.new()
     priv captured: Map<Position, Vec<(Position, bool)>> = Map.new()

@@ -91,7 +91,7 @@ priv fn enter_annotations(mut ctx: Context, mut path: classpath.ClassPath) needs
         }
     }
     for i in 0..ctx.trees.annotations.lists.len() {
-        if ctx.trees.annotations.lists[i].len() > 1 {
+        if ctx.trees.annotations.lists[i].len() > 1 && ctx.trees.annotations.entries[ctx.trees.annotations.lists[i][0].to_u64()].name_offset.is_none() {
             group_repeated(mut ctx.symbols, mut ctx.log, mut ctx.trees.annotations, i)
         }
     }
@@ -125,6 +125,24 @@ priv fn resolve_annotation(mut symbols: Symbols, mut path: classpath.ClassPath, 
     let ty = resolve_type(mut symbols, mut path, mut log, scope, package, Type { base: .Class(ann.name) }, pos)?
     ann.name_offset = .None
     if ty.base is .Class(name) { ann.name = name }
+}
+
+// Local annotations are attributed in their lexical scope. Multiple
+// declarators of the same type share a single modifier list.
+priv fn check_local_annotations(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, list: u32)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if list == 0 { return }
+    let index = list.to_u64() - 1
+    if trees.annotations.entries[trees.annotations.lists[index][0].to_u64()].name_offset.is_none() { return }
+    check_annotations(mut symbols, mut path, mut trees, mut log, mut env, list)?
+    if trees.annotations.lists[index].len() > 1 { group_repeated(mut symbols, mut log, mut trees.annotations, index) }
+    for id in trees.annotations.lists[index] {
+        let entry = trees.annotations.entries[id.to_u64()].name
+        if symbols.classes.get_view(entry) is .Some(class) {
+            trees.annotations.entries[id.to_u64()].retention = class.retention
+            trees.annotations.entries[id.to_u64()].targets = class.targets
+        }
+    }
 }
 
 priv fn check_annotations(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,

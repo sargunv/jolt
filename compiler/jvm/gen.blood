@@ -360,6 +360,8 @@ priv fn method_code(mut pool: Pool, mut names: Names, trees: Trees, owner: Name,
         mark_line(mut code, line_number(trees, body.end))
         emit(mut code, 0xb1, 0, VOID)?
     }
+    close_locals(mut code, 0)?
+    code.type_annotations.retain { use_site => !(use_site.site is .Local(_, 0, _)) }
     if !code.handlers.is_empty() {
         // A one-byte handler prologue consists solely of astore_n. It
         // cannot throw and needs no separate exception table entry.
@@ -368,6 +370,21 @@ priv fn method_code(mut pool: Pool, mut names: Names, trees: Trees, owner: Name,
         code.handlers.retain { h => h.end - h.start != 1 || !targets.contains(h.start) }
     }
     code
+}
+
+// A local variable type annotation covers the bytecode after the
+// initializing store through the end of this lexical scope (JVMS 4.7.20.1).
+priv fn close_locals(mut code: Code, base: u64) fails { Limit } {
+    let end = code.instructions.len()
+    if end > 65535 { fail .Code }
+    while !code.annotated_locals.is_empty() {
+        let last = code.annotated_locals.len() - 1
+        let i = code.annotated_locals[last]
+        let .Local(start, _, index) = code.type_annotations[i].site else { fail .Code }
+        if index.to_u64() < base { break }
+        code.type_annotations[i].site = .Local(start, end.to_u16() - start, index)
+        code.annotated_locals.truncate(last)
+    }
 }
 
 priv fn emit_block(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, result: Type, body: Block, keep_locals: bool = false) -> bool fails { Limit } {
@@ -390,6 +407,7 @@ priv fn emit_block(mut code: Code, mut pool: Pool, mut names: Names, trees: Tree
         code.pending_frame = true
         mark_line(mut code, line_number(trees, body.end))
     }
+    close_locals(mut code, base)?
     code.locals.truncate(base)
     code.mapping.truncate(mapping)
     abrupt
@@ -423,6 +441,13 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
             if var.init is .Some(init) {
                 emit_expr(mut code, mut pool, mut names, trees, init)?
                 local_access(mut code, ty, slot, true)?
+                if var.variable.annotations != 0 {
+                    if code.instructions.len() > 65535 { fail .Code }
+                    let first = code.type_annotations.len()
+                    let site = TypeSite.Local(code.instructions.len().to_u16(), 0, slot)
+                    collect_type_annotations(mut code.type_annotations, trees.annotations, var.variable.annotations, site, ty.rank)
+                    for i in first..code.type_annotations.len() { code.annotated_locals.push(i) }
+                }
                 code.locals[slot.to_u64()] = ty
                 if slots(ty) == 2 { code.locals[slot.to_u64() + 1] = VOID }
             } else { code.has_blank = true }
@@ -500,6 +525,7 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
                 drop_value(mut code, expr.ty)?
             }
         }
+        .ForEach(_) => fail .Code
         .Empty | .LocalClass(_) => {}
     }
     abrupt

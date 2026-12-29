@@ -646,6 +646,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
             }
             .Declare(var, _) => {
                 let v = var.variable
+                check_local_annotations(mut symbols, mut path, mut trees, mut log, mut env, v.annotations)?
                 if duplicate_local(symbols.nests, env, v.name) {
                     duplicate_variable(mut log, symbols, env, v)
                     continue
@@ -721,6 +722,11 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 env.yields.push(id)
                 abrupt = true
             }
+            .ForEach(index) => {
+                let loop_tree = trees.for_loops[index.to_u64()]
+                let scope = attr_foreach(mut symbols, mut path, mut trees, mut log, mut env, loop_tree)?
+                trees.statements[i].kind = .Block(scope)
+            }
             .Loop(condition, block, update) => {
                 if condition is .Some(cond) {
                     attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
@@ -729,16 +735,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                         abrupt = n != 0
                     }
                 } else { abrupt = true }
-                let saved = (env.breakable, env.continuable, env.has_break)
-                env.breakable = true
-                env.continuable = true
-                env.has_break = false
-                let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
-                let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, update)?
-                if env.has_break { abrupt = false }
-                env.breakable = saved.0
-                env.continuable = saved.1
-                env.has_break = saved.2
+                if attr_loop_body(mut symbols, mut path, mut trees, mut log, mut env, block, update)? { abrupt = false }
             }
             .Exec(id) => {
                 let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)?
@@ -768,6 +765,21 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     symbols.nests.local_types.truncate(types)
     if !shared { end_scope(mut env, slot, base) }
     abrupt
+}
+
+priv fn attr_loop_body(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, block: Block, update: Block) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let saved = (env.breakable, env.continuable, env.has_break)
+    env.breakable = true
+    env.continuable = true
+    env.has_break = false
+    let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
+    let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, update)?
+    let exits = env.has_break
+    env.breakable = saved.0
+    env.continuable = saved.1
+    env.has_break = saved.2
+    exits
 }
 
 priv fn end_scope(mut env: Env, slot: u16, base: u64) {

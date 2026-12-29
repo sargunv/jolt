@@ -292,6 +292,7 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
                 }
                 abrupt = true
             }
+            .ForEach(_) => log.error(s.pos, "jolt.unsupported", "unlowered enhanced for loop")
             .Empty | .LocalClass(_) => {}
         }
         if abrupt { break }

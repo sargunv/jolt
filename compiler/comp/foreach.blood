@@ -1,0 +1,160 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Lower.java, comp/Attr.java
+
+namespace jolt_compiler
+
+// JLS 14.14.2. The expression is evaluated once outside the scope of
+// the iteration variable. Hidden locals have slots but no source names.
+priv fn loop_temp(mut trees: Trees, mut setup: Vec<Statement>, slot: u16, pos: Position, name: Name, init: ExprId) -> ExprId {
+    let ty = expression(trees, init).ty
+    let variable = Parameter { pos, type_offset: pos.offset, name, ty, flags: 0 }
+    let decl = VarDecl { start: pos, variable, init: .Some(init) }
+    setup.push(Statement { pos, kind: .Declare(decl, slot) })
+    add_expr(mut trees, Expr { pos, kind: .Local(slot), ty })
+}
+
+priv fn loop_call(mut trees: Trees, mut names: Names, pos: Position, receiver: ExprId, owner: Name, interface: bool, label: str, ty: Type, descriptor: Option<Name> = .None) -> ExprId {
+    let method = Member { owner, flags: PUBLIC, name: names.intern(label), descriptor: descriptor ?? method_descriptor(mut names, [], ty), interface }
+    let args = Arguments { start: 0, end: 0 }
+    add_expr(mut trees, Expr { pos, kind: .Invoke(.Some(receiver), method, args), ty })
+}
+
+priv fn iterable_view(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, iterable: Name) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if type_variable(symbols.types, source) is .Some(index) {
+        for i in 0..symbols.types.variables[index.to_u64()].bounds.len() {
+            let bound = symbols.types.variables[index.to_u64()].bounds[i]
+            let site = as_super(mut symbols, mut path, bound, iterable)?
+            if site != ERROR { return site }
+        }
+        return ERROR
+    }
+    as_super(mut symbols, mut path, source, iterable)?
+}
+
+priv fn attr_foreach(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, loop_tree: ForEach) -> Block
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let iterable = loop_tree.iterable
+    let at = expression(trees, iterable).pos
+    let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, iterable)?
+    let expr = expression(trees, iterable)
+    let pos = if expr.kind is .CheckCast(_, _) { expr.pos } else { expression_start(expr) }
+    let v = loop_tree.variable
+    check_local_annotations(mut symbols, mut path, mut trees, mut log, mut env, v.annotations)?
+    if duplicate_local(symbols.nests, env, v.name) {
+        duplicate_variable(mut log, symbols, env, v)
+        return loop_tree.body
+    }
+    let target = if v.inferred { ERROR } else {
+        resolve_type(mut symbols, mut path, mut log, env.owner, env.package, v.ty, Position { file: pos.file, offset: v.type_offset })?
+    }
+    let slot = env.slot
+    let width: u16 = if source.rank == 0 { 1 } else { 3 }
+    if slot > std.u16.MAX - width {
+        log.error(pos, "limit.locals", "too many local variables")
+        return loop_tree.body
+    }
+    let setup: Vec<Statement> = []
+    let steps: Vec<Statement> = []
+    let temp = symbols.names.intern("")
+    let (condition, value) = if source.rank != 0 {
+        let array = loop_temp(mut trees, mut setup, slot, pos, temp, iterable)
+        let length = add_expr(mut trees, Expr { pos, kind: .Length(array), ty: INT })
+        let limit = loop_temp(mut trees, mut setup, slot + 1, pos, temp, length)
+        let zero = add_expr(mut trees, Expr { pos, kind: .Literal(.Integer(0)), ty: INT })
+        let index = loop_temp(mut trees, mut setup, slot + 2, pos, temp, zero)
+        let condition = add_expr(mut trees, Expr { pos, kind: .Binary(.Lt, index, limit), ty: BOOLEAN })
+        let update = add_expr(mut trees, Expr { pos, kind: .Update(index, 1, false), ty: INT })
+        steps.push(Statement { pos, kind: .Exec(update) })
+        let value = add_expr(mut trees, Expr { pos: at, kind: .Index(array, index), ty: component_type(source) })
+        (condition, value)
+    } else {
+        let owner = symbols.names.intern("java/lang/Iterable")
+        let site = iterable_view(mut symbols, mut path, source, owner)?
+        if site == ERROR {
+            if source != ERROR {
+                let text = type_text(symbols, source)
+                log.error(at, "foreach.not.applicable.to.type", "for-each not applicable to $text", "$text, (compiler.misc.type.req.array.or.iterable)")
+            }
+            return loop_tree.body
+        }
+        let object = Type { base: .Class(symbols.names.intern("java/lang/Object")) }
+        let captured = capture_type(mut symbols, site)
+        let element = if type_arguments(symbols.types, captured) is .Some(args) && !args.is_empty() { upper_bound(symbols.types, args[0]) } else { object }
+        let iterator = symbols.names.intern("java/util/Iterator")
+        let ty = Type { base: .Class(iterator) }
+        let .Class(erased) = source.base else { return loop_tree.body }
+        let needs_cast = !convertible(mut symbols, mut path, Type { base: source.base }, Type { base: .Class(owner) })?
+        let receiver = if needs_cast { add_expr(mut trees, Expr { pos, kind: .CheckCast(iterable, owner), ty: site }) } else { iterable }
+        let receiver_class = if needs_cast { owner } else { erased }
+        let interface = symbols.classes.get_view(receiver_class) is .Some(class) && class.flags & INTERFACE != 0
+        // The invocation uses the declared (possibly covariant) return
+        // descriptor. The hidden local always has type Iterator.
+        let name = symbols.names.intern("iterator")
+        let descriptor: Option<Name> = .None
+        for id in methods_named(mut symbols, mut path, receiver_class, name)? {
+            let method = method_at(symbols.classes.values_view(), id)
+            if method.params.is_empty() { descriptor = .Some(method.descriptor); break }
+        }
+        let init = loop_call(mut trees, mut symbols.names, pos, receiver, receiver_class, interface, "iterator", ty, descriptor)
+        let cursor = loop_temp(mut trees, mut setup, slot, pos, temp, init)
+        let condition = loop_call(mut trees, mut symbols.names, pos, cursor, iterator, true, "hasNext", BOOLEAN)
+        let next = loop_call(mut trees, mut symbols.names, pos, cursor, iterator, true, "next", object)
+        if v.inferred { target = element }
+        let cast = if reference(target) { target } else { element }
+        if target != ERROR && !convertible(mut symbols, mut path, element, target)? && !boxing_conversion(mut symbols, mut path, element, target)? {
+            report_conversion(mut log, symbols, ConversionFailure { pos: at, source: element, target })
+            return loop_tree.body
+        }
+        let value = if cast.base == object.base && cast.rank == 0 { next } else {
+            let name = if cast.rank != 0 { field_descriptor(mut symbols.names, cast) }
+                else if cast.base is .Class(name) { name } else { return loop_tree.body }
+            add_expr(mut trees, Expr { pos, kind: .CheckCast(next, name), ty: cast })
+        }
+        (condition, value)
+    }
+    if v.inferred { target = project_type(mut symbols, expression(trees, value).ty) }
+    else { assign(mut trees, mut log, mut symbols, mut path, value, target)? }
+    let index = slot + width
+    if index > std.u16.MAX - slots(target) {
+        log.error(v.pos, "limit.locals", "too many local variables")
+        return loop_tree.body
+    }
+    v.ty = target
+    let base = env.locals.len()
+    env.slot = index + slots(target)
+    env.locals.insert(v.name, Local { pos: v.pos, index, ty: target, readonly: v.flags & FINAL != 0 })
+    let update = finish_block(mut trees, move steps, pos, pos)
+    let _ = attr_loop_body(mut symbols, mut path, mut trees, mut log, mut env, loop_tree.body, update)?
+    end_scope(mut env, slot, base)
+    let variable = VarDecl { start: pos, variable: v, init: .Some(value) }
+    let body = finish_block(mut trees, [
+        Statement { pos, kind: .Declare(variable, index) },
+        Statement { pos, kind: .Block(loop_tree.body) }
+    ], pos, loop_tree.body.end)
+    setup.push(Statement { pos, kind: .Loop(.Some(condition), body, update) })
+    finish_block(mut trees, move setup, pos, loop_tree.body.end)
+}

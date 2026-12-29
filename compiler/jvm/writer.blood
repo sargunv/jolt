@@ -91,7 +91,7 @@ priv fn Writer.count(mut w: Writer, n: u64) fails { Limit } {
     w.body.push_u16_be(n.to_u16())
 }
 
-priv fn Writer.code(mut w: Writer, mut names: Names, code: Code) fails { Limit } {
+priv fn Writer.code(mut w: Writer, mut names: Names, code: Code, annotations: Annotations) fails { Limit } {
     if code.instructions.len() > 65535 { fail .Code }
     let start = w.attribute(mut names, "Code")?
     w.body.push_u16_be(code.max_stack)
@@ -107,7 +107,8 @@ priv fn Writer.code(mut w: Writer, mut names: Names, code: Code) fails { Limit }
     }
     let attributes: u16 = if code.lines.is_empty() { 0 } else { 1 }
     if !code.frames.is_empty() { attributes += 1 }
-    w.body.push_u16_be(attributes)
+    let count_at = w.body.len()
+    w.body.push_u16_be(0)
     if !code.lines.is_empty() {
         let at = w.attribute(mut names, "LineNumberTable")?
         w.count(code.lines.len())?
@@ -118,6 +119,8 @@ priv fn Writer.code(mut w: Writer, mut names: Names, code: Code) fails { Limit }
         w.finish(at)
     }
     if !code.frames.is_empty() { w.stack_maps(mut names, code)? }
+    attributes += w.type_annotations(mut names, annotations, code.type_annotations)?
+    w.body.put_u16_be(count_at, attributes)
     w.finish(start)
 }
 
@@ -153,7 +156,7 @@ priv fn Writer.members(mut w: Writer, mut names: Names, info: ClassInfo, annotat
         if !method.parameters.is_empty() { count += 1 }
         let count_at = w.body.len()
         w.body.push_u16_be(0)
-        if method.code is .Some(code) { w.code(mut names, code)? }
+        if method.code is .Some(code) { w.code(mut names, code, annotations)? }
         if !method.exceptions.is_empty() {
             let at = w.attribute(mut names, "Exceptions")?
             w.count(method.exceptions.len())?
@@ -538,6 +541,13 @@ priv fn Writer.type_annotations(mut w: Writer, mut names: Names, store: Annotati
             match item.site {
                 .Field => w.body.push_byte(0x13)
                 .Return => w.body.push_byte(0x14)
+                .Local(pc, length, slot) => {
+                    w.body.push_byte(0x40)
+                    w.body.push_u16_be(1)
+                    w.body.push_u16_be(pc)
+                    w.body.push_u16_be(length)
+                    w.body.push_u16_be(slot)
+                }
                 .Parameter(index) => { w.body.push_byte(0x16); w.body.push_byte(index) }
             }
             w.body.push_byte(item.rank)
