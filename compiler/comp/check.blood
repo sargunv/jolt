@@ -128,7 +128,7 @@ priv fn check_bodies(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl) {
     warn_strictfp(mut log, decl.pos, decl.flags)
     for i in 0..decl.methods.len() {
         let method = decl.methods[i]
-        if method.record_method == .ObjectMethod { continue }
+        if method.role is .ObjectMethod | .EnumValues | .EnumLookup { continue }
         let flags = class.methods[i].flags
         warn_strictfp(mut log, method.pos, method.flags)
         if flags & ABSTRACT != 0 && decl.flags & ABSTRACT == 0 {

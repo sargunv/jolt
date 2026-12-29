@@ -326,9 +326,10 @@ priv fn line_number(trees: Trees, pos: Position) -> u64 {
     trees.lines[pos.file.to_u64()].number(pos.offset)
 }
 
-priv fn method_code(mut pool: Pool, mut names: Names, trees: Trees, owner: Name, method: MethodSymbol, body: Block, outer: Option<Name>, captures: [Capture]) -> Code fails { Limit } {
+priv fn method_code(mut pool: Pool, mut names: Names, trees: Trees, owner: Name, method: MethodSymbol, body: Block, outer: Option<Name>, captures: [Capture], enum_ctor: bool) -> Code fails { Limit } {
     let locals: u16 = if method.flags & STATIC == 0 { 1 } else { 0 }
     if outer.is_some() { locals += 1 }
+    if enum_ctor { locals += 2 }
     for param in method.params { locals += slots(param) }
     let code = Code { max_locals: locals, capture_base: locals }
     for capture in captures { code.max_locals += slots(capture.ty) }
@@ -338,6 +339,10 @@ priv fn method_code(mut pool: Pool, mut names: Names, trees: Trees, owner: Name,
         code.locals.push(Type { base })
     }
     if outer is .Some(name) { reserve_local(mut code, Type { base: .Class(name) }, true) }
+    if enum_ctor {
+        reserve_local(mut code, Type { base: .Class(names.intern("java/lang/String")) }, true)
+        reserve_local(mut code, INT, true)
+    }
     if method.lambda_captures.is_some() { code.capture_base = code.locals.len().to_u16() }
     let logical = 1u16
     for i in 0..method.params.len() {
@@ -505,7 +510,7 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
     // Lowering substitutes unqualified constants from enclosing scopes
     // before generating any method, retaining each declaring type.
     for owner in class.constant_owners { let _ = pool.put(names, .Class(owner))? }
-    let flags = decl.flags & (PUBLIC | FINAL | ABSTRACT | INTERFACE | ANNOTATION)
+    let flags = decl.flags & (PUBLIC | FINAL | ABSTRACT | INTERFACE | ANNOTATION | ENUM)
     let info = ClassInfo { components: decl.components, annotations: decl.annotations, signature: class.signature, name: decl.binary, flags, source: decl.source, parent: class.parent }
     if flags & INTERFACE == 0 { info.flags |= SUPER }
     if decl.flags & PROTECTED != 0 { info.flags |= PUBLIC }
@@ -559,13 +564,21 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
             item.descriptor = constructor_descriptor(mut names, outer, captures, method.descriptor)
             if !captures.is_empty() && item.signature.is_none() { item.signature = .Some(method.descriptor) }
         }
-        if outer.is_some() {
-            let extra: u16 = if decl.flags & PRIVATE != 0 { SYNTHETIC } else { 0x8000 }
+        if declaration.role == .EnumLookup {
+            item.parameters.push((.None, MANDATED))
+        } else if ctor && decl.flags & ENUM != 0 {
+            if item.signature.is_none() { item.signature = .Some(method.descriptor) }
+            item.descriptor = enum_descriptor(mut names, method.descriptor)
+            item.parameters.push((.None, SYNTHETIC))
+            item.parameters.push((.None, SYNTHETIC))
+            for p in declaration.params { item.parameters.push((.None, p.flags & FINAL)) }
+        } else if outer.is_some() {
+            let extra: u16 = if decl.flags & PRIVATE != 0 { SYNTHETIC } else { MANDATED }
             item.parameters.push((.None, FINAL | extra))
             for p in decl.methods[i].params { item.parameters.push((.None, p.flags & FINAL)) }
             for _ in captures { item.parameters.push((.None, FINAL | SYNTHETIC)) }
-        } else if declaration.record_method is .Implicit | .Compact | .Canonical {
-            let mandated: u16 = if declaration.record_method == .Compact { 0x8000 } else { 0 }
+        } else if declaration.role is .Implicit | .Compact | .Canonical {
+            let mandated: u16 = if declaration.role == .Compact { MANDATED } else { 0 }
             for p in declaration.params { item.parameters.push((.Some(p.name), (p.flags & FINAL) | mandated)) }
         } else if method.flags & BRIDGE != 0 {
             for j in 0..method.params.len() {
@@ -577,18 +590,18 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
     }
     // Pool slots follow code generation order. The class file lists
     // record constructors first, in declaration order.
-    let order = record_code_order(decl)
+    let order = if decl.flags & ENUM != 0 { enum_code_order(decl) } else { record_code_order(decl) }
     for step in 0..class.methods.len() {
         let i = if order.is_empty() { step } else { order[step] }
         let declaration = decl.methods[i]
         let method = class.methods[i]
-        if declaration.record_method == .ObjectMethod {
+        if declaration.role == .ObjectMethod {
             info.methods[i].code = .Some(record_object_method(mut pool, mut names, class, decl.components ?? 0, method, line_number(trees, decl.pos))?)
         } else if declaration.body is .Some(body) {
             let ctor = names.text(method.name) == "<init>"
             let outer: Option<Name> = if ctor { enclosing_type(nests, decl.binary) } else { .None }
             let captures: [Capture] = class.captures[0..if ctor { class.captures.len() } else { 0 }]
-            info.methods[i].code = .Some(method_code(mut pool, mut names, trees, decl.binary, method, body, outer, captures)?)
+            info.methods[i].code = .Some(method_code(mut pool, mut names, trees, decl.binary, method, body, outer, captures, ctor && decl.flags & ENUM != 0)?)
         }
     }
     if decl.components.is_some() {
@@ -600,6 +613,7 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
         }
         info.methods.append_move(move others)
     }
+    if decl.flags & ENUM != 0 { order_enum_methods(mut info, decl) }
     write_class(mut names, move pool, info, nests, trees.annotations)?
 }
 
@@ -745,7 +759,7 @@ priv fn record_code_order(decl: ClassDecl) -> Vec<u64> {
     let order: Vec<u64> = []
     for phase in 0..3 {
         for i in 0..decl.methods.len() {
-            let stage: u64 = match decl.methods[i].record_method {
+            let stage: u64 = match decl.methods[i].role {
                 .Implicit => 0
                 .ObjectMethod | .Accessor => 2
                 _ => 1
@@ -754,4 +768,36 @@ priv fn record_code_order(decl: ClassDecl) -> Vec<u64> {
         }
     }
     order
+}
+
+// Lowering builds the array helper before any other enum code. In
+// the class file it follows source methods and their bridges.
+priv fn enum_code_order(decl: ClassDecl) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let helper = for i in 0..decl.methods.len() {
+        if decl.methods[i].role == .EnumArray { break i }
+    } else { return [] }
+    order.push(helper)
+    for i in 0..helper { order.push(i) }
+    for i in helper + 1..decl.methods.len() {
+        if decl.methods[i].flags & BRIDGE != 0 { order.push(i) }
+    }
+    for i in helper + 1..decl.methods.len() {
+        if decl.methods[i].flags & BRIDGE == 0 { order.push(i) }
+    }
+    order
+}
+
+priv fn order_enum_methods(mut info: ClassInfo, decl: ClassDecl) {
+    let all = std.mem.take(mut info.methods)
+    let later: Vec<MethodInfo> = []
+    let after = false
+    let i = 0u64
+    for method in move all {
+        if decl.methods[i].role == .EnumArray { after = true }
+        if after && method.flags & BRIDGE == 0 { later.push(move method) }
+        else { info.methods.push(move method) }
+        i += 1
+    }
+    info.methods.append_move(move later)
 }

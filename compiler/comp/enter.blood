@@ -105,8 +105,8 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
     let methods: Vec<MethodSymbol> = []
     let interface = decl.flags & INTERFACE != 0
     let access = if symbols.nests.inner.contains(decl.binary) { ACCESS | STATIC } else { PUBLIC }
-    check_flags(mut log, decl.pos, decl.flags, access | FINAL | ABSTRACT | STRICTFP | INTERFACE | ANNOTATION)
-    let field_mask = if interface { PUBLIC | STATIC | FINAL } else { ACCESS | STATIC | FINAL | TRANSIENT | VOLATILE }
+    check_flags(mut log, decl.pos, decl.flags, access | FINAL | ABSTRACT | STRICTFP | INTERFACE | ANNOTATION | ENUM)
+    let field_mask = if interface { PUBLIC | STATIC | FINAL } else { ACCESS | STATIC | FINAL | TRANSIENT | VOLATILE | ENUM }
     let variables: Map<Name, Position> = Map.new()
     let signatures: Map<(Name, Name), u64> = Map.new()
     let generic_methods: Map<Name, Vec<u64>> = Map.new()
@@ -115,6 +115,13 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
             .Field(i) => {
                 let var = decl.fields[i].variable
                 let ty = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, var.ty, Position { file: decl.pos.file, offset: var.type_offset })?
+                if var.flags & STATIC != 0 && decl.type_params.start != decl.type_params.end &&
+                    ty.base is .Class(binary) && enclosing_type(symbols.nests, binary).is_some() &&
+                    var.ty.base is .Class(simple) && symbols.nests.inner.lookup(binary) is .Some(inner) && inner.simple == simple {
+                    let name = class_text(symbols, binary)
+                    log.error(Position { file: var.pos.file, offset: var.type_offset }, "non-static.cant.be.ref",
+                        "non-static class $name cannot be referenced from a static context", "kindname.class, $name")
+                }
                 check_flags(mut log, var.pos, var.flags, field_mask)
                 let flags = if interface { field_mask } else { var.flags & field_mask }
                 if variables.lookup(var.name) is .Some(first) {
@@ -152,6 +159,10 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
                 let result = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, method.result, Position { file: decl.pos.file, offset: method.result_offset })?
                 let signature = method_descriptor(mut symbols.names, params, result)
                 let flags = method_flags(mut log, symbols.names, method, interface, decl.components.is_some())
+                if decl.flags & ENUM != 0 && symbols.names.text(method.name) == "<init>" {
+                    check_flags(mut log, method.pos, method.flags, PRIVATE)
+                    flags |= PRIVATE
+                }
                 if decl.flags & ANNOTATION != 0 && method.flags & DEFAULT != 0 {
                     log.error(method.pos, "mod.not.allowed.here", "modifier default not allowed here", "default")
                     if method.body is .Some(body) { log.error(opening(body), "intf.meth.cant.have.body", "annotation elements cannot have bodies") }
@@ -206,7 +217,7 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
 
 priv fn duplicate_member(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl, pos: Position, kind: str, name: str) {
     let owner = class_text(symbols, decl.binary)
-    let tag = if decl.components.is_some() { "record" } else if decl.flags & INTERFACE == 0 { "class" } else { "interface" }
+    let tag = if decl.flags & ENUM != 0 { "enum" } else if decl.components.is_some() { "record" } else if decl.flags & INTERFACE == 0 { "class" } else { "interface" }
     log.error(pos, "already.defined", "$kind $name is already defined in $tag $owner", "kindname.$kind, $name, kindname.$tag, $owner")
 }
 

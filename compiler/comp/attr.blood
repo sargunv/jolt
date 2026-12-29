@@ -352,7 +352,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     trees.expressions[id.index.to_u64()] = expression(trees, outer)
                     return site
                 }
-                if symbols.nests.members.lookup((owner, name)) is .Some(binary) {
+                if member_type(symbols, mut log, owner, name, expr.pos) is .Some(binary) {
                     let ty = Type { base: .Class(binary) }
                     trees.expressions[id.index.to_u64()] = Expr { pos: expr.pos, ty, kind: .Type(binary) }
                     return ty
@@ -407,7 +407,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     let qualifier = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver)?
                     let .Class(outer) = qualifier.base else { return ERROR }
                     let .Class(simple) = ty.base else { return ERROR }
-                    let .Some(binary) = symbols.nests.members.lookup((outer, simple)) else {
+                    let .Some(binary) = member_type(symbols, mut log, outer, simple, expr.pos) else {
                         missing_member(mut log, symbols.names, expr.pos, "class", simple, outer)
                         return ERROR
                     }
@@ -435,6 +435,12 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 }
             }
             let name = symbols.names.intern("<init>")
+            let args = if target is .Super && symbols.classes.get_view(env.owner) is .Some(class) && class.flags & ENUM != 0 {
+                if expr.start != std.u32.MAX {
+                    log.error(expression_start(expr), "call.to.super.not.allowed.in.enum.ctor", "call to super not allowed in enum constructor")
+                }
+                enum_arguments(mut trees, mut symbols.names, expr.pos, args, .None)
+            } else { args }
             let params = attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)?
             let call = call_site(mut symbols, mut path, mut log, mut trees, env, id, expr.pos, site, ERROR)?
             call.super_call = target is .Super
@@ -567,13 +573,14 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             owner: decl.binary
             package: decl.package
             method: i
-            compact: if method.record_method == .Compact { .Some(method.pos) } else { .None }
+            compact: if method.role == .Compact { .Some(method.pos) } else { .None }
             result: signature.result
             is_static
             early: symbols.names.text(method.name) == "<init>"
             constructor: symbols.names.text(method.name) == "<init>"
         }
-        let slot: u16 = if is_static { 0 } else if env.constructor && enclosing_type(symbols.nests, decl.binary).is_some() { 2 } else { 1 }
+        let slot: u16 = if is_static { 0 } else if env.constructor && decl.flags & ENUM != 0 { 3 }
+            else if env.constructor && enclosing_type(symbols.nests, decl.binary).is_some() { 2 } else { 1 }
         for j in 0..method.params.len() {
             let p = method.params[j]
             let ty = signature.params[j]

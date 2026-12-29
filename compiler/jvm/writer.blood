@@ -227,6 +227,7 @@ priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: N
         w.finish(at)
         count += 1
     }
+    let before_nest = w.pool.indices.len()
     if w.nest(mut names, nests, info.name)? { count += 1 }
     if info.components is .Some(n) {
         let at = w.attribute(mut names, "Record")?
@@ -246,7 +247,7 @@ priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: N
         count += 1
     }
     if bootstrap { w.bootstrap_methods(mut names)?; count += 1 }
-    if w.inner_classes(mut names, nests, info, bootstrap)? { count += 1 }
+    if w.inner_classes(mut names, nests, info, bootstrap, before_nest)? { count += 1 }
     w.body.put_u16_be(count_at, count)
     let out = std.bytes.Bytes.new()
     out.push_u32_be(0xcafebabe)
@@ -357,14 +358,23 @@ priv fn Writer.nest(mut w: Writer, mut names: Names, nests: Nests, name: Name) -
             w.constant(names, .Class(current))?
             size += 1
         }
-        if nests.children.get_view(current) is .Some(children) {
-            for child in children { pending.push(child) }
-        }
+        push_children(nests, current, mut pending)
     }
     if size > 65535 { fail .Members }
     w.body.put_u16_be(count, size.to_u16())
     w.finish(at)
     true
+}
+
+// javac enters member classes before local classes, each in reverse
+// declaration order. A stack gives both attributes the same ordering.
+priv fn push_children(nests: Nests, owner: Name, mut pending: Vec<Name>) {
+    let .Some(children) = nests.children.get_view(owner) else { return }
+    for local in [true, false] {
+        for child in children {
+            if nests.inner.lookup(child) is .Some(inner) && inner.local == local { pending.push(child) }
+        }
+    }
 }
 
 priv fn enter_inner(nests: Nests, mut entries: Map<Name, Inner>, name: Name) {
@@ -377,14 +387,18 @@ priv fn enter_inner(nests: Nests, mut entries: Map<Name, Inner>, name: Name) {
 // JVMS 4.7.6. Record each referenced inner class once, in pool order,
 // with its enclosing class first. A descriptor can also be the sole
 // reference to an inner type.
-priv fn Writer.inner_classes(mut w: Writer, mut names: Names, nests: Nests, info: ClassInfo, bootstrap: bool) -> bool fails { Limit } {
+priv fn Writer.inner_classes(mut w: Writer, mut names: Names, nests: Nests, info: ClassInfo, bootstrap: bool, before_nest: u64) -> bool fails { Limit } {
     let entries: Map<Name, Inner> = Map.new()
     if !nests.inner.is_empty() {
-        for key in w.pool.indices.keys_view() {
+        let keys = w.pool.indices.keys_view()
+        for key in keys[0..before_nest] {
             if key is .Class(name) { enter_inner(nests, mut entries, name) }
         }
-        if nests.children.get_view(info.name) is .Some(children) {
-            for i in 0..children.len() { enter_inner(nests, mut entries, children[children.len() - 1 - i]) }
+        let direct: Vec<Name> = []
+        push_children(nests, info.name, mut direct)
+        while (try direct.pop()).ok() is .Some(name) { enter_inner(nests, mut entries, name) }
+        for key in keys[before_nest..keys.len()] {
+            if key is .Class(name) { enter_inner(nests, mut entries, name) }
         }
         for name in info.declared_types { enter_inner(nests, mut entries, name) }
     }
@@ -401,7 +415,7 @@ priv fn Writer.inner_classes(mut w: Writer, mut names: Names, nests: Nests, info
         w.constant(names, .Class(entries.keys_view()[i]))?
         if inner.local { w.body.push_u16_be(0) } else { w.constant(names, .Class(inner.owner))? }
         w.constant(names, .Utf8(inner.simple))?
-        w.body.push_u16_be(inner.flags & (ACCESS | STATIC | FINAL | INTERFACE | ABSTRACT | ANNOTATION | SYNTHETIC))
+        w.body.push_u16_be(inner.flags & (ACCESS | STATIC | FINAL | INTERFACE | ABSTRACT | ANNOTATION | SYNTHETIC | ENUM))
     }
     w.finish(at)
     true

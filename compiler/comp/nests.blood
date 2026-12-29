@@ -32,7 +32,10 @@ priv fn nest_host(nests: Nests, name: Name) -> Name {
 
 priv fn register_inner(mut nests: Nests, name: Name, inner: Inner) {
     nests.inner.insert(name, inner)
-    if !inner.local { nests.members.insert((inner.owner, inner.simple), name) }
+    if !inner.local {
+        let _ = nests.member_names.insert(inner.simple)
+        nests.members.insert((inner.owner, inner.simple), name)
+    }
     if !nests.children.contains(inner.owner) { nests.children.insert(inner.owner, []) }
     if nests.children.index_of_opt(inner.owner) is .Some(index) {
         let children = nests.children.values_view_mut()
@@ -149,4 +152,35 @@ priv fn lower_enclosing(mut symbols: Symbols, mut trees: Trees, mut decl: ClassD
         }
         decl.methods[i].body = .Some(finish_block(mut trees, move items, opening(body), body.end))
     }
+}
+
+// Member types inherited from a superclass or interface take precedence
+// over names in lexically enclosing classes. Visit each base only once.
+priv fn member_type(symbols: Symbols, mut log: Diagnostics, owner: Name, name: Name, pos: Position) -> Option<Name> {
+    if !symbols.nests.member_names.contains(name) { return .None }
+    if symbols.nests.members.lookup((owner, name)) is .Some(member) { return .Some(member) }
+    let pending: Vec<Name> = [owner]
+    let seen: Set<Name> = Set.new()
+    let found: Option<Name> = .None
+    while (try pending.pop()).ok() is .Some(current) {
+        if !seen.insert(current) { continue }
+        let .Some(class) = symbols.classes.get_view(current) else { continue }
+        if current != owner && symbols.nests.members.lookup((current, name)) is .Some(member) {
+            let .Some(inner) = symbols.nests.inner.lookup(member) else { continue }
+            if inner.flags & PRIVATE != 0 { continue }
+            if found is .Some(other) && symbols.nests.inner.lookup(other) is .Some(prior) {
+                let label = symbols.names.text(name)
+                let a = class_text(symbols, prior.owner)
+                let b = class_text(symbols, current)
+                log.error(pos, "ref.ambiguous", "reference to $label is ambiguous",
+                    "$label, kindname.class, $a.$label, $a, kindname.class, $b.$label, $b")
+                return found
+            }
+            found = .Some(member)
+            continue
+        }
+        for i in 0..class.interfaces.len() { pending.push(class.interfaces[class.interfaces.len() - i - 1]) }
+        if class.parent is .Some(parent) { pending.push(parent) }
+    }
+    found
 }

@@ -157,12 +157,14 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
     let annotation = t.kind(item) == .AnnotationInterfaceDeclaration
     let interface = annotation || t.kind(item) == .InterfaceDeclaration
     let record = t.kind(item) == .RecordDeclaration
-    let keyword: jolt.Field = if record { .RecordKeyword } else if interface { .InterfaceKeyword } else { .ClassKeyword }
+    let enumeration = t.kind(item) == .EnumDeclaration
+    let keyword: jolt.Field = if record { .RecordKeyword } else if enumeration { .EnumKeyword } else if interface { .InterfaceKeyword } else { .ClassKeyword }
     let pos = parser.position(t.child(item, keyword))
     let flags = parser.modifiers(mut ctx.log, item)
     let annotations = parser.annotations(mut ctx, item)
     if interface { flags |= INTERFACE | ABSTRACT }
     if record { flags |= FINAL }
+    if enumeration { flags |= ENUM | FINAL }
     if annotation {
         flags |= ANNOTATION
         if local { ctx.log.error(pos, "annotation.decl.not.allowed.here", "annotation declaration not allowed here") }
@@ -173,7 +175,7 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
     }
     if outer is .Some(owner) {
         if in_interface { flags |= PUBLIC | STATIC }
-        if interface || record { flags |= STATIC }
+        if interface || record || enumeration { flags |= STATIC }
         let nests = ctx.symbols.nests
         let host = nest_host(nests, owner)
         register_inner(mut ctx.symbols.nests, binary, Inner { owner, host, simple, flags, local })
@@ -190,6 +192,7 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
         let base = ctx.symbols.names.intern("java/lang/annotation/Annotation")
         decl.bases.push(Supertype { pos, ty: Type { base: .Class(base) }, interface: true })
     }
+    if enumeration { p.enum_header(mut ctx, mut decl, t.child(item, .Body)) }
     if record {
         let base = ctx.symbols.names.intern("java/lang/Record")
         decl.bases.push(Supertype { pos, ty: Type { base: .Class(base) }, interface: false })
@@ -223,13 +226,13 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
     if !interface && !record && !p.has_entry(start, end, .ConstructorDeclaration) {
         let init = ctx.symbols.names.intern("<init>")
         let block = p.constructor_body(mut ctx, .Empty, pos)
-        decl.definitions.push(.Method(0))
-        decl.methods.push(MethodDecl { pos, flags: flags & ACCESS, name: init, result: VOID, body: .Some(block) })
+        decl.definitions.push(.Method(decl.methods.len()))
+        decl.methods.push(MethodDecl { pos, flags: if enumeration { PRIVATE } else { flags & ACCESS }, name: init, result: VOID, body: .Some(block) })
     }
     for i in start..end {
         let member = t.slots[i].child
         match t.kind(member) {
-            .ClassDeclaration | .InterfaceDeclaration | .AnnotationInterfaceDeclaration | .RecordDeclaration => {
+            .ClassDeclaration | .InterfaceDeclaration | .AnnotationInterfaceDeclaration | .RecordDeclaration | .EnumDeclaration => {
                 p.class_decl(mut ctx, member, package, source, .Some(binary), interface)
                 decl.definitions.push(.Member(ctx.classes.len() - 1))
             }
@@ -240,7 +243,7 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
                 decl.definitions.push(.Method(decl.methods.len()))
                 let method = p.method(mut ctx, member)
                 if t.kind(member) == .CompactConstructorDeclaration {
-                    method.record_method = .Compact
+                    method.role = .Compact
                     method.params = component_parameters(decl)
                     method.varargs = decl.component_varargs
                 }
@@ -253,9 +256,15 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
             .FieldDeclaration => {
                 let first = decl.fields.len()
                 p.variables(mut ctx, member, mut decl.fields, interface)
+                if record && first < decl.fields.len() && decl.fields[first].variable.flags & STATIC == 0 {
+                    ctx.log.error(decl.fields[first].variable.pos, "record.cannot.declare.instance.fields", "records cannot declare instance fields")
+                }
                 for j in first..decl.fields.len() { decl.definitions.push(.Field(j)) }
             }
             .StaticInitializer | .InstanceInitializer => {
+                if record && t.kind(member) == .InstanceInitializer {
+                    ctx.log.error(p.position(member), "instance.initializer.not.allowed.in.records", "instance initializer not allowed in record")
+                }
                 let saved = ctx.static_boundary
                 if t.kind(member) == .StaticInitializer { ctx.static_boundary = ctx.variables.len() }
                 let block = p.block(mut ctx, t.child(member, .Body))
@@ -306,7 +315,7 @@ priv fn parse_unit(mut ctx: Context, file: u32, source: Source) {
                 let is_static = tree.child(item, .StaticKeyword) != .Empty
                 ctx.symbols.imports[file.to_u64()].clauses.push(Import { pos: p.position(node), owner, member, is_static })
             }
-            .ClassDeclaration | .InterfaceDeclaration | .AnnotationInterfaceDeclaration | .RecordDeclaration => p.class_decl(mut ctx, item, package, name)
+            .ClassDeclaration | .InterfaceDeclaration | .AnnotationInterfaceDeclaration | .RecordDeclaration | .EnumDeclaration => p.class_decl(mut ctx, item, package, name)
             .EmptyDeclaration => {}
             _ => p.unsupported(mut ctx.log, item)
         }
@@ -591,7 +600,7 @@ priv fn Parser.statement(p: Parser, mut ctx: Context, mut items: Vec<Statement>,
         .LocalClassOrInterfaceDeclaration => {
             let .Some((owner, package, source)) = p.enclosing else { p.unsupported(mut ctx.log, node); return }
             let item = t.child(node, .Declaration)
-            if !(t.kind(item) is .ClassDeclaration | .InterfaceDeclaration | .AnnotationInterfaceDeclaration | .RecordDeclaration) { p.unsupported(mut ctx.log, item); return }
+            if !(t.kind(item) is .ClassDeclaration | .InterfaceDeclaration | .AnnotationInterfaceDeclaration | .RecordDeclaration | .EnumDeclaration) { p.unsupported(mut ctx.log, item); return }
             p.class_decl(mut ctx, item, package, source, .Some(owner), false, true)
             .LocalClass(ctx.classes.len() - 1)
         }
@@ -749,7 +758,7 @@ priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut va
         let variable = Parameter {
             annotations
             inferred
-            type_offset: p.position(t.child(item, .Type)).offset
+            type_offset: p.type_position(type_node).offset
             pos: p.position(token)
             name: p.identifier(token, mut ctx.symbols.names)
             flags
@@ -1017,7 +1026,8 @@ priv fn Parser.witnesses(p: Parser, mut ctx: Context, id: ExprId, list: jolt.Ele
 
 priv fn Parser.annotations(p: Parser, mut ctx: Context, item: jolt.Element) -> u32 {
     let t = p.tree
-    let (a, b) = t.bounds(t.child(item, .Modifiers))
+    let list: jolt.Field = if t.kind(item) == .EnumConstant { .Annotations } else { .Modifiers }
+    let (a, b) = t.bounds(t.child(item, list))
     let ids: Vec<u32> = []
     for i in a..b {
         let node = t.slots[i].child
@@ -1082,4 +1092,38 @@ priv fn Parser.named_type(p: Parser, mut ctx: Context, item: jolt.Element, text:
         }
     }
     return Type { base: .Class(name), form }
+}
+
+// JLS 8.9.3. The constants and the two public methods take part in
+// ordinary member lookup, including duplicate declaration checks.
+priv fn Parser.enum_header(p: Parser, mut ctx: Context, mut decl: ClassDecl, body: jolt.Element) {
+    let pos = decl.pos
+    let ty = Type { base: .Class(decl.binary) }
+    let parent = ctx.symbols.names.intern("java/lang/Enum")
+    let form = intern_form(mut ctx.symbols.types, .Applied([ty]))
+    decl.bases.push(Supertype { pos, ty: Type { base: .Class(parent), form }, interface: false })
+    let t = p.tree
+    let (a, b) = t.bounds(t.child(body, .Constants))
+    for i in a..b {
+        let item = t.slots[i].child
+        if t.kind(item) != .EnumConstant { continue }
+        let id = t.child(item, .Name)
+        let at = p.position(id)
+        let name = p.identifier(id, mut ctx.symbols.names)
+        if t.child(item, .Body) != .Empty { p.unsupported(mut ctx.log, t.child(item, .Body)) }
+        let args = p.args(mut ctx, item)
+        let init = add_expr(mut ctx.trees, Expr { pos: at, kind: .Constructor(.New(ty, .None), args) })
+        let variable = Parameter { name, pos: at, type_offset: at.offset, ty, flags: PUBLIC | STATIC | FINAL | ENUM, annotations: p.annotations(mut ctx, item) }
+        decl.definitions.push(.Field(decl.fields.len()))
+        decl.fields.push(VarDecl { start: p.position(item), variable, init: .Some(init) })
+    }
+    let flags = PUBLIC | STATIC
+    let values = ctx.symbols.names.intern("values")
+    let lookup = ctx.symbols.names.intern("valueOf")
+    let string = Type { base: .Class(ctx.symbols.names.intern("java/lang/String")) }
+    let param = Parameter { name: ctx.symbols.names.intern("name"), pos, type_offset: pos.offset, ty: string, flags: 0 }
+    decl.definitions.push(.Method(decl.methods.len()))
+    decl.methods.push(MethodDecl { pos, name: values, flags, role: .EnumValues, result: Type { base: ty.base, rank: 1 } })
+    decl.definitions.push(.Method(decl.methods.len()))
+    decl.methods.push(MethodDecl { pos, name: lookup, flags, role: .EnumLookup, result: ty, params: [param] })
 }

@@ -1,0 +1,178 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2003, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Lower.java, comp/TypeEnter.java
+
+namespace jolt_compiler
+
+priv fn enum_descriptor(mut names: Names, desc: Name) -> Name {
+    let text = names.text(desc)
+    let descriptor = "(Ljava/lang/String;I${text[1..text.len()]}"
+    names.intern(descriptor)
+}
+
+// The name and ordinal pass unchanged through every this(...) and
+// super(...) call. Only a constant initializer supplies literal values.
+priv fn enum_arguments(mut trees: Trees, mut names: Names, pos: Position, args: Arguments, constant: Option<(Name, u32)>) -> Arguments {
+    let string = Type { base: .Class(names.intern("java/lang/String")) }
+    let name: ExprKind = if constant is .Some((label, _)) { .Literal(.String(label)) } else { .Local(1) }
+    let ordinal: ExprKind = if constant is .Some((_, index)) { .Literal(.Integer(index)) } else { .Local(2) }
+    let first = add_expr(mut trees, Expr { pos, kind: name, ty: string })
+    let second = add_expr(mut trees, Expr { pos, kind: ordinal, ty: INT })
+    let start = trees.arguments.len().to_u32()
+    trees.arguments.push(first)
+    trees.arguments.push(second)
+    for i in args.start..args.end { trees.arguments.push(trees.arguments[i.to_u64()]) }
+    Arguments { start, end: trees.arguments.len().to_u32() }
+}
+
+priv fn enum_call(mut trees: Trees, mut names: Names, id: ExprId, constant: Option<(Name, u32)>) {
+    let expr = expression(trees, id)
+    let .Construct(ctor, args) = expr.kind else { return }
+    let actual = enum_arguments(mut trees, mut names, expr.pos, args, constant)
+    let target = ctor
+    target.descriptor = enum_descriptor(mut names, ctor.descriptor)
+    trees.expressions[id.index.to_u64()].kind = .Construct(target, actual)
+}
+
+priv fn synthetic_name(mut names: Names, used: Set<Name>, move label: str) -> Name {
+    loop {
+        let name = names.intern(label)
+        if !used.contains(name) { return name }
+        label.push("\u{24}")
+    }
+}
+
+priv fn return_body(mut trees: Trees, pos: Position, expr: ExprId) -> Block {
+    finish_block(mut trees, [Statement { pos, kind: .Return(.Some(expr)) }], pos, pos)
+}
+
+priv fn lower_enum(mut symbols: Symbols, mut trees: Trees, mut decl: ClassDecl) {
+    let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
+    let owner = decl.binary
+    let pos = decl.start
+    let used: Set<Name> = Set.new()
+    let constants: Vec<ExprId> = []
+    for i in 0..decl.fields.len() {
+        let field = symbols.classes.values_view()[index].fields[i]
+        let _ = used.insert(field.name)
+        if field.flags & ENUM == 0 { continue }
+        if decl.fields[i].init is .Some(id) {
+            enum_call(mut trees, mut symbols.names, id, .Some((field.name, i.to_u32())))
+        }
+        constants.push(component_expr(mut trees, field, pos))
+    }
+    for method in decl.methods {
+        let _ = used.insert(method.name)
+        if symbols.names.text(method.name) != "<init>" { continue }
+        let .Some(body) = method.body else { continue }
+        for i in body.start.to_u64()..body.limit.to_u64() {
+            let .Exec(id) = trees.statements[i].kind else { continue }
+            let call = expression(trees, id)
+            if call.ty == VOID && call.kind is .Construct(ctor, _) && ctor.owner == owner {
+                enum_call(mut trees, mut symbols.names, id, .None)
+            }
+        }
+    }
+    let count = constants.len()
+    let field_name = synthetic_name(mut symbols.names, used, "\u{24}VALUES")
+    let helper_name = synthetic_name(mut symbols.names, used, "\u{24}values")
+    let ty = Type { base: .Class(owner), rank: 1 }
+    let field = FieldSymbol { owner, name: field_name, flags: PRIVATE | STATIC | FINAL | SYNTHETIC,
+        descriptor: field_descriptor(mut symbols.names, ty), ty, initialized: true }
+    let start = trees.arguments.len().to_u32()
+    trees.arguments.append_move(move constants)
+    let args = Arguments { start, end: trees.arguments.len().to_u32() }
+    let array = add_expr(mut trees, Expr { pos, kind: .Array(.Elements, args, .Some(owner)), ty })
+    let flags = PRIVATE | STATIC | SYNTHETIC
+    let helper = MethodDecl { role: .EnumArray, name: helper_name, pos, flags, result: ty, body: .Some(return_body(mut trees, pos, array)) }
+    let methods: Vec<MethodSymbol> = []
+    generated_method(mut symbols, mut decl, mut methods, move helper, [])
+    let member = Member { owner, name: helper_name, flags, descriptor: methods[0].descriptor }
+    let empty = Arguments { start: 0, end: 0 }
+    let init = add_expr(mut trees, Expr { pos, kind: .Invoke(.None, member, empty), ty })
+    let variable = Parameter { pos, type_offset: pos.offset, name: field.name, flags: field.flags, ty }
+    // The backing array is the last field, initialized directly after
+    // the constants and before any user-written static initializer.
+    let defs = std.mem.take(mut decl.definitions)
+    for i in 0..defs.len() {
+        if i == count { decl.definitions.push(.Field(decl.fields.len())) }
+        decl.definitions.push(defs[i])
+    }
+    decl.fields.push(VarDecl { start: pos, variable, init: .Some(init) })
+    let classes = symbols.classes.values_view_mut()
+    classes[index].fields.push(field)
+    classes[index].methods.append_move(move methods)
+    enum_api(mut symbols.names, mut trees, mut decl, field)
+}
+
+priv fn enum_api(mut names: Names, mut trees: Trees, mut decl: ClassDecl, field: FieldSymbol) {
+    let pos = decl.start
+    let owner = decl.binary
+    let ty = Type { base: .Class(owner) }
+    let object = Type { base: .Class(names.intern("java/lang/Object")) }
+    let clone = Member { owner: field.descriptor, name: names.intern("clone"), descriptor: names.intern("()Ljava/lang/Object;"), flags: PUBLIC }
+    let receiver = component_expr(mut trees, field, pos)
+    let empty = Arguments { start: 0, end: 0 }
+    let copy = add_expr(mut trees, Expr { pos, kind: .Invoke(.Some(receiver), clone, empty), ty: object })
+    let values = add_expr(mut trees, Expr { pos, kind: .CheckCast(copy, field.descriptor), ty: field.ty })
+    decl.methods[0].body = .Some(return_body(mut trees, pos, values))
+    let parent = names.intern("java/lang/Enum")
+    let descriptor = names.intern("(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;")
+    let lookup = Member { owner: parent, name: decl.methods[1].name, descriptor, flags: PUBLIC | STATIC }
+    let class = Type { base: .Class(names.intern("java/lang/Class")) }
+    let literal = add_expr(mut trees, Expr { pos, kind: .Literal(.Class(owner)), ty: class })
+    let arg = add_expr(mut trees, Expr { pos, kind: .Local(0), ty: decl.methods[1].params[0].ty })
+    let start = trees.arguments.len().to_u32()
+    trees.arguments.push(literal)
+    trees.arguments.push(arg)
+    let args = Arguments { start, end: start + 2 }
+    let found = add_expr(mut trees, Expr { pos, kind: .Invoke(.None, lookup, args), ty: Type { base: .Class(parent) } })
+    let result = add_expr(mut trees, Expr { pos, kind: .CheckCast(found, owner), ty })
+    decl.methods[1].body = .Some(return_body(mut trees, pos, result))
+}

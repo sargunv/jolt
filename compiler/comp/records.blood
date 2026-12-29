@@ -86,19 +86,19 @@ priv fn enter_record(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostic
     let key = method_descriptor(mut symbols.names, params, VOID)
     let pos = decl.pos
     if signatures.lookup((init, key)) is .Some(index) {
-        if decl.methods[index].record_method != .Compact { decl.methods[index].record_method = .Canonical }
+        if decl.methods[index].role != .Compact { decl.methods[index].role = .Canonical }
     } else {
         let call = implicit_super(mut trees, pos)
         let body = finish_block(mut trees, [call], pos, pos)
         let method = MethodDecl {
-            record_method: .Implicit, pos, name: init, flags: decl.flags & ACCESS, result: VOID,
+            role: .Implicit, pos, name: init, flags: decl.flags & ACCESS, result: VOID,
             params: component_parameters(decl), varargs: decl.component_varargs, body: .Some(body)
         }
         decl.definitions.push(.Method(methods.len()))
         generated_method(mut symbols, mut decl, mut methods, move method, move params)
     }
     for i in 0..methods.len() {
-        if methods[i].name == init && decl.methods[i].record_method != .Implicit {
+        if methods[i].name == init && decl.methods[i].role != .Implicit {
             check_record_constructor(mut log, symbols, trees, decl, decl.methods[i], methods[i], components)
         }
     }
@@ -109,7 +109,7 @@ priv fn enter_record(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostic
         let args: Vec<Type> = if label == "equals" { [object] } else { [] }
         let key = method_descriptor(mut symbols.names, args, VOID)
         if signatures.contains((name, key)) { continue }
-        let method = MethodDecl { record_method: .ObjectMethod, pos, name, flags: PUBLIC | FINAL, result }
+        let method = MethodDecl { role: .ObjectMethod, pos, name, flags: PUBLIC | FINAL, result }
         generated_method(mut symbols, mut decl, mut methods, move method, move args)
     }
     let empty = symbols.names.intern("()V")
@@ -128,7 +128,7 @@ priv fn enter_record(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostic
         let expr = component_expr(mut trees, field, pos)
         let body = finish_block(mut trees, [Statement { pos, kind: .Return(.Some(expr)) }], pos, pos)
         let annotations = decl.fields[i].variable.annotations
-        let method = MethodDecl { record_method: .Accessor, pos, annotations, name, flags: PUBLIC, result: field.ty, body: .Some(body) }
+        let method = MethodDecl { role: .Accessor, pos, annotations, name, flags: PUBLIC, result: field.ty, body: .Some(body) }
         generated_method(mut symbols, mut decl, mut methods, move method, [])
     }
 }
@@ -137,7 +137,7 @@ priv fn enter_record(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostic
 // possibly reassigned parameters. Flow sees ordinary final-field stores.
 priv fn lower_record(mut trees: Trees, mut decl: ClassDecl, class: ClassSymbol, n: u64) {
     for method in mut decl.methods {
-        if !(method.record_method is .Implicit | .Compact) { continue }
+        if !(method.role is .Implicit | .Compact) { continue }
         let .Some(body) = method.body else { continue }
         let items = trees.statements.slice(body.start.to_u64(), body.limit.to_u64())
         let pos = method.pos
@@ -179,7 +179,7 @@ priv fn check_record_constructor(mut log: Diagnostics, symbols: Symbols, trees: 
         break
     }
     let pos = method.pos
-    if method.record_method == .Ordinary {
+    if method.role == .Ordinary {
         if !delegates {
             let name = class_text(symbols, decl.binary)
             log.error(pos, "non.canonical.constructor.invoke.another.constructor",

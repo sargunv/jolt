@@ -109,7 +109,7 @@ priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
     }
     let scope = owner
     loop {
-        if symbols.nests.members.lookup((scope, name)) is .Some(binary) { return .Some(binary) }
+        if member_type(symbols, mut log, scope, name, pos) is .Some(binary) { return .Some(binary) }
         let .Some(inner) = symbols.nests.inner.lookup(scope) else { break }
         if inner.simple == name { return .Some(scope) }
         scope = inner.owner
@@ -122,7 +122,7 @@ priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
         for part in text.split("/") {
             let segment = symbols.names.intern(part)
             if site is .Some(outer) {
-                site = symbols.nests.members.lookup((outer, segment))
+                site = member_type(symbols, mut log, outer, segment, pos)
                 if site.is_none() { return .None }
             } else if prefix.is_empty() {
                 site = find_class(mut symbols, mut path, mut log, owner, package, segment, pos)?

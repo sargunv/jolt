@@ -87,10 +87,10 @@ priv struct Thrown {
 }
 
 @derive(Copy, Eq)
-priv enum RecordMethod { Ordinary, Implicit, Compact, Canonical, ObjectMethod, Accessor }
+priv enum MethodRole { Ordinary, Implicit, Compact, Canonical, ObjectMethod, Accessor, EnumValues, EnumLookup, EnumArray }
 
 priv struct MethodDecl {
-    priv record_method: RecordMethod = .Ordinary
+    priv role: MethodRole = .Ordinary
     priv default_value: Option<u32> = .None
     priv annotations: u32 = 0
     priv type_params: Parameters = Parameters {}

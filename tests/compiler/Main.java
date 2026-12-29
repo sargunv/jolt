@@ -26,6 +26,7 @@ public class Main {
     System.out.println(new Range(4, 2).equals(new Range(4, 4)));
     System.out.println(new Checked(" sample ").name());
     System.out.println(new Ticket(5).value());
+    System.out.println(Paint.run());
     System.out.println(new Weighted<Number>(Integer.valueOf(3), 4L).count());
     Echo<String> words = new Echoing();
     System.out.println(words.echo("bridge"));
