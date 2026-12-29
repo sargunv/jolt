@@ -61,7 +61,7 @@ priv fn eager_string(names: Names, ty: Type) -> bool {
 // StringConcatFactory reserves U+0001 for dynamic arguments and U+0002
 // for detached constants. An object conversion can have side effects and
 // must run before evaluating the following operand.
-priv fn emit_concat(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId, ty: Type) fails { Limit } {
+priv fn emit_concat(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId, ty: Type) fails { Limit, Abrupt } {
     let pending: Vec<ExprId> = [id]
     let recipe = Recipe {}
     let chunks = 1u16

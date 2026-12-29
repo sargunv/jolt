@@ -41,7 +41,7 @@ priv struct Handler {
 }
 
 @derive(Copy)
-priv enum Cleanup { Finally(Block), Monitor(u16) }
+priv enum Cleanup { Catch, Finally(Block), Monitor(u16) }
 
 priv struct Region {
     priv cleanup: Cleanup
@@ -75,6 +75,7 @@ priv struct Code {
     priv pending: Vec<u64> = []
     priv pending_frame: bool = false
     priv falls: bool = true
+    priv fixed: u64 = 0
     priv frames: Vec<Frame> = []
     priv initial_locals: Vec<Type> = []
 }

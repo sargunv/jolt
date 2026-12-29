@@ -39,7 +39,7 @@ priv fn array_family(ty: Type) -> u8 {
 }
 
 priv fn emit_array(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, ty: Type, form: ArrayKind, args: Arguments, class_name: Option<Name>)
-    fails { Limit } {
+    fails { Limit, Abrupt } {
     let component = component_type(ty)
     let values = arguments(trees, args)
     let dimensions: u16 = if form == .Dimensions {

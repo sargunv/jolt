@@ -41,6 +41,7 @@ priv fn store_temp(mut code: Code, ty: Type) -> u16 fails { Limit } {
 // For synchronized blocks the monitor exit itself is protected.
 priv fn run_cleanup(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, cleanup: Cleanup, result: Type) -> (u64, bool) fails { Limit } {
     match cleanup {
+        .Catch => (code.instructions.len(), false)
         .Finally(block) => {
             let gap = code.instructions.len()
             let abrupt = emit_block(mut code, mut pool, mut names, trees, result, block)?
@@ -54,7 +55,7 @@ priv fn run_cleanup(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
     }
 }
 
-priv fn emit_transfer(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, stmt: Statement, result: Type) fails { Limit } {
+priv fn emit_transfer(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, stmt: Statement, result: Type) fails { Limit, Abrupt } {
     let level = match stmt.kind {
         .Return(_) => 0u64
         .Break => code.break_level
@@ -159,7 +160,7 @@ priv fn normal_exit(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
     abrupt
 }
 
-priv fn emit_try(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, index: u32, result: Type) -> bool fails { Limit } {
+priv fn emit_try(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, index: u32, result: Type) -> bool fails { Limit, Abrupt } {
     let tree = trees.tries[index.to_u64()]
     if tree.catches.is_empty() && tree.monitor.is_none() && tree.cleanup.is_none() {
         return emit_block(mut code, mut pool, mut names, trees, result, tree.body)?
@@ -178,7 +179,7 @@ priv fn emit_try(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees,
     } else if tree.cleanup is .Some(block) {
         code.regions.push(Region { cleanup: .Finally(block) })
         last = block.end
-    }
+    } else { code.regions.push(Region { cleanup: .Catch }) }
     let start = code.instructions.len()
     let entry = code.locals.clone()
     let abrupt = emit_block(mut code, mut pool, mut names, trees, result, tree.body)?
@@ -217,7 +218,7 @@ priv fn emit_try(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees,
         }
     }
     if code.regions.len() > level {
-        if handlers {
+        if handlers && !(code.regions[level].cleanup is .Catch) {
             let target = code.instructions.len()
             let ty = Type { base: .Class(names.intern("java/lang/Throwable")) }
             handler_entry(mut code, entry, ty)?
@@ -241,6 +242,7 @@ priv fn emit_try(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees,
     }
     code.locals = if abrupt { move entry } else { move locals }
     code.locals.truncate(base)
+    code.fixed = code.instructions.len()
     if !exits.is_empty() {
         // The handler ranges fix the join position even when the next
         // instruction is a back edge.

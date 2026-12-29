@@ -71,7 +71,7 @@ priv fn switch_table(mut code: Code, trees: Trees, tree: Switch) -> (u64, u64, V
     (pc, at, move patches)
 }
 
-priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, index: u32, result: Type) -> bool fails { Limit } {
+priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, index: u32, result: Type) -> bool fails { Limit, Abrupt } {
     let tree = trees.switches[index.to_u64()]
     let value = tree.result != VOID
     let base = code.locals.len()
@@ -123,7 +123,7 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
     let live = !abrupt || fallback == tree.cases.len() || !exits.is_empty()
     // The last exit can fall through to the join unless another label
     // already identifies the current position.
-    if !code.pending_frame && code.pending.is_empty() {
+    if !code.pending_frame && code.pending.is_empty() && code.fixed < code.instructions.len() {
         // Incoming conditional branches may be interleaved with the
         // outgoing gotos. Only the latter are eligible for elimination.
         let i = exits.len()
@@ -147,16 +147,18 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
     code.mapping.truncate(mapping)
     code.locals.truncate(scope)
     if value {
-        mark_line(mut code, line_number(trees, tree.end))
-        for i in 0..code.spill.stack.len() {
-            let ty = code.spill.stack[code.spill.stack.len() - 1 - i].0
-            code.stack.push(ty)
-            code.depth += slots(ty)
+        if live {
+            mark_line(mut code, line_number(trees, tree.end))
+            for i in 0..code.spill.stack.len() {
+                let ty = code.spill.stack[code.spill.stack.len() - 1 - i].0
+                code.stack.push(ty)
+                code.depth += slots(ty)
+            }
+            code.stack.push(tree.result)
+            code.depth += slots(tree.result)
         }
         code.spill = move previous
         code.locals.truncate(base)
-        code.stack.push(tree.result)
-        code.depth += slots(tree.result)
     }
     offsets.push((code.instructions.len() - pc).to_u32())
     if fallback == tree.cases.len() {

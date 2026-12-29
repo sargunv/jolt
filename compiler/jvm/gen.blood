@@ -32,7 +32,7 @@ priv fn family(ty: Type) -> u8 {
         .Long => 1
         .Float => 2
         .Double => 3
-        .Class(_) | .Null => 4
+        .Class(_) | .Null | .Uninitialized(_) | .UninitializedThis(_) => 4
         _ => 0
     }
 }
@@ -127,7 +127,7 @@ priv fn coerce(mut code: Code, source: Type, target: Type) fails { Limit } {
     }
 }
 
-priv fn emit_as(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId, target: Type) fails { Limit } {
+priv fn emit_as(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId, target: Type) fails { Limit, Abrupt } {
     let expr = expression(trees, id)
     if expr.kind is .Literal(value) {
         constant_refs(mut pool, names, trees, id)?
@@ -138,10 +138,12 @@ priv fn emit_as(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, 
     }
 }
 
-priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId) fails { Limit } {
+priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId) fails { Limit, Abrupt } {
     let expr = expression(trees, id)
     match expr.kind {
-        .Switch(index) => { let _ = emit_switch(mut code, mut pool, mut names, trees, index, VOID)? }
+        .Switch(index) => {
+            if emit_switch(mut code, mut pool, mut names, trees, index, VOID)? { fail Abrupt {} }
+        }
         .Concat(_, _) => emit_concat(mut code, mut pool, mut names, trees, id, expr.ty)?
         .Length(array) => {
             emit_expr(mut code, mut pool, mut names, trees, array)?
@@ -292,7 +294,7 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
     }
 }
 
-priv fn emit_arguments(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, args: Arguments) -> u16 fails { Limit } {
+priv fn emit_arguments(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, args: Arguments) -> u16 fails { Limit, Abrupt } {
     let consumed = 0u16
     for arg in arguments(trees, args) {
         emit_expr(mut code, mut pool, mut names, trees, arg)?
@@ -301,7 +303,7 @@ priv fn emit_arguments(mut code: Code, mut pool: Pool, mut names: Names, trees: 
     consumed
 }
 
-priv fn emit_receiver(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, target: Option<ExprId>, is_static: bool) fails { Limit } {
+priv fn emit_receiver(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, target: Option<ExprId>, is_static: bool) fails { Limit, Abrupt } {
     if target is .Some(receiver) {
         let expr = expression(trees, receiver)
         if expr.kind is .Type(_) { return }
@@ -345,104 +347,9 @@ priv fn emit_block(mut code: Code, mut pool: Pool, mut names: Names, trees: Tree
     for i in body.start.to_u64()..body.limit.to_u64() {
         if abrupt { break }
         let stmt = trees.statements[i]
-        if !(stmt.kind is .Empty | .Block(_) | .Initializer(_)) &&
-            !(!code.pending.is_empty() && stmt.kind is .Break | .Continue) {
-            mark_line(mut code, line_number(trees, stmt.pos))
-        }
-        match stmt.kind {
-            .Block(block) => abrupt = emit_block(mut code, mut pool, mut names, trees, result, block)?
-            .Initializer(block) => {
-                let saved = std.mem.replace(mut code.mapping, [])
-                abrupt = emit_block(mut code, mut pool, mut names, trees, result, block)?
-                code.mapping = move saved
-            }
-            .Declare(var, index) => {
-                let ty = var.variable.ty
-                if code.locals.len() + slots(ty).to_u64() > 65535 { fail .Code }
-                let slot = code.locals.len().to_u16()
-                code.max_locals = std.num.max(code.max_locals, slot + slots(ty))
-                for _ in 0..slots(ty) { code.locals.push(ERROR) }
-                if var.init is .Some(init) {
-                    emit_expr(mut code, mut pool, mut names, trees, init)?
-                    local_access(mut code, ty, slot, true)?
-                    code.locals[slot.to_u64()] = ty
-                    if slots(ty) == 2 { code.locals[slot.to_u64() + 1] = VOID }
-                } else { code.has_blank = true }
-                map_slot(mut code, index, slot)
-            }
-            .If(cond, yes, no) => {
-                if expression(trees, cond).kind is .Literal(.Integer(n)) {
-                    abrupt = emit_block(mut code, mut pool, mut names, trees, result, if n == 0 { no } else { yes })?
-                    continue
-                }
-                let otherwise: Vec<u64> = []
-                branch_if(mut code, mut pool, mut names, trees, cond, false, mut otherwise)?
-                let entry = save_locals(code)
-                let then_abrupt = emit_block(mut code, mut pool, mut names, trees, result, yes)?
-                let done: Vec<u64> = []
-                if !then_abrupt && no.start != no.limit { done = forward(mut code)? }
-                let then_locals: Vec<Type> = if entry.is_empty() { [] } else {
-                    std.mem.replace(mut code.locals, move entry)
-                }
-                bind(mut code, otherwise)
-                let else_abrupt = emit_block(mut code, mut pool, mut names, trees, result, no)?
-                if !then_abrupt && !then_locals.is_empty() {
-                    if else_abrupt { code.locals = move then_locals }
-                    else { merge_locals(mut code, then_locals) }
-                }
-                bind(mut code, done)
-                abrupt = then_abrupt && else_abrupt
-            }
-            .Throw(id) => {
-                emit_expr(mut code, mut pool, mut names, trees, id)?
-                emit(mut code, 0xbf, 1, VOID)?
-                abrupt = true
-            }
-            .Break | .Continue | .Yield(_) | .Return(_) => {
-                emit_transfer(mut code, mut pool, mut names, trees, stmt, result)?
-                abrupt = true
-            }
-            .Try(index) => abrupt = emit_try(mut code, mut pool, mut names, trees, index, result)?
-            .Switch(index) => abrupt = emit_switch(mut code, mut pool, mut names, trees, index, result)?
-            .Loop(condition, block, update) => {
-                let levels = (code.break_level, code.continue_level)
-                code.break_level = code.regions.len()
-                code.continue_level = code.regions.len()
-                let breaks = std.mem.replace(mut code.breaks, [])
-                let continues = std.mem.replace(mut code.continues, [])
-                let head = code.instructions.len()
-                code.pending_frame = true
-                let done: Vec<u64> = []
-                if condition is .Some(cond) && !(expression(trees, cond).kind is .Literal(.Integer(1))) {
-                    branch_if(mut code, mut pool, mut names, trees, cond, false, mut done)?
-                }
-                let entry = save_locals(code)
-                let falls = !emit_block(mut code, mut pool, mut names, trees, result, block)?
-                code.break_level = levels.0
-                code.continue_level = levels.1
-                let next = std.mem.replace(mut code.continues, move continues)
-                if falls || !next.is_empty() {
-                    bind(mut code, next)
-                    let _ = emit_block(mut code, mut pool, mut names, trees, result, update)?
-                    resolve_pending(mut code, head)?
-                    let back = jump(mut code, 0xa7, 0)?
-                    patch(mut code, back, head)?
-                }
-                if !entry.is_empty() { code.locals = move entry }
-                done.append_move(std.mem.replace(mut code.breaks, move breaks))
-                bind(mut code, done)
-                abrupt = done.is_empty()
-            }
-            .Exec(id) => {
-                let expr = expression(trees, id)
-                if expr.kind is .Update(_, _, _) | .Assign(_, _, _) {
-                    emit_assignment(mut code, mut pool, mut names, trees, expr, false)?
-                } else {
-                    emit_expr(mut code, mut pool, mut names, trees, id)?
-                    drop_value(mut code, expr.ty)?
-                }
-            }
-            .Empty => {}
+        abrupt = emit_statement(mut code, mut pool, mut names, trees, result, stmt) catch {
+            Abrupt {} => true
+            error => fail error
         }
     }
     if keep_locals { return abrupt }
@@ -458,7 +365,117 @@ priv fn emit_block(mut code: Code, mut pool: Pool, mut names: Names, trees: Tree
     abrupt
 }
 
-priv fn emit_assignment(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, expr: Expr, needed: bool) fails { Limit } {
+// A switch expression can fail to produce any value when a finally
+// block always exits. Stop emitting its enclosing statement at that point.
+@derive(Copy)
+priv struct Abrupt {}
+
+priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, result: Type, stmt: Statement) -> bool
+    fails { Limit, Abrupt } {
+    let abrupt = false
+    if !(stmt.kind is .Empty | .Block(_) | .Initializer(_)) &&
+        !(!code.pending.is_empty() && stmt.kind is .Break | .Continue) {
+        mark_line(mut code, line_number(trees, stmt.pos))
+    }
+    match stmt.kind {
+        .Block(block) => abrupt = emit_block(mut code, mut pool, mut names, trees, result, block)?
+        .Initializer(block) => {
+            let saved = std.mem.replace(mut code.mapping, [])
+            abrupt = emit_block(mut code, mut pool, mut names, trees, result, block)?
+            code.mapping = move saved
+        }
+        .Declare(var, index) => {
+            let ty = var.variable.ty
+            if code.locals.len() + slots(ty).to_u64() > 65535 { fail .Code }
+            let slot = code.locals.len().to_u16()
+            code.max_locals = std.num.max(code.max_locals, slot + slots(ty))
+            for _ in 0..slots(ty) { code.locals.push(ERROR) }
+            if var.init is .Some(init) {
+                emit_expr(mut code, mut pool, mut names, trees, init)?
+                local_access(mut code, ty, slot, true)?
+                code.locals[slot.to_u64()] = ty
+                if slots(ty) == 2 { code.locals[slot.to_u64() + 1] = VOID }
+            } else { code.has_blank = true }
+            map_slot(mut code, index, slot)
+        }
+        .If(cond, yes, no) => {
+            if expression(trees, cond).kind is .Literal(.Integer(n)) {
+                abrupt = emit_block(mut code, mut pool, mut names, trees, result, if n == 0 { no } else { yes })?
+                return abrupt
+            }
+            let otherwise: Vec<u64> = []
+            branch_if(mut code, mut pool, mut names, trees, cond, false, mut otherwise)?
+            let entry = save_locals(code)
+            let then_abrupt = emit_block(mut code, mut pool, mut names, trees, result, yes)?
+            let done: Vec<u64> = []
+            if !then_abrupt && no.start != no.limit { done = forward(mut code)? }
+            let then_locals: Vec<Type> = if entry.is_empty() { [] } else {
+                std.mem.replace(mut code.locals, move entry)
+            }
+            bind(mut code, otherwise)
+            let else_abrupt = emit_block(mut code, mut pool, mut names, trees, result, no)?
+            if !then_abrupt && !then_locals.is_empty() {
+                if else_abrupt { code.locals = move then_locals }
+                else { merge_locals(mut code, then_locals) }
+            }
+            bind(mut code, done)
+            abrupt = then_abrupt && else_abrupt
+        }
+        .Throw(id) => {
+            emit_expr(mut code, mut pool, mut names, trees, id)?
+            emit(mut code, 0xbf, 1, VOID)?
+            abrupt = true
+        }
+        .Break | .Continue | .Yield(_) | .Return(_) => {
+            emit_transfer(mut code, mut pool, mut names, trees, stmt, result)?
+            abrupt = true
+        }
+        .Try(index) => abrupt = emit_try(mut code, mut pool, mut names, trees, index, result)?
+        .Switch(index) => abrupt = emit_switch(mut code, mut pool, mut names, trees, index, result)?
+        .Loop(condition, block, update) => {
+            let levels = (code.break_level, code.continue_level)
+            code.break_level = code.regions.len()
+            code.continue_level = code.regions.len()
+            let breaks = std.mem.replace(mut code.breaks, [])
+            let continues = std.mem.replace(mut code.continues, [])
+            let head = code.instructions.len()
+            code.pending_frame = true
+            let done: Vec<u64> = []
+            if condition is .Some(cond) && !(expression(trees, cond).kind is .Literal(.Integer(1))) {
+                branch_if(mut code, mut pool, mut names, trees, cond, false, mut done)?
+            }
+            let entry = save_locals(code)
+            let falls = !emit_block(mut code, mut pool, mut names, trees, result, block)?
+            code.break_level = levels.0
+            code.continue_level = levels.1
+            let next = std.mem.replace(mut code.continues, move continues)
+            if falls || !next.is_empty() {
+                bind(mut code, next)
+                let _ = emit_block(mut code, mut pool, mut names, trees, result, update)?
+                resolve_pending(mut code, head)?
+                let back = jump(mut code, 0xa7, 0)?
+                patch(mut code, back, head)?
+            }
+            if !entry.is_empty() { code.locals = move entry }
+            done.append_move(std.mem.replace(mut code.breaks, move breaks))
+            bind(mut code, done)
+            abrupt = done.is_empty()
+        }
+        .Exec(id) => {
+            let expr = expression(trees, id)
+            if expr.kind is .Update(_, _, _) | .Assign(_, _, _) {
+                emit_assignment(mut code, mut pool, mut names, trees, expr, false)?
+            } else {
+                emit_expr(mut code, mut pool, mut names, trees, id)?
+                drop_value(mut code, expr.ty)?
+            }
+        }
+        .Empty => {}
+    }
+    abrupt
+}
+
+priv fn emit_assignment(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, expr: Expr, needed: bool) fails { Limit, Abrupt } {
     match expr.kind {
         .Update(operand, delta, prefix) => {
             let .Local(index) = expression(trees, operand).kind else { fail .Code }
@@ -565,7 +582,7 @@ priv fn generate(mut names: Names, trees: Trees, decl: ClassDecl, class: ClassSy
 }
 
 // Leave conditions as branches until the context needs a boolean value.
-priv fn boolean_value(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId) fails { Limit } {
+priv fn boolean_value(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId) fails { Limit, Abrupt } {
     let no: Vec<u64> = []
     branch_if(mut code, mut pool, mut names, trees, id, false, mut no)?
     emit(mut code, 0x04, 0, INT)?
@@ -576,7 +593,7 @@ priv fn boolean_value(mut code: Code, mut pool: Pool, mut names: Names, trees: T
     bind(mut code, done)
 }
 
-priv fn branch_if(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId, on_true: bool, mut exits: Vec<u64>) fails { Limit } {
+priv fn branch_if(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId, on_true: bool, mut exits: Vec<u64>) fails { Limit, Abrupt } {
     match expression(trees, id).kind {
         .Unary(.Bang, operand) => branch_if(mut code, mut pool, mut names, trees, operand, !on_true, mut exits)?
         .Binary(op, left, right) if op is .AndAnd | .OrOr => {
