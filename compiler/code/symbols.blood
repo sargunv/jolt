@@ -113,7 +113,7 @@ priv struct Capture {
 priv struct Nests {
     priv numbering: Map<(Name, Name), u32> = Map.new()
     priv local_types: Vec<(Name, Name)> = []
-    priv scopes: Vec<Map<Name, Local>> = []
+    priv scopes: Vec<CaptureScope> = []
     priv outer_fields: Map<Name, Member> = Map.new()
     priv inner: Map<Name, Inner> = Map.new()
     priv members: Map<(Name, Name), Name> = Map.new()

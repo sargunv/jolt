@@ -392,6 +392,10 @@ def check(case, root, jolt, *, client=False, upstream_test=None, saved=None):
         runs["candidate"] = compile_once(
             root / "candidate", jolt, files, cp, mp
         )
+        if runs["candidate"]["exit"] not in (0, 1):
+            raise ValueError(
+                f"compiler failure, exit {runs['candidate']['exit']}"
+            )
         report["differences"] = compare(root, runs, "candidate")
         if inputs(saved or root, cp, mp) != report["inputs"]:
             raise ValueError("compiler inputs changed")

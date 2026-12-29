@@ -55,7 +55,7 @@ priv fn outer_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log
     .None
 }
 
-priv fn enclosing_instance(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env, target: Name, pos: Position) -> ExprId {
+priv fn enclosing_instance(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env, target: Name, pos: Position, variable: Option<Name> = .None) -> ExprId {
     env.uses_this = true
     let scope = env.owner
     if env.early && scope == target { early_reference(mut log, pos, "this") }
@@ -79,7 +79,8 @@ priv fn enclosing_instance(mut symbols: Symbols, mut trees: Trees, mut log: Diag
     }
     if env.is_static || scope != target {
         let name = symbols.names.text(target).to_owned().replace("/", ".")
-        log.error(pos, "non-static.cant.be.ref", "no enclosing instance of $name is available", "kindname.variable, this")
+        let what: view str = if variable is .Some(field) { symbols.names.text(field) } else { "this" }
+        log.error(pos, "non-static.cant.be.ref", "no enclosing instance of $name is available", "kindname.variable, $what")
     }
     receiver
 }

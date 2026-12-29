@@ -102,7 +102,7 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         let method = symbols.classes.values_view()[class_index].methods[enclosing.method].name
         if symbols.names.text(method) == "<init>" { symbols.names.intern("new") } else { method }
     }
-    symbols.nests.scopes.push(std.mem.replace(mut enclosing.locals, Map.new()))
+    enter_capture_scope(mut symbols.nests, mut enclosing)
     let env = Env {
         declarations: enclosing.declarations
         owner
@@ -148,7 +148,7 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     check_thrown(mut symbols, mut path, mut log, [sam], env.thrown)?
     let instance = env.uses_this
     let free_vars = move env.free
-    enclosing.locals = (try symbols.nests.scopes.pop()).ok() ?? Map.new()
+    leave_capture_scope(mut symbols.nests, mut enclosing)
     let start = trees.arguments.len().to_u32()
     let types: Vec<Type> = []
     let captured: Vec<Type> = []
@@ -162,7 +162,7 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     for free in free_vars.keys_view() {
         let value = if enclosing.locals.lookup(free) is .Some(local) {
             Expr { pos, ty: local.ty, kind: .Local(local.index) }
-        } else if captured_local(mut symbols, mut enclosing, free, pos) is .Some(value) { value }
+        } else if captured_local(mut symbols, mut trees, mut log, mut enclosing, free, pos) is .Some(value) { value }
         else { return error }
         let id = add_expr(mut trees, value)
         trees.arguments.push(id)

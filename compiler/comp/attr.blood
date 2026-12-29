@@ -259,12 +259,11 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 check_field_access(mut log, symbols.names, env, field, expr.pos, write)
                 expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, env.owner, field, .None, write)?
                 expr.ty = field.ty
-            } else if captured_local(mut symbols, mut env, name, expr.pos) is .Some(value) {
-                record_capture(mut trees, symbols.nests, name, expr.pos, env.lambda)
+            } else if captured_local(mut symbols, mut trees, mut log, mut env, name, expr.pos, true) is .Some(value) {
                 expr = value
             } else if outer_field(mut symbols, mut path, mut log, env.owner, name, expr.pos)? is .Some((outer, field)) {
                 let receiver: Option<ExprId> = if field.flags & STATIC != 0 { .None } else {
-                    .Some(enclosing_instance(mut symbols, mut trees, mut log, mut env, outer, expr.pos))
+                    .Some(enclosing_instance(mut symbols, mut trees, mut log, mut env, outer, expr.pos, .Some(name)))
                 }
                 expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, outer, field, receiver, write)?
                 if expr.kind is .Literal(_) && symbols.classes.index_of_opt(env.owner) is .Some(index) {
@@ -400,7 +399,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     actual = prepend_argument(mut trees, first, args)
                 }
                 if !(target is .This) && symbols.nests.inner.contains(owner) {
-                    actual = capture_arguments(mut symbols, mut trees, mut env, owner, expr.pos, actual)
+                    actual = capture_arguments(mut symbols, mut trees, mut log, mut env, owner, expr.pos, actual)
                     let captures = symbols.classes.values_view()[method.id.class].captures
                     descriptor = constructor_descriptor(mut symbols.names, enclosing_type(symbols.nests, owner), captures, descriptor)
                 }
@@ -570,9 +569,9 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 }
                 symbols.nests.inner.insert(decl.binary, inner)
                 symbols.nests.local_types.push((decl.simple, decl.binary))
-                symbols.nests.scopes.push(std.mem.replace(mut env.locals, Map.new()))
+                enter_capture_scope(mut symbols.nests, mut env)
                 attribute(mut symbols, mut path, mut trees, mut log, env.declarations, child)?
-                env.locals = (try symbols.nests.scopes.pop()).ok() ?? Map.new()
+                leave_capture_scope(mut symbols.nests, mut env)
             }
             .Declare(var, _) => {
                 let v = var.variable
