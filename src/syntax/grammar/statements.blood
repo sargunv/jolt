@@ -215,20 +215,19 @@ priv fn parse_do_statement(mut p: Parser) {
 
 priv fn parse_for_statement(mut p: Parser) {
     let statement = p.pending
-    if for_header_has_top_level_colon(p) {
-        let enhanced = p.pending
-        p.expect(.ForKw, "expected `for`")
-        p.expect(.LParen, "expected `(` after `for`")
+    p.bump() // for
+    let opened = p.eat(.LParen)
+    if !opened { p.error_expected("expected `(` after `for`") }
+    // Never search for a missing opener in a later statement.
+    let ends = token_set([.Semicolon, .RParen, .RBracket])
+    if opened && first_top_level_colon_or(p, p.pos, ends) == .Colon {
         parse_enhanced_for_variable_declaration_until(mut p, token_set([.Colon]))
         p.expect(.Colon, "expected `:` in enhanced for statement")
         parse_expression_until(mut p, token_set([.RParen]))
         p.expect(.RParen, "expected `)` after enhanced for header")
         parse_required_statement(mut p, statement_boundaries())
-        p.reduce(enhanced, .EnhancedForStatement)
+        p.reduce(statement, .EnhancedForStatement)
     } else {
-        let basic = p.pending
-        p.expect(.ForKw, "expected `for`")
-        p.expect(.LParen, "expected `(` after `for`")
         if !p.at(.Semicolon) {
             let initializer = p.pending
             if starts_local_variable_declaration(p) {
@@ -250,7 +249,7 @@ priv fn parse_for_statement(mut p: Parser) {
         }
         p.expect(.RParen, "expected `)` after for header")
         parse_required_statement(mut p, statement_boundaries())
-        p.reduce(basic, .BasicForStatement)
+        p.reduce(statement, .BasicForStatement)
     }
     p.reduce(statement, .ForStatement)
 }

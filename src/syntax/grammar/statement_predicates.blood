@@ -41,17 +41,6 @@ priv fn starts_constructor_invocation_statement(p: Parser) -> bool {
     p.table[p.pos].invocation
 }
 
-/// Whether the `for` header at the current token has a `:` outside its
-/// brackets, type arguments, and conditional expressions.
-priv fn for_header_has_top_level_colon(p: Parser) -> bool {
-    let index = p.pos
-    while !(p.kind_at(index) is .Eof | .LParen) {
-        index += 1
-    }
-    p.kind_at(index) == .LParen
-        && first_top_level_colon_or(p, index + 1, token_set([.Semicolon, .RParen, .RBracket])) == .Colon
-}
-
 priv fn starts_switch_label(p: Parser) -> bool {
     p.current() is .CaseKw | .DefaultKw
 }
