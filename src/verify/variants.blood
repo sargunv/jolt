@@ -135,7 +135,7 @@ priv fn variant_label(name: str, index: u64, width: u32) -> str {
 priv fn replay(t: Tree, exhaustive: bool, label: str) -> Option<(str, u32)> {
     let split = label.find("@") ?? label.len()
     let width = if split == label.len() { 80u64 } else { std.num.parse_u64(label[split + 1..]) ?? 65536 }
-    if width > 65535 { return .None }
+    if width == 0 || width > 65535 { return .None }
     let marker = label.rskip_bytes(split, std.text.is_ascii_digit)
     let .Some(index) = (try std.num.parse_u64(label[marker..split])).ok() else { return .None }
     let name = label[0..marker]

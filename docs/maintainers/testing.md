@@ -96,3 +96,7 @@ individual mismatches with `jref`:
 mise run jref --input tools/import/.imports/.baseline/input/spring-framework \
   --expected tools/import/.imports/.baseline/output/spring-framework
 ```
+
+`jref` writes a summary to `target/jref/summary.txt` and mismatched outputs to
+`target/jref/jref-diffs/`. Each comparison replaces the generated directory. Use
+`--out DIR` to choose a different report location.

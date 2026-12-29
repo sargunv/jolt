@@ -34,18 +34,21 @@ priv fn toml_error(text: str, at: u64, length: u64, message: str) -> Problem {
 priv fn bad_field(text: str, table: str, key: str, value: bool, message: str) -> Problem {
     if (try toml.parse_cst_bytes_with(text, .V1_1)).ok() is .Some(doc) {
         for section in doc.sections {
-            if table.is_empty() && !section.header_keys.is_empty() && section.header_keys[0].name == key {
-                let span = section.header_keys[0].span
+            let header = section.header_keys
+            let index = if table.is_empty() { 0u64 } else { 1u64 }
+            if index > 0 && !header.is_empty() && header[0].name != table { continue }
+            if header.len() > index {
+                if header[index].name != key { continue }
+                let span = header[index].span
                 return toml_error(text, span.start, span.len(), message)
             }
             for item in section.items {
-                if item is .Entry { entry } {
-                    for part in entry.keys {
-                        if part.name != key { continue }
-                        let span = if value { entry.value_span } else { part.span }
-                        return toml_error(text, span.start, span.len(), message)
-                    }
-                }
+                let .Entry { entry } = item else { continue }
+                let offset = index - header.len()
+                if entry.keys.len() <= offset || entry.keys[offset].name != key { continue }
+                if offset > 0 && entry.keys[0].name != table { continue }
+                let span = if value { entry.value_span } else { entry.keys[offset].span }
+                return toml_error(text, span.start, span.len(), message)
             }
         }
     }

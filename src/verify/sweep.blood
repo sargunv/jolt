@@ -145,7 +145,14 @@ priv fn replay_file(arg: str, number: u64) -> (str, Sweep) needs { std.sys.Fs, s
     if path.len() != arg.len() {
         let label = arg[colon + 1..arg.len()].clone()
         let s = Sweep { file: number }
-        if replay(parse(source), exhaustive, label) is .Some(pair) {
+        let tree = parse(source)
+        for width in WIDTHS {
+            if label == "w$width" {
+                s.check(tree, label, width)
+                return (move path, move s)
+            }
+        }
+        if replay(tree, exhaustive, label) is .Some(pair) {
             std.sys.Stdio.write_out("=== variant source ($label):\n${pair.0}\n")?
             s.check(parse(pair.0), label, pair.1)
         } else {
