@@ -150,6 +150,15 @@ priv fn emit_as(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, 
 }
 
 priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId) fails { Limit, Abrupt } {
+    if trees.pattern_scopes.get_view(id) is .Some(scope) && !scope.statement {
+        let end = reserve_patterns(mut code, trees, scope)?
+        mark_line(mut code, line_number(trees, expression(trees, id).pos))
+        emit_tree(mut code, mut pool, mut names, trees, id)?
+        release_patterns(mut code, end)
+    } else { emit_tree(mut code, mut pool, mut names, trees, id)? }
+}
+
+priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId) fails { Limit, Abrupt } {
     let expr = expression(trees, id)
     match expr.kind {
         .Switch(index) => {
@@ -170,7 +179,7 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
             constant_refs(mut pool, names, trees, id)?
             load_constant(mut code, mut pool, names, value, expr.ty)?
         }
-        .Unary(.Bang, _) => boolean_value(mut code, mut pool, mut names, trees, id)?
+        .Match(_, _) | .Unary(.Bang, _) => boolean_value(mut code, mut pool, mut names, trees, id)?
         .Unary(op, operand) => {
             emit_expr(mut code, mut pool, mut names, trees, operand)?
             let width = slots(expr.ty)
@@ -215,11 +224,7 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
         }
         .InstanceOf(operand, target) => {
             emit_expr(mut code, mut pool, mut names, trees, operand)?
-            let name = if target.rank > 0 { field_descriptor(mut names, target) }
-                else if target.base is .Class(binary) { binary } else { fail .Code }
-            let index = pool.put(names, .Class(name))?
-            emit(mut code, 0xc1, 1, BOOLEAN)?
-            code.instructions.push_u16_be(index)
+            let _ = emit_test(mut code, mut pool, mut names, target)?
         }
         .ErasedRead(operand) => {
             emit_expr(mut code, mut pool, mut names, trees, operand)?
@@ -265,6 +270,7 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
             let done = forward(mut code)?
             pop(mut code, slots(expr.ty))?
             let left: Vec<Type> = if entry.is_empty() { [] } else { std.mem.replace(mut code.locals, move entry) }
+            false_path(mut code, trees, cond)
             bind(mut code, otherwise)
             mark_line(mut code, line_number(trees, expression(trees, no).pos))
             emit_as(mut code, mut pool, mut names, trees, no, expr.ty)?
@@ -319,7 +325,9 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
             emit_receiver(mut code, mut pool, mut names, trees, target, is_static)?
             let consumed = emit_arguments(mut code, mut pool, mut names, trees, args)?
             if !is_static { consumed += 1 }
-            let reference: Constant = if method.interface {
+            let reference: Constant = if method.implicit_object {
+                .InterfaceLookup(method.owner, method.name, method.descriptor, expr.pos.offset, false)
+            } else if method.interface {
                 .InterfaceMethod(method.owner, method.name, method.descriptor)
             } else { .Method(method.owner, method.name, method.descriptor) }
             let index = pool.put(names, reference)?
@@ -462,6 +470,13 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
         !(!code.pending.is_empty() && stmt.kind is .Break | .Continue) {
         mark_line(mut code, line_number(trees, stmt.pos))
     }
+    let root: Option<ExprId> = match stmt.kind {
+        .If(cond, _, _) | .Loop(.Some(cond), _, _) => .Some(cond)
+        _ => .None
+    }
+    let end: Option<PatternEnd> = if root is .Some(id) && trees.pattern_scopes.get_view(id) is .Some(scope) {
+        .Some(reserve_patterns(mut code, trees, scope)?)
+    } else { .None }
     match stmt.kind {
         .Block(block) => abrupt = emit_block(mut code, mut pool, mut names, trees, result, block)?
         .Initializer(block) => {
@@ -504,6 +519,7 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
             let then_locals: Vec<Type> = if entry.is_empty() { [] } else {
                 std.mem.replace(mut code.locals, move entry)
             }
+            false_path(mut code, trees, cond)
             bind(mut code, otherwise)
             let else_abrupt = emit_block(mut code, mut pool, mut names, trees, result, no)?
             if !then_abrupt && !then_locals.is_empty() {
@@ -549,6 +565,7 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
                 patch(mut code, back, head)?
             }
             if !entry.is_empty() { code.locals = move entry }
+            if condition is .Some(cond) { false_path(mut code, trees, cond) }
             done.append_move(std.mem.replace(mut code.breaks, move breaks))
             bind(mut code, done)
             abrupt = done.is_empty()
@@ -565,6 +582,7 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
         .ForEach(_) => fail .Code
         .Empty | .LocalClass(_) => {}
     }
+    if end is .Some(scope) { release_patterns(mut code, scope) }
     abrupt
 }
 
@@ -687,13 +705,16 @@ priv fn boolean_value(mut code: Code, mut pool: Pool, mut names: Names, trees: T
     emit(mut code, 0x04, 0, INT)?
     let done = forward(mut code)?
     pop(mut code, 1)?
+    false_path(mut code, trees, id)
     bind(mut code, no)
     emit(mut code, 0x03, 0, INT)?
+    set_patterns(mut code, trees, id, false, false)
     bind(mut code, done)
 }
 
 priv fn branch_if(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId, on_true: bool, mut exits: Vec<u64>) fails { Limit, Abrupt } {
     match expression(trees, id).kind {
+        .Match(operand, index) => branch_match(mut code, mut pool, mut names, trees, operand, trees.patterns[index.to_u64()], on_true, mut exits)?
         .Unary(.Bang, operand) => branch_if(mut code, mut pool, mut names, trees, operand, !on_true, mut exits)?
         .Binary(op, left, right) if op is .AndAnd | .OrOr => {
             let skip: Vec<u64> = []
@@ -703,7 +724,11 @@ priv fn branch_if(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
                 branch_if(mut code, mut pool, mut names, trees, left, !on_true, mut skip)?
             }
             branch_if(mut code, mut pool, mut names, trees, right, on_true, mut exits)?
-            bind(mut code, skip)
+            if !skip.is_empty() {
+                set_patterns(mut code, trees, left, on_true, false)
+                set_patterns(mut code, trees, right, !on_true, false)
+                bind(mut code, skip)
+            }
         }
         .Binary(op, left, right) if comparison(op) => {
             let predicate: u8 = match op {

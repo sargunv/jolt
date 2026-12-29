@@ -158,11 +158,23 @@ priv fn attr_binary(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     }
     let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, first)?
     let units: Vec<u16> = []
+    let scope = env.locals.len()
+    let previous: Option<jolt.Kind> = .None
     let prefix = false
     while (try spine.pop()).ok() is .Some(current) {
         let expr = expression(trees, current)
         let .Binary(op, left, right) = expr.kind else { return ERROR }
+        if previous != .Some(op) { leave_locals(mut env, scope) }
+        if op is .AndAnd | .OrOr {
+            // The previous links of a flat chain are already in scope.
+            let part = if previous == .Some(op) && expression(trees, left).kind is .Binary(_, _, tail) { tail } else { left }
+            expose_patterns(mut env, trees, part, op == .AndAnd)
+        }
+        previous = .Some(op)
         let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, right)?
+        if op is .AndAnd | .OrOr && !env.patterns.is_empty() {
+            check_split_bindings(trees, mut log, expr.pos, left, right, op == .OrOr)
+        }
         let a = expression(trees, left)
         let b = expression(trees, right)
         if op == .Plus && is_string(symbols.names, a.ty) && (prefix || a.kind is .Literal(_)) && b.kind is .Literal(_) {
@@ -183,6 +195,7 @@ priv fn attr_binary(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         if expr.kind is .Literal(_) && !trees.constant_refs.is_empty() { folded_references(mut trees, current) }
         trees.expressions[current.index.to_u64()] = expr
     }
+    leave_locals(mut env, scope)
     if prefix {
         let value = string_constant(mut symbols.names, move units)
         trees.expressions[id.index.to_u64()].kind = .Literal(value)

@@ -151,6 +151,14 @@ priv fn Flow.variable(f: Flow, expr: Expr) -> Option<u64> {
 
 priv fn Flow.expr(mut f: Flow, mut log: Diagnostics, id: ExprId) {
     let e = expression(f.trees, id)
+    let base = f.variables.len()
+    if f.trees.pattern_scopes.index_of_opt(id) is .Some(scope) {
+        for i in 0..f.trees.pattern_scopes.values_view()[scope].indices.len() {
+            let index = f.trees.pattern_scopes.values_view()[scope].indices[i]
+            let p = f.trees.patterns[index.to_u64()]
+            f.bind_local(p.slot, p.variable, true)
+        }
+    }
     match e.kind {
         .Switch(index) => { let _ = f.switch_flow(mut log, index, true) }
         .Conditional(cond, yes, no, _, _) => {
@@ -171,7 +179,7 @@ priv fn Flow.expr(mut f: Flow, mut log: Diagnostics, id: ExprId) {
             f.expr(mut log, array)
             f.expr(mut log, index)
         }
-        .InstanceOf(value, _) | .QualifiedConstant(value, _, _) | .CheckCast(value, _) | .ErasedRead(value) | .Length(value) | .Convert(value) | .Unary(_, value) => f.expr(mut log, value)
+        .Match(value, _) | .InstanceOf(value, _) | .QualifiedConstant(value, _, _) | .CheckCast(value, _) | .ErasedRead(value) | .Length(value) | .Convert(value) | .Unary(_, value) => f.expr(mut log, value)
         .Binary(op, left, right) => {
             f.expr(mut log, left)
             if op is .AndAnd | .OrOr {
@@ -223,6 +231,7 @@ priv fn Flow.expr(mut f: Flow, mut log: Diagnostics, id: ExprId) {
         }
         _ => {}
     }
+    if f.trees.pattern_scopes.get_view(id) is .Some(scope) && !scope.statement { f.leave(base) }
 }
 
 priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool = false) -> bool {

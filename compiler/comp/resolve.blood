@@ -131,8 +131,11 @@ priv fn methods_named(mut symbols: Symbols, mut path: classpath.ClassPath, owner
             result.push(MethodId { site: owner, class, index })
         }
         if constructor { break }
+        // An explicit interface declaration takes precedence over a
+        // fallback method of Object, including on inherited interfaces.
+        if symbol.flags & INTERFACE != 0 && current == owner && symbol.parent is .Some(parent) { pending.push(parent) }
         for interface in symbol.interfaces { pending.push(interface) }
-        if symbol.parent is .Some(parent) { pending.push(parent) }
+        if symbol.flags & INTERFACE == 0 && symbol.parent is .Some(parent) { pending.push(parent) }
     }
     result
 }
@@ -243,6 +246,16 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let ids = methods_named(mut symbols, mut path, owner, name)?
     if !unqualified && type_variable(symbols.types, call.receiver) is .Some(index) {
         let n = symbols.types.variables[index.to_u64()].bounds.len()
+        if n > 1 && symbols.classes.get_view(owner) is .Some(class) && class.flags & INTERFACE != 0 {
+            // An intersection of interfaces has Object as its superclass.
+            let object = symbols.names.intern("java/lang/Object")
+            for id in methods_named(mut symbols, mut path, object, name)? {
+                let signature = method_at(symbols.classes.values_view(), id).parameter_key
+                for i in 0..ids.len() {
+                    if method_at(symbols.classes.values_view(), ids[i]).parameter_key == signature { ids[i] = id }
+                }
+            }
+        }
         for i in 1..n {
             let bound = symbols.types.variables[index.to_u64()].bounds[i]
             let .Class(base) = bound.base else { continue }

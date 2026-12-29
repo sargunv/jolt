@@ -47,7 +47,7 @@ test "source compilation matches javac and passes JVM verification" {
 
 test "invalid programs match javac diagnostics in order and location" {
     provide { std.sys.Host } {
-        for fixture in ["Assignment", "Inference", "Exceptions", "InitializerFailure", "Capture", "Ambiguous", "Erasure", "Wildcards", "Deferred", "Annotations", "Records", "Conditional", "Component", "Header", "Unrelated", "EnumClashes", "Iteration", "Bounds", "Contracts", "Recursive", "UnsafeTest"] {
+        for fixture in ["Assignment", "Inference", "Exceptions", "InitializerFailure", "Capture", "Ambiguous", "Erasure", "Wildcards", "Deferred", "Annotations", "Records", "Conditional", "Component", "Header", "Unrelated", "EnumClashes", "Iteration", "Bounds", "Contracts", "Recursive", "UnsafeTest", "Overlapping"] {
             let dir = std.r#test.TempDir.new()?
             defer std.r#test.TempDir.close_quiet(move dir)
             let file = "tests/compiler/errors/$fixture.java"

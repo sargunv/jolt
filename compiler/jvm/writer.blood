@@ -387,6 +387,21 @@ priv fn enter_inner(nests: Nests, mut entries: Map<Name, Inner>, name: Name) {
     entries.insert(name, inner)
 }
 
+// The owner of a member reference is a Class entry. Its parameter
+// and return types occur only in the NameAndType descriptor.
+priv fn enter_descriptor(names: Names, nests: Nests, mut entries: Map<Name, Inner>, descriptor: Name) {
+    let text = names.text(descriptor)
+    let at = 0u64
+    while (try text[at..text.len()].find("L")).ok() is .Some(offset) {
+        let start = at + offset + 1
+        let .Some(size) = (try text[start..text.len()].find(";")).ok() else { break }
+        if names.table.index_of_str_opt(text[start..start + size]) is .Some(index) {
+            enter_inner(nests, mut entries, Name { index: index.to_u32() })
+        }
+        at = start + size + 1
+    }
+}
+
 // JVMS 4.7.6. Record each referenced inner class once, in pool order,
 // with its enclosing class first. A descriptor can also be the sole
 // reference to an inner type.
@@ -396,6 +411,7 @@ priv fn Writer.inner_classes(mut w: Writer, mut names: Names, nests: Nests, info
         let keys = w.pool.indices.keys_view()
         for key in keys[0..before_nest] {
             if key is .Class(name) { enter_inner(nests, mut entries, name) }
+            if key is .NameAndType(_, descriptor) { enter_descriptor(names, nests, mut entries, descriptor) }
         }
         let direct: Vec<Name> = []
         push_children(nests, info.name, mut direct)

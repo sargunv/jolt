@@ -1,0 +1,137 @@
+// /*
+//  * Copyright (c) 2017, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/TransPatterns.java, jvm/Gen.java
+
+namespace jolt_compiler
+
+@derive(Copy)
+priv struct PatternEnd {
+    priv locals: u64
+    priv mapping: u64
+}
+
+priv fn reserve_patterns(mut code: Code, trees: Trees, scope: PatternScope) -> PatternEnd fails { Limit } {
+    let end = PatternEnd { locals: code.locals.len(), mapping: code.mapping.changes.len() }
+    if code.locals.len() + scope.indices.len() > 65535 { fail .Code }
+    for index in scope.indices {
+        let pattern = trees.patterns[index.to_u64()]
+        let slot = code.locals.len().to_u16()
+        map_slot(mut code, pattern.slot, slot)
+        reserve_local(mut code, pattern.variable.ty, false)
+        if pattern.preserved {
+            end.locals += 1
+            end.mapping = code.mapping.changes.len()
+        }
+    }
+    code.max_locals = std.num.max(code.max_locals, code.locals.len().to_u16())
+    end
+}
+
+priv fn release_patterns(mut code: Code, end: PatternEnd) {
+    code.locals.truncate(end.locals)
+    restore_slots(mut code, end.mapping)
+}
+
+priv fn set_patterns(mut code: Code, trees: Trees, cond: ExprId, outcome: bool, assigned: bool) {
+    if trees.patterns.is_empty() { return }
+    for index in matching_patterns(trees, cond, outcome) {
+        let pattern = trees.patterns[index.to_u64()]
+        let slot = physical_slot(code, pattern.slot)
+        code.locals[slot.to_u64()] = if assigned { pattern.variable.ty } else { ERROR }
+    }
+}
+
+priv fn false_path(mut code: Code, trees: Trees, cond: ExprId) {
+    set_patterns(mut code, trees, cond, true, false)
+    set_patterns(mut code, trees, cond, false, true)
+}
+
+priv fn emit_test(mut code: Code, mut pool: Pool, mut names: Names, target: Type) -> u16 fails { Limit } {
+    let name = if target.rank > 0 { field_descriptor(mut names, target) }
+        else if target.base is .Class(binary) { binary } else { fail .Code }
+    let index = pool.put(names, .Class(name))?
+    emit(mut code, 0xc1, 1, BOOLEAN)?
+    code.instructions.push_u16_be(index)
+    index
+}
+
+// Only a local can be read twice without repeating a side effect or
+// seeing a different value. Save every other operand at its erased type.
+priv fn branch_match(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, operand: ExprId, pattern: TypePattern, on_true: bool, mut exits: Vec<u64>)
+    fails { Limit, Abrupt } {
+    let value = expression(trees, operand)
+    let base = code.locals.len()
+    let target = pattern.variable.ty
+    let line = line_number(trees, pattern.variable.pos)
+    let slot = physical_slot(code, pattern.slot)
+    let source = if value.kind is .Local(index) { physical_slot(code, index) }
+        else {
+            mark_line(mut code, line)
+            emit_expr(mut code, mut pool, mut names, trees, operand)?
+            store_temp(mut code, value.ty)?
+        }
+    local_access(mut code, value.ty, source, false)?
+    let class = emit_test(mut code, mut pool, mut names, target)?
+    let miss = jump(mut code, 0x99, 1)?
+    mark_line(mut code, line)
+    local_access(mut code, value.ty, source, false)?
+    if pattern.cast {
+        emit(mut code, 0xc0, 1, target)?
+        code.instructions.push_u16_be(class)
+    }
+    local_access(mut code, target, slot, true)?
+    code.locals.truncate(base)
+    if on_true {
+        exits.push(jump(mut code, 0xa7, 0)?)
+        code.pending.push(miss)
+    } else {
+        exits.push(miss)
+        code.locals[slot.to_u64()] = target
+    }
+}

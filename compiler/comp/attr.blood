@@ -38,6 +38,8 @@ priv struct Local {
 }
 
 priv struct Env {
+    priv collecting: bool = false
+    priv patterns: Vec<u32> = []
     priv compact: Option<Position> = .None
     priv lambda: bool = false
     priv rejected: Option<LambdaFailure> = .None
@@ -73,7 +75,7 @@ priv fn missing_member(mut log: Diagnostics, names: Names, pos: Position, kind: 
 @derive(Copy, Eq)
 priv enum Use { Value, Store, Receiver, Discard }
 
-priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, id: ExprId, usage: Use = .Value, expected: Type = ERROR) -> Type
+priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, id: ExprId, usage: Use = .Value, expected: Type = ERROR) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     let write = usage == .Store
     let expr = expression(trees, id)
@@ -148,6 +150,12 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         .Length(_) => return INT
         .Concat(_, _) => return expr.ty
         .Literal(_) | .QualifiedConstant(_, _, _) | .CheckCast(_, _) | .ErasedRead(_) | .RequireNonNull(_) | .Convert(_) | .Null | .Error | .Package(_) | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) | .CaptureParam(_) => return expr.ty
+        .Match(operand, index) => {
+            let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
+            attr_pattern(mut symbols, mut path, mut trees, mut log, mut env, operand, source, index)?
+            expr.ty = BOOLEAN
+            expr.kind = .Match(erased_operand(trees, operand), index)
+        }
         .InstanceOf(operand, target) => {
             let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
             let ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, target, expr.pos)?
@@ -193,8 +201,13 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         .Conditional(cond, yes, no, parens, _) => {
             attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
+            let base = env.locals.len()
+            expose_patterns(mut env, trees, cond, true)
             let a = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, yes)?
+            leave_locals(mut env, base)
+            expose_patterns(mut env, trees, cond, false)
             let b = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, no)?
+            leave_locals(mut env, base)
             if a == ERROR || b == ERROR { return ERROR }
             if a != b || reference(a) && reference(expected) && a != expected {
                 let x = unboxed(symbols.names, a)
@@ -202,6 +215,9 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 if a != b && ((numeric(x) && numeric(y)) || (x == BOOLEAN && y == BOOLEAN)) {
                     a = unbox(mut trees, mut symbols.names, yes)
                     b = unbox(mut trees, mut symbols.names, no)
+                } else if !reference(expected) && reference(a) != reference(b) {
+                    if !reference(a) { box_value(mut trees, mut symbols.names, yes); a = expression(trees, yes).ty }
+                    if !reference(b) { box_value(mut trees, mut symbols.names, no); b = expression(trees, no).ty }
                 } else if reference(expected) {
                     assign_result(mut trees, mut log, mut symbols, mut path, mut env, yes, expected, .Conditional)?
                     assign_result(mut trees, mut log, mut symbols, mut path, mut env, no, expected, .Conditional)?
@@ -552,10 +568,11 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 record_throws(mut env, symbols, method.id, Position { file: expr.pos.file, offset: open })
                 expr.pos.offset = open
                 let declaring = symbols.classes.values_view()[method.id.class]
-                let dispatch = if receiver is .Some(value) && expression(trees, value).kind is .Super && declaring.flags & INTERFACE == 0 {
-                    declaring.name
-                } else { method.owner }
-                expr.kind = .Invoke(receiver, Member { owner: dispatch, name, descriptor: method.descriptor, flags: method.flags, interface: method.interface }, method.args)
+                // JLS 13.1 retains Object as the qualifier of its inherited methods.
+                let object_method = symbols.names.text(declaring.name) == "java/lang/Object"
+                let direct = receiver is .Some(value) && expression(trees, value).kind is .Super && declaring.flags & INTERFACE == 0
+                let dispatch = if object_method && !method.interface || direct { declaring.name } else { method.owner }
+                expr.kind = .Invoke(receiver, Member { owner: dispatch, name, descriptor: method.descriptor, flags: method.flags, interface: method.interface, implicit_object: method.interface && object_method }, method.args)
                 expr.ty = method_at(symbols.classes.values_view(), method.id).result
                 if usage != .Discard {
                     let result = method.result
@@ -683,6 +700,10 @@ priv fn attr_condition(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
 priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, body: Block, shared: bool = false) -> bool
     needs { std.sys.Fs } fails { classpath.Error } {
     let types = symbols.nests.local_types.len()
+    let outer = env.collecting
+    let nested = outer && body.open == body.end.offset && body.limit == body.start + 1 &&
+        trees.statements[body.start.to_u64()].kind is .If(_, _, _)
+    env.collecting = nested
     let base = env.locals.len()
     let slot = env.slot
     let abrupt = false
@@ -753,9 +774,19 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 env.slot += slots(ty)
             }
             .If(cond, yes, no) => {
+                let start = env.patterns.len()
+                let saved = env.slot
+                let locals = env.locals.len()
+                env.collecting = true
                 attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
+                expose_patterns(mut env, trees, cond, true)
                 let a = attr_block(mut symbols, mut path, mut trees, mut log, mut env, yes)?
+                leave_locals(mut env, locals)
+                expose_patterns(mut env, trees, cond, false)
                 let b = attr_block(mut symbols, mut path, mut trees, mut log, mut env, no)?
+                leave_locals(mut env, locals)
+                if a != b { preserve_patterns(mut env, mut trees, cond, b) }
+                if !nested { finish_patterns(mut env, mut trees, start, saved, cond, true) }
                 abrupt = a && b
             }
             .Switch(index) => abrupt = attr_switch(mut symbols, mut path, mut trees, mut log, mut env, index, false)?
@@ -791,14 +822,25 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 trees.statements[i].kind = .Block(scope)
             }
             .Loop(condition, block, update) => {
+                let start = env.patterns.len()
+                let saved = env.slot
+                let locals = env.locals.len()
                 if condition is .Some(cond) {
+                    env.collecting = true
                     attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
+                    expose_patterns(mut env, trees, cond, true)
                     if expression(trees, cond).kind is .Literal(.Integer(n)) {
                         if n == 0 { log.error(stmt.pos, "unreachable.stmt", "unreachable statement") }
                         abrupt = n != 0
                     }
                 } else { abrupt = true }
-                if attr_loop_body(mut symbols, mut path, mut trees, mut log, mut env, block, update)? { abrupt = false }
+                let exits = attr_loop_body(mut symbols, mut path, mut trees, mut log, mut env, block, update)?
+                if exits { abrupt = false }
+                if condition is .Some(cond) {
+                    leave_locals(mut env, locals)
+                    if !exits { preserve_patterns(mut env, mut trees, cond, false) }
+                    finish_patterns(mut env, mut trees, start, saved, cond, true)
+                }
             }
             .Exec(id) => {
                 let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, .Discard)?
@@ -826,7 +868,9 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
         }
     }
     symbols.nests.local_types.truncate(types)
-    if !shared { end_scope(mut env, slot, base) }
+    env.collecting = outer
+    if nested { leave_locals(mut env, base) }
+    else if !shared { end_scope(mut env, slot, base) }
     abrupt
 }
 
@@ -847,6 +891,10 @@ priv fn attr_loop_body(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
 
 priv fn end_scope(mut env: Env, slot: u16, base: u64) {
     env.slot = slot
+    leave_locals(mut env, base)
+}
+
+priv fn leave_locals(mut env: Env, base: u64) {
     while env.locals.len() > base {
         let last = env.locals.keys_view()[env.locals.len() - 1]
         let _ = env.locals.remove(last)

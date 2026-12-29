@@ -46,6 +46,11 @@ public class Main {
     System.out.println(Arrays.nested());
     System.out.println(Overloads.sum(Overloads.select("hello"), 2));
     System.out.println(Patterns.matches(java.util.List.of("ok"), new int[0]));
+    System.out.println(Patterns.measure("a", new Object[] {"bc"}));
+    System.out.println(Patterns.measure("a", new Object[] {5}));
+    System.out.println(Patterns.any(java.util.List.of("ok")));
+    System.out.println(Patterns.read(null));
+    System.out.println(Patterns.same(new Patterns.First()));
     System.out.println(Blank.test(true));
     Counter counter = new Counter();
     System.out.println(counter.add(2));

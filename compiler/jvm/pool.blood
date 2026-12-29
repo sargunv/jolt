@@ -51,7 +51,9 @@
 namespace jolt_compiler
 
 /// Symbolic references are interned before their dependencies. The key
-/// contains just the information needed to serialize the entry (JVMS 4.4).
+/// usually describes the serialized entry (JVMS 4.4). Each implicit
+/// Object method on an interface has a distinct symbol per lookup. Its
+/// source offset keeps that identity across copies of a finally block.
 @derive(Copy, Eq, Hash)
 pub enum Constant {
     Utf8(Name)
@@ -67,6 +69,7 @@ pub enum Constant {
     Field(Name, Name, Name)
     Method(Name, Name, Name)
     InterfaceMethod(Name, Name, Name)
+    InterfaceLookup(Name, Name, Name, u32, bool)
     NameAndType(Name, Name)
     MethodType(Name)
     InvokeDynamic(u16, Name, Name)
@@ -156,7 +159,11 @@ priv fn Pool.write(mut pool: Pool, names: Names, key: Constant) fails { Limit } 
         }
         .Field(owner, name, desc) => pool.member(9, owner, name, desc)?
         .Method(owner, name, desc) => pool.member(10, owner, name, desc)?
-        .InterfaceMethod(owner, name, desc) => pool.member(11, owner, name, desc)?
+        .InterfaceLookup(owner, name, desc, pos, true) => {
+            pool.data.push_byte(15)
+            pool.reference(9, .InterfaceLookup(owner, name, desc, pos, false))?
+        }
+        .InterfaceMethod(owner, name, desc) | .InterfaceLookup(owner, name, desc, _, false) => pool.member(11, owner, name, desc)?
         .NameAndType(name, desc) => {
             pool.reference(12, .Utf8(name))?
             let index = pool.reserve(.Utf8(desc))?

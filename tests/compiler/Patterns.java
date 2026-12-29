@@ -14,4 +14,33 @@ class Patterns {
   static boolean matches(List<String> items, Object input) {
     return items.get(0) instanceof String && input instanceof int[] && choose(true) instanceof Sink;
   }
+
+  static int measure(Object first, Object[] items) {
+    if (!(first instanceof String label)) return -1;
+    int index = 0;
+    int value;
+    if (items[index++] instanceof String text && !text.isEmpty()) {
+      value = text.length();
+    } else if (items[0] instanceof Integer number) {
+      value = number;
+    } else {
+      return 0;
+    }
+    long text = value + label.length();
+    return (int) text + index;
+  }
+
+  static boolean any(List<String> values) {
+    boolean empty = !(values.get(0) instanceof String text) || text.isEmpty();
+    return !empty;
+  }
+
+  static int read(Object input) {
+    while (!(input instanceof String label)) input = "default";
+    return label.length();
+  }
+
+  static boolean same(Source x) {
+    return x.equals(x) && x.equals(x);
+  }
 }

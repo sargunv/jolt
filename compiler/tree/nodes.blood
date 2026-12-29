@@ -154,6 +154,7 @@ priv struct Member {
     priv descriptor: Name
     priv flags: u16
     priv interface: bool = false
+    priv implicit_object: bool = false
 }
 
 @derive(Copy)
@@ -180,6 +181,7 @@ priv enum ExprKind {
     RequireNonNull(ExprId)
     Cast(Type, ExprId)
     InstanceOf(ExprId, Type)
+    Match(ExprId, u32)
     Conditional(ExprId, ExprId, ExprId, bool, Type)
     Unary(jolt.Kind, ExprId)
     Binary(jolt.Kind, ExprId, ExprId)
@@ -287,7 +289,22 @@ priv struct ForEach {
     priv body: Block
 }
 
+@derive(Copy)
+priv struct TypePattern {
+    priv variable: Parameter
+    priv slot: u16 = 0
+    priv cast: bool = false
+    priv preserved: bool = false
+}
+
+priv struct PatternScope {
+    priv indices: Vec<u32>
+    priv statement: bool
+}
+
 priv struct Trees {
+    priv patterns: Vec<TypePattern> = []
+    priv pattern_scopes: Map<ExprId, PatternScope> = Map.new()
     priv for_loops: Vec<ForEach> = []
     priv annotations: Annotations = Annotations {}
     priv witnesses: Map<ExprId, Vec<Type>> = Map.new()

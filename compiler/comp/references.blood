@@ -128,7 +128,10 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let method = owner.methods[chosen.index]
     let interface = owner.flags & INTERFACE != 0
     let kind: u8 = if constructor { 8 } else if method.flags & STATIC != 0 { 6 } else if interface { 9 } else { 5 }
-    let implementation = Constant.Handle(owner.name, name, method.descriptor, kind, interface)
+    let implementation = if symbols.names.text(owner.name) == "java/lang/Object" &&
+        symbols.classes.get_view(chosen.site) is .Some(qualifier) && qualifier.flags & INTERFACE != 0 {
+        Constant.InterfaceLookup(chosen.site, name, method.descriptor, pos.offset, true)
+    } else { Constant.Handle(owner.name, name, method.descriptor, kind, interface) }
     let instantiated = method_descriptor(mut symbols.names, function_type.params, required)
     let function = method_at(symbols.classes.values_view(), sam)
     let ordinal = trees.closures.len().to_u32()
