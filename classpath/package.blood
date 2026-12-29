@@ -1,0 +1,6 @@
+Package {
+    name: "classpath"
+    caps: [.Fs]
+    deps: [Dep { name: "zip", source: .Blood }]
+    test_caps: [.Env, .Fs]
+}

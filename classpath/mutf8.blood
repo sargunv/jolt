@@ -1,0 +1,66 @@
+namespace classpath
+
+// JVMS 4.4.7 encodes UTF-16 code units independently. In particular, a
+// supplementary character takes six bytes and a lone surrogate survives
+// a round trip through a CONSTANT_String.
+pub fn put_units(mut out: std.bytes.Bytes, units: [u16]) {
+    for unit in units {
+        if unit > 0 && unit < 0x80 {
+            out.push_byte(unit.to_u8())
+        } else {
+            if unit < 0x800 {
+                out.push_byte(0xc0 | (unit >> 6).to_u8())
+            } else {
+                out.push_byte(0xe0 | (unit >> 12).to_u8())
+                out.push_byte(0x80 | ((unit >> 6) & 63).to_u8())
+            }
+            out.push_byte(0x80 | (unit & 63).to_u8())
+        }
+    }
+}
+
+pub fn put_text(mut out: std.bytes.Bytes, text: str) {
+    if std.text.is_ascii(text) && !text.contains("\0") {
+        out.push_str(text)
+    } else {
+        put_units(mut out, std.utf16.utf8_to_utf16(text))
+    }
+}
+
+priv fn continuation(bytes: [u8], at: u64) -> u16 fails { Malformed } {
+    if at >= bytes.len() || bytes[at] & 0xc0 != 0x80 { fail Malformed { at } }
+    (bytes[at] & 63).to_u16()
+}
+
+pub fn decode_units(bytes: [u8]) -> Vec<u16> fails { Malformed } {
+    let units = Vec.with_capacity<u16>(bytes.len())
+    let at = 0u64
+    while at < bytes.len() {
+        let lead = bytes[at].to_u16()
+        if lead > 0 && lead < 0x80 {
+            units.push(lead)
+            at += 1
+        } else if lead & 0xe0 == 0xc0 {
+            let unit = ((lead & 31) << 6) | continuation(bytes, at + 1)?
+            if unit > 0 && unit < 0x80 { fail Malformed { at } }
+            units.push(unit)
+            at += 2
+        } else if lead & 0xf0 == 0xe0 {
+            let unit = ((lead & 15) << 12) | (continuation(bytes, at + 1)? << 6) | continuation(bytes, at + 2)?
+            if unit < 0x800 { fail Malformed { at } }
+            units.push(unit)
+            at += 3
+        } else {
+            fail Malformed { at }
+        }
+    }
+    units
+}
+
+/// Names, descriptors and signatures must be representable as Blood text.
+pub fn decode_text(bytes: [u8]) -> str fails { Malformed } {
+    for b in bytes {
+        if b == 0 || b >= 0x80 { return std.utf16.utf16_to_utf8_strict(decode_units(bytes)?)? }
+    }
+    std.bytes.to_str(bytes)?
+}

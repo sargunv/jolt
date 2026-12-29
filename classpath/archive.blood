@@ -1,0 +1,124 @@
+namespace classpath
+
+// The ZIP reader checks sizes and CRCs when decoding individual entries.
+// Keep class files compressed until the compiler asks for their bytes.
+pub struct Archive {
+    priv zip_file: zip.Archive
+    priv classes: Map<str, Entry> = Map.new()
+    pub packages: Set<str> = Set.new()
+    pub automatic_name: Option<str> = .None
+}
+
+@derive(Copy)
+priv struct Entry {
+    priv index: u64
+    priv release: u64
+}
+
+priv struct Manifest {
+    priv multi_release: bool = false
+    priv name: Option<str> = .None
+}
+
+// Only the main section controls the archive. Join continuation lines
+// before interpreting the header (the split can fall inside a UTF-8 scalar).
+priv fn manifest(bytes: [u8]) -> Manifest fails { Malformed } {
+    let result = Manifest {}
+    let line = std.bytes.Bytes.new()
+    let pos = 0u64
+    while pos < bytes.len() {
+        let end = std.bytes.find_byte2(bytes, pos, bytes.len(), 10, 13)
+        line.push_bytes(bytes[pos..end])
+        pos = end
+        if pos < bytes.len() {
+            pos += 1
+            if bytes[end] == 13 && pos < bytes.len() && bytes[pos] == 10 { pos += 1 }
+        }
+        if line.is_empty() { break }
+        if pos < bytes.len() && bytes[pos] == ' ' {
+            pos += 1
+            continue
+        }
+        let text = line.to_str()?
+        line.clear()
+        let .Some(split) = (try text.find(": ")).ok() else { continue }
+        let name: view str = text[0..split]
+        let value: view str = text[split + 2..text.len()]
+        if std.text.eq_ignore_ascii_case(name, "Multi-Release") {
+            result.multi_release = std.text.eq_ignore_ascii_case(value, "true")
+        } else if std.text.eq_ignore_ascii_case(name, "Automatic-Module-Name") {
+            result.name = .Some(value.to_owned())
+        }
+    }
+    result
+}
+
+priv fn main_section(archive: zip.Archive) -> Manifest fails { zip.Error, Malformed } {
+    for i in 0..archive.entries().len() {
+        if std.text.eq_ignore_ascii_case(archive.entries()[i].path, "META-INF/MANIFEST.MF") {
+            return manifest(archive.bytes_at(i, zip.Options.default())?)?
+        }
+    }
+    Manifest {}
+}
+
+priv fn class_entry(path: view str, jmod: bool, multi_release: bool) -> Option<(view str, u64)> from { path } {
+    if !path.ends_with(".class") { return .None }
+    let end = path.len() - 6
+    if jmod {
+        if !path.starts_with("classes/") { return .None }
+        return .Some((path[8..end], 0))
+    }
+    if !path.starts_with("META-INF/") { return .Some((path[0..end], 0)) }
+    let prefix = "META-INF/versions/"
+    if !multi_release || !path.starts_with(prefix) { return .None }
+    let .Some(slash) = (try path.find_from("/", prefix.len())).ok() else { return .None }
+    let version: view str = path[prefix.len()..slash]
+    if version.is_empty() || version.starts_with("0") || version.starts_with("+") { return .None }
+    let release = std.num.parse_u64(version) ?? 0
+    if release < 9 || release > 25 { return .None }
+    .Some((path[slash + 1..end], release))
+}
+
+pub fn Archive.open(path: str, jmod: bool) -> Archive needs { std.sys.Fs } fails { std.sys.IoError, zip.Error, Malformed } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, zip.DEFAULT_MAX_ARCHIVE_BYTES)?
+    Archive.read(bytes, jmod)?
+}
+
+pub fn Archive.read(bytes: [u8], jmod: bool) -> Archive fails { zip.Error, Malformed } {
+    let start: u64 = if jmod { 4 } else { 0 }
+    if jmod && (bytes.len() < 4 || std.bytes.load_u32_be(bytes, 0) != 0x4a4d0100) {
+        fail Malformed { at: 0 }
+    }
+    let zip_file = zip.Archive.from_bytes_with(bytes[start..], zip.Options { max_entries: 1 << 20, max_inflated_bytes: 1 << 32 })?
+    let info = if jmod { Manifest {} } else { main_section(zip_file)? }
+    let archive = Archive { zip_file: move zip_file, automatic_name: move info.name }
+    let entries = archive.zip_file.entries()
+    for index in 0..entries.len() {
+        let .Some((name, release)) = class_entry(entries[index].path, jmod, info.multi_release) else { continue }
+        if !valid_name(name) { continue }
+        if archive.classes.get_view(name) is .Some(previous) && previous.release >= release { continue }
+        archive.classes.insert_str_view(name, Entry { index, release })
+        if (try name.rfind("/")).ok() is .Some(slash) {
+            let package: view str = name[0..slash]
+            if !archive.packages.contains(package) { archive.packages.insert(package.to_owned()) }
+        }
+    }
+    archive
+}
+
+pub fn Archive.load(archive: Archive, name: str) -> Option<Vec<u8>> fails { zip.Error } {
+    let .Some(entry) = archive.classes.get_view(name) else { return .None }
+    .Some(archive.zip_file.bytes_at(entry.index, zip.Options.default())?)
+}
+
+pub fn Archive.list(archive: Archive, package: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let prefix = if package.is_empty() { "" } else { "$package/" }
+    for name in archive.classes.keys_view() {
+        if !name.starts_with(prefix) { continue }
+        let simple: view str = name[prefix.len()..]
+        if !simple.contains("/") { names.push(simple.to_owned()) }
+    }
+    names
+}

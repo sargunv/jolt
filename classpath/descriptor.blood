@@ -1,0 +1,116 @@
+namespace classpath
+
+/// Module names are dotted. Package and binary names use JVM slashes.
+pub struct Requirement {
+    pub name: str
+    pub transitive: bool = false
+    pub optional: bool = false
+}
+
+pub struct Descriptor {
+    pub name: str
+    pub version: Option<str> = .None
+    pub dependencies: Vec<Requirement> = []
+    pub exports: Map<str, Vec<str>> = Map.new()
+    pub automatic: bool = false
+    pub excluded_by_default: bool = false
+}
+
+pub fn Descriptor.exports_to(module: Descriptor, package: str, target: str) -> bool {
+    let .Some(names) = module.exports.get_view(package) else { return false }
+    names.is_empty() || names.contains(target)
+}
+
+pub fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with("/") || name.ends_with("/") || name.contains("//") { return false }
+    for i in 0..name.len() {
+        if name.byte(i) is '.' | '\\' | ';' | '[' | ':' | 0 { return false }
+    }
+    true
+}
+
+/// JVMS 4.7.25. Only requires and exports govern compile-time visibility.
+/// Bound the total expanded names even when the pool reuses long strings.
+priv fn module_name(file: ClassFile, index: u16, tag: u8, mut budget: u64) -> str fails { Malformed } {
+    let name = file.symbol(index, tag)?
+    if name.len() > budget || (if tag == 20 { !valid_name(name) } else { name.is_empty() || name.contains("/") }) {
+        fail Malformed { at: 0 }
+    }
+    budget -= name.len()
+    name
+}
+
+priv fn module_attribute(file: ClassFile, mut data: Input) -> Descriptor fails { Malformed } {
+    let budget: u64 = 64 << 20
+    let name = module_name(file, data.u2()?, 19, mut budget)?
+    data.skip(2)?
+    let version = data.u2()?
+    let module = Descriptor { name: move name }
+    if version != 0 { module.version = .Some(file.text(version)?) }
+    for _ in 0..data.u2()?.to_u64() {
+        let dependency = module_name(file, data.u2()?, 19, mut budget)?
+        let flags = data.u2()?
+        data.skip(2)?
+        module.dependencies.push(Requirement {
+            name: move dependency
+            transitive: flags & 0x20 != 0
+            optional: flags & 0x40 != 0
+        })
+    }
+    for _ in 0..data.u2()?.to_u64() {
+        let package = module_name(file, data.u2()?, 20, mut budget)?
+        data.skip(2)?
+        let targets: Vec<str> = []
+        for _ in 0..data.u2()?.to_u64() {
+            targets.push(module_name(file, data.u2()?, 19, mut budget)?)
+        }
+        if module.exports.contains(package) { fail Malformed { at: 0 } }
+        module.exports.insert(move package, move targets)
+    }
+    // opens, uses and provides have no bearing on source-level access.
+    for _ in 0..data.u2()?.to_u64() {
+        data.skip(4)?
+        let count = data.u2()?
+        data.skip(count.to_u64() * 2)?
+    }
+    let uses = data.u2()?
+    data.skip(uses.to_u64() * 2)?
+    for _ in 0..data.u2()?.to_u64() {
+        data.skip(2)?
+        let count = data.u2()?
+        data.skip(count.to_u64() * 2)?
+    }
+    data.end()?
+    module
+}
+
+pub fn Descriptor.read(bytes: [u8]) -> Descriptor fails { Malformed } {
+    let file = ClassFile.read(bytes)?
+    let input = file.declarations()
+    if file.major < 53 || input.u2()? != 0x8000 || file.symbol(input.u2()?, 7)? != "module-info" {
+        fail Malformed { at: 0 }
+    }
+    // No superclass, interfaces, fields or methods.
+    if input.u4()? != 0 || input.u4()? != 0 { fail Malformed { at: 0 } }
+    let descriptor: Option<Descriptor> = .None
+    let resolution: Option<u16> = .None
+    for _ in 0..input.u2()?.to_u64() {
+        let (name, data) = input.attribute()?
+        match file.text(name)? {
+            "Module" => {
+                if descriptor.is_some() { fail Malformed { at: 0 } }
+                descriptor = .Some(module_attribute(file, mut data)?)
+            }
+            "ModuleResolution" => {
+                if resolution.is_some() { fail Malformed { at: 0 } }
+                resolution = .Some(data.u2()?)
+                data.end()?
+            }
+            _ => {}
+        }
+    }
+    input.end()?
+    let .Some(module) = move descriptor else { fail Malformed { at: 0 } }
+    module.excluded_by_default = (resolution ?? 0) & 1 != 0
+    module
+}

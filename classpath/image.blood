@@ -1,0 +1,154 @@
+namespace classpath
+
+// OpenJDK's lib/modules (JIMAGE v1). Only the index lives in memory.
+// The two hash tables and directory entries use the image's byte order,
+// while variable-length location attributes always use big endian.
+pub linear struct Image {
+    priv fd: std.os.Fd
+    priv index: Vec<u8>
+    priv slots: u64
+    priv strings: u64
+}
+
+pub fn Image.open(path: str) -> Image needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let header = std.sys.Fs.read_exact_at(fd, 0, 28)?
+    if std.bytes.load_u32_le(header, 0) != 0xcafedada || std.bytes.load_u32_le(header, 4) != 0x10000 {
+        fail Malformed { at: 0 }
+    }
+    let slots = std.bytes.load_u32_le(header, 16).to_u64()
+    let strings = slots * 8 + std.bytes.load_u32_le(header, 20).to_u64()
+    let size = strings + std.bytes.load_u32_le(header, 24).to_u64()
+    if slots == 0 || size > 64 << 20 { fail Malformed { at: 16 } }
+    let index = std.sys.Fs.read_exact_at(fd, 28, size)?
+    Image { fd: move fd, index: move index, slots, strings }
+}
+
+pub fn Image.close(move image: Image) needs { std.sys.Fs } {
+    let Image { fd, .. } = move image
+    std.sys.Fs.close_quiet(move fd)
+}
+
+@derive(Copy)
+pub struct Location {
+    priv fields: [u64; 8]
+}
+
+priv fn Image.location(image: Image, offset: u64) -> Location fails { Malformed } {
+    let at = image.slots * 8 + offset
+    let fields: [u64; 8] = [0; 8]
+    while at < image.strings {
+        let tag = image.index[at]
+        at += 1
+        let field = (tag >> 3).to_u64()
+        if field == 0 { return Location { fields } }
+        let end = at + (tag & 7).to_u64() + 1
+        if field >= 8 || end > image.strings { fail Malformed { at } }
+        let value = 0u64
+        while at < end {
+            value = (value << 8) | image.index[at].to_u64()
+            at += 1
+        }
+        fields[field] = value
+    }
+    fail Malformed { at }
+}
+
+priv fn Image.string(image: Image, offset: u64) -> [u8] from { image } fails { Malformed } {
+    if offset >= image.index.len() - image.strings { fail Malformed { at: image.strings } }
+    let at = image.strings + offset
+    let end = std.bytes.find_byte(image.index, at, image.index.len(), 0)
+    if end == image.index.len() { fail Malformed { at } }
+    image.index.view_of()[at..end]
+}
+
+@overflow(wrap)
+priv fn Image.hash(image: Image, key: [u8], seed: u32) -> u64 {
+    let value = seed
+    for byte in key { value = (value * 0x01000193) ^ byte.to_u32() }
+    (value & 0x7fffffff).to_u64() % image.slots
+}
+
+// Missing names can map to an occupied slot. Compare the components
+// directly against the lookup key without constructing another path.
+priv fn Image.matches(image: Image, row: Location, key: [u8]) -> bool fails { Malformed } {
+    let f = row.fields
+    if f[1] == 0 && f[2] == 0 && f[4] == 0 { return key == image.string(f[3])? }
+    let pos = 0u64
+    for i in 1..=4 {
+        if f[i] == 0 { continue }
+        let sep: u8 = if i == 4 { '.' } else { '/' }
+        if pos == key.len() || key[pos] != sep { return false }
+        pos += 1
+        let part = image.string(f[i])?
+        let end = pos + part.len()
+        if end > key.len() || key[pos..end] != part { return false }
+        pos = end
+    }
+    pos == key.len()
+}
+
+pub fn Image.find(image: Image, key: str) -> Option<Location> fails { Malformed } {
+    let first = image.hash(key, 0x01000193)
+    let redirect = std.bytes.load_u32_le(image.index, first * 4)
+    if redirect == 0 { return .None }
+    // A negative redirect encodes -(slot + 1).
+    let slot = if redirect >= 0x80000000 { (std.u32.MAX - redirect).to_u64() } else { image.hash(key, redirect) }
+    if slot >= image.slots { fail Malformed { at: first * 4 } }
+    let offset = std.bytes.load_u32_le(image.index, (image.slots + slot) * 4)
+    let row = image.location(offset.to_u64())?
+    if image.matches(row, key)? { .Some(row) } else { .None }
+}
+
+priv fn Image.read(image: Image, row: Location) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    let offset = row.fields[5]
+    let length = row.fields[7]
+    if row.fields[6] != 0 || length > 64 << 20 || offset > std.u64.MAX - 28 - image.index.len() {
+        fail Malformed { at: offset }
+    }
+    std.sys.Fs.read_exact_at(image.fd, 28 + image.index.len() + offset, length)?
+}
+
+pub fn Image.resource(image: Image, key: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    let .Some(row) = image.find(key)? else { return .None }
+    .Some(image.read(row)?)
+}
+
+pub fn Image.owners(image: Image, package: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    let .Some(bytes) = image.resource("/packages/${package.replace("/", ".")}")? else { return [] }
+    if bytes.len() % 8 != 0 { fail Malformed { at: bytes.len() } }
+    let names: Vec<str> = []
+    for i in 0..(bytes.len() / 8) {
+        // The first word is nonzero for modules containing only subpackages.
+        if std.bytes.load_u32_le(bytes, 8 * i) == 0 {
+            let offset = std.bytes.load_u32_le(bytes, 8 * i + 4)
+            names.push(decode_text(image.string(offset.to_u64())?)?)
+        }
+    }
+    names
+}
+
+priv fn Image.directory(image: Image, key: str, classes: bool) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    let .Some(bytes) = image.resource(key)? else { return [] }
+    if bytes.len() % 4 != 0 || bytes.len() / 4 > image.slots { fail Malformed { at: bytes.len() } }
+    let names: Vec<str> = []
+    for i in 0..(bytes.len() / 4) {
+        let offset = std.bytes.load_u32_le(bytes, 4 * i)
+        let row = image.location(offset.to_u64())?
+        if classes && (row.fields[4] == 0 || decode_text(image.string(row.fields[4])?)? != "class") { continue }
+        let name = decode_text(image.string(row.fields[3])?)?
+        if name.is_empty() || name.contains("/") { fail Malformed { at: offset.to_u64() } }
+        names.push(move name)
+    }
+    names
+}
+
+pub fn Image.modules(image: Image) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    image.directory("/modules", false)?
+}
+
+pub fn Image.classes(image: Image, module: str, package: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    // Directory records live under /modules, individual resources at the root.
+    image.directory("/modules/$module/$package", true)?
+}

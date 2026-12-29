@@ -1,0 +1,41 @@
+namespace classpath
+
+test "JDK image lookup distinguishes packages, prefixes, subdirectories and absent keys" {
+    provide { std.sys.Host } {
+        let home = std.os.env("JAVA_HOME")?
+        let image = Image.open(std.path.join(home, "lib/modules"))?
+        defer Image.close(move image)
+        assert image.owners("java/lang")?.contains("java.base")
+        assert image.owners("java")?.is_empty()
+        assert image.modules()?.contains("java.sql")
+        let classes = image.classes("java.base", "java/lang")?
+        assert classes.contains("Object")
+        assert !classes.contains("reflect")
+        assert image.find("/java.base/java/lang/Missing.class")?.is_none()
+        let bytes = image.resource("/java.base/java/lang/Object.class")?.unwrap_or([])
+        let file = ClassFile.read(bytes)?
+        let input = file.declarations()
+        assert input.u2()? == 0x21
+        assert file.symbol(input.u2()?, 7)? == "java/lang/Object"
+        assert input.u2()? == 0
+    }
+}
+
+test "JDK module descriptors retain qualified exports and reject truncated attributes" {
+    provide { std.sys.Host } {
+        let home = std.os.env("JAVA_HOME")?
+        let image = Image.open(std.path.join(home, "lib/modules"))?
+        defer Image.close(move image)
+        for name in image.modules()? {
+            let bytes = image.resource("/$name/module-info.class")?.unwrap_or([])
+            let module = Descriptor.read(bytes)?
+            assert module.name == name
+            if name == "java.base" {
+                assert module.exports_to("java/lang", "")
+                assert !module.exports_to("jdk/internal/misc", "")
+                assert module.exports_to("jdk/internal/misc", "jdk.unsupported")
+                assert (try Descriptor.read(bytes.view_of()[0..bytes.len() - 1])).is_err()
+            }
+        }
+    }
+}
