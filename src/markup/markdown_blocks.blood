@@ -14,7 +14,7 @@ priv struct MdBlock {
 priv struct Blocks {
     priv list: Vec<MdBlock> = []
     priv html: MdHtml = MdHtml {}
-    priv open_tag: bool = false
+    priv keep_original: bool = false
     priv open_fence: bool = false
     priv covered: u64 = 0
 }
@@ -57,31 +57,51 @@ priv fn tick_pairs(text: str) -> Map<u64, u64> {
     move pairs
 }
 
-/// Inline HTML is emitted without decoding. Locate each event once, in
-/// order, within its original paragraph. Code and text events lose their
-/// original spelling, so the wrapping pass reads those from source.
-priv fn inline_html(m: MdText, range: Span, mut inlines: md.Inlines) -> Vec<Span> {
+/// The Markdown parser borrows the spelling of each HTML event without
+/// exposing its offset. Walk the source once, skipping identical spellings
+/// inside code spans, escapes and link destinations. If a tag cannot be
+/// located, preserve the comment rather than risk reflowing significant text.
+priv fn inline_html(m: MdText, range: Span, pairs: Map<u64, u64>, mut inlines: md.Inlines) -> Option<Vec<Span>> {
     let body = range.text(m.text)
     let spans: Vec<Span> = []
-    if !body.contains("<") { return move spans }
+    if !body.contains("<") { return .Some(move spans) }
     let cursor = 0u64
+    // Bound comparisons even when many unmatched < characters precede a long tag.
+    let budget = 4 * body.len()
+    let matched = true
     inlines.parse(body) { event =>
-        if event is .Html { text } {
-            let html = std.text.from_utf8_slice(text) ?? ""
-            if !html.is_empty() && std.text.find_sub_in(body, cursor, body.len(), html) is .Some(start) {
-                cursor = start + html.len()
-                spans.push(Span { start, end: cursor })
+        if matched && event is .Html { text } {
+            matched = false
+            while cursor < body.len() {
+                let at = cursor
+                let b = body.byte(at)
+                cursor += 1
+                if b == '\\' && cursor < body.len() { cursor += 1 }
+                else if b == '`' {
+                    cursor = pairs.lookup(at) ?? body.skip_bytes(at, { c => c == '`' })
+                } else if b == ']' && cursor < body.len() && body.byte(cursor) == '(' {
+                    cursor = after_destination(body, cursor + 1)
+                } else if b == '<' {
+                    if text.len() > budget { break }
+                    budget -= text.len()
+                    if std.bytes.starts_with(body[at..body.len()], text) {
+                        cursor = at + text.len()
+                        spans.push(Span { start: at, end: cursor })
+                        matched = true
+                        break
+                    }
+                }
             }
         }
     }
-    move spans
+    if matched { .Some(move spans) } else { .None }
 }
 
-priv fn inline_atoms(m: MdText, mut para: Paragraph, mut reader: MdHtml, mut inlines: md.Inlines, mut f: Flow) {
+priv fn inline_atoms(m: MdText, mut para: Paragraph, mut reader: MdHtml, mut inlines: md.Inlines, mut f: Flow) -> bool {
     let base = para.range.start
     let body = para.range.text(m.text)
-    let tags = inline_html(m, para.range, mut inlines)
     let pairs = tick_pairs(body)
+    let .Some(tags) = inline_html(m, para.range, pairs, mut inlines) else { return false }
     let exact: Option<u64> = .None
     let tag = 0u64
     let i = 0u64
@@ -121,6 +141,7 @@ priv fn inline_atoms(m: MdText, mut para: Paragraph, mut reader: MdHtml, mut inl
     if exact is .Some(start) {
         para.atoms.push(Span { start, end: std.num.max(start, base + trim_right(body).len()) })
     }
+    true
 }
 
 priv fn Blocks.batch(mut b: Blocks, m: MdText, batch: md.Batch, mut inlines: md.Inlines, mut f: Flow) {
@@ -145,12 +166,15 @@ priv fn Blocks.batch(mut b: Blocks, m: MdText, batch: md.Batch, mut inlines: md.
             }
             .Raw { .. } => {
                 b.html.read_lines(m, range, mut f)
-                if !(b.html.lex is .Text) { b.open_tag = true }
+                if !(b.html.lex is .Text) { b.keep_original = true }
             }
             .Para { .. } | .Heading { .. } | .Table { .. } => {
                 let fill = top && event is .Para { .. } && !b.html.exact()
                 let para = Paragraph { range }
-                inline_atoms(m, mut para, mut b.html, mut inlines, mut f)
+                if !inline_atoms(m, mut para, mut b.html, mut inlines, mut f) {
+                    b.keep_original = true
+                    return
+                }
                 if fill { block.paragraph = .Some(move para) }
             }
             _ => {}

@@ -20,11 +20,56 @@ priv fn LinkScan.open(p: LinkScan) -> bool {
     p.brackets > 0 || p.destination != .None || p.tag || p.code > 0
 }
 
+priv fn LinkScan.begin_destination(mut p: LinkScan, text: str, at: u64) -> u64 {
+    if at < text.len() && text.byte(at) == '<' {
+        p.destination = .Angle
+        return at + 1
+    }
+    p.destination = .Plain
+    at
+}
+
+/// A title starts after whitespace and may itself contain spaces or a
+/// closing parenthesis. A word passed by the wrapper starts after whitespace.
+priv fn LinkScan.skip_destination(mut p: LinkScan, text: str, start: u64) -> u64 {
+    let at = start
+    while at < text.len() {
+        let b = text.byte(at)
+        at += 1
+        if b == '\\' && at < text.len() { at += 1; continue }
+        match p.destination {
+            .None => break
+            .Angle => if b == '>' { p.destination = .Plain }
+            .Title(delimiter) => if b == delimiter { p.destination = .Plain }
+            .Plain => {
+                if p.parens == 0 && b is '"' | '\'' | '(' && (at == 1 || md_space(text.byte(at - 2))) {
+                    p.destination = .Title(if b == '(' { ')' } else { b })
+                } else if b == '(' { p.parens += 1 }
+                else if b == ')' {
+                    if p.parens == 0 { p.destination = .None; break }
+                    p.parens -= 1
+                }
+            }
+        }
+    }
+    at
+}
+
+priv fn after_destination(text: str, at: u64) -> u64 {
+    let links = LinkScan {}
+    let start = links.begin_destination(text, at)
+    links.skip_destination(text, start)
+}
+
 priv fn LinkScan.scan(mut p: LinkScan, word: str) {
     let at = 0u64
     while at < word.len() {
+        if p.destination != .None {
+            at = p.skip_destination(word, at)
+            continue
+        }
         let b = word.byte(at)
-        if b == '`' && !p.tag && p.destination == .None {
+        if b == '`' && !p.tag {
             let end = word.skip_bytes(at, { c => c == '`' })
             if p.code == 0 { p.code = end - at } else if p.code == end - at { p.code = 0 }
             at = end
@@ -33,41 +78,20 @@ priv fn LinkScan.scan(mut p: LinkScan, word: str) {
         at += 1
         if p.code > 0 { continue }
         if p.tag { p.tag = b != '>'; continue }
-        if p.destination != .None && b == '\\' { at += 1; continue }
-        if p.destination is .Title(delimiter) {
-            if b == delimiter { p.destination = .Plain }
-        } else if p.destination == .Angle {
-            if b == '>' { p.destination = .Plain }
-        } else if p.destination == .Plain {
-            // Each call starts after whitespace. A title can contain a
-            // closing parenthesis and spaces that must stay inside it.
-            if at == 1 && p.parens == 0 && b is '"' | '\'' | '(' {
-                p.destination = .Title(if b == '(' { ')' } else { b })
-            } else if b == '(' { p.parens += 1 }
-            else if b == ')' {
-                if p.parens == 0 { p.destination = .None } else { p.parens -= 1 }
+        match b {
+            '\\' => at += 1
+            '<' if at < word.len() => {
+                let next = word.byte(at)
+                p.tag = std.text.is_ascii_alpha(next) || next is '/' | '!' | '?'
             }
-        } else {
-            match b {
-                '\\' => at += 1
-                '<' if at < word.len() => {
-                    let next = word.byte(at)
-                    p.tag = std.text.is_ascii_alpha(next) || next is '/' | '!' | '?'
+            '[' => p.brackets += 1
+            ']' => {
+                if p.brackets > 0 { p.brackets -= 1 }
+                if at < word.len() && word.byte(at) == '(' {
+                    at = p.begin_destination(word, at + 1)
                 }
-                '[' => p.brackets += 1
-                ']' => {
-                    if p.brackets > 0 { p.brackets -= 1 }
-                    if at < word.len() && word.byte(at) == '(' {
-                        at += 1
-                        p.destination = .Plain
-                        if at < word.len() && word.byte(at) == '<' {
-                            at += 1
-                            p.destination = .Angle
-                        }
-                    }
-                }
-                _ => {}
             }
+            _ => {}
         }
     }
 }

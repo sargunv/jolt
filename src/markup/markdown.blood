@@ -99,7 +99,7 @@ priv fn Markdown.section(mut p: Markdown, mut d: Docs, tree: DocTree, nodes: [Ma
     let m = markdown_text(d.source, p.flow.lines, nodes)
     if m.text.is_empty() { return }
     let blocks = markdown_blocks(m, mut p.flow)
-    if (blocks.open_fence && before_tag) || blocks.open_tag { p.keep_original = true; return }
+    if (blocks.open_fence && before_tag) || blocks.keep_original { p.keep_original = true; return }
     let start = m.pos(0)
     let gap = start.line
     for i in 0..=blocks.list.len() {
