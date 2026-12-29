@@ -4,24 +4,22 @@ namespace jolt
 // offsets after Unicode translation and after splitting shift tokens.
 priv fn assert_lossless(tree: Tree) {
     let end = 0u64
-    let next = 0u64
-    for token in tree.tokens {
-        assert token.leading == next
-        for i in token.leading..token.trailing {
-            let span = tree.trivia[i].span
+    for i in 0..tree.tokens.len() {
+        let id = i.to_u32()
+        let token = tree.token(id)
+        for piece in tree.leading(id) {
+            let span = piece.span
             assert span.start == end
             end = span.end
         }
         assert token.span.start == end
         end = token.span.end
-        for i in token.trailing..token.after {
-            let span = tree.trivia[i].span
+        for piece in tree.trailing(id) {
+            let span = piece.span
             assert span.start == end
             end = span.end
         }
-        next = token.after
     }
-    assert next == tree.trivia.len()
     assert end == tree.source.len()
     if tree.diagnostics.is_empty() { assert !tree.nodes[tree.root().to_u64()].recovery }
 }

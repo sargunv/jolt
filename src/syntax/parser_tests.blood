@@ -9,9 +9,9 @@ test "lookahead jumps past balanced groups and stops at the right delimiter" {
     assert p.table[8].bracket == 10
 
     let q = parser("this(;{)[}];{")
-    assert q.table[0].header == 8 && q.table[9].header == 9
-    assert q.table[0].statement == 8 && q.table[0].invocation
-    assert q.table[1].statement == 8 && !q.table[1].invocation
+    assert !q.table[0].block_header && q.table[9].block_header
+    assert q.table[0].semicolon && q.table[0].invocation
+    assert q.table[1].semicolon && !q.table[1].invocation
 }
 
 test "each suffix of an annotation or modifier run shares the same end" {
@@ -19,7 +19,7 @@ test "each suffix of an annotation or modifier run shares the same end" {
     let p = parser(source)
     let end = 13u64 * 64
     assert p.text_at(end) == "value"
-    for i in 0..=64 { assert p.table[13 * i].annotations == end }
+    for i in 0..=64 { assert p.table[13 * i].annotations.to_u64() == end }
 
     let q = parser("public @A non-sealed static class @interface")
     for i in [0u64, 1, 3, 6, 7] { assert q.table[i].modifiers == 7 }

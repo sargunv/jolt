@@ -25,9 +25,8 @@ pub struct Formatter {
 }
 
 priv fn special_trivia(t: Tree, token: u32, kind: TriviaKind) -> view str from { t } {
-    let tok = t.token(token)
-    for i in tok.leading..tok.after {
-        if t.trivia[i].kind == kind { return t.trivia[i].span.text(t.source) }
+    for piece in t.leading(token) {
+        if piece.kind == kind { return piece.span.text(t.source) }
     }
     ""
 }
@@ -122,10 +121,9 @@ pub fn Formatter.blank_line_before(f: Formatter, element: Element) -> bool {
         return f.comments.list[f.comments.attachments[start].index].lines_before >= 2
     }
     let .Some(first) = f.t.first(element) else { return false }
-    let token = f.t.token(first)
     let newlines = 0u64
-    for i in token.leading..token.trailing {
-        let kind = f.t.trivia[i].kind
+    for piece in f.t.leading(first) {
+        let kind = piece.kind
         if kind == .Newline { newlines += 1 }
         else if is_comment(kind) { newlines = 0 }
     }

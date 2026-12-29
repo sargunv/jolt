@@ -35,14 +35,14 @@ pub struct Trivia {
     pub span: Span
 }
 
-/// Leading and trailing trivia share a buffer in source order.
+/// Trivia before and after each token share one buffer in source order.
+/// The next token's leading offset also ends this token's trailing trivia.
 @derive(Copy)
 pub struct Token {
-    pub kind: Kind
     pub span: Span
-    pub leading: u64
-    pub trailing: u64
-    pub after: u64
+    pub kind: Kind
+    priv leading: u32
+    priv trailing: u32
     priv parent: u32 = std.u32.MAX
 }
 

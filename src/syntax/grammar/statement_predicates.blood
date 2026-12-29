@@ -38,8 +38,7 @@ pub fn Parser.starts_constructor_invocation_statement(p: Parser) -> bool {
     if (p.current() is .LBrace | .RParen | .RBracket) {
         return false
     }
-    let (end, saw_invocation) = (p.table[p.pos].statement, p.table[p.pos].invocation)
-    saw_invocation && p.kind_at(end) == .Semicolon
+    p.table[p.pos].invocation
 }
 
 /// Whether the `for` header at the current token has a `:` outside its
@@ -77,7 +76,7 @@ priv fn Parser.first_top_level_colon_or(p: Parser, start: u64, ends: TokenSet) -
         match kind {
             .Eof => return kind,
             .LParen | .LBracket => {
-                index = p.table[index].bracket
+                index = p.table[index].bracket.to_u64()
                 continue
             }
             _ if ends.contains(kind) => return kind,

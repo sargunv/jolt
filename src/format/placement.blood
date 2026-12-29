@@ -92,7 +92,7 @@ priv fn collect_comments(t: Tree) -> Vec<Comment> {
     for i in 0..t.tokens.len() {
         // The preceding token's trailing trivia and this token's leading
         // trivia occupy consecutive ranges in the same buffer.
-        let end = t.tokens[i].trailing
+        let end = t.tokens[i].trailing.to_u64()
         let gap = list.len()
         let lines: u8 = 0
         for j in start..end {

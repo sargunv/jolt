@@ -5,7 +5,7 @@ pub fn Lookahead.skip_annotations(mut a: Lookahead) -> bool {
     if !a.at_annotation_start() {
         return false
     }
-    a.seek_forward(a.parser.table[a.pos].annotations)
+    a.seek_forward(a.parser.table[a.pos].annotations.to_u64())
     true
 }
 
@@ -16,7 +16,7 @@ pub fn Lookahead.at_annotation_start(a: Lookahead) -> bool {
 
 /// Skips a run of annotations and modifiers.
 pub fn Lookahead.skip_type_modifiers(mut a: Lookahead) {
-    a.seek_forward(a.parser.table[a.pos].modifiers)
+    a.seek_forward(a.parser.table[a.pos].modifiers.to_u64())
 }
 
 pub fn Lookahead.skip_variable_modifiers(mut a: Lookahead) {
@@ -215,15 +215,6 @@ pub fn Lookahead.at_non_void_type_start(a: Lookahead) -> bool {
 
 pub fn Lookahead.at_primitive_type_start(a: Lookahead) -> bool {
     is_primitive_type_start(a.kind())
-}
-
-/// The type modifier that starts here.
-pub fn Lookahead.type_modifier(a: Lookahead) -> Option<TypeModifier> {
-    type_modifier(a.kind(), a.text(), a.nth(1), a.nth_text(2))
-}
-
-pub fn Lookahead.at_type_modifier(a: Lookahead) -> bool {
-    a.type_modifier().is_some()
 }
 
 pub fn Lookahead.starts_expression(a: Lookahead) -> bool {

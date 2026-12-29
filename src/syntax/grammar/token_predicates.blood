@@ -3,9 +3,10 @@ namespace jolt
 /// Consumes the type modifier at the current token, wrapping `non-sealed`
 /// in a node.
 pub fn Parser.bump_type_modifier(mut p: Parser) {
-    if p.lookahead().type_modifier() is .Some(.NonSealed) {
+    let width = p.table[p.pos].modifier_width
+    if width > 1 {
         let modifier = p.pending
-        for _ in 0..TypeModifier.NonSealed.len() {
+        for _ in 0..width {
             p.bump()
         }
         let _ = p.complete(modifier, .NonSealedModifier)

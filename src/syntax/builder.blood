@@ -42,10 +42,10 @@ priv fn build_tree(source: str) -> Builder from { source } {
     }
     let next = 0u64
     for r in reductions {
-        for i in next..r.end {
+        for i in next..r.end.to_u64() {
             b.pending.push(Child { kind: b.input.tokens[i].kind, element: .Token(i.to_u32()) })
         }
-        next = r.end
+        next = r.end.to_u64()
         b.reduce(r)
     }
     assert next == b.input.tokens.len() && b.pending.len() == 1
@@ -53,11 +53,13 @@ priv fn build_tree(source: str) -> Builder from { source } {
 }
 
 priv fn Builder.reduce(mut b: Builder, r: Reduction) {
-    b.cursor = r.first
+    let base = r.first.to_u64()
+    let end = r.end.to_u64()
+    b.cursor = base
     b.scratch.clear()
     b.recovery = false
-    let first = if r.first == b.pending.len() { r.end } else {
-        b.token_bounds(b.pending[r.first].element).0
+    let first = if base == b.pending.len() { end } else {
+        b.token_bounds(b.pending[base].element).0
     }
     if list_shape(r.kind) is .Some(shape) {
         b.list(r.kind, shape)
@@ -67,18 +69,18 @@ priv fn Builder.reduce(mut b: Builder, r: Reduction) {
     let malformed = r.kind == .Bogus || b.cursor < b.pending.len()
     if malformed {
         if r.kind != .Bogus {
-            b.mismatch(first, r.end, "unexpected syntax in ${kind_name(r.kind)}")
+            b.mismatch(first, end, "unexpected syntax in ${kind_name(r.kind)}")
         }
         // Preserve off-schema syntax in its entirety.
         b.scratch.clear()
-        for i in r.first..b.pending.len() {
+        for i in base..b.pending.len() {
             b.scratch.push(Slot { child: b.pending[i].element })
         }
     }
     let start = b.slots.len()
     b.slots.append_copy(b.scratch)
-    let id = b.finish(r.kind, start, first, r.end, malformed, b.recovery)
-    b.pending.truncate(r.first)
+    let id = b.finish(r.kind, start, first, end, malformed, b.recovery)
+    b.pending.truncate(base)
     b.pending.push(Child { kind: r.kind, element: .Node(id) })
 }
 

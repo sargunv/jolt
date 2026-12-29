@@ -50,33 +50,3 @@ priv fn gt_count(kind: Kind) -> u64 {
         _ => 0,
     }
 }
-
-/// A modifier of a declaration's modifier list.
-@derive(Copy, Eq)
-pub enum TypeModifier {
-    /// A modifier keyword, or `sealed`: one token.
-    Keyword,
-    /// `non-sealed`: three tokens.
-    NonSealed,
-}
-
-/// The modifier that starts at a token of `kind` and `text`, followed by
-/// a token of `next_kind` and then one of `next_text`.
-priv fn type_modifier(kind: Kind, text: str, next_kind: Kind, next_text: str) -> Option<TypeModifier> {
-    if (kind is .PublicKw | .ProtectedKw | .PrivateKw | .AbstractKw | .StaticKw | .FinalKw | .TransientKw | .VolatileKw | .SynchronizedKw | .NativeKw | .StrictfpKw | .DefaultKw) || text == "sealed"
-    {
-        .Some(TypeModifier.Keyword)
-    } else if text == "non" && next_kind == .Minus && next_text == "sealed" {
-        .Some(TypeModifier.NonSealed)
-    } else {
-        .None
-    }
-}
-
-/// The number of tokens the modifier spans.
-pub fn TypeModifier.len(modifier: TypeModifier) -> u64 {
-    match modifier {
-        .Keyword => 1,
-        .NonSealed => 3,
-    }
-}

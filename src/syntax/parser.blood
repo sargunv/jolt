@@ -7,8 +7,8 @@ priv const MAX_DEPTH: u64 = 128
 @derive(Copy)
 priv struct Reduction {
     priv kind: Kind
-    priv first: u64
-    priv end: u64
+    priv first: u32
+    priv end: u32
 }
 
 @derive(Copy)
@@ -32,7 +32,7 @@ pub struct Parser {
 priv fn parser(source: str) -> Parser from { source } {
     let input = lex(source)
     let table = lookahead_table(source, input.tokens)
-    let reductions = Vec.with_capacity<Reduction>(input.tokens.len())
+    let reductions = Vec.with_capacity<Reduction>(input.tokens.len() * 3 / 2)
     Parser { source, input: move input, table: move table, reductions: move reductions }
 }
 
@@ -71,7 +71,6 @@ pub fn Parser.text_at(p: Parser, index: u64) -> view str from { p } {
 pub fn Parser.current(p: Parser) -> Kind { p.kind_at(p.pos) }
 pub fn Parser.nth(p: Parser, n: u64) -> Kind { p.kind_at(p.pos + n) }
 pub fn Parser.current_text(p: Parser) -> view str from { p } { p.text_at(p.pos) }
-pub fn Parser.nth_text(p: Parser, n: u64) -> view str from { p } { p.text_at(p.pos + n) }
 pub fn Parser.at(p: Parser, kind: Kind) -> bool { p.current() == kind }
 pub fn Parser.at_eof(p: Parser) -> bool { p.at(.Eof) }
 pub fn Parser.at_any(p: Parser, set: TokenSet) -> bool { set.contains(p.current()) }
@@ -87,7 +86,6 @@ pub fn Parser.bump_prefix(mut p: Parser, rest: Kind) {
     let head = tail
     head.kind = .Gt
     head.span.end = head.span.start + 1
-    head.after = head.trailing
     tail.kind = rest
     tail.span.start += 1
     tail.leading = tail.trailing
@@ -145,7 +143,7 @@ pub fn Parser.error_unexpected(mut p: Parser, message: str) {
 
 pub fn Parser.complete(mut p: Parser, first: u64, kind: Kind) -> Completed {
     let end = p.pos + p.prefixes.len()
-    p.reductions.push(Reduction { first, kind, end })
+    p.reductions.push(Reduction { first: first.to_u32(), kind, end: end.to_u32() })
     p.pending = first + 1
     Completed { first, kind }
 }

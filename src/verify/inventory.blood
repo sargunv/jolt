@@ -132,10 +132,12 @@ priv fn Inventory.piece(mut inv: Inventory, piece: Trivia, source: str) {
 
 priv fn inventory(t: Tree) -> Inventory {
     let inv = Inventory { clean: t.diagnostics.is_empty() }
-    for token in t.tokens {
-        for i in token.leading..token.trailing { inv.piece(t.trivia[i], t.source) }
-        if token.span.start != token.span.end { inv.end_run() }
-        for i in token.trailing..token.after { inv.piece(t.trivia[i], t.source) }
+    for i in 0..t.tokens.len() {
+        let id = i.to_u32()
+        for piece in t.leading(id) { inv.piece(piece, t.source) }
+        let span = t.token(id).span
+        if span.start != span.end { inv.end_run() }
+        for piece in t.trailing(id) { inv.piece(piece, t.source) }
     }
     inv.end_run()
     if !inv.clean && !inv.characters.is_empty() { inv.comments.push("markdown:${inv.characters}") }

@@ -6,6 +6,17 @@ pub fn Tree.node(t: Tree, id: u32) -> Node { t.nodes[id.to_u64()] }
 
 pub fn Tree.token(t: Tree, id: u32) -> Token { t.tokens[id.to_u64()] }
 
+pub fn Tree.leading(t: Tree, id: u32) -> [Trivia] from { t } {
+    let token = t.token(id)
+    t.trivia.view_of()[token.leading.to_u64()..token.trailing.to_u64()]
+}
+
+pub fn Tree.trailing(t: Tree, id: u32) -> [Trivia] from { t } {
+    let i = id.to_u64()
+    let end = if i + 1 < t.tokens.len() { t.tokens[i + 1].leading.to_u64() } else { t.trivia.len() }
+    t.trivia.view_of()[t.tokens[i].trailing.to_u64()..end]
+}
+
 pub fn Tree.kind(t: Tree, element: Element) -> Kind {
     match element {
         .Node(n) => t.node(n).kind

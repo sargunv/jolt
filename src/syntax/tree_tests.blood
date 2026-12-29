@@ -1,16 +1,16 @@
 namespace jolt
 
-priv fn write_trivia(mut out: str, tree: Tree, label: str, start: u64, end: u64) {
-    if start == end { return }
+priv fn write_trivia(mut out: str, source: str, label: str, pieces: [Trivia]) {
+    if pieces.len() == 0 { return }
     out.push(label)
     out.push("[")
-    for i in start..end {
-        let piece = tree.trivia[i]
-        if i != start { out.push(", ") }
+    for i in 0..pieces.len() {
+        let piece = pieces[i]
+        if i != 0 { out.push(", ") }
         let name = std.text.show(piece.kind).strip_prefix("TriviaKind.") ?? ""
         out.push(name)
         out.push(" ")
-        let text = piece.span.text(tree.source)
+        let text = piece.span.text(source)
         out.push(quoted(text))
     }
     out.push("]")
@@ -44,8 +44,8 @@ priv fn syntax_snapshot(tree: Tree) -> str {
                 let text = token.span.text(tree.source)
                 out.push(quoted(text))
                 out.push(" @ ${token.span.start}..${token.span.end}")
-                write_trivia(mut out, tree, " leading=", token.leading, token.trailing)
-                write_trivia(mut out, tree, " trailing=", token.trailing, token.after)
+                write_trivia(mut out, tree.source, " leading=", tree.leading(id))
+                write_trivia(mut out, tree.source, " trailing=", tree.trailing(id))
             }
             .Empty => {}
         }

@@ -2,7 +2,7 @@ namespace jolt
 
 pub fn Parser.starts_parenthesized_lambda_expression(p: Parser) -> bool {
     p.at(.LParen)
-        && p.kind_at(p.table[p.pos].bracket) == .Arrow
+        && p.kind_at(p.table[p.pos].bracket.to_u64()) == .Arrow
 }
 
 pub fn Parser.starts_lambda_expression(p: Parser) -> bool {

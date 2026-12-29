@@ -1,59 +1,57 @@
 namespace jolt
 
-// Precompute the endpoints of scans repeated at member, statement and
-// parameter boundaries. Splitting a shift token changes none of them.
+/// Repeated scans at member, statement and parameter boundaries. A bracket
+/// or run needs an endpoint. For a header and statement only the outcome
+/// matters. Splitting a shift token changes none of these answers.
 @derive(Copy)
 priv struct Ends {
-    priv bracket: u64
-    priv header: u64
-    priv statement: u64
+    priv bracket: u32
+    priv annotations: u32
+    priv modifiers: u32
+    priv modifier_width: u8 = 0
+    priv block_header: bool = false
+    priv semicolon: bool = false
     priv invocation: bool = false
-    priv annotations: u64
-    priv modifiers: u64
 }
 
 priv fn lookahead_table(source: str, tokens: [Token]) -> Vec<Ends> {
     let eof = tokens.len() - 1
-    let ends = Vec.filled(tokens.len(), Ends {
-        bracket: eof, header: eof, statement: eof, annotations: eof, modifiers: eof
-    })
+    let last = eof.to_u32()
+    let ends = Vec.filled(tokens.len(), Ends { bracket: last, annotations: last, modifiers: last })
     let parens: Vec<u64> = []
     let brackets: Vec<u64> = []
     for i in 0..eof {
         match tokens[i].kind {
             .LParen => parens.push(i)
             .LBracket => brackets.push(i)
-            .RParen => if (try parens.pop()).ok() is .Some(open) { ends[open].bracket = i + 1 }
-            .RBracket => if (try brackets.pop()).ok() is .Some(open) { ends[open].bracket = i + 1 }
+            .RParen => if (try parens.pop()).ok() is .Some(open) { ends[open].bracket = (i + 1).to_u32() }
+            .RBracket => if (try brackets.pop()).ok() is .Some(open) { ends[open].bracket = (i + 1).to_u32() }
             _ => {}
         }
     }
-    // Every other entry depends only on later entries.
+
+    // Every other answer depends only on later entries. Group contents
+    // cannot end a header or statement at this level.
     let i = eof
     while i > 0 {
         i -= 1
         let kind = tokens[i].kind
         let next = tokens[i + 1].kind
-        let after = if kind is .LParen | .LBracket { ends[i].bracket } else { i + 1 }
         let e = ends[i]
-        e.header = if kind is .LBrace | .Semicolon { i } else { ends[after].header }
-        if kind is .Semicolon | .RBrace {
-            e.statement = i
-        } else {
-            e.statement = ends[after].statement
-            e.invocation = ends[after].invocation ||
-                ((kind is .ThisKw | .SuperKw) && next == .LParen)
-        }
-        e.annotations = i
-        e.modifiers = i
+        let rest = if kind is .LParen | .LBracket { ends[e.bracket.to_u64()] } else { ends[i + 1] }
+        e.block_header = kind == .LBrace || (kind != .Semicolon && rest.block_header)
+        e.semicolon = kind == .Semicolon || (kind != .RBrace && rest.semicolon)
+        e.invocation = e.semicolon && kind != .Semicolon &&
+            (rest.invocation || ((kind is .ThisKw | .SuperKw) && next == .LParen))
+        e.annotations = i.to_u32()
         if starts_annotation(kind, next) {
             let end = annotation_end(tokens, ends, i)
             e.annotations = ends[end].annotations
-            e.modifiers = ends[e.annotations].modifiers
+            e.modifiers = ends[end].modifiers
         } else {
-            let following = tokens[std.num.min(i + 2, eof)].span.text(source)
-            if type_modifier(kind, tokens[i].span.text(source), next, following) is .Some(modifier) {
-                e.modifiers = ends[i + modifier.len()].modifiers
+            e.modifier_width = modifier_width(tokens, source, i)
+            e.modifiers = if e.modifier_width == 0 { i.to_u32() } else {
+                ends[i + e.modifier_width.to_u64()].modifiers
             }
         }
         ends[i] = e
@@ -68,7 +66,20 @@ priv fn annotation_end(tokens: [Token], ends: [Ends], start: u64) -> u64 {
         while tokens[end].kind == .Dot && tokens[end + 1].kind == .Identifier {
             end += 2
         }
-        if tokens[end].kind == .LParen { end = ends[end].bracket }
+        if tokens[end].kind == .LParen { end = ends[end].bracket.to_u64() }
     }
     end
+}
+
+priv fn modifier_width(tokens: [Token], source: str, i: u64) -> u8 {
+    match tokens[i].kind {
+        .PublicKw | .ProtectedKw | .PrivateKw | .AbstractKw | .StaticKw | .FinalKw |
+        .TransientKw | .VolatileKw | .SynchronizedKw | .NativeKw | .StrictfpKw | .DefaultKw => 1
+        .Identifier => match tokens[i].span.text(source) {
+            "sealed" => 1
+            "non" if tokens[i + 1].kind == .Minus && tokens[i + 2].span.text(source) == "sealed" => 3
+            _ => 0
+        }
+        _ => 0
+    }
 }

@@ -92,7 +92,7 @@ priv fn Parser.parse_modifier_list(mut p: Parser, context: ModifierContext) {
     while p.advance_loop(mut guard) {
         if p.lookahead().at_annotation_start() {
             p.parse_annotation()
-        } else if p.lookahead().at_type_modifier() {
+        } else if p.table[p.pos].modifier_width > 0 {
             if context.allows(p.current()) {
                 p.bump_type_modifier()
             } else {
@@ -138,7 +138,7 @@ priv fn Parser.parse_parameter_annotations(mut p: Parser) {
     while p.advance_loop(mut guard) {
         if p.lookahead().at_annotation_start() {
             p.parse_annotation()
-        } else if p.lookahead().at_type_modifier() {
+        } else if p.table[p.pos].modifier_width > 0 {
             p.parse_bogus_parameter_modifier()
         } else {
             break
@@ -605,7 +605,7 @@ priv fn Parser.parse_receiver_parameter_entry(mut p: Parser, misplaced: bool) {
         valid = false
     }
     p.parse_annotations()
-    while p.lookahead().at_type_modifier() {
+    while p.table[p.pos].modifier_width > 0 {
         p.error_unexpected("invalid receiver parameter modifier")
         valid = false
         p.bump_type_modifier()
@@ -659,7 +659,7 @@ pub fn Parser.parse_variable_modifiers(mut p: Parser) {
             p.parse_annotation()
         } else if p.at(.FinalKw) {
             p.bump()
-        } else if p.lookahead().at_type_modifier() {
+        } else if p.table[p.pos].modifier_width > 0 {
             p.parse_bogus_parameter_modifier()
         } else {
             break

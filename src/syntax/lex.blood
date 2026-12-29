@@ -15,15 +15,14 @@ priv fn lex(source: str) -> Lexed {
         }
     }
     loop {
-        let leading = s.output.trivia.len()
+        let leading = s.output.trivia.len().to_u32()
         s.scan_trivia(false)
         let start = s.pos
         let kind = if start == source.len() { Kind.Eof } else { s.token() }
         let span = Span { start, end: s.pos }
-        let trailing = s.output.trivia.len()
+        let trailing = s.output.trivia.len().to_u32()
         if kind != .Eof { s.scan_trivia(true) }
-        let after = s.output.trivia.len()
-        s.output.tokens.push(Token { kind, span, leading, trailing, after })
+        s.output.tokens.push(Token { kind, span, leading, trailing })
         if kind == .Eof { break }
     }
     move s.output

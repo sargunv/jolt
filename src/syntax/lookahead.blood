@@ -25,7 +25,6 @@ pub fn Lookahead.nth(a: Lookahead, n: u64) -> Kind {
 }
 
 pub fn Lookahead.text(a: Lookahead) -> view str from { a } { a.parser.text_at(a.pos) }
-pub fn Lookahead.nth_text(a: Lookahead, n: u64) -> view str from { a } { a.parser.text_at(a.pos + n) }
 pub fn Lookahead.at(a: Lookahead, kind: Kind) -> bool { a.kind() == kind }
 pub fn Lookahead.at_contextual(a: Lookahead, text: str) -> bool { a.at(.Identifier) && a.text() == text }
 pub fn Lookahead.at_eof(a: Lookahead) -> bool { a.at(.Eof) }
