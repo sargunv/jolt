@@ -119,7 +119,7 @@ priv fn emit_transfer(mut code: Code, mut pool: Pool, mut names: Names, trees: T
     code.locals.truncate(base)
 }
 
-priv fn protect(mut code: Code, start: u64, end: u64, target: u64, exception: u16, level: u64) fails { Limit } {
+priv fn protect_segments(mut code: Code, start: u64, end: u64, target: u64, exception: u16, level: u64) -> u64 fails { Limit } {
     if end > 65535 || target >= 65535 { fail .Code }
     let at = start
     if level < code.regions.len() {
@@ -129,6 +129,11 @@ priv fn protect(mut code: Code, start: u64, end: u64, target: u64, exception: u1
             at = b
         }
     }
+    at
+}
+
+priv fn protect(mut code: Code, start: u64, end: u64, target: u64, exception: u16, level: u64) fails { Limit } {
+    let at = protect_segments(mut code, start, end, target, exception, level)?
     if at < end { code.handlers.push(Handler { start: at.to_u16(), end: end.to_u16(), target: target.to_u16(), exception }) }
 }
 
@@ -173,7 +178,8 @@ priv fn emit_try(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees,
         let ty = expression(trees, monitor).ty
         emit_expr(mut code, mut pool, mut names, trees, monitor)?
         emit(mut code, 0x59, 0, ty)?
-        let slot = store_temp(mut code, ty)?
+        let lock = Type { base: .Class(names.intern("java/lang/Object")) }
+        let slot = store_temp(mut code, lock)?
         emit(mut code, 0xc2, 1, VOID)?
         code.regions.push(Region { cleanup: .Monitor(slot) })
     } else if tree.cleanup is .Some(block) {
@@ -223,6 +229,9 @@ priv fn emit_try(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees,
             let target = code.instructions.len()
             let ty = Type { base: .Class(names.intern("java/lang/Throwable")) }
             handler_entry(mut code, entry, ty)?
+            // Complete the protected segments before emitting nested
+            // handlers in the finalizer. Its prologue ends the last range.
+            let tail = protect_segments(mut code, start, target, target, 0, level)?
             let first = if tree.cleanup is .Some(block) && block.start < block.limit {
                 trees.statements[block.start.to_u64()].pos
             } else { last }
@@ -231,8 +240,7 @@ priv fn emit_try(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees,
             let slot = store_temp(mut code, ty)?
             let scope = code.regions.pop() catch { NotFound {} => fail .Code }
             let (gap, stops) = run_cleanup(mut code, mut pool, mut names, trees, scope.cleanup, result)?
-            code.regions.push(move scope)
-            protect(mut code, start, gap, target, 0, level)?
+            protect(mut code, tail, gap, target, 0, level)?
             if !stops {
                 mark_line(mut code, line_number(trees, last))
                 local_access(mut code, ty, slot, false)?

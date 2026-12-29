@@ -18,4 +18,17 @@ class Cleanup {
       n++;
     }
   }
+
+  static long calls;
+
+  static int nested(String lock, int n) {
+    try {
+      if (n < 0) throw new IllegalArgumentException();
+      return n;
+    } finally {
+      synchronized (lock) {
+        calls += lock.length();
+      }
+    }
+  }
 }
