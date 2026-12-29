@@ -172,14 +172,16 @@ priv fn early_reference(mut log: Diagnostics, pos: Position, name: str) {
     log.error(pos, "cant.ref.before.ctor.called", "cannot reference $name before supertype constructor has been called", name.clone())
 }
 
-priv fn check_field_access(mut log: Diagnostics, names: Names, env: Env, field: FieldSymbol, pos: Position, write: bool) {
+priv fn check_field_access(mut log: Diagnostics, names: Names, env: Env, field: FieldSymbol, pos: Position, write: bool, qualified_this: bool = false) {
     let is_static = field.flags & STATIC != 0
     let name = names.text(field.name)
     if !is_static && env.is_static {
         log.error(pos, "non-static.cant.be.ref", "non-static variable $name cannot be referenced from a static context", "kindname.variable, $name")
     } else if !is_static && env.early {
         if !write || env.lambda || field.owner != env.owner { early_reference(mut log, pos, name) }
-        else if field.initialized {
+        else if field.flags & FINAL != 0 && (qualified_this || field.initialized) {
+            log.error(pos, "cant.assign.val.to.var", "cannot assign a value to final variable $name", "final, $name")
+        } else if field.initialized {
             log.error(pos, "cant.assign.initialized.before.ctor.called", "cannot assign initialized field $name before supertype constructor has been called", name.to_owned())
         }
     } else if !write && is_static == env.is_static && env.initializing is .Some(here) && field.owner == env.owner {

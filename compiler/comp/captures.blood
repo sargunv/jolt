@@ -26,6 +26,20 @@
 
 namespace jolt_compiler
 
+@derive(Copy, Eq, Hash)
+priv enum FreeVariable { Local(Name), Enclosing(Name) }
+
+// Capture the enclosing parameter just like a local, in order of first
+// use. It can be forwarded through any number of nested lambdas.
+priv fn lambda_capture(mut env: Env, source: FreeVariable, pos: Position, ty: Type) -> Expr {
+    let offset = env.free.lookup(source) ?? env.free_width
+    if offset == env.free_width {
+        env.free.insert(source, offset)
+        env.free_width += slots(ty)
+    }
+    Expr { pos, ty, kind: .CaptureParam(offset) }
+}
+
 priv struct CaptureScope {
     priv boundary: bool
     priv lambda: bool
@@ -75,12 +89,7 @@ priv fn captured_local(mut symbols: Symbols, mut trees: Trees, mut log: Diagnost
         let ty = local.ty
         if local.value is .Some(value) { return .Some(Expr { pos, ty, kind: .Literal(value) }) }
         if env.lambda {
-            if !env.free.contains(name) {
-                env.free.insert(name, Local { pos: local.pos, ty, index: env.free_width })
-                env.free_width += slots(ty)
-            }
-            let .Some(entry) = env.free.lookup(name) else { return .None }
-            return .Some(Expr { pos, ty, kind: .CaptureParam(entry.index) })
+            return .Some(lambda_capture(mut env, .Local(name), pos, ty))
         }
         let .Some(index) = symbols.classes.index_of_opt(env.owner) else { return .None }
         let entry = capture_field(mut symbols, index, env.owner, name, ty)

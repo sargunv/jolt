@@ -748,7 +748,7 @@ priv fn parse_constructor_invocation(mut p: Parser) {
     let kind = Kind.ConstructorInvocation
 
     if p.at(.Lt)
-        || (p.current() is .ThisKw | .SuperKw)
+        || ((p.current() is .ThisKw | .SuperKw) && p.nth(1) != .Dot)
     {
         parse_optional_type_argument_list(mut p)
         if p.at(.ThisKw) || p.at(.SuperKw) {

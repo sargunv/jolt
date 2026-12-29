@@ -171,7 +171,7 @@ priv struct Member {
 priv enum ConstructorTarget {
     New(Type, Option<ExprId>)
     This
-    Super
+    Super(Option<ExprId>)
 }
 
 @derive(Copy, Eq)

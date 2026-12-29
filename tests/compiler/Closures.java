@@ -22,3 +22,24 @@ class Closures {
         };
     }
 }
+
+class Early {
+    int base = 35;
+    class Inner {
+        Inner(long n) {
+            this(() -> {
+                Runnable nested = () -> System.out.println(n + base);
+                nested.run();
+            });
+        }
+        Inner(Runnable action) { action.run(); }
+    }
+    class Parent {
+        int get() { return base; }
+    }
+    static class Child extends Parent {
+        Child(Early enclosing) {
+            enclosing.super();
+        }
+    }
+}

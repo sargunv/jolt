@@ -241,7 +241,7 @@ priv fn Flow.value(mut f: Flow, mut log: Diagnostics, id: ExprId) {
             f.expr(mut log, array)
             f.expr(mut log, index)
         }
-        .Match(value, _) | .InstanceOf(value, _) | .QualifiedConstant(value, _, _) | .CheckCast(value, _) | .ErasedRead(value) | .Length(value) | .Convert(value) | .Unary(_, value) => f.expr(mut log, value)
+        .RequireNonNull(value) | .Match(value, _) | .InstanceOf(value, _) | .QualifiedConstant(value, _, _) | .CheckCast(value, _) | .ErasedRead(value) | .Length(value) | .Convert(value) | .Unary(_, value) => f.expr(mut log, value)
         .Binary(op, left, right) => {
             if op is .AndAnd | .OrOr {
                 let other = f.condition(mut log, id)

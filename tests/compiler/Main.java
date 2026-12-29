@@ -16,6 +16,8 @@ public class Main {
     System.out.println(Locals.f(36) + Locals.g(1L));
     System.out.println(Closures.f(3) + Closures.test(4).getAsInt());
     new Closures().read().run();
+    new Early().new Inner(7L);
+    System.out.println(new Early.Child(new Early()).get());
     System.out.println(Updates.compute());
     System.out.println(Refs.compute("method"));
     System.out.println(Boxing.compute() + Boxing.recover(2));

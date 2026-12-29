@@ -88,7 +88,7 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         log.error(pos, "unexpected.mref", "method reference requires a functional interface")
         return error
     }
-    let is_this = expression(trees, receiver).kind is .This
+    let nonnull = direct_receiver(expression(trees, receiver))
     let site = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
     let bound = !(expression(trees, receiver).kind is .Type(_))
     let function_type = function_type(mut symbols, mut path, target, sam)?
@@ -118,7 +118,7 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let start = trees.arguments.len().to_u32()
     let captured: Vec<Type> = []
     if bound {
-        let arg = if is_this { receiver } else { add_expr(mut trees, Expr { pos, kind: .RequireNonNull(receiver), ty: site }) }
+        let arg = if nonnull { receiver } else { add_expr(mut trees, Expr { pos, kind: .RequireNonNull(receiver), ty: site }) }
         trees.arguments.push(arg)
         captured.push(site)
     }

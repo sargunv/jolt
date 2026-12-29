@@ -26,6 +26,12 @@
 
 namespace jolt_compiler
 
+// Lower omits the receiver null check for bare this and new expressions.
+// A parenthesized receiver is a distinct tree in javac.
+priv fn direct_receiver(expr: Expr) -> bool {
+    expr.start == expr.pos.offset && expr.kind is .This | .Constructor(.New(_, _), _)
+}
+
 priv fn nest_host(nests: Nests, name: Name) -> Name {
     if nests.inner.lookup(name) is .Some(inner) { inner.host } else { name }
 }
@@ -44,8 +50,15 @@ priv fn register_inner(mut nests: Nests, name: Name, inner: Inner) {
 }
 
 priv fn enclosing_type(nests: Nests, name: Name) -> Option<Name> {
-    let .Some(inner) = nests.inner.lookup(name) else { return .None }
-    if !inner.static_context && inner.flags & STATIC == 0 { .Some(inner.owner) } else { .None }
+    // A class declared before the constructor invocation has no
+    // enclosing instance of the class under construction (JLS 8.1.3).
+    let current = name
+    while nests.inner.lookup(current) is .Some(inner) {
+        if inner.static_context || inner.flags & STATIC != 0 { return .None }
+        if !inner.early { return .Some(inner.owner) }
+        current = inner.owner
+    }
+    .None
 }
 
 priv fn outer_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, name: Name, pos: Position) -> Option<(Name, FieldSymbol)>
@@ -59,15 +72,22 @@ priv fn outer_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log
 }
 
 priv fn enclosing_instance(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env, target: Name, pos: Position, variable: Option<Name> = .None) -> ExprId {
-    env.uses_this = true
+    let capture = env.early && env.lambda
+    if !capture { env.uses_this = true }
     let scope = env.owner
     if env.early && scope == target { early_reference(mut log, pos, "this") }
     let receiver = add_expr(mut trees, Expr { pos, kind: .Local(0), ty: Type { base: .Class(scope) } })
     while scope != target && !env.is_static {
+        if symbols.nests.inner.lookup(scope) is .Some(inner) && inner.early && inner.owner == target {
+            early_reference(mut log, pos, "this")
+            return receiver
+        }
         let .Some(outer) = enclosing_type(symbols.nests, scope) else { break }
-        if symbols.nests.inner.lookup(scope) is .Some(inner) && inner.early { early_reference(mut log, pos, "this") }
         let ty = Type { base: .Class(outer) }
-        if env.constructor && scope == env.owner {
+        if capture && scope == env.owner {
+            let value = lambda_capture(mut env, .Enclosing(outer), pos, ty)
+            receiver = add_expr(mut trees, value)
+        } else if env.constructor && scope == env.owner {
             receiver = add_expr(mut trees, Expr { pos, kind: .Local(1), ty })
         } else {
             let depth = 0u64

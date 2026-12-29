@@ -497,7 +497,21 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             }
             return left
         }
-        .NameExpression => .Ident(p.identifier(t.child(item, .Identifier), mut ctx.symbols.names))
+        .NameExpression | .Name => .Ident(p.identifier(t.child(item, .Identifier), mut ctx.symbols.names))
+        .QualifiedName => {
+            let first = t.child(item, .FirstSegment)
+            let name = p.identifier(t.child(first, .Identifier), mut ctx.symbols.names)
+            let value = add_expr(mut ctx.trees, Expr { pos, kind: .Ident(name) })
+            let dot = p.position(t.child(item, .FirstDot))
+            let (a, b) = t.bounds(t.child(item, .RemainingSegments))
+            for i in a..b {
+                let segment = t.slots[i].child
+                if t.kind(segment) == .Dot { dot = p.position(segment); continue }
+                let part = p.identifier(t.child(segment, .Identifier), mut ctx.symbols.names)
+                value = add_expr(mut ctx.trees, Expr { pos: dot, start: pos.offset, kind: .Select(value, part) })
+            }
+            return value
+        }
         .ParenthesizedExpression => {
             let id = p.expr(mut ctx, t.child(item, .Expression))
             if expression(ctx.trees, id).kind is .Conditional(cond, a, b, _, join) {
@@ -852,7 +866,7 @@ priv fn Parser.expr_list(p: Parser, mut ctx: Context, args: jolt.Element) -> Arg
 
 priv fn implicit_super(mut trees: Trees, pos: Position) -> Statement {
     let args = Arguments { start: 0, end: 0 }
-    let call = add_expr(mut trees, Expr { pos, kind: .Constructor(.Super, args) })
+    let call = add_expr(mut trees, Expr { pos, kind: .Constructor(.Super(.None), args) })
     Statement { pos, kind: .Exec(call) }
 }
 
@@ -870,9 +884,12 @@ priv fn Parser.constructor_body(p: Parser, mut ctx: Context, item: jolt.Element,
         let entry = t.slots[i].child
         if t.kind(entry) == .ConstructorInvocation {
             let at = p.position(t.child(t.child(entry, .Arguments), .OpenParen))
-            if invoked || t.child(entry, .Qualifier) != .Empty { p.unsupported(mut ctx.log, entry) }
+            if invoked { p.unsupported(mut ctx.log, entry) }
             invoked = true
-            let target: ConstructorTarget = if t.kind(t.child(entry, .Target)) == .ThisKw { .This } else { .Super }
+            let qualifier = t.child(entry, .Qualifier)
+            let target: ConstructorTarget = if t.kind(t.child(entry, .Target)) == .ThisKw { .This }
+                else if qualifier == .Empty { .Super(.None) }
+                else { .Super(.Some(p.expr(mut ctx, qualifier))) }
             let args = p.args(mut ctx, entry)
             let call = add_expr(mut ctx.trees, Expr { start: p.position(entry).offset, pos: at, kind: .Constructor(target, args) })
             p.witnesses(mut ctx, call, t.child(entry, .TypeArguments))
