@@ -200,3 +200,30 @@ priv fn check_constructors(mut log: Diagnostics, symbols: Symbols, trees: Trees,
         }
     }
 }
+
+priv fn check_cycles(mut log: Diagnostics, symbols: Symbols, classes: [ClassDecl]) {
+    let done: Set<Name> = Set.new()
+    let active: Set<Name> = Set.new()
+    for decl in classes {
+        if done.contains(decl.binary) { continue }
+        let stack: Vec<(Name, bool)> = [(decl.binary, false)]
+        while (try stack.pop()).ok() is .Some(entry) {
+            let (name, leave) = entry
+            if leave {
+                let _ = active.remove(name)
+                let _ = done.insert(name)
+                continue
+            }
+            if done.contains(name) { continue }
+            let .Some(class) = symbols.classes.get_view(name) else { continue }
+            if !active.insert(name) {
+                let text = symbols.names.text(name).to_owned().replace("/", ".")
+                log.error(decl.pos, "cyclic.inheritance", "cyclic inheritance involving $text", move text)
+                continue
+            }
+            stack.push((name, true))
+            if class.parent is .Some(parent) { stack.push((parent, false)) }
+            for interface in class.interfaces { stack.push((interface, false)) }
+        }
+    }
+}

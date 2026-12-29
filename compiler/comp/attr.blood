@@ -52,8 +52,12 @@ priv fn missing_member(mut log: Diagnostics, names: Names, pos: Position, kind: 
         "kindname.$kind, $what, , , (compiler.misc.location: kindname.class, $where, null)")
 }
 
-priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, env: Env, id: ExprId, write: bool = false) -> Type
+@derive(Copy, Eq)
+priv enum Use { Value, Store, Receiver }
+
+priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, env: Env, id: ExprId, usage: Use = .Value) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
+    let write = usage == .Store
     let expr = expression(trees, id)
     match expr.kind {
         .Array(form, args, _) => {
@@ -88,7 +92,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         .Length(_) => return INT
         .Concat(_, _) => return expr.ty
-        .Literal(_) | .Convert(_) | .Null | .Error | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) => return expr.ty
+        .Literal(_) | .Convert(_) | .Null | .Error | .Package(_) | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) => return expr.ty
         .Unary(op, operand) => {
             let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, operand)?
             unary(mut trees, mut log, mut expr, op, operand)
@@ -100,7 +104,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         .Assign(op, left, right) => {
             check_writable(mut log, symbols.names, env, expression(trees, left))
-            let ty = attr_expr(mut symbols, mut path, mut trees, mut log, env, left, op == .Assign)?
+            let ty = attr_expr(mut symbols, mut path, mut trees, mut log, env, left, if op == .Assign { .Store } else { .Value })?
             let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, right)?
             let destination = expression(trees, left).kind
             if !(destination is .Local(_)) && !(op == .Assign && destination is .Field(_, _) | .Index(_, _)) {
@@ -153,16 +157,31 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 check_field_access(mut log, symbols.names, env, field, expr.pos, write)
                 expr.kind = .Field(.None, Member { owner: env.owner, name, descriptor: field.descriptor, flags: field.flags })
                 expr.ty = field.ty
-            } else if find_class(mut symbols, mut path, env.package, name)? is .Some(binary) {
+            } else if imported_field(mut symbols, mut path, mut log, env.owner, name, expr.pos)? is .Some((owner, field)) {
+                expr.kind = .Field(.None, Member { owner, name, descriptor: field.descriptor, flags: field.flags })
+                expr.ty = field.ty
+            } else if find_class(mut symbols, mut path, mut log, env.package, name, expr.pos)? is .Some(binary) {
                 expr.kind = .Type(binary)
                 expr.ty = Type { base: .Class(binary) }
+            } else if usage == .Receiver {
+                expr.kind = .Package(name)
             } else {
                 missing_member(mut log, symbols.names, expr.pos, "variable", name, env.owner)
             }
         }
         .Select(receiver, name) => {
             let self_write = write && expression(trees, receiver).kind is .This
-            let site = attr_expr(mut symbols, mut path, mut trees, mut log, env, receiver, self_write)?
+            let site = attr_expr(mut symbols, mut path, mut trees, mut log, env, receiver, if self_write { .Store } else { .Receiver })?
+            if expression(trees, receiver).kind is .Package(prefix) {
+                let full = qualified(mut symbols.names, prefix, name)
+                if complete(mut symbols, mut path, full)? {
+                    expr.kind = .Type(full)
+                    expr.ty = Type { base: .Class(full) }
+                } else if usage == .Receiver { expr.kind = .Package(full) }
+                else { missing_package(mut log, symbols.names, expr.pos, prefix) }
+                trees.expressions[id.index.to_u64()] = expr
+                return expr.ty
+            }
             if site == ERROR { return ERROR }
             if site.rank != 0 {
                 if symbols.names.text(name) != "length" {
@@ -192,6 +211,15 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             } else {
                 missing_member(mut log, symbols.names, expr.pos, "variable", name, owner)
             }
+        }
+        .Super => {
+            if env.early { early_reference(mut log, expr.pos, "super") }
+            if env.is_static {
+                log.error(expr.pos, "non-static.cant.be.ref", "super cannot be referenced from a static context", "kindname.variable, super")
+            }
+            if symbols.classes.get_view(env.owner) is .Some(class) && class.parent is .Some(parent) {
+                expr.ty = Type { base: .Class(parent) }
+            } else { log.error(expr.pos, "no.superclass", "no superclass") }
         }
         .This => {
             if env.early && !write { early_reference(mut log, expr.pos, "this") }
@@ -226,7 +254,11 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let owner = env.owner
             let static_only = env.is_static
             if target is .Some(receiver) {
-                let site = attr_expr(mut symbols, mut path, mut trees, mut log, env, receiver)?
+                let site = attr_expr(mut symbols, mut path, mut trees, mut log, env, receiver, .Receiver)?
+                if expression(trees, receiver).kind is .Package(prefix) {
+                    missing_package(mut log, symbols.names, expr.pos, prefix)
+                    return ERROR
+                }
                 if site == ERROR { return ERROR }
                 let .Class(binary) = site.base else {
                     log.error(expr.pos, "cant.deref", "cannot dereference primitive")
@@ -236,7 +268,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 static_only = expression(trees, receiver).kind is .Type(_)
             }
             let params = attr_arguments(mut symbols, mut path, mut trees, mut log, env, args)?
-            if find_method(mut symbols, mut path, mut trees, mut log, env.owner, owner, name, args, expr.pos, params)? is .Some(method) {
+            if find_method(mut symbols, mut path, mut trees, mut log, env.owner, owner, name, args, expr.pos, params, target.is_none())? is .Some(method) {
                 if target.is_none() && env.early && method.flags & STATIC == 0 {
                     let signature = "${symbols.names.text(name)}("
                     if !params.is_empty() { signature.push(type_list(symbols.names, params)) }
@@ -246,7 +278,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 if static_only && method.flags & STATIC == 0 {
                     log.error(expr.pos, "non-static.cant.be.ref", "non-static method referenced from a static context")
                 }
-                expr.kind = .Invoke(target, Member { owner, name, descriptor: method.descriptor, flags: method.flags, interface: method.interface }, args)
+                expr.kind = .Invoke(target, Member { owner: method.owner, name, descriptor: method.descriptor, flags: method.flags, interface: method.interface }, args)
                 expr.ty = method.result
             }
         }
@@ -334,7 +366,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                     duplicate_variable(mut log, symbols, env, v)
                     continue
                 }
-                let ty = resolve_type(mut symbols, mut path, mut log, env.package, v.ty, v.pos)?
+                let ty = resolve_type(mut symbols, mut path, mut log, env.package, v.ty, Position { file: v.pos.file, offset: v.type_offset })?
                 if env.slot > std.u16.MAX - slots(ty) {
                     log.error(v.pos, "limit.locals", "too many local variables")
                     break

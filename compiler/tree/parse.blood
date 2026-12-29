@@ -151,11 +151,21 @@ priv fn Parser.class_decl(p: Parser, mut ctx: Context, item: jolt.Element, packa
     let pos = p.position(t.child(item, keyword))
     let flags = p.modifiers(mut ctx.log, item)
     if interface { flags |= INTERFACE | ABSTRACT }
-    for field in [jolt.Field.TypeParameters, .Extends, .Implements, .Permits] {
+    for field in [jolt.Field.TypeParameters, .Permits] {
         let clause = t.child(item, field)
         if clause != .Empty { p.unsupported(mut ctx.log, clause) }
     }
     let decl = ClassDecl { pos, simple, binary, package, flags, source }
+    for field in [jolt.Field.Extends, .Implements] {
+        let (a, b) = t.bounds(t.child(t.child(item, field), .Types))
+        for i in a..b {
+            let base = t.slots[i].child
+            if base is .Node(_) {
+                let ty = p.ty(mut ctx, base)
+                decl.bases.push(Supertype { ty, pos: p.position(base), interface: interface || field == .Implements })
+            }
+        }
+    }
     let body = t.child(item, .Body)
     let (start, end) = t.bounds(t.child(body, .Members))
     if !interface && !p.has_entry(start, end, .ConstructorDeclaration) {
@@ -195,6 +205,7 @@ priv fn Parser.class_decl(p: Parser, mut ctx: Context, item: jolt.Element, packa
 }
 
 priv fn parse_unit(mut ctx: Context, file: u32, source: Source) {
+    ctx.symbols.imports.push(Imports {})
     let tree = jolt.parse(source.text, .Compiler)
     let p = Parser { tree, file }
     for d in tree.diagnostics { p.syntax_error(mut ctx.log, d) }
@@ -207,6 +218,27 @@ priv fn parse_unit(mut ctx: Context, file: u32, source: Source) {
         let item = tree.slots[i].child
         match tree.kind(item) {
             .PackageDeclaration => package = p.qualified_name(tree.child(item, .Name), mut ctx.symbols.names)
+            .ImportDeclaration => {
+                if tree.child(item, .ModuleKeyword) != .Empty {
+                    p.unsupported(mut ctx.log, item)
+                    continue
+                }
+                let node = tree.child(item, .Name)
+                let full = p.qualified_name(node, mut ctx.symbols.names)
+                let owner = full
+                let member: Option<Name> = .None
+                if tree.child(item, .Star) == .Empty {
+                    let spelling = ctx.symbols.names.text(full).to_owned()
+                    let .Some(dot) = (try spelling.rfind("/")).ok() else {
+                        ctx.log.error(p.position(node), "expected", "'.' expected", "'.'")
+                        continue
+                    }
+                    owner = ctx.symbols.names.intern(spelling[0..dot])
+                    member = .Some(ctx.symbols.names.intern(spelling[dot + 1..spelling.len()]))
+                }
+                let is_static = tree.child(item, .StaticKeyword) != .Empty
+                ctx.symbols.imports[file.to_u64()].clauses.push(Import { pos: p.position(node), owner, member, is_static })
+            }
             .ClassDeclaration | .InterfaceDeclaration => p.class_decl(mut ctx, item, package, name)
             .EmptyDeclaration => {}
             _ => p.unsupported(mut ctx.log, item)
@@ -331,6 +363,10 @@ priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element, negated: bo
             let args = p.expr_list(mut ctx, elements)
             return add_expr(mut ctx.trees, Expr { pos, ty, kind: .Array(form, args, .None) })
         }
+        .SuperExpression => {
+            if t.child(item, .Qualifier) != .Empty { p.unsupported(mut ctx.log, item) }
+            .Super
+        }
         .ThisExpression => {
             if t.child(item, .Qualifier) != .Empty { p.unsupported(mut ctx.log, item) }
             .This
@@ -441,6 +477,7 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
     let result = if constructor { VOID } else { p.ty(mut ctx, t.child(item, .ReturnType)) }
     let method = MethodDecl {
         pos: p.position(token)
+        result_offset: p.position(t.child(item, .ReturnType)).offset
         name
         flags
         result: p.dimensions(mut ctx.log, result, item)
@@ -456,6 +493,7 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
         let id = t.child(param, .Name)
         let ty = p.ty(mut ctx, t.child(param, .Type))
         method.params.push(Parameter {
+            type_offset: p.position(t.child(param, .Type)).offset
             pos: p.position(id)
             name: p.identifier(id, mut ctx.symbols.names)
             flags: p.modifiers(mut ctx.log, param)
@@ -479,6 +517,7 @@ priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut va
         if t.kind(var) != .VariableDeclarator { continue }
         let token = t.child(var, .Name)
         let variable = Parameter {
+            type_offset: p.position(t.child(item, .Type)).offset
             pos: p.position(token)
             name: p.identifier(token, mut ctx.symbols.names)
             flags

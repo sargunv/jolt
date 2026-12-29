@@ -35,7 +35,15 @@ priv struct ClassDecl {
     priv source: Name
     priv methods: Vec<MethodDecl> = []
     priv fields: Vec<VarDecl> = []
+    priv bases: Vec<Supertype> = []
     priv definitions: Vec<Definition> = []
+}
+
+@derive(Copy)
+priv struct Supertype {
+    priv ty: Type
+    priv pos: Position
+    priv interface: bool
 }
 
 @derive(Copy)
@@ -48,6 +56,7 @@ priv enum Definition {
 @derive(Copy)
 priv struct Parameter {
     priv pos: Position
+    priv type_offset: u32
     priv name: Name
     priv ty: Type
     priv flags: u16
@@ -62,6 +71,7 @@ priv struct VarDecl {
 
 priv struct MethodDecl {
     priv pos: Position
+    priv result_offset: u32 = 0
     priv flags: u16
     priv name: Name
     priv result: Type
@@ -136,11 +146,13 @@ priv enum ExprKind {
     Convert(ExprId)
     Null
     This
+    Super
     Constructor(ConstructorTarget, Arguments)
     Construct(Member, Arguments)
     Ident(Name)
     Select(ExprId, Name)
     Call(Option<ExprId>, Name, Arguments)
+    Package(Name)
     Type(Name)
     Local(u16)
     Field(Option<ExprId>, Member)

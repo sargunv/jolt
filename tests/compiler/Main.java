@@ -11,6 +11,7 @@ public class Main {
   public static void main(String[] args) {
     System.out.println(widen(42));
     Operators.print(0);
+    System.out.println(new Child().value());
     System.out.println(Strings.show("ok", 4));
     System.out.println(Strings.escaped(7).length());
     System.out.println(Arrays.total(10));

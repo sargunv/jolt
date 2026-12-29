@@ -54,7 +54,24 @@ priv struct ClassSymbol {
     priv methods: Vec<MethodSymbol> = []
 }
 
+@derive(Copy)
+priv struct Import {
+    priv pos: Position
+    priv owner: Name
+    priv member: Option<Name>
+    priv is_static: bool
+}
+
+priv struct Imports {
+    priv clauses: Vec<Import> = []
+    priv named: Map<Name, Name> = Map.new()
+    priv packages: Vec<Name> = []
+    priv statics: Vec<Import> = []
+}
+
 priv struct Symbols {
+    priv imports: Vec<Imports> = []
+    priv packages: Set<Name> = Set.new()
     priv names: Names = Names {}
     priv classes: Map<Name, ClassSymbol> = Map.new()
 }

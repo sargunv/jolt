@@ -166,6 +166,7 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
                 emit(mut code, 0x85 + a * 3 + b - if b > a { 1 } else { 0 }, slots(source), expr.ty)?
             }
         }
+        .Super => emit(mut code, 0x2a, 0, code.locals[0])?
         .Null => emit(mut code, 0x01, 0, Type { base: .Null })?
         .Update(_, _, _) | .Assign(_, _, _) => emit_assignment(mut code, mut pool, mut names, trees, expr, true)?
         .Local(index) => {
@@ -208,7 +209,8 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
                 .InterfaceMethod(method.owner, method.name, method.descriptor)
             } else { .Method(method.owner, method.name, method.descriptor) }
             let index = pool.put(names, reference)?
-            let opcode: u8 = if is_static { 0xb8 } else if method.interface { 0xb9 } else { 0xb6 }
+            let special = target is .Some(receiver) && expression(trees, receiver).kind is .Super
+            let opcode: u8 = if is_static { 0xb8 } else if special { 0xb7 } else if method.interface { 0xb9 } else { 0xb6 }
             emit(mut code, opcode, consumed, expr.ty)?
             code.instructions.push_u16_be(index)
             if opcode == 0xb9 {
@@ -216,7 +218,7 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
                 code.instructions.push_byte(0)
             }
         }
-        .Error | .This | .Constructor(_, _) | .Ident(_) | .Select(_, _) | .Call(_, _, _) | .Type(_) => fail .Code
+        .Error | .Package(_) | .This | .Constructor(_, _) | .Ident(_) | .Select(_, _) | .Call(_, _, _) | .Type(_) => fail .Code
     }
 }
 
@@ -422,6 +424,7 @@ priv fn generate(mut names: Names, trees: Trees, decl: ClassDecl, class: ClassSy
     let flags = decl.flags & (PUBLIC | FINAL | ABSTRACT | INTERFACE)
     let info = ClassInfo { name: decl.binary, flags, source: decl.source, parent: class.parent }
     if flags & INTERFACE == 0 { info.flags |= SUPER }
+    for interface in class.interfaces { info.interfaces.push(interface) }
     for i in 0..class.fields.len() {
         let field = class.fields[i]
         info.fields.push(FieldInfo { name: field.name, flags: field.flags, descriptor: field.descriptor, value: field.constant })

@@ -67,7 +67,7 @@ priv fn method_descriptor(mut names: Names, params: [Type], result: Type) -> Nam
 priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, package: Name, ty: Type, pos: Position) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     let .Class(name) = ty.base else { return ty }
-    if find_class(mut symbols, mut path, package, name)? is .Some(binary) {
+    if find_class(mut symbols, mut path, mut log, package, name, pos)? is .Some(binary) {
         return Type { base: .Class(binary), rank: ty.rank }
     }
     let simple = symbols.names.text(name)
@@ -88,7 +88,7 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
         match def {
             .Field(i) => {
                 let var = decl.fields[i].variable
-                let ty = resolve_type(mut symbols, mut path, mut log, decl.package, var.ty, var.pos)?
+                let ty = resolve_type(mut symbols, mut path, mut log, decl.package, var.ty, Position { file: decl.pos.file, offset: var.type_offset })?
                 check_flags(mut log, var.pos, var.flags, field_mask)
                 let flags = if interface { field_mask } else { var.flags & field_mask }
                 if !variables.insert(var.name) {
@@ -108,9 +108,9 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
                 let method = decl.methods[i]
                 let params: Vec<Type> = []
                 for param in method.params {
-                    params.push(resolve_type(mut symbols, mut path, mut log, decl.package, param.ty, param.pos)?)
+                    params.push(resolve_type(mut symbols, mut path, mut log, decl.package, param.ty, Position { file: decl.pos.file, offset: param.type_offset })?)
                 }
-                let result = resolve_type(mut symbols, mut path, mut log, decl.package, method.result, method.pos)?
+                let result = resolve_type(mut symbols, mut path, mut log, decl.package, method.result, Position { file: decl.pos.file, offset: method.result_offset })?
                 let signature = method_descriptor(mut symbols.names, params, result)
                 let flags = method_flags(mut log, symbols.names, method, interface)
                 let key = method_descriptor(mut symbols.names, params, VOID)
@@ -138,4 +138,32 @@ priv fn duplicate_member(mut log: Diagnostics, names: Names, decl: ClassDecl, po
     let owner = names.text(decl.binary).to_owned().replace("/", ".")
     let tag = if decl.flags & INTERFACE == 0 { "class" } else { "interface" }
     log.error(pos, "already.defined", "$kind $name is already defined in $tag $owner", "kindname.$kind, $name, kindname.$tag, $owner")
+}
+
+priv fn enter_bases(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, decl: ClassDecl)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if decl.bases.is_empty() { return }
+    let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
+    let seen: Set<Name> = Set.new()
+    for base in decl.bases {
+        let ty = resolve_type(mut symbols, mut path, mut log, decl.package, base.ty, base.pos)?
+        let .Class(name) = ty.base else { continue }
+        let .Some(symbol) = symbols.classes.get_view(name) else { continue }
+        if base.interface != (symbol.flags & INTERFACE != 0) {
+            if base.interface { log.error(base.pos, "intf.expected.here", "interface expected here") }
+            else { log.error(base.pos, "no.intf.expected.here", "no interface expected here") }
+            continue
+        }
+        if symbol.flags & FINAL != 0 {
+            let text = type_text(symbols.names, ty)
+            log.error(base.pos, "cant.inherit.from.final", "cannot inherit from final $text", move text)
+        }
+        if !seen.insert(name) {
+            log.error(base.pos, "repeated.interface", "repeated interface")
+            continue
+        }
+        let entries = symbols.classes.values_view_mut()
+        if base.interface { entries[index].interfaces.push(name) }
+        else { entries[index].parent = .Some(name) }
+    }
 }

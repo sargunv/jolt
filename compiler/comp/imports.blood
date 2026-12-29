@@ -1,0 +1,160 @@
+// /*
+//  * Copyright (c) 2003, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/TypeEnter.java, comp/Resolve.java
+
+namespace jolt_compiler
+
+priv fn qualified(mut names: Names, prefix: Name, simple: Name) -> Name {
+    if names.text(prefix).is_empty() { return simple }
+    let text = "${names.text(prefix)}/${names.text(simple)}"
+    names.intern(text)
+}
+
+priv fn missing_package(mut log: Diagnostics, names: Names, pos: Position, package: Name) {
+    let text = names.text(package).to_owned().replace("/", ".")
+    log.error(pos, "doesnt.exist", "package $text does not exist", move text)
+}
+
+priv fn enter_imports(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let core = symbols.names.intern("java/lang")
+    for file in 0..symbols.imports.len() {
+        symbols.imports[file].packages.push(core)
+        for i in 0..symbols.imports[file].clauses.len() {
+            let item = symbols.imports[file].clauses[i]
+            if item.is_static {
+                if !complete(mut symbols, mut path, item.owner)? {
+                    missing_package(mut log, symbols.names, item.pos, item.owner)
+                } else { symbols.imports[file].statics.push(item) }
+            } else if item.member is .Some(simple) {
+                let name = qualified(mut symbols.names, item.owner, simple)
+                if !complete(mut symbols, mut path, name)? {
+                    missing_package(mut log, symbols.names, item.pos, item.owner)
+                    continue
+                }
+                if symbols.imports[file].named.lookup(simple) is .Some(other) && name != other {
+                    let text = symbols.names.text(name).to_owned().replace("/", ".")
+                    log.error(item.pos, "already.defined.single.import", "conflicting import: $text", move text)
+                } else { symbols.imports[file].named.insert(simple, name) }
+            } else {
+                if !symbols.packages.contains(item.owner) && !path.is_package(symbols.names.text(item.owner))? {
+                    missing_package(mut log, symbols.names, item.pos, item.owner)
+                }
+                symbols.imports[file].packages.push(item.owner)
+            }
+        }
+    }
+}
+
+priv fn class_location(symbols: Symbols, name: Name) -> str {
+    let text = symbols.names.text(name).to_owned().replace("/", ".")
+    let package = text[0..text.rfind(".") ?? 0]
+    let tag = if symbols.classes.get_view(name) is .Some(c) && c.flags & INTERFACE != 0 { "interface" } else { "class" }
+    "kindname.$tag, $text, $package"
+}
+
+priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, package: Name, name: Name, pos: Position) -> Option<Name>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if symbols.names.text(name).contains("/") {
+        if complete(mut symbols, mut path, name)? { return .Some(name) }
+        return .None
+    }
+    let file = pos.file.to_u64()
+    if symbols.imports[file].named.lookup(name) is .Some(binary) { return .Some(binary) }
+    let local = qualified(mut symbols.names, package, name)
+    if complete(mut symbols, mut path, local)? { return .Some(local) }
+    let found: Option<Name> = .None
+    let count = symbols.imports[file].packages.len()
+    for i in 0..count {
+        let prefix = symbols.imports[file].packages[count - i - 1]
+        let binary = qualified(mut symbols.names, prefix, name)
+        if !complete(mut symbols, mut path, binary)? { continue }
+        if symbols.classes.get_view(binary) is .Some(symbol) && symbol.flags & PUBLIC == 0 { continue }
+        if found is .Some(other) && other != binary {
+            let text = symbols.names.text(name)
+            log.error(pos, "ref.ambiguous", "reference to $text is ambiguous",
+                "$text, ${class_location(symbols, other)}, ${class_location(symbols, binary)}")
+            break
+        }
+        found = .Some(binary)
+    }
+    found
+}
+
+priv fn static_imports(symbols: Symbols, file: u32, name: Name) -> Vec<Name> {
+    let candidates: Vec<Name> = []
+    let named = false
+    for item in symbols.imports[file.to_u64()].statics {
+        if item.member is .Some(member) {
+            if member != name { continue }
+            if !named { candidates.clear(); named = true }
+        } else if named { continue }
+        candidates.push(item.owner)
+    }
+    candidates
+}
+
+priv fn imported_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, caller: Name, name: Name, pos: Position)
+    -> Option<(Name, FieldSymbol)> needs { std.sys.Fs } fails { classpath.Error } {
+    let selected: Option<(Name, FieldSymbol)> = .None
+    for owner in static_imports(symbols, pos.file, name) {
+        let .Some(field) = find_field(mut symbols, mut path, owner, name)? else { continue }
+        if field.flags & STATIC == 0 || !accessible(symbols.names, caller, owner, field.flags) { continue }
+        if selected is .Some((other, _)) && other != owner {
+            let text = symbols.names.text(name)
+            let a = symbols.names.text(other).to_owned().replace("/", ".")
+            let b = symbols.names.text(owner).to_owned().replace("/", ".")
+            log.error(pos, "ref.ambiguous", "reference to $text is ambiguous",
+                "$text, kindname.variable, $text, $a, kindname.variable, $text, $b")
+            break
+        }
+        selected = .Some((owner, field))
+    }
+    selected
+}

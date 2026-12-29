@@ -26,22 +26,6 @@
 
 namespace jolt_compiler
 
-priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, package: Name, name: Name) -> Option<Name>
-    needs { std.sys.Fs } fails { classpath.Error } {
-    if symbols.names.text(name).contains("/") {
-        if complete(mut symbols, mut path, name)? { return .Some(name) }
-        return .None
-    }
-    let local = if symbols.names.text(package).is_empty() { name } else {
-        let text = "${symbols.names.text(package)}/${symbols.names.text(name)}"
-        symbols.names.intern(text)
-    }
-    if complete(mut symbols, mut path, local)? { return .Some(local) }
-    let text = "java/lang/${symbols.names.text(name)}"
-    let core = symbols.names.intern(text)
-    if complete(mut symbols, mut path, core)? { .Some(core) } else { .None }
-}
-
 priv fn find_field(mut symbols: Symbols, mut path: classpath.ClassPath, owner: Name, name: Name) -> Option<FieldSymbol>
     needs { std.sys.Fs } fails { classpath.Error } {
     let current = owner
@@ -49,7 +33,11 @@ priv fn find_field(mut symbols: Symbols, mut path: classpath.ClassPath, owner: N
     while seen.insert(current) && complete(mut symbols, mut path, current)? {
         let .Some(symbol) = symbols.classes.get_view(current) else { break }
         for field in symbol.fields {
-            if field.name == name { return .Some(field) }
+            if field.name != name { continue }
+            if owner != current && field.flags & PRIVATE != 0 { continue }
+            let result = field
+            if owner != current { result.offset = .None }
+            return .Some(result)
         }
         let .Some(parent) = symbol.parent else { break }
         current = parent
@@ -59,6 +47,7 @@ priv fn find_field(mut symbols: Symbols, mut path: classpath.ClassPath, owner: N
 
 @derive(Copy)
 priv struct Selected {
+    priv owner: Name
     priv interface: bool
     priv descriptor: Name
     priv flags: u16
@@ -69,6 +58,7 @@ priv struct Selected {
 // must survive completion of other classes mentioned in its signature.
 @derive(Copy)
 priv struct MethodId {
+    priv site: Name
     priv class: u64
     priv index: u64
 }
@@ -104,7 +94,7 @@ priv fn methods_named(mut symbols: Symbols, mut path: classpath.ClassPath, owner
                 if method.flags & PRIVATE != 0 { continue }
                 if symbol.flags & INTERFACE != 0 && method.flags & STATIC != 0 { continue }
             }
-            result.push(MethodId { class, index })
+            result.push(MethodId { site: owner, class, index })
         }
         if constructor { break }
         for interface in symbol.interfaces { pending.push(interface) }
@@ -145,10 +135,18 @@ priv fn more_specific(mut symbols: Symbols, mut path: classpath.ClassPath, a: Me
 }
 
 priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    caller: Name, owner: Name, name: Name, args: Arguments, pos: Position, actual: [Type]) -> Option<Selected>
+    caller: Name, owner: Name, name: Name, args: Arguments, pos: Position, actual: [Type], unqualified: bool = false) -> Option<Selected>
     needs { std.sys.Fs } fails { classpath.Error } {
     for arg in actual { if arg == ERROR { return .None } }
     let candidates = methods_named(mut symbols, mut path, owner, name)?
+    if candidates.is_empty() && unqualified {
+        for site in static_imports(symbols, pos.file, name) {
+            let imported = methods_named(mut symbols, mut path, site, name)?
+            for id in imported {
+                if method_at(symbols.classes.values_view(), id).flags & STATIC != 0 { candidates.push(id) }
+            }
+        }
+    }
     let failures: Vec<Applicability> = []
     let best: Option<MethodId> = .None
     for id in candidates {
@@ -170,13 +168,16 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     for i in 0..candidates.len() {
         if !(failures[i] is .Applicable) { continue }
         let other = candidates[i]
-        if more_specific(mut symbols, mut path, chosen, other)? { continue }
+        if more_specific(mut symbols, mut path, chosen, other)? {
+            if chosen.site == other.site || chosen.class == other.class || !more_specific(mut symbols, mut path, other, chosen)? { continue }
+        }
         let a = method_text(symbols.names, method_at(symbols.classes.values_view(), chosen))
         let b = method_text(symbols.names, method_at(symbols.classes.values_view(), other))
         let what = symbols.names.text(name)
-        let where = symbols.names.text(owner).to_owned().replace("/", ".")
+        let left = symbols.names.text(symbols.classes.keys_view()[chosen.class]).to_owned().replace("/", ".")
+        let right = symbols.names.text(symbols.classes.keys_view()[other.class]).to_owned().replace("/", ".")
         log.error(pos, "ref.ambiguous", "reference to $what is ambiguous",
-            "$what, kindname.method, $a, $where, kindname.method, $b, $where")
+            "$what, kindname.method, $a, $left, kindname.method, $b, $right")
         return .None
     }
     let method = method_at(symbols.classes.values_view(), chosen)
@@ -184,8 +185,8 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         let arg = trees.arguments[args.start.to_u64() + i]
         convert(mut trees, arg, method.params[i])
     }
-    let .Some(site) = symbols.classes.get_view(owner) else { return .None }
-    .Some(Selected { descriptor: method.descriptor, flags: method.flags, result: method.result, interface: site.flags & INTERFACE != 0 })
+    let .Some(site) = symbols.classes.get_view(chosen.site) else { return .None }
+    .Some(Selected { owner: chosen.site, descriptor: method.descriptor, flags: method.flags, result: method.result, interface: site.flags & INTERFACE != 0 })
 }
 
 priv fn type_list(names: Names, types: [Type]) -> str {
