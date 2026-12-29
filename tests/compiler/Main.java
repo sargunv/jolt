@@ -54,6 +54,8 @@ public class Main {
     System.out.println(Blank.test(true));
     Counter counter = new Counter();
     System.out.println(counter.add(2));
+    System.out.println(Control.edges("start", new int[] {1, 2, -1}));
+    System.out.println(Control.edges(null, new int[0]));
     System.out.println(Control.fib(Control.sum(9)));
     System.out.println("漢字\0🚀");
   }

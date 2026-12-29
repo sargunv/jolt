@@ -15,4 +15,21 @@ class Control {
     while (acc > 1) acc--;
     return acc;
   }
+
+  static int edges(Object input, int[] values) {
+    int size;
+    int total = 0;
+    if (input instanceof String text ? (size = text.length()) > 0 : false) {
+      total = size;
+    }
+    int i = 0;
+    int next;
+    while (i < values.length && (next = values[i++]) != 0) {
+      if (next < 0) break;
+      total += next;
+    }
+    int score;
+    if (total < 0 || (score = total * 2) < 0) return 0;
+    return score;
+  }
 }

@@ -189,6 +189,7 @@ priv fn emit_try(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees,
     let start = code.instructions.len()
     let entry = code.locals.clone()
     let abrupt = emit_block(mut code, mut pool, mut names, trees, result, tree.body)?
+    fix_position(mut code)?
     let end = code.instructions.len()
     let handlers = end > start || tree.monitor.is_some()
     let exits: Vec<u64> = []
@@ -252,11 +253,7 @@ priv fn emit_try(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees,
     code.locals = if abrupt { move entry } else { move locals }
     code.locals.truncate(base)
     code.fixed = code.instructions.len()
-    if !exits.is_empty() {
-        // The handler ranges fix the join position even when the next
-        // instruction is a back edge.
-        for branch in exits { patch(mut code, branch, code.instructions.len())? }
-        code.pending_frame = true
-    }
+    bind(mut code, exits)
+    if tree.cleanup.is_some() || tree.monitor.is_some() { fix_position(mut code)? }
     abrupt
 }

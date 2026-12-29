@@ -29,7 +29,7 @@ namespace jolt_compiler
 // JLS 16. A read needs definite assignment, a write to a final variable
 // needs definite unassignment. A join can establish neither property.
 @derive(Copy, Eq)
-priv enum Assignment { Unassigned, Assigned, Maybe }
+priv enum Assignment { Unassigned, Assigned, Maybe, Dead }
 
 @derive(Copy)
 priv struct Tracked {
@@ -89,13 +89,14 @@ priv fn Flow.leave(mut f: Flow, base: u64) {
 }
 
 priv fn Flow.read(mut f: Flow, mut log: Diagnostics, pos: Position, i: u64) {
-    if f.state[i] == .Assigned || f.variables[i].reported { return }
+    if f.state[i] is .Assigned | .Dead || f.variables[i].reported { return }
     let name = f.names.text(f.variables[i].name)
     log.error(pos, "var.might.not.have.been.initialized", "variable $name might not have been initialized", name.to_owned())
     f.variables[i].reported = true
 }
 
 priv fn Flow.write(mut f: Flow, mut log: Diagnostics, pos: Position, i: u64) {
+    if f.state[i] == .Dead { f.state[i] = .Assigned; return }
     let v = f.variables[i]
     if v.is_final {
         let name = f.names.text(v.name)
@@ -132,10 +133,12 @@ priv fn Flow.check_exit(mut f: Flow, mut log: Diagnostics, at: Option<Position>,
     }
 }
 
-priv fn Flow.join(mut f: Flow, other: [Assignment]) {
-    for i in 0..other.len() {
-        if other[i] != f.state[i] { f.state[i] = .Maybe }
-    }
+priv fn joined(a: Assignment, b: Assignment) -> Assignment {
+    if a == .Dead { b } else if b == .Dead || a == b { a } else { .Maybe }
+}
+
+priv fn join_assignments(mut state: Vec<Assignment>, other: [Assignment]) {
+    for i in 0..other.len() { state[i] = joined(state[i], other[i]) }
 }
 
 priv fn Flow.variable(f: Flow, expr: Expr) -> Option<u64> {
@@ -149,25 +152,72 @@ priv fn Flow.variable(f: Flow, expr: Expr) -> Option<u64> {
     }
 }
 
-priv fn Flow.expr(mut f: Flow, mut log: Diagnostics, id: ExprId) {
-    let e = expression(f.trees, id)
+priv fn Flow.bind_patterns(mut f: Flow, id: ExprId) -> u64 {
     let base = f.variables.len()
-    if f.trees.pattern_scopes.index_of_opt(id) is .Some(scope) {
-        for i in 0..f.trees.pattern_scopes.values_view()[scope].indices.len() {
-            let index = f.trees.pattern_scopes.values_view()[scope].indices[i]
-            let p = f.trees.patterns[index.to_u64()]
-            f.bind_local(p.slot, p.variable, true)
-        }
+    let .Some(scope) = f.trees.pattern_scopes.index_of_opt(id) else { return base }
+    for i in 0..f.trees.pattern_scopes.values_view()[scope].indices.len() {
+        let index = f.trees.pattern_scopes.values_view()[scope].indices[i]
+        let p = f.trees.patterns[index.to_u64()]
+        f.bind_local(p.slot, p.variable, true)
+        if p.preserved { base += 1 }
     }
+    base
+}
+
+// JLS 16.1. Leave the true edge in the current state and return the
+// false edge. A constant's impossible edge imposes no constraints at
+// joins. Every operand is analysed once, including assignments in it.
+priv fn Flow.condition(mut f: Flow, mut log: Diagnostics, id: ExprId) -> Vec<Assignment> {
+    let e = expression(f.trees, id)
+    match e.kind {
+        .Literal(.Integer(flag)) => {
+            let dead = f.state.clone()
+            for item in mut dead { item = .Dead }
+            if flag == 0 { return std.mem.replace(mut f.state, move dead) }
+            return move dead
+        }
+        .Unary(.Bang, operand) => {
+            let other = f.condition(mut log, operand)
+            return std.mem.replace(mut f.state, move other)
+        }
+        .Binary(op, a, b) if op is .AndAnd | .OrOr => {
+            let skip = f.condition(mut log, a)
+            if op == .OrOr { skip = std.mem.replace(mut f.state, move skip) }
+            let other = f.condition(mut log, b)
+            if op == .OrOr { join_assignments(mut f.state, skip) }
+            else { join_assignments(mut other, skip) }
+            return move other
+        }
+        .Conditional(cond, yes, no, _, _) => {
+            let entry = f.condition(mut log, cond)
+            let left_false = f.condition(mut log, yes)
+            let left_true = std.mem.replace(mut f.state, move entry)
+            let other = f.condition(mut log, no)
+            join_assignments(mut f.state, left_true)
+            join_assignments(mut other, left_false)
+            return move other
+        }
+        _ => f.value(mut log, id)
+    }
+    f.state.clone()
+}
+
+priv fn Flow.expr(mut f: Flow, mut log: Diagnostics, id: ExprId) {
+    let base = f.bind_patterns(id)
+    f.value(mut log, id)
+    f.leave(base)
+}
+
+priv fn Flow.value(mut f: Flow, mut log: Diagnostics, id: ExprId) {
+    let e = expression(f.trees, id)
     match e.kind {
         .Switch(index) => { let _ = f.switch_flow(mut log, index, true) }
         .Conditional(cond, yes, no, _, _) => {
-            f.expr(mut log, cond)
-            let entry = f.state.clone()
+            let entry = f.condition(mut log, cond)
             f.expr(mut log, yes)
             let left = std.mem.replace(mut f.state, move entry)
             f.expr(mut log, no)
-            f.join(left)
+            join_assignments(mut f.state, left)
         }
         .Array(_, args, _) | .Closure(_, args) => {
             for i in args.start..args.end {
@@ -181,12 +231,13 @@ priv fn Flow.expr(mut f: Flow, mut log: Diagnostics, id: ExprId) {
         }
         .Match(value, _) | .InstanceOf(value, _) | .QualifiedConstant(value, _, _) | .CheckCast(value, _) | .ErasedRead(value) | .Length(value) | .Convert(value) | .Unary(_, value) => f.expr(mut log, value)
         .Binary(op, left, right) => {
-            f.expr(mut log, left)
             if op is .AndAnd | .OrOr {
-                let skip = f.state.clone()
+                let other = f.condition(mut log, id)
+                join_assignments(mut f.state, other)
+            } else {
+                f.expr(mut log, left)
                 f.expr(mut log, right)
-                f.join(skip)
-            } else { f.expr(mut log, right) }
+            }
         }
         .ReadTarget(left) => {
             let target = expression(f.trees, left)
@@ -231,7 +282,6 @@ priv fn Flow.expr(mut f: Flow, mut log: Diagnostics, id: ExprId) {
         }
         _ => {}
     }
-    if f.trees.pattern_scopes.get_view(id) is .Some(scope) && !scope.statement { f.leave(base) }
 }
 
 priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool = false) -> bool {
@@ -255,13 +305,14 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
                 }
             }
             .If(cond, yes, no) => {
-                f.expr(mut log, cond)
-                let entry = f.state.clone()
+                let keep = f.bind_patterns(cond)
+                let entry = f.condition(mut log, cond)
                 let a = f.block(mut log, yes)
                 let then_state = std.mem.replace(mut f.state, move entry)
                 let b = f.block(mut log, no)
                 if !a && b { f.state = move then_state }
-                else if !a { f.join(then_state) }
+                else if !a { join_assignments(mut f.state, then_state) }
+                f.leave(keep)
                 abrupt = a && b
             }
             .Try(index) => abrupt = f.try_flow(mut log, index.to_u64())
@@ -279,13 +330,14 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
                 let steps = f.exits.continues.len()
                 let outer = f.loop_base
                 f.loop_base = f.variables.len()
-                if cond is .Some(id) { f.expr(mut log, id) }
-                let entry = f.state.clone()
+                let keep = if cond is .Some(id) { f.bind_patterns(id) } else { f.variables.len() }
+                let entry = if cond is .Some(id) { f.condition(mut log, id) } else { f.state.clone() }
                 let falls = !f.block(mut log, inner)
                 if join_exits(mut f.state, mut f.exits.continues, steps, falls) {
                     let _ = f.block(mut log, update)
-                    f.join(entry)
-                } else { f.state = move entry }
+                }
+                f.state = move entry
+                f.leave(keep)
                 f.loop_base = outer
                 let infinite = cond.is_none() || (cond is .Some(id) && expression(f.trees, id).kind is .Literal(.Integer(1)))
                 abrupt = !join_exits(mut f.state, mut f.exits.breaks, exits, !infinite)
@@ -367,7 +419,7 @@ priv fn join_exits(mut state: Vec<Assignment>, mut exits: Vec<Vec<Assignment>>, 
     for j in base..exits.len() {
         for i in 0..state.len() {
             if !live { state[i] = exits[j][i] }
-            else if state[i] != exits[j][i] { state[i] = .Maybe }
+            else { state[i] = joined(state[i], exits[j][i]) }
         }
         live = true
     }
@@ -386,7 +438,7 @@ priv fn Flow.switch_flow(mut f: Flow, mut log: Diagnostics, index: u32, value: b
     for j in 0..f.trees.switches[i].cases.len() {
         let body = f.trees.switches[i].cases[j].body
         fallback = fallback || f.trees.switches[i].cases[j].fallback
-        if falls { f.join(entry) } else {
+        if falls { join_assignments(mut f.state, entry) } else {
             f.state = entry.clone()
             while f.state.len() < f.variables.len() { f.state.push(.Unassigned) }
         }

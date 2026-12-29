@@ -78,20 +78,6 @@ priv fn release_patterns(mut code: Code, end: PatternEnd) {
     restore_slots(mut code, end.mapping)
 }
 
-priv fn set_patterns(mut code: Code, trees: Trees, cond: ExprId, outcome: bool, assigned: bool) {
-    if trees.patterns.is_empty() { return }
-    for index in matching_patterns(trees, cond, outcome) {
-        let pattern = trees.patterns[index.to_u64()]
-        let slot = physical_slot(code, pattern.slot)
-        code.locals[slot.to_u64()] = if assigned { pattern.variable.ty } else { ERROR }
-    }
-}
-
-priv fn false_path(mut code: Code, trees: Trees, cond: ExprId) {
-    set_patterns(mut code, trees, cond, true, false)
-    set_patterns(mut code, trees, cond, false, true)
-}
-
 priv fn emit_test(mut code: Code, mut pool: Pool, mut names: Names, target: Type) -> u16 fails { Limit } {
     let name = if target.rank > 0 { field_descriptor(mut names, target) }
         else if target.base is .Class(binary) { binary } else { fail .Code }
@@ -104,7 +90,7 @@ priv fn emit_test(mut code: Code, mut pool: Pool, mut names: Names, target: Type
 // Only a local can be read twice without repeating a side effect or
 // seeing a different value. Save every other operand at its erased type.
 priv fn branch_match(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, operand: ExprId, pattern: TypePattern, on_true: bool, mut exits: Vec<u64>)
-    fails { Limit, Abrupt } {
+    -> Vec<Type> fails { Limit, Abrupt } {
     let value = expression(trees, operand)
     let base = code.locals.len()
     let target = pattern.variable.ty
@@ -127,11 +113,14 @@ priv fn branch_match(mut code: Code, mut pool: Pool, mut names: Names, trees: Tr
     }
     local_access(mut code, target, slot, true)?
     code.locals.truncate(base)
+    let alternative = code.locals.clone()
     if on_true {
+        alternative[slot.to_u64()] = target
         exits.push(jump(mut code, 0xa7, 0)?)
         code.pending.push(miss)
     } else {
         exits.push(miss)
         code.locals[slot.to_u64()] = target
     }
+    move alternative
 }

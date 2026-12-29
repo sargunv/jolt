@@ -172,6 +172,16 @@ priv fn resolve_pending(mut code: Code, target: u64) fails { Limit } {
     code.pending.clear()
 }
 
+// An exception range or the end of a local lifetime pins this byte
+// offset. A later branch may neither bypass it nor shrink the code.
+priv fn fix_position(mut code: Code) fails { Limit } {
+    code.fixed = code.instructions.len()
+    if !code.pending.is_empty() {
+        resolve_pending(mut code, code.fixed)?
+        code.pending_frame = true
+    }
+}
+
 // Locals are indexed by physical slot. An unassigned long or double takes
 // two top slots. Once assigned, its second slot has no verification entry.
 priv fn reserve_local(mut code: Code, ty: Type, assigned: bool) {
@@ -196,8 +206,12 @@ priv fn save_locals(code: Code) -> Vec<Type> {
 }
 
 priv fn merge_locals(mut code: Code, other: [Type]) {
-    for i in 0..other.len() {
-        if code.locals[i] != other[i] { code.locals[i] = ERROR }
+    merge_types(mut code.locals, other)
+}
+
+priv fn merge_types(mut locals: Vec<Type>, other: [Type]) {
+    for i in 0..std.num.min(locals.len(), other.len()) {
+        if locals[i] != other[i] { locals[i] = ERROR }
     }
 }
 
@@ -206,4 +220,30 @@ priv fn forward(mut code: Code) -> Vec<u64> fails { Limit } {
     let exits = std.mem.replace(mut code.pending, [])
     if code.falls || code.pending_frame { exits.push(jump(mut code, 0xa7, 0)?) }
     exits
+}
+
+priv fn join_here(mut code: Code, exits: [u64]) {
+    // The last exit can fall through to the join unless another label
+    // already identifies the current position.
+    if !code.pending_frame && code.fixed < code.instructions.len() {
+        // Incoming conditional branches may be interleaved with the
+        // outgoing gotos. Only the latter are eligible for elimination.
+        let i = exits.len()
+        while i > 0 {
+            i -= 1
+            let branch = exits[i]
+            if branch + 3 != code.instructions.len() || code.instructions.byte(branch) != 0xa7 { continue }
+            if !code.frames.is_empty() && code.frames[code.frames.len() - 1].pc.to_u64() == branch {
+                code.frames.truncate(code.frames.len() - 1)
+                code.pending_frame = true
+            }
+            code.instructions.truncate(branch)
+            code.falls = true
+            if !code.lines.is_empty() && code.lines[code.lines.len() - 1].pc.to_u64() == branch { code.lines.truncate(code.lines.len() - 1) }
+            if code.pending_frame { break }
+        }
+    }
+    for branch in exits {
+        if branch < code.instructions.len() { code.pending.push(branch) }
+    }
 }
