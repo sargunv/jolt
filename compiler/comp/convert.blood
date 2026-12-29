@@ -368,12 +368,20 @@ priv fn reference_join(mut symbols: Symbols, mut path: classpath.ClassPath, a: T
         let class = symbols.classes.values_view()[index]
         let name = class.name
         if name == object { continue }
-        if class.flags & INTERFACE == 0 { return Type { base: .Class(name), rank } }
+        if class.flags & INTERFACE == 0 { best = name; break }
         let candidate = interface_rank(symbols, mut ranks, name)
         if candidate > depth || candidate == depth && symbols.names.text(name) < symbols.names.text(best) {
             best = name
             depth = candidate
         }
     }
-    Type { base: .Class(best), rank }
+    let result = Type { base: .Class(best), rank }
+    // Two different implementations may project to the same parameterized
+    // supertype. Keep its arguments for member lookup on an inferred local.
+    if a.form != 0 && b.form != 0 {
+        let x = as_super(mut symbols, mut path, a, best)?
+        let y = as_super(mut symbols, mut path, b, best)?
+        if x == y { result.form = x.form }
+    }
+    result
 }

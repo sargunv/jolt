@@ -45,7 +45,9 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     env.breakable = !value
     env.has_break = false
     let base = env.yields.len()
+    let outer_target = env.yield_target
     if value {
+        env.yield_target = expected
         env.continuable = false
         env.yielding = true
     }
@@ -88,10 +90,10 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             if result == ERROR || convertible(mut symbols, mut path, result, t)? { result = t }
             else if numeric(a) && numeric(b) { result = if a == b { a } else { promote(a, b) } }
             else if reference(result) && reference(t) && !convertible(mut symbols, mut path, t, result)? {
-                result = Type { base: .Class(symbols.names.intern("java/lang/Object")) }
+                result = reference_join(mut symbols, mut path, result, t)?
             }
         }
-        if expected != ERROR && !(reference(result) && reference(expected) && convertible(mut symbols, mut path, result, expected)?) {
+        if expected != ERROR && !(expected.form == 0 && reference(result) && reference(expected) && convertible(mut symbols, mut path, result, expected)?) {
             result = expected
         }
         for j in base..env.yields.len() {
@@ -101,6 +103,7 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         }
         trees.switches[i].result = result
         env.yields.truncate(base)
+        env.yield_target = outer_target
     }
     end_scope(mut env, slot, scope)
     let exits = env.has_break

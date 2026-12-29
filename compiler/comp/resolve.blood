@@ -160,6 +160,23 @@ priv fn deferred(kind: ExprKind) -> bool {
 @derive(Copy, Eq)
 priv enum Phase { Strict, Loose, Variable }
 
+// A lambda or method reference inside a poly expression gets the
+// invocation parameter type just as it would as a direct argument.
+priv fn functional_argument(trees: Trees, id: ExprId) -> bool {
+    match expression(trees, id).kind {
+        .Conditional(_, yes, no, _, _) => functional_argument(trees, yes) || functional_argument(trees, no)
+        .Switch(index) => {
+            for arm in trees.switches[index.to_u64()].cases {
+                for i in arm.body.start..arm.body.limit {
+                    if trees.statements[i.to_u64()].kind is .Yield(value) && functional_argument(trees, value) { return true }
+                }
+            }
+            false
+        }
+        kind => deferred(kind)
+    }
+}
+
 priv fn variable_arity(method: MethodSymbol) -> bool {
     method.flags & VARARGS != 0 && !method.params.is_empty() && method.params[method.params.len() - 1].rank != 0
 }
@@ -238,8 +255,9 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let arities: Vec<Option<u64>> = []
     if actual.any({ ty => ty == ERROR }) {
         for i in 0..actual.len() {
-            let arg = expression(trees, trees.arguments[args.start.to_u64() + i])
-            if actual[i] == ERROR && !deferred(arg.kind) { return .None }
+            let id = trees.arguments[args.start.to_u64() + i]
+            let arg = expression(trees, id)
+            if actual[i] == ERROR && !functional_argument(trees, id) { return .None }
             arities.push(if arg.kind is .Lambda(index) { .Some(trees.lambdas[index.to_u64()].params.len()) } else { .None })
         }
     }

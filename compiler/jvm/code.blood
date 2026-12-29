@@ -60,15 +60,36 @@ priv struct Slots {
     priv changes: Vec<(u16, u16)> = []
 }
 
+// All transfers to one destination share a verifier frame. A break
+// may be the only way out of a loop that initializes a blank local.
+priv struct Branches {
+    priv jumps: Vec<u64> = []
+    priv locals: Vec<Type> = []
+}
+
+priv fn add_branches(mut target: Branches, locals: [Type], move jumps: Vec<u64>) {
+    if jumps.is_empty() { return }
+    if target.jumps.is_empty() { target.locals = locals.to_vec() }
+    else { merge_types(mut target.locals, locals) }
+    target.jumps.append_move(move jumps)
+}
+
+priv fn join_branches(mut code: Code, branches: Branches, falls: bool) {
+    if falls { merge_locals(mut code, branches.locals) }
+    else {
+        for i in 0..std.num.min(code.locals.len(), branches.locals.len()) { code.locals[i] = branches.locals[i] }
+    }
+}
+
 priv struct Code {
     priv regions: Vec<Region> = []
     priv break_level: u64 = 0
     priv continue_level: u64 = 0
     priv yield_level: u64 = 0
     priv handlers: Vec<Handler> = []
-    priv breaks: Vec<u64> = []
-    priv continues: Vec<u64> = []
-    priv yields: Vec<u64> = []
+    priv breaks: Branches = Branches {}
+    priv continues: Branches = Branches {}
+    priv yields: Branches = Branches {}
     priv instructions: std.bytes.Bytes = std.bytes.Bytes.new()
     priv max_locals: u16
     priv max_stack: u16 = 0

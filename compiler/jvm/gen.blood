@@ -466,7 +466,7 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
         mark_line(mut code, line_number(trees, stmt.pos))
     }
     let root: Option<ExprId> = match stmt.kind {
-        .If(cond, _, _) | .Loop(.Some(cond), _, _) => .Some(cond)
+        .If(cond, _, _) | .Loop(.Some(cond), _, _, _) => .Some(cond)
         _ => .None
     }
     let end: Option<PatternEnd> = if root is .Some(id) && trees.pattern_scopes.get_view(id) is .Some(scope) {
@@ -533,39 +533,56 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
         }
         .Try(index) => abrupt = emit_try(mut code, mut pool, mut names, trees, index, result)?
         .Switch(index) => abrupt = emit_switch(mut code, mut pool, mut names, trees, index, result)?
-        .Loop(condition, block, update) => {
+        .Loop(condition, block, update, kind) => {
+            let post = kind is .Do(_)
             let levels = (code.break_level, code.continue_level)
             code.break_level = code.regions.len()
             code.continue_level = code.regions.len()
-            let breaks = std.mem.replace(mut code.breaks, [])
-            let continues = std.mem.replace(mut code.continues, [])
+            let breaks = std.mem.replace(mut code.breaks, Branches {})
+            let continues = std.mem.replace(mut code.continues, Branches {})
             let head = code.instructions.len()
             code.pending_frame = true
             let done: Vec<u64> = []
-            let entry = if condition is .Some(cond) && !(expression(trees, cond).kind is .Literal(.Integer(1))) {
+            let entry = if !post && condition is .Some(cond) && !(expression(trees, cond).kind is .Literal(.Integer(1))) {
+                if kind is .For { mark_line(mut code, line_number(trees, expression(trees, cond).pos)) }
                 branch_if(mut code, mut pool, mut names, trees, cond, false, mut done)?
             } else { save_locals(code) }
             let falls = !emit_block(mut code, mut pool, mut names, trees, result, block)?
             code.break_level = levels.0
             code.continue_level = levels.1
             let next = std.mem.replace(mut code.continues, move continues)
-            if falls || !next.is_empty() {
-                if update.start != update.limit { join_here(mut code, next) }
-                else { bind(mut code, next) }
+            let post_exit = false
+            if falls || !next.jumps.is_empty() {
+                join_branches(mut code, next, falls)
+                if post || update.start != update.limit { join_here(mut code, next.jumps) }
+                else { bind(mut code, next.jumps) }
                 let _ = emit_block(mut code, mut pool, mut names, trees, result, update)?
-                if !code.pending.is_empty() {
-                    resolve_pending(mut code, head)?
-                    code.fixed = code.instructions.len()
-                }
-                if code.falls || code.pending_frame {
-                    let back = jump(mut code, 0xa7, 0)?
-                    patch(mut code, back, head)?
+                if post && condition is .Some(cond) && !(expression(trees, cond).kind is .Literal(.Integer(1))) {
+                    if !(expression(trees, cond).kind is .Literal(.Integer(0))) {
+                        if kind is .Do(pos) { mark_line(mut code, line_number(trees, pos)) }
+                        let back: Vec<u64> = []
+                        let _ = branch_if(mut code, mut pool, mut names, trees, cond, true, mut back)?
+                        for pc in back { patch(mut code, pc, head)? }
+                    }
+                    post_exit = true
+                    entry.clear()
+                } else {
+                    if !code.pending.is_empty() {
+                        resolve_pending(mut code, head)?
+                        code.fixed = code.instructions.len()
+                    }
+                    if code.falls || code.pending_frame {
+                        let back = jump(mut code, 0xa7, 0)?
+                        patch(mut code, back, head)?
+                    }
                 }
             }
             if !entry.is_empty() { code.locals = move entry }
-            done.append_move(std.mem.replace(mut code.breaks, move breaks))
+            let exit = std.mem.replace(mut code.breaks, move breaks)
+            join_branches(mut code, exit, post_exit || !done.is_empty())
+            done.append_move(move exit.jumps)
             join_here(mut code, done)
-            abrupt = done.is_empty()
+            abrupt = !post_exit && done.is_empty()
         }
         .Exec(id) => {
             let expr = expression(trees, id)

@@ -51,7 +51,9 @@ priv struct Env {
     priv breakable: bool = false
     priv continuable: bool = false
     priv has_break: bool = false
+    priv has_continue: bool = false
     priv yielding: bool = false
+    priv yield_target: Type = ERROR
     priv yields: Vec<ExprId> = []
     priv owner: Name
     priv package: Name
@@ -203,10 +205,10 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
             let base = env.locals.len()
             expose_patterns(mut env, trees, cond, true)
-            let a = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, yes)?
+            let a = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, yes, .Value, expected)?
             leave_locals(mut env, base)
             expose_patterns(mut env, trees, cond, false)
-            let b = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, no)?
+            let b = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, no, .Value, expected)?
             leave_locals(mut env, base)
             if a == ERROR || b == ERROR { return ERROR }
             if a != b || reference(a) && reference(expected) && a != expected {
@@ -807,12 +809,14 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 abrupt = true
             }
             .Continue => {
+                env.has_continue = true
                 if !env.continuable { log.error(stmt.pos, "cont.outside.loop", "continue outside loop") }
                 abrupt = true
             }
             .Yield(id) => {
                 if !env.yielding { log.error(stmt.pos, "no.switch.expression", "yield outside switch expression") }
-                let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)?
+                let expected = env.yield_target
+                let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, .Value, expected)?
                 env.yields.push(id)
                 abrupt = true
             }
@@ -821,24 +825,25 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 let scope = attr_foreach(mut symbols, mut path, mut trees, mut log, mut env, loop_tree)?
                 trees.statements[i].kind = .Block(scope)
             }
-            .Loop(condition, block, update) => {
+            .Loop(condition, block, update, kind) => {
+                let post = kind is .Do(_)
                 let start = env.patterns.len()
                 let saved = env.slot
                 let locals = env.locals.len()
                 if condition is .Some(cond) {
                     env.collecting = true
                     attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
-                    expose_patterns(mut env, trees, cond, true)
+                    if !post { expose_patterns(mut env, trees, cond, true) }
                     if expression(trees, cond).kind is .Literal(.Integer(n)) {
-                        if n == 0 { log.error(stmt.pos, "unreachable.stmt", "unreachable statement") }
+                        if n == 0 && !post { log.error(stmt.pos, "unreachable.stmt", "unreachable statement") }
                         abrupt = n != 0
                     }
                 } else { abrupt = true }
                 let exits = attr_loop_body(mut symbols, mut path, mut trees, mut log, mut env, block, update)?
-                if exits { abrupt = false }
+                abrupt = !exits.breaks && (abrupt || post && !exits.reaches_test)
                 if condition is .Some(cond) {
                     leave_locals(mut env, locals)
-                    if !exits { preserve_patterns(mut env, mut trees, cond, false) }
+                    if !exits.breaks { preserve_patterns(mut env, mut trees, cond, false) }
                     finish_patterns(mut env, mut trees, start, saved, cond, true)
                 }
             }
@@ -874,15 +879,23 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     abrupt
 }
 
-priv fn attr_loop_body(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, block: Block, update: Block) -> bool
+@derive(Copy)
+priv struct LoopExits {
+    priv breaks: bool
+    priv reaches_test: bool
+}
+
+priv fn attr_loop_body(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, block: Block, update: Block) -> LoopExits
     needs { std.sys.Fs } fails { classpath.Error } {
-    let saved = (env.breakable, env.continuable, env.has_break)
+    let saved = (env.breakable, env.continuable, env.has_break, env.has_continue)
     env.breakable = true
     env.continuable = true
     env.has_break = false
-    let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
+    env.has_continue = false
+    let stops = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
     let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, update)?
-    let exits = env.has_break
+    let exits = LoopExits { breaks: env.has_break, reaches_test: !stops || env.has_continue }
+    env.has_continue = saved.3
     env.breakable = saved.0
     env.continuable = saved.1
     env.has_break = saved.2
@@ -916,7 +929,7 @@ priv fn attr_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let params: Vec<Type> = []
     for i in args.start..args.end {
         let arg = trees.arguments[i.to_u64()]
-        if deferred(expression(trees, arg).kind) { params.push(ERROR) }
+        if functional_argument(trees, arg) { params.push(ERROR) }
         else { params.push(attr_expr(mut symbols, mut path, mut trees, mut log, mut env, arg)?) }
     }
     params

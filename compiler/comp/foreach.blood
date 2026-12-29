@@ -142,6 +142,6 @@ priv fn attr_foreach(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
         Statement { pos, kind: .Declare(variable, index) },
         Statement { pos, kind: .Block(loop_tree.body) }
     ], pos, loop_tree.body.end)
-    setup.push(Statement { pos, kind: .Loop(.Some(condition), body, update) })
+    setup.push(Statement { pos, kind: .Loop(.Some(condition), body, update, .For) })
     finish_block(mut trees, move setup, pos, loop_tree.body.end)
 }

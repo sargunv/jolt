@@ -98,7 +98,7 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
     let (pc, at, patches) = switch_table(mut code, trees, tree)?
     let level = if value { code.yield_level } else { code.break_level }
     if value { code.yield_level = code.regions.len() } else { code.break_level = code.regions.len() }
-    let outer = if value { std.mem.replace(mut code.yields, []) } else { std.mem.replace(mut code.breaks, []) }
+    let outer = if value { std.mem.replace(mut code.yields, Branches {}) } else { std.mem.replace(mut code.breaks, Branches {}) }
     let offsets: Vec<u32> = []
     let fallback = tree.cases.len()
     let entry = save_locals(code)
@@ -115,13 +115,15 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
         abrupt = emit_block(mut code, mut pool, mut names, trees, result, arm.body, !arm.rule)?
         if !abrupt && arm.rule && i + 1 < tree.cases.len() {
             let exits = forward(mut code)?
-            code.breaks.append_move(move exits)
+            add_branches(mut code.breaks, code.locals, move exits)
         }
     }
     let exits = if value { std.mem.replace(mut code.yields, move outer) } else { std.mem.replace(mut code.breaks, move outer) }
     if value { code.yield_level = level } else { code.break_level = level }
-    let live = !abrupt || fallback == tree.cases.len() || !exits.is_empty()
-    join_here(mut code, exits)
+    let live = !abrupt || fallback == tree.cases.len() || !exits.jumps.is_empty()
+    join_here(mut code, exits.jumps)
+    join_branches(mut code, exits, !abrupt)
+    if fallback == tree.cases.len() { merge_locals(mut code, entry) }
     restore_slots(mut code, mapping)
     code.locals.truncate(scope)
     if value {

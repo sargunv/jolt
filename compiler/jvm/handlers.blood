@@ -105,11 +105,11 @@ priv fn emit_transfer(mut code: Code, mut pool: Pool, mut names: Names, trees: T
         } else {
             let exits = forward(mut code)?
             if stmt.kind is .Yield(_) {
-                code.yields.append_move(move exits)
+                add_branches(mut code.yields, code.locals, move exits)
                 pop(mut code, slots(ty))?
                 for i in 0..code.spill.stack.len() { pop(mut code, slots(code.spill.stack[i].0))? }
-            } else if stmt.kind is .Break { code.breaks.append_move(move exits) }
-            else { code.continues.append_move(move exits) }
+            } else if stmt.kind is .Break { add_branches(mut code.breaks, code.locals, move exits) }
+            else { add_branches(mut code.continues, code.locals, move exits) }
         }
     }
     while (try pending.pop()).ok() is .Some((scope, gap)) {

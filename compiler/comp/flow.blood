@@ -60,6 +60,7 @@ priv struct Flow {
     priv variables: Vec<Tracked> = []
     priv state: Vec<Assignment> = []
     priv loop_base: u64 = 0
+    priv loop_writes: Vec<(u64, Position)> = []
 }
 
 priv fn Flow.track(mut f: Flow, v: Parameter, assigned: bool, parameter: bool = false) -> u64 {
@@ -96,16 +97,17 @@ priv fn Flow.read(mut f: Flow, mut log: Diagnostics, pos: Position, i: u64) {
 }
 
 priv fn Flow.write(mut f: Flow, mut log: Diagnostics, pos: Position, i: u64) {
-    if f.state[i] == .Dead { f.state[i] = .Assigned; return }
     let v = f.variables[i]
+    if i < f.loop_base && v.is_final && f.state[i] == .Unassigned {
+        f.loop_writes.push((i, pos))
+    }
+    if f.state[i] == .Dead { f.state[i] = .Assigned; return }
     if v.is_final {
         let name = f.names.text(v.name)
         if v.parameter {
             log.error(pos, "final.parameter.may.not.be.assigned", "final parameter $name may not be assigned", name.to_owned())
         } else if f.state[i] != .Unassigned {
             log.error(pos, "var.might.already.be.assigned", "variable $name might already have been assigned", name.to_owned())
-        } else if i < f.loop_base {
-            log.error(pos, "var.might.be.assigned.in.loop", "variable $name might be assigned in loop", name.to_owned())
         }
     }
     if !v.is_final && !v.reported && (f.state[i] != .Unassigned || i < f.loop_base) &&
@@ -325,22 +327,36 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
                 f.exits.yields.push(f.state.clone())
                 abrupt = true
             }
-            .Loop(cond, inner, update) => {
+            .Loop(cond, inner, update, kind) => {
+                let post = kind is .Do(_)
                 let exits = f.exits.breaks.len()
                 let steps = f.exits.continues.len()
                 let outer = f.loop_base
+                let writes = f.loop_writes.len()
                 f.loop_base = f.variables.len()
                 let keep = if cond is .Some(id) { f.bind_patterns(id) } else { f.variables.len() }
-                let entry = if cond is .Some(id) { f.condition(mut log, id) } else { f.state.clone() }
+                let entry = if !post && cond is .Some(id) { f.condition(mut log, id) } else { f.state.clone() }
                 let falls = !f.block(mut log, inner)
-                if join_exits(mut f.state, mut f.exits.continues, steps, falls) {
+                let reaches = join_exits(mut f.state, mut f.exits.continues, steps, falls)
+                if reaches {
                     let _ = f.block(mut log, update)
+                    if post && cond is .Some(id) { entry = f.condition(mut log, id) }
+                    // A final assignment followed by a break is legal.
+                    // Only assignments reaching the back edge can repeat.
+                    for j in writes..f.loop_writes.len() {
+                        let (index, pos) = f.loop_writes[j]
+                        if index >= f.loop_base || f.state[index] is .Dead | .Unassigned || f.variables[index].reported { continue }
+                        let name = f.names.text(f.variables[index].name)
+                        log.error(pos, "var.might.be.assigned.in.loop", "variable $name might be assigned in loop", name.to_owned())
+                        f.variables[index].reported = true
+                    }
                 }
+                if outer == 0 { f.loop_writes.truncate(writes) }
                 f.state = move entry
                 f.leave(keep)
                 f.loop_base = outer
                 let infinite = cond.is_none() || (cond is .Some(id) && expression(f.trees, id).kind is .Literal(.Integer(1)))
-                abrupt = !join_exits(mut f.state, mut f.exits.breaks, exits, !infinite)
+                abrupt = !join_exits(mut f.state, mut f.exits.breaks, exits, !infinite && (!post || reaches))
             }
             .Exec(id) => f.expr(mut log, id)
             .Return(value) => {

@@ -691,12 +691,17 @@ priv fn Parser.statement(p: Parser, mut ctx: Context, mut items: Vec<Statement>,
             p.statement(mut ctx, mut scope, form)
             .Block(finish_block(mut ctx.trees, move scope, pos, pos))
         }
-        .WhileStatement | .BasicForStatement => {
+        .DoStatement | .WhileStatement | .BasicForStatement => {
             let condition = t.child(node, .Condition)
             let cond: Option<ExprId> = if condition == .Empty { .None } else { .Some(p.expr(mut ctx, condition)) }
             let body = p.block(mut ctx, t.child(node, .Body))
             let update = p.block(mut ctx, t.child(t.child(node, .Update), .Expressions))
-            .Loop(cond, body, update)
+            let kind: LoopKind = match t.kind(node) {
+                .DoStatement => .Do(p.position(t.child(node, .WhileKeyword)))
+                .BasicForStatement => .For
+                _ => .While
+            }
+            .Loop(cond, body, update, kind)
         }
         .EmptyStatement => .Empty
         _ => { p.unsupported(mut ctx.log, node); return }

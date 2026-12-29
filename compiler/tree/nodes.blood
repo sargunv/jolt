@@ -122,6 +122,9 @@ priv struct Statement {
 }
 
 @derive(Copy)
+priv enum LoopKind { While, For, Do(Position) }
+
+@derive(Copy)
 priv enum StatementKind {
     LocalClass(u64)
     Try(u32)
@@ -135,7 +138,7 @@ priv enum StatementKind {
     Declare(VarDecl, u16)
     If(ExprId, Block, Block)
     ForEach(u32)
-    Loop(Option<ExprId>, Block, Block)
+    Loop(Option<ExprId>, Block, Block, LoopKind)
     Exec(ExprId)
     Return(Option<ExprId>)
     Empty

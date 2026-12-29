@@ -32,4 +32,20 @@ class Control {
     if (total < 0 || (score = total * 2) < 0) return 0;
     return score;
   }
+
+  static int once(int count) {
+    final int initial;
+    do {
+      initial = count;
+    } while (false);
+    final int last;
+    while (true) {
+      last = initial - 1;
+      break;
+    }
+    do {
+      count--;
+    } while (count > 1);
+    return last + count;
+  }
 }
