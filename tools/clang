@@ -1,0 +1,4 @@
+#!/bin/sh
+# Use the host sysroot. The conda Clang config redirects libc to its own
+# sysroot, where LLD cannot resolve the absolute paths in libm.so.
+exec clang --no-default-config --gcc-toolchain=/usr "$@"

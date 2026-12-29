@@ -1,4 +1,4 @@
-namespace jolt.app
+namespace jolt_cli
 
 priv fn execute(cwd: str, args: Vec<str>) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {

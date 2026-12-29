@@ -1,0 +1,18 @@
+namespace jolt_plugin
+
+test "plugin overrides preserve global options and apply for one request" {
+    let c = resolve(r#"{"global":{"lineWidth":100,"indentWidth":4,"useTabs":true,"newLineKind":"lf"},"plugin":{"lineWidth":90,"indentWidth":null}}"#)?
+    assert c.diagnostics.is_empty()
+    assert c.options == jolt.FormatOptions { line_width: 90, indent_width: 4, use_tabs: true }
+    let options = with_overrides(c, r#"{"lineWidth":null,"useTabs":false}"#)?
+    assert options == jolt.FormatOptions { line_width: 100, indent_width: 4 }
+    assert c.options.line_width == 90
+}
+
+test "invalid options fall back independently and report their dprint keys" {
+    let c = resolve(r#"{"global":{"lineWidth":100,"indentWidth":4},"plugin":{"lineWidth":0,"useTabs":1,"surprise":true,"indent-width":3}}"#)?
+    let keys: Vec<str> = []
+    for d in c.diagnostics { keys.push(d.property_name.clone()) }
+    assert keys == ["lineWidth", "useTabs", "surprise", "indent-width"]
+    assert c.options == jolt.FormatOptions { line_width: 100, indent_width: 4 }
+}

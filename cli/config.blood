@@ -1,4 +1,4 @@
-namespace jolt.app
+namespace jolt_cli
 
 priv fn render_format(o: jolt.FormatOptions) -> str {
     "[format]\nline-width = ${o.line_width}\nindent-width = ${o.indent_width}\nuse-tabs = ${o.use_tabs}\n"

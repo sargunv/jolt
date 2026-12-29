@@ -1,4 +1,4 @@
-namespace jolt.hunt
+namespace jolt_cli.hunt
 
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
     provide { std.sys.Host, std.tasks.PoolTasks } {

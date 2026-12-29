@@ -1,4 +1,4 @@
-namespace jolt.app
+namespace jolt_cli
 
 priv const NESTED: str = "class A { void f() { if (ready) { go(); } } }\n"
 priv const FORMATTED: str = "class A {\n  void f() {\n    go();\n  }\n}\n"

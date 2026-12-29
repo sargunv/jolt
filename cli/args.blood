@@ -1,4 +1,4 @@
-namespace jolt.app
+namespace jolt_cli
 
 /// Fast, opinionated Java formatter.
 @derive(cli.Command)

@@ -1,4 +1,4 @@
-namespace jolt.app
+namespace jolt_cli
 
 priv fn candidates(spec: cli.Spec, cmd: cli.CmdId) -> Vec<str> {
     let words: Vec<str> = ["-h", "--help"]

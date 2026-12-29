@@ -1,4 +1,4 @@
-namespace jolt.app
+namespace jolt_cli
 
 priv struct Root {
     priv order: u64

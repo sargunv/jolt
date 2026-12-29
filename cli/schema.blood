@@ -1,4 +1,4 @@
-namespace jolt.app
+namespace jolt_cli
 
 /// Both consumers derive option names, integer sizes and help from the
 /// settings used to decode their respective configurations.

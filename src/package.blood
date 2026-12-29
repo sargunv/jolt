@@ -1,0 +1,4 @@
+Package {
+    name: "jolt"
+    deps: [Dep { name: "md", source: .Blood }]
+}

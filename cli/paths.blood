@@ -1,4 +1,4 @@
-namespace jolt.app
+namespace jolt_cli
 
 priv fn separator(b: u8) -> bool { std.path.is_sep_in(std.path.host_flavor(), b) }
 

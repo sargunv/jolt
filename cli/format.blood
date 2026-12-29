@@ -1,4 +1,4 @@
-namespace jolt.app
+namespace jolt_cli
 
 priv enum Output {
     Text(str)

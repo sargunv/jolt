@@ -12,7 +12,14 @@ lockfile_platforms = [
   "windows-x64",
 ]
 
+[env]
+BLOOD_CC = { value = "{{config_root}}/tools/clang", os = ["linux"] }
+
 [tools]
+blood = "0.0.25"
+"conda:llvm-tools" = "23.1.7"
+"conda:lld" = "23.1.7"
+clang = "23.1.7"
 "aqua:dprint/dprint" = "0.54.0"
 "aqua:WebAssembly/binaryen" = "130"
 "aqua:jdx/hk" = "2.11.1"
@@ -73,7 +80,7 @@ run = "cargo run -p jolt_cli --"
 description = "Run dprint with the local debug plugin"
 depends = ["build:dprint-plugin"]
 raw_args = true
-run = "dprint --plugins=\"$PWD/target/wasm32-unknown-unknown/debug/jolt_fmt_dprint.wasm\""
+run = "dprint --plugins=\"$PWD/target/debug/plugin.wasm\""
 
 [tasks.build]
 depends = ["build:jolt", "build:dprint-plugin"]
@@ -91,12 +98,7 @@ esac
 [tasks."build:dprint-plugin"]
 description = "Build the dprint plugin; release mode is optimized and smoke-tested (tools/wasm.sh)"
 usage = 'flag "--mode <mode>" default="debug" { choices "debug" "release" }'
-run = '''
-case "${usage_mode?}" in
-  debug) cargo build --target wasm32-unknown-unknown --package jolt_fmt_dprint ;;
-  release) tools/wasm.sh ;;
-esac
-'''
+run = 'tools/wasm.sh "${usage_mode?}"'
 
 [tasks."bench:engine"]
 description = "Measure in-memory formatting latency and heap traffic on Spring"

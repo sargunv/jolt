@@ -1,0 +1,76 @@
+namespace jolt_plugin
+
+@derive(std.Json)
+priv struct Diagnostic {
+    @std.Json(rename: "propertyName")
+    priv property_name: str
+    priv message: str
+}
+
+priv struct Config {
+    priv global: jolt.FormatConfig = jolt.FormatConfig {}
+    priv options: jolt.FormatOptions = jolt.FormatOptions {}
+    priv diagnostics: Vec<Diagnostic> = []
+}
+
+priv fn options_json(o: jolt.FormatOptions) -> str {
+    "{\"lineWidth\":${o.line_width},\"indentWidth\":${o.indent_width},\"useTabs\":${o.use_tabs}}"
+}
+
+priv fn invalid(key: str, move message: str) -> Diagnostic {
+    Diagnostic { property_name: key.clone(), message: move message }
+}
+
+/// A null or invalid value falls back to the global setting. A per-file
+/// override replaces the plugin's entry even when the override is null.
+priv fn layer_options(base: jolt.FormatConfig, text: std.json.Cursor, global: bool, mut diagnostics: Vec<Diagnostic>)
+    -> jolt.FormatConfig fails { std.json.Bad } {
+    let fields = text
+    let options = base
+    while fields.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        let value = field.value
+        let empty = value.kind()? == .Null
+        let .Some(setting) = jolt.setting_named(key, true) else {
+            if !empty && !global { diagnostics.push(invalid(key, "unknown property")) }
+            continue
+        }
+        if setting == .UseTabs {
+            options.use_tabs = .None
+            if empty { continue }
+            if (try value.as_bool()).ok() is .Some(b) {
+                options.use_tabs = .Some(b)
+            } else { diagnostics.push(invalid(key, "expected a boolean")) }
+        } else {
+            if setting == .LineWidth { options.line_width = .None } else { options.indent_width = .None }
+            if empty { continue }
+            if !options.set_width(setting, value.as_u64() ?? 0) {
+                diagnostics.push(invalid(key, "expected a nonzero u${setting.bits()}"))
+            }
+        }
+    }
+    options
+}
+
+priv fn resolve(bytes: [u8]) -> Config fails { std.json.Bad } {
+    let root = std.json.Cursor.new(bytes)
+    let c = Config {}
+    let layer = layer_options(jolt.FormatConfig {}, root.field("plugin")?, false, mut c.diagnostics)?
+    c.global = layer_options(jolt.FormatConfig {}, root.field("global")?, true, mut c.diagnostics)?
+    let options = c.global
+    options.apply(layer)
+    c.options = options.resolve()
+    move c
+}
+
+priv fn with_overrides(c: Config, bytes: [u8]) -> jolt.FormatOptions fails { std.json.Bad } {
+    let layer = jolt.FormatConfig {
+        line_width: .Some(c.options.line_width)
+        indent_width: .Some(c.options.indent_width)
+        use_tabs: .Some(c.options.use_tabs)
+    }
+    let ignored: Vec<Diagnostic> = []
+    let options = c.global
+    options.apply(layer_options(layer, std.json.Cursor.new(bytes), false, mut ignored)?)
+    options.resolve()
+}

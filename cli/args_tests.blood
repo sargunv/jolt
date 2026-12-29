@@ -1,4 +1,4 @@
-namespace jolt.app
+namespace jolt_cli
 
 test "format options distinguish an explicit false from an omitted flag" {
     let args = cli.parse<Command>(["fmt", "--use-tabs=false", "--include", "lib/**", "-"])?

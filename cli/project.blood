@@ -1,4 +1,4 @@
-namespace jolt.app
+namespace jolt_cli
 
 priv const CONFIG_FILES: [str; 3] = [".config/jolt/config.toml", ".config/jolt.toml", "jolt.toml"]
 priv const VCS: [str; 4] = [".git", ".hg", ".jj", ".svn"]

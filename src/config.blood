@@ -80,7 +80,8 @@ pub fn syntax_errors(t: Tree, label: str) -> str {
     for d in t.diagnostics {
         let line = std.slice.partition_point(starts.view_of(), { n => n <= d.span.start })
         let column = d.span.start - starts[line - 1] + 1
-        out.push("$label:$line:$column: ${d.code}: ${d.message}\n")
+        if !label.is_empty() { out.push("$label:") }
+        out.push("$line:$column: ${d.code}: ${d.message}\n")
     }
     move out
 }
