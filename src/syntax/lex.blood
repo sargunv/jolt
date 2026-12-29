@@ -1,0 +1,266 @@
+namespace jolt
+
+priv struct Scanner {
+    priv source: view str
+    priv pos: u64 = 0
+    priv output: Lexed
+}
+
+priv fn lex(source: str) -> Lexed {
+    let s = Scanner {
+        source
+        output: Lexed {
+            tokens: Vec.with_capacity(source.len() / 6 + 1)
+            trivia: Vec.with_capacity(source.len() / 10 + 1)
+        }
+    }
+    loop {
+        let leading = s.output.trivia.len()
+        s.scan_trivia(false)
+        let start = s.pos
+        let kind = if start == source.len() { Kind.Eof } else { s.token() }
+        let span = Span { start, end: s.pos }
+        let trailing = s.output.trivia.len()
+        if kind != .Eof { s.scan_trivia(true) }
+        let after = s.output.trivia.len()
+        s.output.tokens.push(Token { kind, span, leading, trailing, after })
+        if kind == .Eof { break }
+    }
+    move s.output
+}
+
+// Outside the source return a byte that cannot occur in UTF-8.
+@inline
+priv fn peek(s: Scanner, ahead: u64) -> u8 {
+    let i = s.pos + ahead
+    if i < s.source.len() { s.source.byte(i) } else { 255 }
+}
+
+priv fn lex_error(mut s: Scanner, start: u64, code: str, message: str) {
+    s.output.diagnostics.push(Diagnostic {
+        code: "java.lex.$code", message: message.clone(), span: Span { start, end: s.pos }
+    })
+}
+
+priv fn horizontal(c: u8) -> bool { c is ' ' | '\t' | 12 }
+priv fn newline(c: u8) -> bool { c is '\r' | '\n' }
+
+// A newline or a multiline block starts the next token's leading trivia.
+priv fn Scanner.scan_trivia(mut s: Scanner, trailing: bool) {
+    while s.pos < s.source.len() {
+        let start = s.pos
+        let c = s.source.byte(start)
+        let kind = if horizontal(c) {
+            s.pos += 1
+            while horizontal(peek(s, 0)) { s.pos += 1 }
+            TriviaKind.Whitespace
+        } else if c == '/' && peek(s, 1) == '/' {
+            s.pos += 2
+            while s.pos < s.source.len() && !newline(s.source.byte(s.pos)) { s.pos += 1 }
+            TriviaKind.LineComment
+        } else if c == '/' && peek(s, 1) == '*' {
+            let end = s.source.find_from("*/", start + 2) ?? s.source.len()
+            if end == s.source.len() {
+                if trailing { break }
+                s.pos += 1
+                lex_error(mut s, start, "unterminated_block_comment", "unterminated block comment")
+                s.pos = s.source.len()
+                TriviaKind.UnterminatedBlockComment
+            } else {
+                let doc = peek(s, 2) == '*' && peek(s, 3) != '/'
+                if trailing && (s.source[start..end].contains("\n") || s.source[start..end].contains("\r")) {
+                    break
+                }
+                s.pos = end + 2
+                if doc { TriviaKind.DocComment } else { TriviaKind.BlockComment }
+            }
+        } else if trailing {
+            break
+        } else if newline(c) {
+            s.pos += if c == '\r' && peek(s, 1) == '\n' { 2 } else { 1 }
+            TriviaKind.Newline
+        } else if start == 0 && s.source.starts_with("\u{feff}") {
+            s.pos += 3
+            TriviaKind.ByteOrderMark
+        } else if c == 26 && start + 1 == s.source.len() {
+            s.pos += 1
+            TriviaKind.TrailingSubstitute
+        } else {
+            break
+        }
+        s.output.trivia.push(Trivia { kind, span: Span { start, end: s.pos } })
+    }
+}
+
+priv fn ascii_start(c: u8) -> bool {
+    std.text.is_ascii_alpha(c) || c is '$' | '_'
+}
+
+priv fn ascii_part(c: u8) -> bool {
+    ascii_start(c) || std.text.is_ascii_digit(c) || c <= 8 || (c >= 14 && c <= 27) || c == 127
+}
+
+priv fn Scanner.token(mut s: Scanner) -> Kind {
+    let start = s.pos
+    let c = s.source.byte(start)
+    if c is '"' | '\'' { return s.quoted(c) }
+    if std.text.is_ascii_digit(c) || (c == '.' && std.text.is_ascii_digit(peek(s, 1))) {
+        return number(mut s)
+    }
+    if ascii_start(c) {
+        s.pos += 1
+    } else if c >= 128 {
+        let ch = std.text.decode_char(s.source, start)
+        s.pos += ch.len
+        if identifier_class(ch.c) != 2 {
+            lex_error(mut s, start, "unknown_character", "unknown character")
+            return .Unknown
+        }
+    } else {
+        return s.operator(c)
+    }
+    while s.pos < s.source.len() {
+        let next = s.source.byte(s.pos)
+        if next < 128 {
+            if !ascii_part(next) { break }
+            s.pos += 1
+        } else {
+            let ch = std.text.decode_char(s.source, s.pos)
+            if identifier_class(ch.c) == 0 { break }
+            s.pos += ch.len
+        }
+    }
+    keyword(s.source[start..s.pos])
+}
+
+// A Java character literal must contain exactly one UTF-16 code unit.
+priv fn Scanner.quoted(mut s: Scanner, quote: u8) -> Kind {
+    let start = s.pos
+    let block = quote == '"' && peek(s, 1) == '"' && peek(s, 2) == '"'
+    if block {
+        s.pos += 3
+        while horizontal(peek(s, 0)) { s.pos += 1 }
+        if !newline(peek(s, 0)) {
+            lex_error(mut s, start, "missing_text_block_line_terminator",
+                "text block opening delimiter must be followed by a line terminator")
+        }
+    } else {
+        s.pos += 1
+    }
+    let units = 0u64
+    let closed = false
+    while s.pos < s.source.len() {
+        let c = s.source.byte(s.pos)
+        if c == quote && (!block || (peek(s, 1) == '"' && peek(s, 2) == '"')) {
+            s.pos += if block { 3 } else { 1 }
+            closed = true
+            break
+        }
+        if !block && newline(c) { break }
+        if c == '\\' {
+            if !s.escape(block) { break }
+        } else if c < 128 {
+            s.pos += 1
+        } else {
+            let ch = std.text.decode_char(s.source, s.pos)
+            if ch.c > 0xffff { units += 1 }
+            s.pos += ch.len
+        }
+        units += 1
+    }
+    if block {
+        if !closed { lex_error(mut s, start, "unterminated_text_block", "unterminated text block") }
+        return .TextBlockLiteral
+    }
+    if quote == '\'' {
+        if !closed {
+            lex_error(mut s, start, "unterminated_character_literal", "unterminated character literal")
+        } else if units != 1 {
+            lex_error(mut s, start, "invalid_character_literal", "invalid character literal")
+        }
+        return .CharacterLiteral
+    }
+    if !closed { lex_error(mut s, start, "unterminated_string_literal", "unterminated string literal") }
+    .StringLiteral
+}
+
+priv fn octal(c: u8) -> bool { c >= '0' && c <= '7' }
+
+priv fn Scanner.escape(mut s: Scanner, block: bool) -> bool {
+    let start = s.pos
+    s.pos += 1
+    if s.pos == s.source.len() {
+        s.output.diagnostics.push(Diagnostic {
+            code: "java.lex.invalid_escape_sequence"
+            message: "invalid escape sequence"
+            span: Span { start, end: start }
+        })
+        return false
+    }
+    let c = s.source.byte(s.pos)
+    if octal(c) {
+        s.pos += 1
+        if octal(peek(s, 0)) { s.pos += 1 }
+        if c <= '3' && octal(peek(s, 0)) { s.pos += 1 }
+    } else if c is 'b' | 's' | 't' | 'n' | 'f' | 'r' | '"' | '\'' | '\\' {
+        s.pos += 1
+    } else if block && newline(c) {
+        s.pos += if c == '\r' && peek(s, 1) == '\n' { 2 } else { 1 }
+    } else {
+        let tail = s.pos
+        s.pos += std.text.decode_char(s.source, tail).len
+        lex_error(mut s, tail, "invalid_escape_sequence", "invalid escape sequence")
+        if newline(c) {
+            s.pos = tail
+            return false
+        }
+    }
+    true
+}
+
+priv fn Scanner.operator(mut s: Scanner, c: u8) -> Kind {
+    let start = s.pos
+    s.pos += 1
+    match c {
+        '(' => .LParen, ')' => .RParen,
+        '{' => .LBrace, '}' => .RBrace,
+        '[' => .LBracket, ']' => .RBracket,
+        ';' => .Semicolon, ',' => .Comma, '@' => .At,
+        '~' => .Tilde, '?' => .Question,
+        ':' => if s.take(':') { .DoubleColon } else { .Colon },
+        '.' if peek(s, 0) == '.' && peek(s, 1) == '.' => {
+            s.pos += 2
+            .Ellipsis
+        }
+        '.' => .Dot,
+        '=' => if s.take('=') { .EqEq } else { .Assign },
+        '!' => if s.take('=') { .BangEq } else { .Bang },
+        '<' => if s.take('<') {
+            if s.take('=') { .LShiftEq } else { .LShift }
+        } else if s.take('=') { .LtEq } else { .Lt },
+        // Type argument parsing can later split off one '>' at a time.
+        '>' => if s.take('>') {
+            if s.take('>') {
+                if s.take('=') { .UnsignedRShiftEq } else { .UnsignedRShift }
+            } else if s.take('=') { .RShiftEq } else { .RShift }
+        } else if s.take('=') { .GtEq } else { .Gt },
+        '&' => if s.take('&') { .AndAnd } else if s.take('=') { .AmpEq } else { .Amp },
+        '|' => if s.take('|') { .OrOr } else if s.take('=') { .BarEq } else { .Bar },
+        '+' => if s.take('+') { .PlusPlus } else if s.take('=') { .PlusEq } else { .Plus },
+        '-' => if s.take('>') { .Arrow } else if s.take('-') { .MinusMinus } else if s.take('=') { .MinusEq } else { .Minus },
+        '*' => if s.take('=') { .StarEq } else { .Star },
+        '/' => if s.take('=') { .SlashEq } else { .Slash },
+        '^' => if s.take('=') { .CaretEq } else { .Caret },
+        '%' => if s.take('=') { .PercentEq } else { .Percent },
+        _ => {
+            lex_error(mut s, start, "unknown_character", "unknown character")
+            .Unknown
+        }
+    }
+}
+
+priv fn Scanner.take(mut s: Scanner, c: u8) -> bool {
+    if peek(s, 0) != c { return false }
+    s.pos += 1
+    true
+}

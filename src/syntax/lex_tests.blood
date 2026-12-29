@@ -1,0 +1,35 @@
+namespace jolt
+
+test "each token and trivia range round-trips to the original Java source" {
+    provide { std.sys.Host } {
+        let root = "crates/jolt_java_syntax/tests/snapshots"
+        let manifest = std.sys.Fs.read_text("$root/parser_fixtures__fixture_manifest.snap")?
+        let count = 0u64
+        for path in manifest.lines() {
+            if !path.ends_with(".java") { continue }
+            let source = std.sys.Fs.read_text("fixtures/java/$path")?
+            let translation = translate(source)
+            let changes = translation.replacements
+            let tokens = if changes.is_empty() { lex(source) } else { lex(translation.text) }
+            let end = 0u64
+            for token in tokens.tokens {
+                for i in token.leading..token.trailing {
+                    let span = raw_span(changes, tokens.trivia[i].span)
+                    assert span.start == end
+                    end = span.end
+                }
+                let span = raw_span(changes, token.span)
+                assert span.start == end
+                end = span.end
+                for i in token.trailing..token.after {
+                    let piece = raw_span(changes, tokens.trivia[i].span)
+                    assert piece.start == end
+                    end = piece.end
+                }
+            }
+            assert end == source.len()
+            count += 1
+        }
+        assert count > 0
+    }
+}

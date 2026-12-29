@@ -1,0 +1,52 @@
+namespace jolt
+
+/// Half-open UTF-8 byte range.
+@derive(Copy, Eq)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn Span.text(span: Span, source: str) -> view str from { source } {
+    source[span.start..span.end]
+}
+
+pub struct Diagnostic {
+    pub code: str
+    pub message: str
+    pub span: Span
+}
+
+@derive(Copy, Eq, Show)
+pub enum TriviaKind {
+    ByteOrderMark
+    TrailingSubstitute
+    Whitespace
+    Newline
+    LineComment
+    BlockComment
+    DocComment
+    UnterminatedBlockComment
+}
+
+@derive(Copy)
+pub struct Trivia {
+    pub kind: TriviaKind
+    pub span: Span
+}
+
+/// Leading and trailing trivia share a buffer in source order.
+@derive(Copy)
+pub struct Token {
+    pub kind: Kind
+    pub span: Span
+    pub leading: u64
+    pub trailing: u64
+    pub after: u64
+}
+
+priv struct Lexed {
+    priv tokens: Vec<Token> = []
+    priv trivia: Vec<Trivia> = []
+    priv diagnostics: Vec<Diagnostic> = []
+}
