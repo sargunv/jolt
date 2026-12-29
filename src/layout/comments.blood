@@ -1,0 +1,191 @@
+namespace jolt
+
+priv fn is_doc_block(text: str) -> bool {
+    text.starts_with("/**") && !text.starts_with("/**/")
+}
+
+priv fn block_content(text: str) -> view str from { text } {
+    let s = trimmed(text)
+    let end = if s.ends_with("*/") { s.len() - 2 } else { s.len() }
+    let body: view str = s[0..end]
+    if body.starts_with("/**") { body[3..end] } else { drop_prefix(body, "/*") }
+}
+
+// Javadoc treats space, tab and form feed as whitespace. In particular,
+// U+00A0 is text and whitespace after the stars can be part of a sample.
+priv fn unindent_doc(line: str) -> view str from { line } {
+    line[line.skip_bytes(0, horizontal)..line.len()]
+}
+
+priv fn after_stars(line: str) -> view str from { line } {
+    line[line.skip_bytes(0, { b => b == '*' })..line.len()]
+}
+
+/// If starred and unstarred lines both have text, moving just the unstarred
+/// lines changes the common indentation that javac removes.
+priv fn keeps_bytes(text: str) -> bool {
+    if !is_doc_block(text) || text.starts_with("/***") { return false }
+    let body = block_content(text)
+    let cursor = 0u64
+    let first = next_line(body, mut cursor).text(body)
+    let starred = !unindent_doc(first).is_empty()
+    let plain = false
+    while cursor <= body.len() {
+        let line = unindent_doc(next_line(body, mut cursor).text(body))
+        if line.starts_with("*") {
+            if !unindent_doc(after_stars(line)).is_empty() { starred = true }
+        } else if !line.is_empty() { plain = true }
+        if plain && starred { return true }
+    }
+    false
+}
+
+/// A banner, a ruler, or a continuation with no leading star keeps its lines.
+priv fn star_block(text: str, body: str, doc: bool) -> bool {
+    if doc && text.starts_with("/***") { return false }
+    let cursor = 0u64
+    let first = next_line(body, mut cursor).text(body)
+    if cursor > body.len() { return false }
+    if !doc && trim_left(first).starts_with("*") { return true }
+    while cursor <= body.len() {
+        let line = next_line(body, mut cursor).text(body)
+        if doc {
+            let rest = unindent_doc(line)
+            if rest.is_empty() { continue }
+            if !rest.starts_with("*") { return false }
+            if rest.starts_with("**") && unindent_doc(after_stars(rest)).is_empty() { return false }
+        } else {
+            let rest = trim_left(line)
+            if !rest.is_empty() { return rest.starts_with("*") }
+        }
+    }
+    doc || trim_left(first).is_empty()
+}
+
+priv fn opener(line: str, doc: bool) -> view str from { line } {
+    if doc { unindent_doc(line) } else { trimmed(line) }
+}
+
+priv fn comment_width(text: str) -> u32 {
+    let doc = is_doc_block(text)
+    let cursor = 0u64
+    let first = next_line(text, mut cursor).text(text)
+    if doc && trim_right(first) == "/**" { return 3 }
+    let body = block_content(text)
+    if !star_block(text, body, doc) {
+        if doc { return display_width(first) }
+        return display_width(trim_right(first))
+    }
+    cursor = 0
+    let head = opener(next_line(body, mut cursor).text(body), doc)
+    let width: u32 = if doc { 3 } else { 2 }
+    if head.is_empty() { width } else { width + 1 + display_width(head) }
+}
+
+priv fn shared_indent(text: str, start: u64) -> u64 {
+    let cursor = start
+    let common = Span { start: 0, end: 0 }
+    while cursor <= text.len() {
+        let span = next_line(text, mut cursor)
+        let line = span.text(text)
+        if trim_left(line).is_empty() { continue }
+        let spaces = leading_ws(line)
+        if common.end == 0 {
+            common = Span { start: span.start, end: span.start + spaces.len() }
+        } else {
+            let n = 0u64
+            while n < spaces.len() && common.start + n < common.end &&
+                spaces.byte(n) == text.byte(common.start + n) { n += 1 }
+            common.end = common.start + n
+        }
+        if common.end == common.start { break }
+    }
+    common.end - common.start
+}
+
+priv fn comment_part(mut p: Printer, part: str) {
+    p.out.push(part)
+    p.column += display_width(part)
+}
+
+priv fn comment_line(mut p: Printer, blank: bool) {
+    p.out.push("\n")
+    p.column = 0
+    if !blank {
+        p.out.push(p.line_ws)
+        p.column = display_width(p.line_ws)
+    }
+}
+
+priv fn write_plain(mut p: Printer, text: str, prefix: str, doc: bool) {
+    let cursor = 0u64
+    let common = 0u64
+    while cursor <= text.len() {
+        let span = next_line(text, mut cursor)
+        let raw = span.text(text)
+        let line: view str = if doc { raw } else { trim_right(raw) }
+        if span.start == 0 {
+            comment_part(mut p, trim_left(line))
+            if !doc { common = shared_indent(text, cursor) }
+        } else {
+            let tail: view str = if doc { drop_prefix(line, prefix) } else {
+                line[std.num.min(common, line.len())..line.len()]
+            }
+            comment_line(mut p, tail.is_empty())
+            comment_part(mut p, tail)
+        }
+    }
+}
+
+priv fn star_body(line: str, doc: bool) -> view str from { line } {
+    if doc { return after_stars(unindent_doc(line)) }
+    let tail = trimmed(line)
+    if tail.starts_with("*") { drop_prefix(tail[1..tail.len()], " ") } else { tail }
+}
+
+priv fn write_comment(mut p: Printer, text: str, prefix: str) {
+    let doc = is_doc_block(text)
+    let body = block_content(text)
+    if !star_block(text, body, doc) {
+        write_plain(mut p, trimmed(text), prefix, doc)
+        return
+    }
+    let cursor = 0u64
+    let head = opener(next_line(body, mut cursor).text(body), doc)
+    let has_content = !head.is_empty()
+    comment_part(mut p, if doc { "/**" } else { "/*" })
+    if has_content {
+        comment_part(mut p, " ")
+        comment_part(mut p, head)
+    }
+    // Buffer blank lines by their source offset. Javadoc can read their
+    // exact spacing inside a tag body, but leading and trailing blanks drop.
+    let blanks = cursor
+    let close_after = false
+    while cursor <= body.len() {
+        let span = next_line(body, mut cursor)
+        let line = star_body(span.text(body), doc)
+        close_after = doc && !unindent_doc(line).is_empty()
+        let blank = if doc { leading_ws(line).len() == line.len() } else { trim_left(line).is_empty() }
+        if blank { continue }
+        if has_content {
+            while blanks < span.start {
+                let skipped = next_line(body, mut blanks).text(body)
+                comment_line(mut p, false)
+                comment_part(mut p, " *")
+                comment_part(mut p, star_body(skipped, doc))
+            }
+        }
+        has_content = true
+        blanks = cursor
+        comment_line(mut p, false)
+        comment_part(mut p, if doc { " *" } else { " * " })
+        comment_part(mut p, line)
+    }
+    if close_after {
+        comment_part(mut p, "*/")
+    } else {
+        comment_line(mut p, false)
+        comment_part(mut p, " */")
+    }
+}

@@ -1,0 +1,243 @@
+namespace jolt
+
+priv const FIT_BUDGET: u32 = 4096
+
+@derive(Copy, Eq)
+priv enum Hang { Flat, Here, Next }
+
+@derive(Copy)
+priv enum Probe { Here, NextLine, Hung(u32) }
+
+@derive(Copy)
+priv struct Fit {
+    priv doc: Doc
+    priv indent: u32
+    priv mode: Mode = .Flat
+    priv group: u32 = 0
+    priv inner: bool = false
+    priv in_rest: bool = false
+    priv in_suffix: bool = false
+}
+
+/// A hung probe measures the outermost groups and hangs of a value flat.
+/// If that overflows, keep the value here only when the last breakable part
+/// would also break on the next line, deeper than the current line.
+@derive(Copy)
+priv struct Hung {
+    priv base: u32 = 0
+    priv value_start: i64 = 0
+    priv next_width: i64 = 0
+    priv parts: u32 = 0
+    priv last: u32 = 0
+    priv opening: u32 = 0
+    priv hug: Option<u32> = .None
+    priv fallback: bool = false
+    priv forced: bool = false
+    priv deciding: bool = false
+}
+
+priv fn Hung.line_ends(h: Hung, indent: u32, in_rest: bool) -> bool {
+    !h.deciding && (in_rest || indent > h.base)
+}
+
+/// At most three independent probes, each with its own command budget.
+/// A probe never recursively measures a nested hang.
+priv fn hang(mut p: Printer, d: Docs, cmd: Command, line: Doc, value: Doc) -> Hang {
+    let indent = cmd.indent
+    let forced = d.breaks(value)
+    if !forced && fits(mut p, d, cmd.doc, indent) { return .Flat }
+    if !p.suffixes.is_empty() { return .Next }
+    let next = Fit { doc: value, indent: indent + 1 }
+    if !forced && probe(mut p, d, [next], .NextLine) { return .Next }
+    let here = [Fit { doc: line, indent }, Fit { doc: value, indent, mode: .Break }]
+    if probe(mut p, d, here, .Hung(indent)) { .Here } else { .Next }
+}
+
+priv fn fits(mut p: Printer, d: Docs, doc: Doc, indent: u32) -> bool {
+    probe(mut p, d, [Fit { doc, indent }], .Here)
+}
+
+/// Measure the supplied commands followed by the unconsumed printer stack
+/// in its recorded modes. A line end in that remainder counts as a fit.
+priv fn probe(mut p: Printer, d: Docs, entries: [Fit], kind: Probe) -> bool {
+    p.fit_stack.clear()
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        p.fit_stack.push(entries[i])
+    }
+    let limit = p.options.line_width.to_i64()
+    let step = p.options.indent_width.to_i64()
+    let line_start = p.line == .FileStart
+    let space = p.pending is .Space && !line_start
+    let width = limit - p.column.to_i64()
+    let line_indent = p.line_indent
+    if p.pending is .Newlines(_, indent) {
+        line_indent = indent
+        width = limit - indent.to_i64() * step
+        line_start = true
+    }
+    if kind is .NextLine {
+        width = limit - entries[0].indent.to_i64() * step
+        space = false
+        line_start = true
+    }
+    let hung = kind is .Hung(_)
+    let h = Hung {}
+    if kind is .Hung(indent) {
+        h.base = std.num.max(line_indent, indent)
+        h.value_start = if entries[0].doc == LINE { width - 1 } else { width }
+        h.next_width = limit - (indent.to_i64() + 1) * step
+    }
+    let suffix_pending = !p.suffixes.is_empty()
+    let saw_line = false
+    let rest = p.stack.len()
+    let budget = FIT_BUDGET
+    loop {
+        let entry = p.fit_stack.pop() catch { NotFound {} => {
+            if rest == 0 { return !h.deciding }
+            rest -= 1
+            let cmd = p.stack[rest]
+            Fit { doc: cmd.doc, mode: cmd.mode, indent: cmd.indent, in_rest: true }
+        } }
+        if budget == 0 { return false }
+        budget -= 1
+        let doc = entry.doc
+        let in_rest = entry.in_rest
+        let value = hung && !in_rest
+        let mode = entry.mode
+        match layout(d, doc) {
+            .Nil => ()
+            .Text(_, columns, flags) => {
+                if suffix_pending && !entry.in_suffix && flags & STICKY == 0 {
+                    if hung { return h.line_ends(entry.indent, in_rest) }
+                    if in_rest || saw_line { return in_rest }
+                    suffix_pending = false
+                    space = false
+                    width = limit - entry.indent.to_i64() * step
+                }
+                width -= columns.to_i64()
+                if space { width -= 1 }
+                space = false
+                line_start = false
+                if width < 0 {
+                    if !hung || !h.fallback { return false }
+                    h.deciding = true
+                    if h.value_start - width > h.next_width { return true }
+                }
+                // The opening delimiter of a hug is another possible break.
+                if value && h.opening != 0 && h.opening == entry.group {
+                    if h.deciding { return false }
+                    h.last = h.opening
+                    h.fallback = entry.indent + 1 > h.base
+                    h.hug = .Some(entry.indent)
+                    h.opening = 0
+                }
+                if flags & MULTILINE != 0 {
+                    if hung { return !h.deciding }
+                    return in_rest
+                }
+            }
+            .Space => space = !line_start
+            .Line | .SoftLine if mode == .Flat => {
+                space = space || (doc == LINE && !line_start)
+                saw_line = saw_line || !in_rest
+            }
+            .Line | .SoftLine | .HardLine | .EmptyLine => {
+                if !hung { return in_rest }
+                if entry.group == 0 || in_rest {
+                    if entry.inner && !in_rest { return false }
+                    return h.line_ends(entry.indent, in_rest)
+                }
+                let required = h.forced || entry.inner || doc == HARD_LINE || doc == EMPTY_LINE
+                if h.deciding {
+                    if h.hug is .Some(depth) && entry.group == h.last && required &&
+                        (entry.inner || entry.indent <= depth) { return true }
+                    if required || entry.group != h.last { return false }
+                } else if entry.inner {
+                    return h.last == entry.group && h.fallback
+                } else {
+                    if entry.group != h.last {
+                        h.last = entry.group
+                        h.hug = .None
+                        h.fallback = entry.indent > h.base
+                    }
+                    if required { return h.fallback }
+                }
+                space = space || (doc == LINE && !line_start)
+            }
+            .BreakParent => {
+                if !in_rest && mode == .Flat { return false }
+            }
+            .Concat(start, len) => {
+                // One extra entry makes exhausting the budget fail.
+                let end = start + std.num.min(len, budget + 1)
+                while end > start {
+                    end -= 1
+                    p.fit_stack.push(Fit { doc: d.children[end.to_u64()], ..entry })
+                }
+            }
+            .Indent(child) => {
+                p.fit_stack.push(Fit { doc: child, indent: entry.indent + 1, ..entry })
+            }
+            .Group(child) => {
+                let forced = d.breaks(doc)
+                let next = Fit { doc: child, ..entry }
+                if value && mode == .Break && entry.group == 0 && !entry.inner {
+                    h.parts += 1
+                    h.forced = forced
+                    next.group = h.parts
+                } else if value {
+                    next.mode = if forced { .Break } else { .Flat }
+                    next.inner = true
+                } else if forced {
+                    next.mode = .Break
+                }
+                p.fit_stack.push(next)
+            }
+            .IfBreak(broken, flat) => {
+                let child = if mode == .Break { broken } else { flat }
+                p.fit_stack.push(Fit { doc: child, ..entry })
+            }
+            .DocComment(_, as_written) => p.fit_stack.push(Fit { doc: as_written, ..entry })
+            .LineSuffix(child) => {
+                suffix_pending = true
+                p.fit_stack.push(Fit { doc: child, mode: .Flat, in_suffix: true, ..entry })
+            }
+            .Hug(hugged, broken) => {
+                if mode == .Break && !entry.inner && value {
+                    if h.deciding && (entry.group == 0 || entry.group != h.last) { return false }
+                    let group = entry.group
+                    if group == 0 {
+                        h.parts += 1
+                        group = h.parts
+                    }
+                    if group != h.last { h.opening = group }
+                    p.fit_stack.push(Fit { doc: hugged, mode: .Flat, group, ..entry })
+                } else {
+                    p.fit_stack.push(Fit { doc: broken, ..entry })
+                }
+            }
+            .Hang(line, child) => {
+                let next = Fit { doc: child, ..entry }
+                if mode == .Break && !value {
+                    next.indent += 1
+                } else if mode == .Break {
+                    next.mode = .Flat
+                    if entry.group == 0 {
+                        if entry.inner || h.deciding { return false }
+                        if suffix_pending { return h.line_ends(entry.indent + 1, false) }
+                        h.parts += 1
+                        h.last = h.parts
+                        h.hug = .None
+                        h.fallback = entry.indent + 1 > h.base
+                        if d.breaks(child) { return h.fallback }
+                        next.group = h.parts
+                    }
+                }
+                p.fit_stack.push(next)
+                p.fit_stack.push(Fit { doc: line, ..next })
+            }
+        }
+    }
+}

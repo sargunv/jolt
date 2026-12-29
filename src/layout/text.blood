@@ -1,0 +1,84 @@
+namespace jolt
+
+/// Display columns of the first line and whether another line follows.
+priv fn measure(text: str) -> (u32, bool) {
+    let width = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if newline(b) { return (width.to_u32(), true) }
+        if b < 128 {
+            if b == '\t' || (b >= 32 && b <= 126) { width += 1 }
+            i += 1
+        } else {
+            let ch = std.text.decode_char(text, i)
+            width += std.text.char_width(ch.c)
+            i += ch.len
+        }
+    }
+    (width.to_u32(), false)
+}
+
+priv fn display_width(line: str) -> u32 { measure(line).0 }
+
+priv fn has_line_break(text: str) -> bool { text.contains("\n") || text.contains("\r") }
+
+/// Split CRLF, CR or LF and include an empty line after a final terminator.
+priv fn next_line(text: str, mut cursor: u64) -> Span {
+    let start = cursor
+    while cursor < text.len() && !newline(text.byte(cursor)) { cursor += 1 }
+    let end = cursor
+    if cursor < text.len() && text.byte(cursor) == '\r' &&
+        cursor + 1 < text.len() && text.byte(cursor + 1) == '\n' {
+        cursor += 1
+    }
+    cursor += 1
+    Span { start, end }
+}
+
+priv fn leading_ws(line: str) -> view str from { line } {
+    line[0..line.skip_bytes(0, { b => b is ' ' | '\t' })]
+}
+
+priv fn trim_left(s: str) -> view str from { s } {
+    let i = 0u64
+    while i < s.len() {
+        let ch = std.text.decode_char(s, i)
+        if !std.text.is_whitespace(ch.c) { break }
+        i += ch.len
+    }
+    s[i..s.len()]
+}
+
+priv fn trim_right(s: str) -> view str from { s } {
+    let end = s.len()
+    while end > 0 {
+        let i = s.floor_char_boundary(end - 1)
+        if !std.text.is_whitespace(std.text.decode_char(s, i).c) { break }
+        end = i
+    }
+    s[0..end]
+}
+
+priv fn trimmed(s: str) -> view str from { s } { trim_right(trim_left(s)) }
+
+priv fn drop_prefix(s: str, prefix: str) -> view str from { s } {
+    if s.starts_with(prefix) { s[prefix.len()..s.len()] } else { s }
+}
+
+priv fn word_char(c: u32) -> bool {
+    c is '_' | '$' | '\\' || std.text.is_alphanumeric(std.text.Char(c))
+}
+
+/// Insert whitespace only where adjacent tokens would be lexed together.
+priv fn joins(left: u32, right: u32) -> bool {
+    if right == '=' && left is '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '<' | '>' | '!' | '=' {
+        return true
+    }
+    match left {
+        '+' | '&' | '|' | '<' | ':' => left == right
+        '-' => right is '-' | '>'
+        '/' => right is '/' | '*'
+        _ => word_char(left) && word_char(right)
+    }
+}

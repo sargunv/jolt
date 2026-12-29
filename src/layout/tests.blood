@@ -1,0 +1,73 @@
+namespace jolt
+
+priv fn printed(d: Docs, root: Doc, width: u32) -> str {
+    let out = ""
+    let options = FormatOptions { line_width: width }
+    assert render(d, root, options, true, { chunk => out.push(chunk); true })
+    move out
+}
+
+priv fn soft_lines(count: u32) -> str {
+    let d = Docs.new("", 0)
+    let parts: Vec<Doc> = [d.literal("a", 0)]
+    for _ in 0..count { parts.push(SOFT_LINE) }
+    parts.push(d.literal(")", 0))
+    let root = d.group(d.concat(parts))
+    printed(d, root, 80)
+}
+
+test "a flat group must also fit the command budget" {
+    assert soft_lines(8) == "a)\n"
+    assert soft_lines(FIT_BUDGET) == "a\n)\n"
+}
+
+test "display width counts tabs and Unicode columns on the first line" {
+    for i in 0..128 {
+        let text = "a"
+        text.push_byte(i.to_u8())
+        text.push("b")
+        let (width, more) = measure(text)
+        if i == 10 || i == 13 { assert more && width == 1 }
+        else if i == 9 || (i >= 32 && i < 127) { assert !more && width == 3 }
+        else { assert !more && width == 2 }
+    }
+    let (width, more) = measure("ab中́c\r\nd")
+    assert width == 5 && more
+    assert display_width("x\u{7}é\tz") == 4
+}
+
+test "sticky punctuation precedes pending suffixes" {
+    let d = Docs.new("x// hi", 2)
+    let x = d.text(Span { start: 0, end: 1 })
+    let comment = d.text_with(Span { start: 1, end: 6 }, .None, LINE_COMMENT)
+    let suffix = d.line_suffix(d.concat([SPACE, comment]))
+    let root = d.concat([x, suffix, d.literal(";", STICKY), x])
+    assert printed(d, root, 80) == "x; // hi\nx\n"
+}
+
+test "hangs try flat, next line, then a deeper break here" {
+    let d = Docs.new("", 0)
+    let call = d.group(d.concat([
+        d.literal("f(", 0), d.indent(d.concat([SOFT_LINE, d.literal("arg", 0)])),
+        SOFT_LINE, d.literal(")", 0)
+    ]))
+    let root = d.concat([d.literal("x =", 0), d.hang(LINE, call)])
+    assert printed(d, root, 10) == "x = f(arg)\n"
+    assert printed(d, root, 9) == "x =\n  f(arg)\n"
+    assert printed(d, root, 7) == "x = f(\n  arg\n)\n"
+}
+
+priv fn reflow(text: str) -> str {
+    let d = Docs.new(text, 0)
+    let all = Span { start: 0, end: text.len() }
+    let comment = d.text_with(all, .Comment(Span { start: 0, end: 0 }), 0)
+    let root = d.indent(d.concat([HARD_LINE, comment]))
+    printed(d, root, 80)
+}
+
+test "block comments keep sample whitespace and align continuation stars" {
+    assert reflow("/**\r\n  * <pre>\r *    x  \n * </pre>*/") ==
+        "  /**\n   * <pre>\n   *    x  \n   * </pre>*/\n"
+    assert reflow("/* hello\n    *   test \n */") == "  /* hello\n   *   test\n   */\n"
+    assert reflow("/**\n  No star\n */") == "  /**\n    No star\n   */\n"
+}
