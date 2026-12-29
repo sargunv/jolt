@@ -53,7 +53,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     needs { std.sys.Fs } fails { classpath.Error } {
     let expr = expression(trees, id)
     match expr.kind {
-        .Literal(_) | .Convert(_) | .Null | .Error | .Type(_) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) => return expr.ty
+        .Literal(_) | .Convert(_) | .Null | .Error | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) => return expr.ty
         .Unary(op, operand) => {
             let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, operand)?
             unary(mut trees, mut log, mut expr, op, operand)
@@ -66,7 +66,8 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         .Assign(op, left, right) => {
             let ty = attr_expr(mut symbols, mut path, mut trees, mut log, env, left)?
             let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, right)?
-            if !(expression(trees, left).kind is .Local(_)) {
+            let destination = expression(trees, left).kind
+            if !(destination is .Local(_)) && !(op == .Assign && destination is .Field(_, _)) {
                 log.report(Diagnostic { severity: .Unsupported, position: .Some(expr.pos), key: "jolt.unsupported", message: "unsupported assignment target" })
                 return ERROR
             }
@@ -135,6 +136,36 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 missing_member(mut log, symbols.names, expr.pos, "variable", name, owner)
             }
         }
+        .This => {
+            if env.is_static {
+                log.error(expr.pos, "non-static.cant.be.ref", "this cannot be referenced from a static context", "kindname.variable, this")
+            }
+            expr.kind = .Local(0)
+            expr.ty = Type { base: .Class(env.owner) }
+        }
+        .Constructor(target, args) => {
+            let owner = match target {
+                .New(ty) => {
+                    let resolved = resolve_type(mut symbols, mut path, mut log, env.package, ty, expr.pos)?
+                    let .Class(name) = resolved.base else { return ERROR }
+                    name
+                }
+                .This => env.owner
+                .Super => {
+                    let .Some(class) = symbols.classes.get_view(env.owner) else { return ERROR }
+                    let .Some(parent) = class.parent else { return ERROR }
+                    parent
+                }
+            }
+            let name = symbols.names.intern("<init>")
+            let params = attr_arguments(mut symbols, mut path, mut trees, mut log, env, args)?
+            if find_method(mut symbols, mut path, owner, name, params)? is .Some(method) {
+                expr.kind = .Construct(Member { owner, name, descriptor: method.descriptor, flags: method.flags }, args)
+                expr.ty = if target is .New(_) { Type { base: .Class(owner) } } else { VOID }
+            } else {
+                missing_member(mut log, symbols.names, expr.pos, "constructor", name, owner)
+            }
+        }
         .Call(target, name, args) => {
             let owner = env.owner
             let static_only = env.is_static
@@ -148,11 +179,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 owner = binary
                 static_only = expression(trees, receiver).kind is .Type(_)
             }
-            let params: Vec<Type> = []
-            for i in args.start..args.end {
-                let arg = trees.arguments[i.to_u64()]
-                params.push(attr_expr(mut symbols, mut path, mut trees, mut log, env, arg)?)
-            }
+            let params = attr_arguments(mut symbols, mut path, mut trees, mut log, env, args)?
             if find_method(mut symbols, mut path, owner, name, params)? is .Some(method) {
                 if static_only && method.flags & STATIC == 0 {
                     log.error(expr.pos, "non-static.cant.be.ref", "non-static method referenced from a static context")
@@ -301,4 +328,15 @@ priv fn duplicate_variable(mut log: Diagnostics, symbols: Symbols, env: Env, var
     signature.push(")")
     log.error(variable.pos, "already.defined", "variable $name is already defined in method $signature",
         "kindname.variable, $name, kindname.method, $signature")
+}
+
+
+priv fn attr_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, env: Env, args: Arguments) -> Vec<Type>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let params: Vec<Type> = []
+    for i in args.start..args.end {
+        let arg = trees.arguments[i.to_u64()]
+        params.push(attr_expr(mut symbols, mut path, mut trees, mut log, env, arg)?)
+    }
+    params
 }

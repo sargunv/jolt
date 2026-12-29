@@ -41,6 +41,8 @@ priv enum Base {
     Void
     Class(Name)
     Null
+    Uninitialized(u16)
+    UninitializedThis(Name)
     Error
 }
 
@@ -76,7 +78,7 @@ priv fn descriptor(mut text: str, names: Names, t: Type) {
         .Double => text.push("D")
         .Void => text.push("V")
         .Class(name) => text.push("L${names.text(name)};")
-        .Null | .Error => text.push("Ljava/lang/Object;")
+        .Null | .Error | .Uninitialized(_) | .UninitializedThis(_) => text.push("Ljava/lang/Object;")
     }
 }
 
@@ -122,7 +124,7 @@ priv fn type_text(names: Names, ty: Type) -> str {
         .Void => "void"
         .Null => "<nulltype>"
         .Class(name) => names.text(name).to_owned().replace("/", ".")
-        .Error => "<any>"
+        .Error | .Uninitialized(_) | .UninitializedThis(_) => "<any>"
     }
     for _ in 0..ty.rank { text.push("[]") }
     text

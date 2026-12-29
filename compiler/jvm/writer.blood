@@ -165,6 +165,11 @@ priv fn Writer.verification_type(mut w: Writer, mut names: Names, ty: Type) fail
         .Double => w.body.push_byte(3)
         .Long => w.body.push_byte(4)
         .Null => w.body.push_byte(5)
+        .UninitializedThis(_) => w.body.push_byte(6)
+        .Uninitialized(pc) => {
+            w.body.push_byte(8)
+            w.body.push_u16_be(pc)
+        }
         .Class(name) => {
             w.body.push_byte(7)
             w.constant(names, .Class(name))?
@@ -183,7 +188,7 @@ priv fn Writer.stack_maps(mut w: Writer, mut names: Names, code: Code) fails { L
         let frame = code.frames[i]
         let delta = frame.pc - next
         next = frame.pc + 1
-        let before = if i == 0 { code.locals.view_of()[0..code.initial_locals] } else { code.frames[i - 1].locals.view_of() }
+        let before = if i == 0 { code.initial_locals.view_of() } else { code.frames[i - 1].locals.view_of() }
         let after = frame.locals.view_of()
         let n = std.num.min(before.len(), after.len())
         let shared = before[0..n] == after[0..n]

@@ -42,7 +42,7 @@ priv struct Code {
     priv depth: u16 = 0
     priv pending_frame: bool = false
     priv frames: Vec<Frame> = []
-    priv initial_locals: u64 = 0
+    priv initial_locals: Vec<Type> = []
 }
 
 /// Keep the last line assigned to a given instruction, suppressing

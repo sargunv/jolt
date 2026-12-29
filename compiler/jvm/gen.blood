@@ -26,19 +26,6 @@
 
 namespace jolt_compiler
 
-priv fn default_constructor(mut names: Names, mut pool: Pool, flags: u16, parent: Name, line: u64) -> MethodInfo fails { Limit } {
-    let name = names.intern("<init>")
-    let descriptor = names.intern("()V")
-    let super_init = pool.put(names, .Method(parent, name, descriptor))?
-    let code = Code { max_locals: 1 }
-    mark_line(mut code, line)
-    emit(mut code, 0x2a, 0, Type { base: .Class(parent) })? // aload_0
-    emit(mut code, 0xb7, 1, VOID)? // invokespecial
-    code.instructions.push_u16_be(super_init)
-    emit(mut code, 0xb1, 0, VOID)? // return
-    MethodInfo { flags: flags & ACCESS, name, descriptor, code: .Some(move code) }
-}
-
 priv fn family(ty: Type) -> u8 {
     if ty.rank > 0 { return 4 }
     match ty.base {
@@ -170,20 +157,46 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, names: Names, trees: Trees, id
             emit(mut code, if is_static { 0xb2 } else { 0xb4 }, if is_static { 0 } else { 1 }, expr.ty)?
             code.instructions.push_u16_be(index)
         }
+        .Construct(method, args) => {
+            if expr.ty == VOID {
+                emit(mut code, 0x2a, 0, code.locals[0])?
+            } else {
+                let index = pool.put(names, .Class(method.owner))?
+                let uninitialized = Type { base: .Uninitialized(code.instructions.len().to_u16()) }
+                emit(mut code, 0xbb, 0, uninitialized)?
+                code.instructions.push_u16_be(index)
+                emit(mut code, 0x59, 0, uninitialized)?
+            }
+            let consumed = 1 + emit_arguments(mut code, mut pool, names, trees, args)?
+            let index = pool.put(names, .Method(method.owner, method.name, method.descriptor))?
+            emit(mut code, 0xb7, consumed, VOID)?
+            code.instructions.push_u16_be(index)
+            if expr.ty == VOID {
+                if code.locals[0].base is .UninitializedThis(owner) { code.locals[0] = Type { base: .Class(owner) } }
+            } else {
+                code.stack[code.stack.len() - 1] = expr.ty
+            }
+        }
         .Invoke(target, method, args) => {
             let is_static = method.flags & STATIC != 0
             emit_receiver(mut code, mut pool, names, trees, target, is_static)?
-            let consumed: u16 = if is_static { 0 } else { 1 }
-            for arg in arguments(trees, args) {
-                emit_expr(mut code, mut pool, names, trees, arg)?
-                consumed += slots(expression(trees, arg).ty)
-            }
+            let consumed = emit_arguments(mut code, mut pool, names, trees, args)?
+            if !is_static { consumed += 1 }
             let index = pool.put(names, .Method(method.owner, method.name, method.descriptor))?
             emit(mut code, if is_static { 0xb8 } else { 0xb6 }, consumed, expr.ty)?
             code.instructions.push_u16_be(index)
         }
-        .Error | .Ident(_) | .Select(_, _) | .Call(_, _, _) | .Type(_) => fail .Code
+        .Error | .This | .Constructor(_, _) | .Ident(_) | .Select(_, _) | .Call(_, _, _) | .Type(_) => fail .Code
     }
+}
+
+priv fn emit_arguments(mut code: Code, mut pool: Pool, names: Names, trees: Trees, args: Arguments) -> u16 fails { Limit } {
+    let consumed = 0u16
+    for arg in arguments(trees, args) {
+        emit_expr(mut code, mut pool, names, trees, arg)?
+        consumed += slots(expression(trees, arg).ty)
+    }
+    consumed
 }
 
 priv fn emit_receiver(mut code: Code, mut pool: Pool, names: Names, trees: Trees, target: Option<ExprId>, is_static: bool) fails { Limit } {
@@ -199,9 +212,12 @@ priv fn method_code(mut pool: Pool, names: Names, trees: Trees, lines: Lines, ow
     let locals: u16 = if method.flags & STATIC == 0 { 1 } else { 0 }
     for param in method.params { locals += slots(param) }
     let code = Code { max_locals: locals }
-    if method.flags & STATIC == 0 { code.locals.push(Type { base: .Class(owner) }) }
+    if method.flags & STATIC == 0 {
+        let base: Base = if names.text(method.name) == "<init>" { .UninitializedThis(owner) } else { .Class(owner) }
+        code.locals.push(Type { base })
+    }
     for param in method.params { code.locals.push(param) }
-    code.initial_locals = code.locals.len()
+    code.initial_locals = code.locals.clone()
     if !emit_block(mut code, mut pool, names, trees, lines, method.result, body)? {
         mark_line(mut code, lines.number(body.end.offset))
         emit(mut code, 0xb1, 0, VOID)?
@@ -297,10 +313,31 @@ priv fn emit_assignment(mut code: Code, mut pool: Pool, names: Names, trees: Tre
             if needed && prefix { local_access(mut code, INT, slot, false)? }
         }
         .Assign(_, left, right) => {
-            let .Local(slot) = expression(trees, left).kind else { fail .Code }
+            let target = expression(trees, left).kind
+            if target is .Field(receiver, field) {
+                emit_receiver(mut code, mut pool, names, trees, receiver, field.flags & STATIC != 0)?
+            }
             emit_expr(mut code, mut pool, names, trees, right)?
-            if needed { emit(mut code, if slots(expr.ty) == 2 { 0x5c } else { 0x59 }, 0, expr.ty)? }
-            local_access(mut code, expr.ty, slot, true)?
+            let width = slots(expr.ty)
+            let instance = if target is .Field(_, field) { field.flags & STATIC == 0 } else { false }
+            if needed {
+                let dup: u8 = if width == 2 { 0x5c } else { 0x59 }
+                emit(mut code, if instance { dup + 1 } else { dup }, 0, expr.ty)?
+                if instance {
+                    let n = code.stack.len()
+                    code.stack[n - 2] = code.stack[n - 3]
+                    code.stack[n - 3] = expr.ty
+                }
+            }
+            match target {
+                .Local(slot) => local_access(mut code, expr.ty, slot, true)?
+                .Field(_, field) => {
+                    let index = pool.put(names, .Field(field.owner, field.name, field.descriptor))?
+                    emit(mut code, if instance { 0xb5 } else { 0xb3 }, if instance { width + 1 } else { width }, VOID)?
+                    code.instructions.push_u16_be(index)
+                }
+                _ => fail .Code
+            }
         }
         _ => fail .Code
     }
@@ -310,12 +347,7 @@ priv fn generate(mut names: Names, trees: Trees, decl: ClassDecl, class: ClassSy
     let pool = Pool {}
     let flags = decl.flags & (PUBLIC | FINAL | ABSTRACT | INTERFACE)
     let info = ClassInfo { name: decl.binary, flags, source: decl.source, parent: class.parent }
-    if flags & INTERFACE == 0 {
-        info.flags |= SUPER
-        if class.parent is .Some(parent) {
-            info.methods.push(default_constructor(mut names, mut pool, flags, parent, lines.number(decl.pos.offset))?)
-        }
-    }
+    if flags & INTERFACE == 0 { info.flags |= SUPER }
     for i in 0..class.fields.len() {
         let field = class.fields[i]
         let item = FieldInfo { name: field.name, flags: field.flags, descriptor: field.descriptor }

@@ -99,6 +99,13 @@ priv struct Member {
 }
 
 @derive(Copy)
+priv enum ConstructorTarget {
+    New(Type)
+    This
+    Super
+}
+
+@derive(Copy)
 priv enum ExprKind {
     Literal(Constant)
     Unary(jolt.Kind, ExprId)
@@ -107,6 +114,9 @@ priv enum ExprKind {
     Update(ExprId, bool, bool)
     Convert(ExprId)
     Null
+    This
+    Constructor(ConstructorTarget, Arguments)
+    Construct(Member, Arguments)
     Ident(Name)
     Select(ExprId, Name)
     Call(Option<ExprId>, Name, Arguments)

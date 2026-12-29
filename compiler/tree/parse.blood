@@ -131,6 +131,13 @@ priv fn Parser.syntax_error(p: Parser, mut log: Diagnostics, d: jolt.Diagnostic)
     log.error(pos, key, message.clone())
 }
 
+priv fn Parser.has_entry(p: Parser, start: u64, end: u64, kind: jolt.Kind) -> bool {
+    for i in start..end {
+        if p.tree.kind(p.tree.slots[i].child) == kind { return true }
+    }
+    false
+}
+
 priv fn Parser.class_decl(p: Parser, mut ctx: Context, item: jolt.Element, package: Name, source: Name) {
     let t = p.tree
     let simple = p.identifier(t.child(item, .Name), mut ctx.symbols.names)
@@ -151,9 +158,20 @@ priv fn Parser.class_decl(p: Parser, mut ctx: Context, item: jolt.Element, packa
     let decl = ClassDecl { pos, simple, binary, package, flags, source }
     let body = t.child(item, .Body)
     let (start, end) = t.bounds(t.child(body, .Members))
+    if !interface && !p.has_entry(start, end, .ConstructorDeclaration) {
+        let init = ctx.symbols.names.intern("<init>")
+        let block = p.constructor_body(mut ctx, .Empty, pos)
+        decl.methods.push(MethodDecl { pos, flags: flags & ACCESS, name: init, result: VOID, body: .Some(block) })
+    }
     for i in start..end {
         let member = t.slots[i].child
         match t.kind(member) {
+            .ConstructorDeclaration => {
+                if p.identifier(t.child(member, .Name), mut ctx.symbols.names) != simple {
+                    ctx.log.error(p.position(member), "invalid.meth.decl.ret.type.req", "invalid method declaration; return type required")
+                }
+                decl.methods.push(p.method(mut ctx, member))
+            }
             .MethodDeclaration => decl.methods.push(p.method(mut ctx, member))
             .FieldDeclaration => p.variables(mut ctx, member, mut decl.fields)
             .EmptyDeclaration => {}
@@ -276,21 +294,21 @@ priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element, negated: bo
             let name = p.identifier(t.child(item, .Name), mut ctx.symbols.names)
             .Select(receiver, name)
         }
+        .ThisExpression => {
+            if t.child(item, .Qualifier) != .Empty { p.unsupported(mut ctx.log, item) }
+            .This
+        }
+        .ObjectCreationExpression => {
+            if t.child(item, .Qualifier) != .Empty || t.child(item, .Body) != .Empty { p.unsupported(mut ctx.log, item) }
+            let ty = p.ty(mut ctx, t.child(item, .Type))
+            .Constructor(.New(ty), p.args(mut ctx, item))
+        }
         .MethodInvocationExpression => {
             let form = t.child(item, .Form)
             let receiver = t.child(form, .Receiver)
             let target: Option<ExprId> = if receiver == .Empty { .None } else { .Some(p.expr(mut ctx, receiver)) }
             let name = p.identifier(t.child(form, .Name), mut ctx.symbols.names)
-            let args = t.child(t.child(form, .Arguments), .Arguments)
-            let (start, end) = t.bounds(args)
-            let ids: Vec<ExprId> = []
-            for i in start..end {
-                let arg = t.slots[i].child
-                if arg is .Node(_) { ids.push(p.expr(mut ctx, arg)) }
-            }
-            let first = ctx.trees.arguments.len().to_u32()
-            ctx.trees.arguments.append_move(move ids)
-            .Call(target, name, Arguments { start: first, end: ctx.trees.arguments.len().to_u32() })
+            .Call(target, name, p.args(mut ctx, form))
         }
         _ => {
             p.unsupported(mut ctx.log, item)
@@ -378,9 +396,10 @@ priv fn Parser.statement(p: Parser, mut ctx: Context, mut items: Vec<Statement>,
 priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> MethodDecl {
     let t = p.tree
     let token = t.child(item, .Name)
-    let name = p.identifier(token, mut ctx.symbols.names)
+    let constructor = t.kind(item) == .ConstructorDeclaration
+    let name = if constructor { ctx.symbols.names.intern("<init>") } else { p.identifier(token, mut ctx.symbols.names) }
     let flags = p.modifiers(mut ctx.log, item)
-    let result = p.ty(mut ctx, t.child(item, .ReturnType))
+    let result = if constructor { VOID } else { p.ty(mut ctx, t.child(item, .ReturnType)) }
     let method = MethodDecl {
         pos: p.position(token)
         name
@@ -405,7 +424,8 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
         })
     }
     let body = t.child(item, .Body)
-    if t.kind(body) == .Block { method.body = .Some(p.block(mut ctx, body)) }
+    if constructor { method.body = .Some(p.constructor_body(mut ctx, body, method.pos)) }
+    else if t.kind(body) == .Block { method.body = .Some(p.block(mut ctx, body)) }
     if t.child(item, .Throws) != .Empty || t.child(item, .TypeParameters) != .Empty { p.unsupported(mut ctx.log, item) }
     method
 }
@@ -429,4 +449,46 @@ priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut va
         let init: Option<ExprId> = if value == .Empty { .None } else { .Some(p.expr(mut ctx, value)) }
         vars.push(VarDecl { variable, init })
     }
+}
+
+priv fn Parser.args(p: Parser, mut ctx: Context, item: jolt.Element) -> Arguments {
+    let t = p.tree
+    let args = t.child(t.child(item, .Arguments), .Arguments)
+    let (start, end) = t.bounds(args)
+    let ids: Vec<ExprId> = []
+    for i in start..end {
+        let arg = t.slots[i].child
+        if arg is .Node(_) { ids.push(p.expr(mut ctx, arg)) }
+    }
+    let first = ctx.trees.arguments.len().to_u32()
+    ctx.trees.arguments.append_move(move ids)
+    Arguments { start: first, end: ctx.trees.arguments.len().to_u32() }
+}
+
+// An implicit constructor and an implicit super() use the same trees as
+// their source counterparts. In Java 25 the invocation may follow a prologue.
+priv fn Parser.constructor_body(p: Parser, mut ctx: Context, item: jolt.Element, pos: Position) -> Block {
+    let t = p.tree
+    let items: Vec<Statement> = []
+    let (start, end) = t.bounds(t.child(item, .Entries))
+    if !p.has_entry(start, end, .ConstructorInvocation) {
+        let args = Arguments { start: 0, end: 0 }
+        let call = add_expr(mut ctx.trees, Expr { pos, kind: .Constructor(.Super, args) })
+        items.push(Statement { pos, kind: .Exec(call) })
+    }
+    let invoked = false
+    for i in start..end {
+        let entry = t.slots[i].child
+        if t.kind(entry) == .ConstructorInvocation {
+            let at = p.position(entry)
+            if invoked || t.child(entry, .Qualifier) != .Empty { p.unsupported(mut ctx.log, entry) }
+            invoked = true
+            let target: ConstructorTarget = if t.kind(t.child(entry, .Target)) == .ThisKw { .This } else { .Super }
+            let args = p.args(mut ctx, entry)
+            let call = add_expr(mut ctx.trees, Expr { pos: at, kind: .Constructor(target, args) })
+            items.push(Statement { pos: at, kind: .Exec(call) })
+        } else { p.statement(mut ctx, mut items, t.child(entry, .Item)) }
+    }
+    let close = if item == .Empty { pos } else { p.position(t.child(item, .CloseBrace)) }
+    finish_block(mut ctx.trees, move items, close)
 }
