@@ -119,6 +119,9 @@ priv enum ConstructorTarget {
     Super
 }
 
+@derive(Copy, Eq)
+priv enum ArrayKind { Dimensions, Elements }
+
 @derive(Copy)
 priv enum ExprKind {
     Literal(Constant)
@@ -126,6 +129,9 @@ priv enum ExprKind {
     Binary(jolt.Kind, ExprId, ExprId)
     Assign(jolt.Kind, ExprId, ExprId)
     Update(ExprId, i32, bool)
+    Array(ArrayKind, Arguments, Option<Name>)
+    Index(ExprId, ExprId)
+    Length(ExprId)
     Convert(ExprId)
     Null
     This

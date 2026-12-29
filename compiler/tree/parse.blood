@@ -307,6 +307,30 @@ priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element, negated: bo
             let name = p.identifier(t.child(item, .Name), mut ctx.symbols.names)
             return add_expr(mut ctx.trees, Expr { pos: p.position(t.child(item, .Dot)), kind: .Select(receiver, name) })
         }
+        .ArrayAccessExpression => {
+            let array = p.expr(mut ctx, t.child(item, .Array))
+            let index = p.expr(mut ctx, t.child(item, .Index))
+            let at = p.position(t.child(item, .OpenBracket))
+            return add_expr(mut ctx.trees, Expr { pos: at, kind: .Index(array, index) })
+        }
+        .ArrayInitializer => .Array(.Elements, p.expr_list(mut ctx, t.child(item, .Values)), .None)
+        .ArrayCreationExpression => {
+            let element = p.ty(mut ctx, t.child(item, .Type))
+            let ty = p.dimensions(mut ctx.log, element, item)
+            let init = t.child(item, .Initializer)
+            let dimensions = t.child(item, .DimensionExpressions)
+            let (a, b) = t.bounds(dimensions)
+            let rank = ty.rank.to_u64() + b - a
+            if rank > 255 {
+                ctx.log.error(pos, "limit.dimensions", "array type has too many dimensions")
+                return add_expr(mut ctx.trees, Expr { pos, kind: .Error })
+            }
+            ty.rank = rank.to_u8()
+            let form: ArrayKind = if init == .Empty { .Dimensions } else { .Elements }
+            let elements = if init == .Empty { dimensions } else { t.child(init, .Values) }
+            let args = p.expr_list(mut ctx, elements)
+            return add_expr(mut ctx.trees, Expr { pos, ty, kind: .Array(form, args, .None) })
+        }
         .ThisExpression => {
             if t.child(item, .Qualifier) != .Empty { p.unsupported(mut ctx.log, item) }
             .This
@@ -468,12 +492,17 @@ priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut va
 
 priv fn Parser.args(p: Parser, mut ctx: Context, item: jolt.Element) -> Arguments {
     let t = p.tree
-    let args = t.child(t.child(item, .Arguments), .Arguments)
+    p.expr_list(mut ctx, t.child(t.child(item, .Arguments), .Arguments))
+}
+
+priv fn Parser.expr_list(p: Parser, mut ctx: Context, args: jolt.Element) -> Arguments {
+    let t = p.tree
     let (start, end) = t.bounds(args)
     let ids: Vec<ExprId> = []
     for i in start..end {
         let arg = t.slots[i].child
-        if arg is .Node(_) { ids.push(p.expr(mut ctx, arg)) }
+        if t.kind(arg) == .DimExpression { ids.push(p.expr(mut ctx, t.child(arg, .Expression))) }
+        else if arg is .Node(_) { ids.push(p.expr(mut ctx, arg)) }
     }
     let first = ctx.trees.arguments.len().to_u32()
     ctx.trees.arguments.append_move(move ids)

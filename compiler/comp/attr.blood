@@ -56,6 +56,37 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     needs { std.sys.Fs } fails { classpath.Error } {
     let expr = expression(trees, id)
     match expr.kind {
+        .Array(form, args, _) => {
+            expr.ty = resolve_type(mut symbols, mut path, mut log, env.package, expr.ty, expr.pos)?
+            if expr.ty.rank == 0 {
+                log.error(expr.pos, "illegal.initializer.for.type", "array initializer requires an array type")
+                return ERROR
+            }
+            let component = component_type(expr.ty)
+            let target = if form == .Dimensions { INT } else { component }
+            for i in args.start..args.end {
+                let arg = trees.arguments[i.to_u64()]
+                attr_init(mut symbols, mut path, mut trees, mut log, env, arg, target)?
+            }
+            let class_name: Option<Name> = if form == .Dimensions && args.end - args.start > 1 {
+                .Some(field_descriptor(mut symbols.names, expr.ty))
+            } else if component.rank > 0 {
+                .Some(field_descriptor(mut symbols.names, component))
+            } else if component.base is .Class(name) { .Some(name) } else { .None }
+            expr.kind = .Array(form, args, class_name)
+        }
+        .Index(array, index) => {
+            let ty = attr_expr(mut symbols, mut path, mut trees, mut log, env, array)?
+            attr_init(mut symbols, mut path, mut trees, mut log, env, index, INT)?
+            if ty == ERROR { return ERROR }
+            if ty.rank == 0 {
+                let text = type_text(symbols.names, ty)
+                log.error(expr.pos, "array.req.but.found", "array required, but $text found", move text)
+                return ERROR
+            }
+            expr.ty = component_type(ty)
+        }
+        .Length(_) => return INT
         .Literal(_) | .Convert(_) | .Null | .Error | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) => return expr.ty
         .Unary(op, operand) => {
             let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, operand)?
@@ -71,7 +102,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let ty = attr_expr(mut symbols, mut path, mut trees, mut log, env, left, op == .Assign)?
             let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, right)?
             let destination = expression(trees, left).kind
-            if !(destination is .Local(_)) && !(op == .Assign && destination is .Field(_, _)) {
+            if !(destination is .Local(_)) && !(op == .Assign && destination is .Field(_, _) | .Index(_, _)) {
                 log.report(Diagnostic { severity: .Unsupported, position: .Some(expr.pos), key: "jolt.unsupported", message: "unsupported assignment target" })
                 return ERROR
             }
@@ -132,6 +163,14 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let self_write = write && expression(trees, receiver).kind is .This
             let site = attr_expr(mut symbols, mut path, mut trees, mut log, env, receiver, self_write)?
             if site == ERROR { return ERROR }
+            if site.rank != 0 {
+                if symbols.names.text(name) != "length" {
+                    log.error(expr.pos, "cant.resolve.location", "array has no such field")
+                    return ERROR
+                }
+                trees.expressions[id.index.to_u64()] = Expr { pos: expr.pos, ty: INT, kind: .Length(receiver) }
+                return INT
+            }
             let .Class(owner) = site.base else {
                 log.error(expr.pos, "cant.deref", "cannot dereference primitive")
                 return ERROR
@@ -225,8 +264,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
                 let field = symbols.classes.values_view()[index].fields[i]
                 let env = Env { owner: decl.binary, package: decl.package, initializing: field.position, result: field.ty, is_static: field.flags & STATIC != 0 }
-                let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)?
-                assign(mut trees, mut log, mut symbols, mut path, id, field.ty)?
+                attr_init(mut symbols, mut path, mut trees, mut log, env, id, field.ty)?
                 let constant_type = numeric(field.ty) || field.ty == BOOLEAN ||
                     (field.ty.rank == 0 && field.ty.base is .Class(name) && symbols.names.text(name) == "java/lang/String")
                 if constant_type && field.flags & FINAL != 0 && expression(trees, id).kind is .Literal(value) {
@@ -302,8 +340,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 }
                 env.locals.insert(v.name, Local { ty, index: env.slot, constant: v.flags & FINAL != 0 && var.init.is_some() })
                 if var.init is .Some(init) {
-                    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, init)?
-                    assign(mut trees, mut log, mut symbols, mut path, init, ty)?
+                    attr_init(mut symbols, mut path, mut trees, mut log, env, init, ty)?
                 }
                 let decl = var
                 decl.variable.ty = ty
@@ -370,4 +407,14 @@ priv fn attr_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         params.push(attr_expr(mut symbols, mut path, mut trees, mut log, env, arg)?)
     }
     params
+}
+
+priv fn attr_init(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, env: Env, id: ExprId, ty: Type)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let expr = expression(trees, id)
+    if expr.ty == ERROR && expr.kind is .Array(.Elements, _, _) {
+        trees.expressions[id.index.to_u64()].ty = ty
+    }
+    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)?
+    assign(mut trees, mut log, mut symbols, mut path, id, ty)?
 }

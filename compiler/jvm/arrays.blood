@@ -1,0 +1,79 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: jvm/Gen.java
+
+namespace jolt_compiler
+
+// The JVM load and store families have the same order. Byte and boolean
+// share baload and bastore but have distinct newarray tags.
+priv fn array_family(ty: Type) -> u8 {
+    if ty.rank != 0 { return 4 }
+    match ty.base {
+        .Boolean | .Byte => 5
+        .Char => 6
+        .Short => 7
+        _ => family(ty)
+    }
+}
+
+priv fn emit_array(mut code: Code, mut pool: Pool, names: Names, trees: Trees, ty: Type, form: ArrayKind, args: Arguments, class_name: Option<Name>)
+    fails { Limit } {
+    let component = component_type(ty)
+    let values = arguments(trees, args)
+    let dimensions: u16 = if form == .Dimensions {
+        emit_arguments(mut code, mut pool, names, trees, args)?
+    } else {
+        load_constant(mut code, mut pool, names, .Integer(values.len().to_u32()), INT)?
+        1
+    }
+    if class_name is .Some(name) {
+        let index = pool.put(names, .Class(name))?
+        emit(mut code, if dimensions > 1 { 0xc5 } else { 0xbd }, dimensions, ty)?
+        code.instructions.push_u16_be(index)
+        if dimensions > 1 { code.instructions.push_byte(dimensions.to_u8()) }
+    } else {
+        let tag: u8 = match component.base {
+            .Boolean => 4
+            .Char => 5
+            .Float => 6
+            .Double => 7
+            .Byte => 8
+            .Short => 9
+            .Int => 10
+            .Long => 11
+            _ => fail .Code
+        }
+        emit(mut code, 0xbc, 1, ty)?
+        code.instructions.push_byte(tag)
+    }
+    if form == .Elements {
+        for i in 0..values.len() {
+            emit(mut code, 0x59, 0, ty)?
+            load_constant(mut code, mut pool, names, .Integer(i.to_u32()), INT)?
+            emit_expr(mut code, mut pool, names, trees, values[i])?
+            emit(mut code, 0x4f + array_family(component), 2 + slots(component), VOID)?
+        }
+    }
+}

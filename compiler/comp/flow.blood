@@ -116,7 +116,17 @@ priv fn Flow.variable(f: Flow, expr: Expr) -> Option<u64> {
 priv fn Flow.expr(mut f: Flow, mut log: Diagnostics, id: ExprId) {
     let e = expression(f.trees, id)
     match e.kind {
-        .Convert(value) | .Unary(_, value) => f.expr(mut log, value)
+        .Array(_, args, _) => {
+            for i in args.start..args.end {
+                let arg = f.trees.arguments[i.to_u64()]
+                f.expr(mut log, arg)
+            }
+        }
+        .Index(array, index) => {
+            f.expr(mut log, array)
+            f.expr(mut log, index)
+        }
+        .Length(value) | .Convert(value) | .Unary(_, value) => f.expr(mut log, value)
         .Binary(op, left, right) => {
             f.expr(mut log, left)
             if op is .AndAnd | .OrOr {
@@ -132,6 +142,7 @@ priv fn Flow.expr(mut f: Flow, mut log: Diagnostics, id: ExprId) {
         .Assign(_, left, right) => {
             let dest = expression(f.trees, left)
             if dest.kind is .Field(.Some(target), _) { f.expr(mut log, target) }
+            if dest.kind is .Index(_, _) { f.expr(mut log, left) }
             f.expr(mut log, right)
             if f.variable(dest) is .Some(i) {
                 f.write(mut log, dest.pos, i)

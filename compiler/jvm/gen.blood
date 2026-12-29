@@ -107,6 +107,16 @@ priv fn drop_value(mut code: Code, ty: Type) fails { Limit } {
 priv fn emit_expr(mut code: Code, mut pool: Pool, names: Names, trees: Trees, id: ExprId) fails { Limit } {
     let expr = expression(trees, id)
     match expr.kind {
+        .Length(array) => {
+            emit_expr(mut code, mut pool, names, trees, array)?
+            emit(mut code, 0xbe, 1, INT)?
+        }
+        .Index(array, index) => {
+            emit_expr(mut code, mut pool, names, trees, array)?
+            emit_expr(mut code, mut pool, names, trees, index)?
+            emit(mut code, 0x2e + array_family(expr.ty), 2, expr.ty)?
+        }
+        .Array(form, args, name) => emit_array(mut code, mut pool, names, trees, expr.ty, form, args, name)?
         .Literal(value) => load_constant(mut code, mut pool, names, value, expr.ty)?
         .Unary(.Bang, _) => boolean_value(mut code, mut pool, names, trees, id)?
         .Unary(op, operand) => {
@@ -366,7 +376,10 @@ priv fn emit_assignment(mut code: Code, mut pool: Pool, names: Names, trees: Tre
         }
         .Assign(_, left, right) => {
             let target = expression(trees, left).kind
-            if target is .Field(receiver, field) {
+            if target is .Index(array, index) {
+                emit_expr(mut code, mut pool, names, trees, array)?
+                emit_expr(mut code, mut pool, names, trees, index)?
+            } else if target is .Field(receiver, field) {
                 emit_receiver(mut code, mut pool, names, trees, receiver, field.flags & STATIC != 0)?
             }
             emit_expr(mut code, mut pool, names, trees, right)?
@@ -374,14 +387,15 @@ priv fn emit_assignment(mut code: Code, mut pool: Pool, names: Names, trees: Tre
             let instance = if target is .Field(_, field) { field.flags & STATIC == 0 } else { false }
             if needed {
                 let dup: u8 = if width == 2 { 0x5c } else { 0x59 }
-                emit(mut code, if instance { dup + 1 } else { dup }, 0, expr.ty)?
-                if instance {
-                    let n = code.stack.len()
-                    code.stack[n - 2] = code.stack[n - 3]
-                    code.stack[n - 3] = expr.ty
-                }
+                // dup[_x1|_x2] leaves a value below the receiver or array pair.
+                let depth: u8 = if target is .Index(_, _) { 2 } else if instance { 1 } else { 0 }
+                emit(mut code, dup + depth, 0, expr.ty)?
+                let n = code.stack.len() - 2
+                for i in 0..depth.to_u64() { code.stack[n - i] = code.stack[n - i - 1] }
+                code.stack[n - depth.to_u64()] = expr.ty
             }
             match target {
+                .Index(_, _) => emit(mut code, 0x4f + array_family(expr.ty), 2 + width, VOID)?
                 .Local(index) => {
                     let slot = physical_slot(code, index)?
                     local_access(mut code, expr.ty, slot, true)?

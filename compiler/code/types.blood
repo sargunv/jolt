@@ -129,3 +129,5 @@ priv fn type_text(names: Names, ty: Type) -> str {
     for _ in 0..ty.rank { text.push("[]") }
     text
 }
+
+priv fn component_type(array: Type) -> Type { Type { base: array.base, rank: array.rank - 1 } }
