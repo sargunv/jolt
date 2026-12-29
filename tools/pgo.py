@@ -43,6 +43,12 @@ def main() -> None:
     out = ROOT / ("dist/jolt/out" if target else "target/release")
     out.mkdir(parents=True, exist_ok=True)
     build = ["blood", "build", "jolt_cli.main", "--release"]
+    # The SDK, profiling runtime and profile reader must agree. On macOS
+    # use the active Xcode toolchain for both native and cross builds.
+    profdata = ["llvm-profdata"]
+    if platform.system() == "Darwin":
+        os.environ["BLOOD_CC"] = "/usr/bin/clang"
+        profdata = ["xcrun", "llvm-profdata"]
     native = build
     if target:
         build = [*build, "--target", target]
@@ -97,7 +103,7 @@ def main() -> None:
         if not raw:
             raise SystemExit("training wrote no profiles")
         profile = work / "jolt.profdata"
-        run("llvm-profdata", "merge", "-o", profile, *raw)
+        run(*profdata, "merge", "-o", profile, *raw)
         run(*build, "--pgo", f"use={profile}", "-o", work / name, cwd=work)
         run(work / name, "--version")
         smoke = subprocess.run(

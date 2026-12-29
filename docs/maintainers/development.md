@@ -55,7 +55,8 @@ mise run dprint-with-jolt fmt  # run dprint with the local debug Wasm plugin
 
 The release build stamps the short Git revision into a temporary copy of the
 workspace for `jolt --version`. It trains a native CLI on the Java fixtures with
-a single worker and uses the merged LLVM profile for the target build.
+a single worker and uses the merged LLVM profile for the target build. On macOS,
+the release build uses Clang and llvm-profdata from the active Xcode toolchain.
 Cross-architecture builds skip training. The plugin build runs `wasm-opt` and
 formats a Java file through dprint with a project setting.
 
