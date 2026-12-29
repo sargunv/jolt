@@ -22,7 +22,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Enter.java, comp/Lower.java
+// OpenJDK 25.0.3: comp/Enter.java, comp/Lower.java, comp/Resolve.java
 
 namespace jolt_compiler
 
@@ -154,33 +154,59 @@ priv fn lower_enclosing(mut symbols: Symbols, mut trees: Trees, mut decl: ClassD
     }
 }
 
-// Member types inherited from a superclass or interface take precedence
-// over names in lexically enclosing classes. Visit each base only once.
+@derive(Copy)
+priv enum MemberLookup { Missing, Found(Name), Ambiguous(Name, Name) }
+
+priv fn merge_members(best: MemberLookup, branch: MemberLookup) -> MemberLookup {
+    if best is .Found(a) && branch is .Found(b) && a != b { return .Ambiguous(a, b) }
+    if best is .Missing || branch is .Found(_) && !(best is .Ambiguous(_, _)) { return branch }
+    best
+}
+
+// Each direct base contributes one lookup result. An ambiguity within
+// an interface is a resolution error, so a concrete result from an earlier
+// branch wins. Cache the result per base to avoid revisiting diamonds.
 priv fn member_type(symbols: Symbols, mut log: Diagnostics, owner: Name, name: Name, pos: Position) -> Option<Name> {
     if !symbols.nests.member_names.contains(name) { return .None }
     if symbols.nests.members.lookup((owner, name)) is .Some(member) { return .Some(member) }
-    let pending: Vec<Name> = [owner]
-    let seen: Set<Name> = Set.new()
-    let found: Option<Name> = .None
-    while (try pending.pop()).ok() is .Some(current) {
-        if !seen.insert(current) { continue }
+    let pending: Vec<(Name, bool)> = [(owner, false)]
+    let results: Map<Name, MemberLookup> = Map.new()
+    while (try pending.pop()).ok() is .Some((current, visited)) {
         let .Some(class) = symbols.classes.get_view(current) else { continue }
-        if current != owner && symbols.nests.members.lookup((current, name)) is .Some(member) {
-            let .Some(inner) = symbols.nests.inner.lookup(member) else { continue }
-            if inner.flags & PRIVATE != 0 { continue }
-            if found is .Some(other) && symbols.nests.inner.lookup(other) is .Some(prior) {
-                let label = symbols.names.text(name)
-                let a = class_text(symbols, prior.owner)
-                let b = class_text(symbols, current)
-                log.error(pos, "ref.ambiguous", "reference to $label is ambiguous",
-                    "$label, kindname.class, $a.$label, $a, kindname.class, $b.$label, $b")
-                return found
+        if visited {
+            let best = MemberLookup.Missing
+            if class.parent is .Some(parent) { best = results.lookup(parent) ?? .Missing }
+            for base in class.interfaces {
+                if best is .Ambiguous(_, _) { break }
+                best = merge_members(best, results.lookup(base) ?? .Missing)
             }
-            found = .Some(member)
+            results.insert(current, best)
             continue
         }
-        for i in 0..class.interfaces.len() { pending.push(class.interfaces[class.interfaces.len() - i - 1]) }
-        if class.parent is .Some(parent) { pending.push(parent) }
+        if results.contains(current) { continue }
+        results.insert(current, .Missing)
+        if symbols.nests.members.lookup((current, name)) is .Some(member) {
+            if symbols.nests.inner.lookup(member) is .Some(inner) && inner.flags & PRIVATE == 0 {
+                results.insert(current, .Found(member))
+            }
+            continue
+        }
+        pending.push((current, true))
+        for base in class.interfaces { pending.push((base, false)) }
+        if class.parent is .Some(parent) { pending.push((parent, false)) }
     }
-    found
+    match results.lookup(owner) ?? .Missing {
+        .Missing => .None
+        .Found(member) => .Some(member)
+        .Ambiguous(first, second) => {
+            let label = symbols.names.text(name)
+            if symbols.nests.inner.lookup(first) is .Some(left) && symbols.nests.inner.lookup(second) is .Some(right) {
+                let a = class_text(symbols, left.owner)
+                let b = class_text(symbols, right.owner)
+                log.error(pos, "ref.ambiguous", "reference to $label is ambiguous",
+                    "$label, kindname.class, $a.$label, $a, kindname.class, $b.$label, $b")
+            }
+            .Some(first)
+        }
+    }
 }
