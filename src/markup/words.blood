@@ -1,0 +1,74 @@
+namespace jolt
+
+priv fn word_span(line: u64, start: u64, end: u64) -> MarkSpan {
+    MarkSpan { start: Pos { line, off: start }, end: Pos { line, off: end } }
+}
+
+/// Joining parts of a reference is safe unless a later line starts with
+/// @, which would terminate the reference in javac.
+priv fn joined_pieces(source: str, lines: [DocLine], span: MarkSpan) -> Vec<MarkSpan> {
+    if span.start.line == span.end.line { return [span] }
+    let pieces: Vec<MarkSpan> = []
+    for line in span.start.line..=span.end.line {
+        let piece = line_piece(lines, span, line)
+        let part = piece.text(source)
+        let left = part.skip_bytes(0, horizontal)
+        if left == part.len() { continue }
+        if line > span.start.line && part.byte(left) == '@' { return [span] }
+        let offset = piece.start - lines[line].text.start
+        pieces.push(word_span(line, offset + left, offset + part.rskip_bytes(part.len(), horizontal)))
+    }
+    move pieces
+}
+
+priv fn head_parts(source: str, lines: [DocLine], head: MarkSpan) -> Vec<MarkSpan> {
+    if text_at(source, lines, head.start).starts_with("\"") { return [head] }
+    joined_pieces(source, lines, head)
+}
+
+priv fn list_marker(word: str) -> bool {
+    if word is "-" | "*" | "+" | "•" { return true }
+    word.len() >= 2 && word.byte(word.len() - 1) is '.' | ')' &&
+        word.skip_bytes(0, std.text.is_ascii_digit) + 1 == word.len()
+}
+
+priv fn delimiter_row(word: str) -> bool {
+    word.contains("-") && word.skip_bytes(0, { b => b is '-' | ':' | '|' }) == word.len()
+}
+
+priv fn keeps_line_start(word: str) -> bool {
+    word.skip_bytes(0, { b => b is '*' | '-' | '_' | '=' | '+' }) == word.len() ||
+        delimiter_row(word) || word.starts_with("```") || word.starts_with("~~~")
+}
+
+/// A wrap before this word would introduce a new block or a Javadoc tag.
+priv fn starts_structure(word: str, md: bool) -> bool {
+    if word.starts_with("@") || list_marker(word) { return true }
+    if !md || word.is_empty() { return false }
+    match word.byte(0) {
+        '>' | '|' => true
+        '#' => word.len() <= 6 && word.skip_bytes(0, { b => b == '#' }) == word.len()
+        '<' => word.len() > 1 && (std.text.is_ascii_alpha(word.byte(1)) || word.byte(1) is '/' | '!' | '?')
+        b if std.text.is_ascii_digit(b) => {
+            let end = word.skip_bytes(0, std.text.is_ascii_digit)
+            end < word.len() && word.byte(end) is '.' | ')'
+        }
+        _ => keeps_line_start(word)
+    }
+}
+
+priv fn ends_first_paragraph(word: str) -> bool {
+    !word.is_empty() && word.byte(0) is '-' | '+' | '*' | '#' | '=' | '_' | '>'
+}
+
+priv fn ruler(text: str) -> bool {
+    let count = 0u64
+    for i in 0..text.len() {
+        match text.byte(i) {
+            ' ' | '\t' => {}
+            '-' | '=' | '_' | '*' | '+' | '~' | '#' | '|' | '.' | ':' | '/' | '\\' => count += 1
+            _ => return false
+        }
+    }
+    count >= 3
+}

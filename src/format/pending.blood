@@ -1,3 +1,2 @@
 namespace jolt
-priv fn javadoc(mut d: Docs, span: Span) -> Option<Doc> { .None }
 priv fn markdown(mut d: Docs, lines: [Comment]) -> Option<Doc> { .None }

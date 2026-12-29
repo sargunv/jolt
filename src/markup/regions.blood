@@ -1,0 +1,154 @@
+namespace jolt
+
+@derive(Copy, Eq)
+priv enum HtmlName {
+    Other, P, List, Item, Heading, Br, Block, Pre, Table, Script, Style, Textarea, Title
+}
+
+priv fn raw_element(name: HtmlName) -> bool { name is .Script | .Style | .Textarea | .Title }
+
+priv fn html_name(name: str) -> HtmlName {
+    if name.len() > 10 { return .Other }
+    match name.ascii_lower_str() {
+        "p" => .P
+        "ul" | "ol" | "dl" => .List
+        "li" | "dt" | "dd" => .Item
+        "br" => .Br
+        "pre" => .Pre
+        "table" => .Table
+        "script" => .Script
+        "style" => .Style
+        "textarea" => .Textarea
+        "title" => .Title
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => .Heading
+        "blockquote" | "div" | "hr" | "center" | "section" | "article" | "aside" |
+        "nav" | "header" | "footer" | "main" | "figure" | "figcaption" | "details" |
+        "summary" | "address" | "fieldset" | "form" | "menu" | "dir" => .Block
+        _ => .Other
+    }
+}
+
+@derive(Copy, Eq)
+priv enum PieceKind { Text, Atom, Erroneous, Element(HtmlName, bool), Region(bool) }
+
+@derive(Copy)
+priv struct Piece {
+    priv kind: PieceKind = .Atom
+    priv span: MarkSpan
+    priv glue: bool = false
+    priv head: bool = false
+}
+
+/// Expose the contents of rich inline tags for wrapping. Their references
+/// stay with the tag name and a closing brace stays with an empty head.
+priv fn flatten_tags(source: str, lines: [DocLine], tree: DocTree, nodes: [Mark], mut pieces: Vec<Piece>) {
+    for node in nodes {
+        let span = node.span
+        match node.kind {
+            .Text => pieces.push(Piece { kind: .Text, span })
+            .Atom | .Inline(_, .None) => pieces.push(Piece { span })
+            .Erroneous => pieces.push(Piece { kind: .Erroneous, span })
+            .Element(name, closing) => {
+                let text = line_piece(lines, name, name.start.line).text(source)
+                pieces.push(Piece { kind: .Element(html_name(text), closing), span })
+            }
+            .Inline(name, .Some(index)) => {
+                let rich = tree.rich[index]
+                pieces.push(Piece { span: name, head: true })
+                if rich.head is .Some(head) {
+                    let parts: Vec<MarkSpan> = if text_at(source, lines, name.start).starts_with("{@index") {
+                        [head]
+                    } else { joined_pieces(source, lines, head) }
+                    for part in parts {
+                        if part.start != part.end { pieces.push(Piece { span: part, glue: true, head: true }) }
+                    }
+                }
+                flatten_tags(source, lines, tree, rich.content, mut pieces)
+                if rich.close is .Some(close) {
+                    pieces.push(Piece { span: close, glue: rich.content.is_empty() })
+                }
+            }
+        }
+    }
+}
+
+priv fn opens_region(piece: Piece) -> Option<HtmlName> {
+    if piece.kind is .Element(name, false) && (name is .Pre | .Table || raw_element(name)) {
+        return .Some(name)
+    }
+    .None
+}
+
+/// A raw element ends at the first matching close. Other regions count
+/// nested opens, skipping the raw elements inside them as single units.
+priv fn element_end(pieces: [Piece], open: u64, name: HtmlName, last: u64) -> u64 {
+    let raw = raw_element(name)
+    let depth = 1u64
+    let at = open + 1
+    while at <= last {
+        if pieces[at].kind is .Element(found, closing) {
+            if found == name {
+                if closing {
+                    depth -= 1
+                    if depth == 0 { return at }
+                } else if !raw { depth += 1 }
+            } else if !raw && !closing && raw_element(found) {
+                at = element_end(pieces, at, found, last)
+            }
+        }
+        at += 1
+    }
+    last
+}
+
+/// Table layout is preserved, but trailing spaces only carry meaning
+/// inside tags, preformatted text and raw elements. A nested element may
+/// consume what looked like the end of the table.
+priv fn table_end(pieces: [Piece], open: u64, mut kept: Vec<MarkSpan>) -> u64 {
+    let limit = pieces.len() - 1
+    let end = element_end(pieces, open, .Table, limit)
+    let stop = if pieces[end].kind == .Element(.Table, true) { end } else { end + 1 }
+    let inner = open + 1
+    while inner < stop {
+        let piece = pieces[inner]
+        if opens_region(piece) is .Some(name) && name != .Table {
+            let last = element_end(pieces, inner, name, end)
+            if pieces[last].kind != .Element(name, true) && last < limit {
+                last = element_end(pieces, inner, name, limit)
+                if last > end { end = last; stop = end + 1 }
+            }
+            kept.push(MarkSpan { start: piece.span.start, end: pieces[last].span.end })
+            inner = last
+        } else if piece.kind != .Text { kept.push(piece.span) }
+        inner += 1
+    }
+    end
+}
+
+priv fn regions(mut pieces: Vec<Piece>, mut kept: Vec<MarkSpan>) {
+    let written = 0u64
+    let index = 0u64
+    while index < pieces.len() {
+        let piece = pieces[index]
+        let .Some(name) = opens_region(piece) else {
+            pieces[written] = piece
+            written += 1
+            index += 1
+            continue
+        }
+        let end = if name == .Table { table_end(pieces, index, mut kept) }
+            else { element_end(pieces, index, name, pieces.len() - 1) }
+        let last = end
+        while last > index && pieces[last].span.start == pieces[last].span.end { last -= 1 }
+        let span = MarkSpan { start: piece.span.start, end: pieces[last].span.end }
+        if name == .Pre { kept.push(span) }
+        let error = pieces[end].kind == .Erroneous || pieces[last].kind == .Erroneous
+        let kind: PieceKind = if raw_element(name) {
+            if error { .Erroneous } else { .Atom }
+        } else { .Region(error) }
+        pieces[written] = Piece { kind, span }
+        written += 1
+        index = end + 1
+    }
+    pieces.truncate(written)
+}

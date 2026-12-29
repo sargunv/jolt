@@ -1,0 +1,210 @@
+namespace jolt
+
+@derive(Copy, Eq)
+pub enum Join { Wrap, Space, None }
+
+@derive(Copy)
+priv struct LineStart {
+    priv blank: bool
+    priv indent: u64
+}
+
+/// One wrap point per indentation. A flat wrap prints a space. Measuring
+/// it looks through the next word and stops at the following wrap point.
+/// The same document handles serve both Javadoc and Markdown.
+pub struct Flow {
+    priv lines: [DocLine]
+    priv prefix: Option<Span>
+    priv parts: Vec<Doc>
+    priv pending: Option<LineStart> = .None
+    priv first: Option<u64> = .None
+    priv started: bool = false
+    priv multiline: bool = false
+    priv hang: u64 = 0
+    priv wraps: Vec<(u64, Doc)> = []
+    priv last: Option<(u64, Span)> = .None
+    priv keep: std.BitSet = std.BitSet.new()
+    priv tag_lines: std.BitSet = std.BitSet.new()
+}
+
+priv fn flow(frame: Frame) -> Flow from { frame } {
+    Flow {
+        lines: frame.lines.view_of()
+        prefix: frame.prefix
+        parts: Vec.with_capacity(frame.lines.len() * 16)
+    }
+}
+
+pub fn Flow.keep_ends(mut f: Flow, start: u64, end: u64) {
+    for i in start..end { let _ = f.keep.set(i) }
+}
+
+pub fn Flow.line(mut f: Flow, blank: bool, indent: u64, hang: u64) {
+    f.pending = .Some(LineStart { blank, indent })
+    f.hang = hang
+}
+
+priv fn text_at(source: str, lines: [DocLine], pos: Pos) -> view str from { source } {
+    let line = lines[pos.line].text
+    source[line.start + pos.off..line.end]
+}
+
+priv fn trim_end_span(source: str, span: Span) -> Span {
+    let text = span.text(source)
+    Span { start: span.start, end: span.start + text.rskip_bytes(text.len(), horizontal) }
+}
+
+priv fn Flow.push_text(mut f: Flow, mut d: Docs, span: Span) {
+    if span.start == span.end { return }
+    let slash = f.prefix.is_some() && d.source.byte(span.start) == '/'
+    if f.prefix.is_some() { f.last = .Some((f.parts.len(), span)) }
+    f.parts.push(d.text_with(span, .None, if slash { 0 } else { GLUED }))
+}
+
+priv fn Flow.blank_line(mut f: Flow, mut d: Docs) {
+    f.parts.push(HARD_LINE)
+    if f.prefix is .Some(prefix) {
+        f.push_text(mut d, trim_end_span(d.source, prefix))
+    } else {
+        f.parts.push(d.literal(" *", GLUED))
+    }
+}
+
+pub fn Flow.blank(mut f: Flow, mut d: Docs) {
+    f.pending = .None
+    if f.started { f.blank_line(mut d) }
+}
+
+priv fn Flow.frame(f: Flow, mut d: Docs, indent: u64) -> Doc {
+    let .Some(span) = f.prefix else {
+        return d.literal(" *                         "[0..3 + indent], 0)
+    }
+    let prefix = d.text(span)
+    if indent == 0 { return prefix }
+    d.concat([prefix, d.literal(" ".repeat(indent), 0)])
+}
+
+priv fn Flow.wrap(mut f: Flow, mut d: Docs) -> Doc {
+    for pair in f.wraps {
+        if pair.0 == f.hang { return pair.1 }
+    }
+    let frame = f.frame(mut d, f.hang)
+    let broken = d.concat([SOFT_LINE, frame])
+    let wrap = d.group(d.if_break(broken, LINE))
+    f.wraps.push((f.hang, wrap))
+    wrap
+}
+
+priv fn Flow.begin_word(mut f: Flow, mut d: Docs, join: Join, sticky: bool) {
+    if f.pending is .Some(start) {
+        f.pending = .None
+        if f.started {
+            f.multiline = true
+            if start.blank { f.blank_line(mut d) }
+            f.parts.push(HARD_LINE)
+            f.parts.push(f.frame(mut d, start.indent))
+        } else { f.first = .Some(start.indent) }
+    } else if !f.started {
+        f.first = .Some(0)
+    } else if join == .Wrap && !sticky {
+        let wrap = f.wrap(mut d)
+        f.parts.push(wrap)
+    } else if join != .None {
+        f.parts.push(SPACE)
+    }
+    f.started = true
+}
+
+pub fn Flow.word(mut f: Flow, mut d: Docs, span: MarkSpan, join: Join, sticky: bool) {
+    let first = line_piece(f.lines, span, span.start.line)
+    if span.start.line != span.end.line && f.prefix.is_none() && !f.keep.get(span.start.line) {
+        first = trim_end_span(d.source, first)
+    }
+    f.begin_word(mut d, join, sticky)
+    f.push_text(mut d, first)
+    for i in span.start.line + 1..=span.end.line {
+        f.continuation(mut d, i, if i == span.end.line { .Some(span.end.off) } else { .None })
+    }
+}
+
+/// A multiline atom retains its inner lines. Preserve an original tab
+/// immediately before the text in a Javadoc code sample.
+priv fn Flow.continuation(mut f: Flow, mut d: Docs, index: u64, to: Option<u64>) {
+    let line = f.lines[index]
+    let span = line.text
+    if to is .Some(end) { span.end = span.start + end }
+    if f.prefix.is_some() {
+        if f.started { f.parts.push(HARD_LINE) }
+        f.push_text(mut d, Span { start: line.raw.start, end: span.end })
+    } else {
+        f.parts.push(HARD_LINE)
+        if to.is_none() && !f.keep.get(index) { span = trim_end_span(d.source, span) }
+        let tab = span.start < span.end && span.start > line.raw.start && d.source.byte(span.start - 1) == '\t'
+        let prefix = if tab || span.start == span.end { " *" } else { " * " }
+        f.parts.push(d.literal(prefix, GLUED))
+        if tab { span.start -= 1 }
+        f.push_text(mut d, span)
+    }
+    f.started = true
+    f.multiline = true
+}
+
+pub fn Flow.exact_line(mut f: Flow, mut d: Docs, index: u64) {
+    if f.started { f.parts.push(HARD_LINE) }
+    f.started = true
+    f.multiline = true
+    f.push_text(mut d, f.lines[index].raw)
+}
+
+pub fn Flow.verbatim_lines(mut f: Flow, mut d: Docs, first: u64, last: u64) {
+    if f.pending is .Some(start) && start.blank && f.started { f.blank_line(mut d) }
+    f.pending = .None
+    for i in first..=last {
+        if f.prefix.is_none() {
+            f.continuation(mut d, i, .None)
+            continue
+        }
+        if f.started { f.parts.push(HARD_LINE) }
+        f.started = true
+        f.multiline = true
+        let line = f.lines[i]
+        let trimmed_line = trim_end_span(d.source, line.raw)
+        let hard_break = d.source[trimmed_line.end..line.raw.end].starts_with("  ") &&
+            !blank_doc_line(line.text.text(d.source)) && i + 1 < f.lines.len() &&
+            !blank_doc_line(f.lines[i + 1].text.text(d.source)) && !f.tag_lines.get(i + 1)
+        let keep = hard_break || trimmed_line.text(d.source).ends_with("\\") || f.keep.get(i)
+        f.push_text(mut d, if keep { line.raw } else { trimmed_line })
+    }
+}
+
+pub fn Flow.finish(mut f: Flow, mut d: Docs) -> Doc {
+    if f.prefix.is_some() {
+        if f.last is .Some(pair) {
+            let (index, span) = pair
+            let glue = if d.source.byte(span.start) == '/' { 0 } else { GLUED }
+            f.parts[index] = d.text_with(span, .None, LINE_COMMENT | RUN_END | glue)
+        }
+        let first = if f.first is .Some(indent) { f.frame(mut d, indent) } else { NIL }
+        return d.concat([first, d.concat(f.parts)])
+    }
+    let open = d.literal("/**", 0)
+    let close = d.literal(" */", 0)
+    if !f.started { return d.concat([open, close]) }
+    let parts = Vec.with_capacity<Doc>(f.parts.len() + 4)
+    parts.push(open)
+    if f.first is .Some(indent) {
+        let frame = f.frame(mut d, indent)
+        if !f.multiline {
+            let left = d.if_break(d.concat([SOFT_LINE, frame]), d.literal(" ", 0))
+            let right = d.if_break(d.concat([SOFT_LINE, close]), close)
+            parts.push(left)
+            parts.append_copy(f.parts)
+            parts.push(right)
+            return d.group(d.concat(parts))
+        }
+        parts.append_copy([HARD_LINE, frame])
+    }
+    parts.append_copy(f.parts)
+    parts.append_copy([HARD_LINE, close])
+    d.concat(parts)
+}

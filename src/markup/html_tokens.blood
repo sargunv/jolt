@@ -1,0 +1,281 @@
+namespace jolt
+
+@derive(Copy, Eq)
+priv enum Sep { None, Space, Line }
+
+@derive(Copy, Eq)
+priv enum HtmlKind { Word, BlockTag, Element(HtmlName, bool), Region, Lines, Blank, Break }
+
+@derive(Copy)
+priv struct HtmlToken {
+    priv kind: HtmlKind
+    priv span: MarkSpan
+    priv sep: Sep = .Line
+    priv glue: bool = false
+    priv sticky: bool = false
+    priv plain: bool = false
+    priv after_head: bool = false
+    priv pinned: bool = false
+}
+
+priv struct HtmlTokens {
+    priv list: Vec<HtmlToken>
+    priv kept: Vec<MarkSpan> = []
+    priv last_end: Option<Pos> = .None
+    priv break_next: bool = false
+    priv after_error: bool = false
+    priv glue_next: bool = false
+    priv head_next: bool = false
+    priv head_last: bool = false
+    // Measure each line once, even when it contains many text nodes.
+    priv indents: Vec<(u64, u64)>
+}
+
+priv fn HtmlTokens.push_break(mut p: HtmlTokens) {
+    if !p.list.is_empty() && p.list[p.list.len() - 1].kind != .BlockTag {
+        p.list.push(HtmlToken { kind: .Break, span: word_span(0, 0, 0) })
+    }
+}
+
+/// Keep any non-whitespace that javac skipped between two nodes.
+priv fn gap_word(source: str, lines: [DocLine], from: Pos, to: Pos) -> Option<MarkSpan> {
+    let first = to
+    let last = from
+    for line in from.line..=to.line {
+        let piece = line_piece(lines, MarkSpan { start: from, end: to }, line)
+        let base = lines[line].text.start
+        let i = piece.start
+        while i < piece.end {
+            let ch = std.text.decode_char(source, i)
+            if !java_whitespace(ch.c) {
+                if first == to { first = Pos { line, off: i - base } }
+                last = Pos { line, off: i + ch.len - base }
+            }
+            i += ch.len
+        }
+    }
+    if first < last { .Some(MarkSpan { start: first, end: last }) } else { .None }
+}
+
+priv fn HtmlTokens.push(mut p: HtmlTokens, source: str, lines: [DocLine], token: HtmlToken) {
+    let t = token
+    let span = t.span
+    let own_lines = t.kind == .Word && !t.plain && span.end.line > span.start.line &&
+        span.start.off <= p.indents[span.start.line].0
+    if p.break_next || own_lines { p.push_break() }
+    p.break_next = false
+    if own_lines {
+        let end = text_at(source, lines, span.end)
+        p.break_next = end.skip_bytes(0, horizontal) == end.len()
+    }
+    t.sep = match p.last_end {
+        .None => .Line
+        .Some(end) if end == span.start => .None
+        .Some(end) if end.line < span.start.line => .Line
+        _ => .Space
+    }
+    if !t.glue {
+        t.glue = p.glue_next && t.kind == .Word
+        p.glue_next = false
+    }
+    // Changing the separator after an error can change where javac
+    // resumes parsing. Preserve its kind even across block boundaries.
+    if p.after_error {
+        p.after_error = false
+        t.pinned = t.sep != .Line
+        if t.sep == .Line { p.push_break() }
+        if t.sep == .Space { t.glue = true }
+    }
+    if p.last_end is .Some(end) && end < span.start {
+        if span.start.line > end.line + 1 {
+            p.list.push(HtmlToken { kind: .Blank, span: MarkSpan { start: span.start, end: span.start } })
+        }
+        if gap_word(source, lines, end, span.start) is .Some(gap) {
+            p.list.push(HtmlToken { kind: .Word, span: gap, sep: .None, sticky: true })
+        }
+    }
+    t.after_head = p.head_last && t.sep != .None
+    if t.kind is .Word | .Element(_, _) && !t.plain && span.end.line > span.start.line {
+        p.kept.push(span)
+    }
+    p.list.push(t)
+    p.head_last = p.head_next
+    p.head_next = false
+    p.last_end = .Some(span.end)
+}
+
+priv fn HtmlTokens.word(mut p: HtmlTokens, source: str, lines: [DocLine], span: MarkSpan, glue: bool, plain: bool) {
+    let text = line_piece(lines, span, span.start.line).text(source)
+    let sticky = starts_structure(text, false)
+    if text_at(source, lines, span.start).starts_with("@") {
+        sticky = span.start.line == 0 || span.start.off > p.indents[span.start.line].0
+        if !sticky { p.push_break() }
+    }
+    p.push(source, lines, HtmlToken { kind: .Word, span, glue, sticky, plain })
+}
+
+priv fn HtmlTokens.text(mut p: HtmlTokens, source: str, lines: [DocLine], span: MarkSpan) {
+    for line in span.start.line..=span.end.line {
+        let piece = line_piece(lines, span, line)
+        let text = piece.text(source)
+        let offset = piece.start - lines[line].text.start
+        if offset == 0 && ruler(text) {
+            let rest = source[piece.end..lines[line].text.end]
+            if rest.skip_bytes(0, horizontal) == rest.len() {
+                let word = word_span(line, text.skip_bytes(0, horizontal), text.rskip_bytes(text.len(), horizontal))
+                p.push_break()
+                p.push(source, lines, HtmlToken { kind: .Word, span: word })
+                p.push_break()
+                continue
+            }
+        }
+        let first = offset <= p.indents[line].1
+        let at = 0u64
+        while at < text.len() {
+            let start = text.skip_bytes(at, horizontal)
+            if start == text.len() { break }
+            at = text.skip_bytes(start, { b => !horizontal(b) })
+            if first && line > 0 && list_marker(text[start..at]) { p.push_break() }
+            first = false
+            p.word(source, lines, word_span(line, offset + start, offset + at), false, true)
+        }
+    }
+}
+
+priv fn HtmlTokens.section(mut p: HtmlTokens, source: str, lines: [DocLine], mut pieces: Vec<Piece>) {
+    regions(mut pieces, mut p.kept)
+    for piece in pieces {
+        p.head_next = piece.head
+        let span = piece.span
+        match piece.kind {
+            .Text => p.text(source, lines, span)
+            .Atom | .Erroneous => {
+                p.word(source, lines, span, piece.glue, false)
+                if piece.kind == .Erroneous { p.after_error = true }
+            }
+            .Element(name, closing) => {
+                let kind: HtmlKind = if name == .Other || raw_element(name) { .Word }
+                    else if name is .Pre | .Table { if closing { .Element(.Block, true) } else { .Word } }
+                    else { .Element(name, closing) }
+                p.push(source, lines, HtmlToken { kind, span })
+            }
+            .Region(error) => {
+                p.push(source, lines, HtmlToken { kind: .Region, span })
+                p.after_error = error
+            }
+        }
+    }
+    pieces.clear()
+}
+
+priv fn HtmlTokens.tag(mut p: HtmlTokens, source: str, lines: [DocLine], tree: DocTree, tag: BlockTag, mut pieces: Vec<Piece>) {
+    let start = tag.span.start
+    let pinned = p.after_error && p.last_end == .Some(start)
+    p.after_error = false
+    p.list.push(HtmlToken { kind: .BlockTag, span: MarkSpan { start, end: start }, pinned })
+    p.last_end = .Some(start)
+    p.head_last = false
+    let .Some(body) = tag.body else {
+        p.push(source, lines, HtmlToken { kind: .Word, span: tag.span })
+        p.after_error = true
+        return
+    }
+    for i in 0..tag.head.len() {
+        let parts = head_parts(source, lines, tag.head[i])
+        for j in 0..parts.len() {
+            p.head_next = true
+            p.push(source, lines, HtmlToken { kind: .Word, span: parts[j], glue: i > 0 || j > 0 })
+        }
+    }
+    p.glue_next = true
+    flatten_tags(source, lines, tree, body, mut pieces)
+    p.section(source, lines, mut pieces)
+}
+
+priv fn html_tokens(source: str, lines: [DocLine], tree: DocTree) -> HtmlTokens {
+    let p = HtmlTokens {
+        list: Vec.with_capacity(lines.len() * 8)
+        indents: Vec.with_capacity(lines.len())
+    }
+    for line in lines {
+        let text = line.text.text(source)
+        p.indents.push((text.skip_bytes(0, tab_space), text.skip_bytes(0, horizontal)))
+    }
+    let pieces: Vec<Piece> = []
+    flatten_tags(source, lines, tree, tree.body, mut pieces)
+    p.section(source, lines, mut pieces)
+    for tag in tree.tags { p.tag(source, lines, tree, tag, mut pieces) }
+    if tree.tail is .Some(span) { p.word(source, lines, span, false, false) }
+    move p
+}
+
+priv fn doc_indent(text: str) -> u64 {
+    let col = 0u64
+    for i in 0..text.len() {
+        match text.byte(i) {
+            ' ' => col += 1
+            '\t' => col += 4 - col % 4
+            _ => break
+        }
+    }
+    col
+}
+
+/// Preserve paragraphs of plain text with a two-column change of
+/// indentation. They often contain diagrams or unmarked examples.
+priv fn verbatim_paragraphs(source: str, frame: Frame, mut tokens: Vec<HtmlToken>) {
+    let lines = frame.lines.view_of()
+    if lines.len() < 2 || (frame.opener_text && lines.len() == 2) { return }
+    let plain = Vec.filled(lines.len(), false)
+    for t in tokens {
+        if t.plain { plain[t.span.start.line] = true }
+    }
+    for i in 0..lines.len() {
+        if plain[i] && blank_doc_line(lines[i].text.text(source)) { plain[i] = false }
+    }
+    if frame.opener_text { plain[0] = false }
+    for t in tokens {
+        if t.plain || t.kind is .Blank | .Break { continue }
+        for i in t.span.start.line..=t.span.end.line { plain[i] = false }
+    }
+    let line = 0u64
+    let any = false
+    while line < lines.len() {
+        if !plain[line] { line += 1; continue }
+        let first = line
+        let least = std.u64.MAX
+        let most = 0u64
+        while line < lines.len() && plain[line] {
+            let indent = doc_indent(lines[line].text.text(source))
+            least = std.num.min(least, indent)
+            most = std.num.max(most, indent)
+            line += 1
+        }
+        if most >= least + 2 { any = true; continue }
+        for i in first..line { plain[i] = false }
+    }
+    if !any { return }
+    let index = 0u64
+    let written = 0u64
+    while index < tokens.len() {
+        let token = tokens[index]
+        let first = token.span.start.line
+        index += 1
+        if token.kind != .Word || !plain[first] {
+            tokens[written] = token
+        } else {
+            let last = first
+            while index < tokens.len() {
+                let next = if tokens[index].kind == .Break { index + 1 } else { index }
+                if next == tokens.len() || tokens[next].kind != .Word || !plain[tokens[next].span.start.line] { break }
+                last = tokens[next].span.start.line
+                index = next + 1
+            }
+            let end = Pos { line: last, off: lines[last].text.text(source).len() }
+            let span = MarkSpan { start: Pos { line: first }, end }
+            tokens[written] = HtmlToken { kind: .Lines, span, sep: token.sep }
+        }
+        written += 1
+    }
+    tokens.truncate(written)
+}
