@@ -21,6 +21,8 @@ public class Main {
     System.out.println(Boxing.compute() + Boxing.recover(2));
     System.out.println(Varargs.run());
     System.out.println(Uses.run());
+    Echo<String> words = new Echoing();
+    System.out.println(words.echo("bridge"));
     System.out.println(Cleanup.nested("lock", 1) + Cleanup.calls);
     System.out.println(Constants.read(new Values()) + Constants.select(null) + Constants.call());
     System.out.println(ProtectedYield.choose(2));

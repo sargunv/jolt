@@ -521,7 +521,10 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
             type_signature(mut text, names, types, field.ty)
             .Some(names.intern(text))
         } else { .None }
-        info.fields.push(FieldInfo { annotations: decl.fields[i].variable.annotations, signature, name: field.name, flags: field.flags, descriptor: field.descriptor, value: field.constant })
+        let item = FieldInfo { annotations: decl.fields[i].variable.annotations, signature, name: field.name, flags: field.flags,
+            descriptor: field.descriptor, value: field.constant }
+        collect_type_annotations(mut item.type_annotations, trees.annotations, item.annotations, .Field, field.ty.rank)
+        info.fields.push(move item)
     }
     for capture in class.captures {
         let field = capture.field
@@ -540,8 +543,14 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
         let declaration = decl.methods[i]
         item.annotations = declaration.annotations
         item.default_value = declaration.default_value
+        collect_type_annotations(mut item.type_annotations, trees.annotations, item.annotations, .Return, declaration.result.rank)
         if declaration.params.any({ p => p.annotations != 0 }) {
-            for param in declaration.params { item.parameter_annotations.push(param.annotations) }
+            if declaration.params.len() > 255 { fail .Members }
+            for j in 0..declaration.params.len() {
+                let param = declaration.params[j]
+                item.parameter_annotations.push(param.annotations)
+                collect_type_annotations(mut item.type_annotations, trees.annotations, param.annotations, .Parameter(j.to_u8()), param.ty.rank)
+            }
         }
         let ctor = names.text(method.name) == "<init>"
         let outer: Option<Name> = if ctor { enclosing_type(nests, decl.binary) } else { .None }
@@ -556,7 +565,10 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
             for p in decl.methods[i].params { item.parameter_flags.push(p.flags & FINAL) }
             for _ in captures { item.parameter_flags.push(FINAL | SYNTHETIC) }
         } else if method.flags & BRIDGE != 0 {
-            for _ in method.params { item.parameter_flags.push(SYNTHETIC) }
+            for j in 0..method.params.len() {
+                let flags = if declaration.params.get_view(j) is .Some(param) { param.flags & FINAL } else { 0 }
+                item.parameter_flags.push(SYNTHETIC | flags)
+            }
         }
         if decl.methods[i].body is .Some(body) {
             item.code = .Some(method_code(mut pool, mut names, trees, decl.binary, method, body, outer, captures)?)
@@ -656,4 +668,13 @@ priv fn require_non_null(mut code: Code, mut pool: Pool, mut names: Names, ty: T
     let index = pool.put(names, .Method(owner, name, desc))?
     emit(mut code, 0xb8, 1, ty)?
     code.instructions.push_u16_be(index)
+}
+
+priv fn collect_type_annotations(mut annotations: Vec<TypeAnnotation>, store: Annotations, list: u32, site: TypeSite, rank: u8) {
+    if list == 0 { return }
+    for id in store.lists[list.to_u64() - 1] {
+        if store.entries[id.to_u64()].targets & ON_TYPE_USE != 0 {
+            annotations.push(TypeAnnotation { id, site, rank })
+        }
+    }
 }

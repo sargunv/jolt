@@ -58,6 +58,7 @@ priv struct Annotation {
     priv name: Name
     priv pairs: Vec<AnnotationPair> = []
     priv retention: Retention = .Binary
+    priv targets: u16 = ON_DECLARATION
     priv deprecated: bool = false
 }
 
@@ -91,4 +92,48 @@ priv fn retention_policy(name: str) -> Retention {
         "SOURCE" => .Source
         _ => .Binary
     }
+}
+
+// JLS 9.6.4.1. A declaration modifier can be both a declaration
+// annotation and an annotation on the declared type.
+priv const ON_TYPE: u16 = 1
+priv const ON_FIELD: u16 = 2
+priv const ON_METHOD: u16 = 4
+priv const ON_PARAMETER: u16 = 8
+priv const ON_CONSTRUCTOR: u16 = 16
+priv const ON_LOCAL: u16 = 32
+priv const ON_ANNOTATION: u16 = 64
+priv const ON_PACKAGE: u16 = 128
+priv const ON_MODULE: u16 = 256
+priv const ON_COMPONENT: u16 = 512
+priv const ON_DECLARATION: u16 = 1023
+priv const ON_TYPE_USE: u16 = 1024
+priv const ON_TYPE_PARAMETER: u16 = 2048
+
+priv fn element_target(name: str) -> u16 {
+    match name {
+        "TYPE" => ON_TYPE
+        "FIELD" => ON_FIELD
+        "METHOD" => ON_METHOD
+        "PARAMETER" => ON_PARAMETER
+        "CONSTRUCTOR" => ON_CONSTRUCTOR
+        "LOCAL_VARIABLE" => ON_LOCAL
+        "ANNOTATION_TYPE" => ON_ANNOTATION
+        "PACKAGE" => ON_PACKAGE
+        "MODULE" => ON_MODULE
+        "RECORD_COMPONENT" => ON_COMPONENT
+        "TYPE_USE" => ON_TYPE_USE
+        "TYPE_PARAMETER" => ON_TYPE_PARAMETER
+        _ => 0
+    }
+}
+
+@derive(Copy)
+priv enum TypeSite { Field, Return, Parameter(u8) }
+
+@derive(Copy)
+priv struct TypeAnnotation {
+    priv id: u32
+    priv site: TypeSite
+    priv rank: u8
 }

@@ -61,6 +61,7 @@ priv struct LambdaMethod {
 
 priv struct ClassSymbol {
     priv retention: Retention = .Binary
+    priv targets: u16 = ON_DECLARATION
     priv container: Option<Name> = .None
     priv type_params: Parameters = Parameters {}
     priv bases: Vec<Type> = []

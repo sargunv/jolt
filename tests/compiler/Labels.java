@@ -43,3 +43,21 @@ class Tagged {
     return int[][].class;
   }
 }
+
+@Retention(RetentionPolicy.RUNTIME)
+@Target({ElementType.TYPE_USE, ElementType.METHOD, ElementType.PARAMETER})
+@interface Used {
+  int value();
+}
+
+interface Echo<T> {
+  T echo(T value);
+}
+
+class Echoing implements Echo<String> {
+  @Override
+  @Used(1)
+  public String echo(@Used(2) final String value) {
+    return value;
+  }
+}

@@ -26,8 +26,8 @@
 
 namespace jolt_compiler
 
-@derive(Copy)
 priv struct FieldInfo {
+    priv type_annotations: Vec<TypeAnnotation> = []
     priv annotations: u32 = 0
     priv signature: Option<Name> = .None
     priv flags: u16
@@ -37,6 +37,7 @@ priv struct FieldInfo {
 }
 
 priv struct MethodInfo {
+    priv type_annotations: Vec<TypeAnnotation> = []
     priv default_value: Option<u32> = .None
     priv parameter_annotations: Vec<u32> = []
     priv annotations: u32 = 0
@@ -136,7 +137,8 @@ priv fn Writer.members(mut w: Writer, mut names: Names, info: ClassInfo, annotat
         }
         count += w.deprecated(mut names, annotations, field.annotations)?
         w.signature(mut names, field.signature)?
-        count += w.annotations(mut names, annotations, field.annotations)?
+        count += w.annotations(mut names, annotations, field.annotations, ON_FIELD)?
+        count += w.type_annotations(mut names, annotations, field.type_annotations)?
         w.body.put_u16_be(count_at, count)
     }
     w.count(info.methods.len())?
@@ -175,7 +177,9 @@ priv fn Writer.members(mut w: Writer, mut names: Names, info: ClassInfo, annotat
         }
         if method.flags & BRIDGE == 0 { count += w.deprecated(mut names, annotations, method.annotations)? }
         w.signature(mut names, method.signature)?
-        count += w.annotations(mut names, annotations, method.annotations)?
+        let target = if names.text(method.name) == "<init>" { ON_CONSTRUCTOR } else { ON_METHOD }
+        count += w.annotations(mut names, annotations, method.annotations, target)?
+        count += w.type_annotations(mut names, annotations, method.type_annotations)?
         count += w.parameter_annotations(mut names, annotations, method.parameter_annotations)?
         w.body.put_u16_be(count_at, count)
     }
@@ -212,7 +216,7 @@ priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: N
     w.constant(names, .Utf8(info.source))?
     w.finish(at)
     count += w.deprecated(mut names, annotations, info.annotations)?
-    count += w.annotations(mut names, annotations, info.annotations)?
+    count += w.annotations(mut names, annotations, info.annotations, ON_TYPE | ON_ANNOTATION | ON_TYPE_USE)?
     let bootstrap = !w.pool.bootstraps.is_empty()
     if nests.inner.lookup(info.name) is .Some(inner) && inner.local {
         let at = w.attribute(mut names, "EnclosingMethod")?
@@ -396,21 +400,22 @@ priv fn Writer.deprecated(mut w: Writer, mut names: Names, store: Annotations, l
     0
 }
 
-priv fn retained(store: Annotations, list: u32, retention: Retention) -> bool {
+priv fn retained(store: Annotations, list: u32, retention: Retention, target: u16) -> bool {
     if list == 0 { return false }
     for id in store.lists[list.to_u64() - 1] {
-        if store.entries[id.to_u64()].retention == retention { return true }
+        let entry = store.entries[id.to_u64()]
+        if entry.retention == retention && entry.targets & target != 0 { return true }
     }
     false
 }
 
-priv fn Writer.annotations(mut w: Writer, mut names: Names, store: Annotations, list: u32) -> u16 fails { Limit } {
+priv fn Writer.annotations(mut w: Writer, mut names: Names, store: Annotations, list: u32, target: u16) -> u16 fails { Limit } {
     let count = 0u16
     for retention in [Retention.Runtime, .Binary] {
-        if !retained(store, list, retention) { continue }
+        if !retained(store, list, retention, target) { continue }
         let label = if retention == .Runtime { "RuntimeVisibleAnnotations" } else { "RuntimeInvisibleAnnotations" }
         let at = w.attribute(mut names, label)?
-        w.annotation_list(mut names, store, list, retention)?
+        w.annotation_list(mut names, store, list, retention, target)?
         w.finish(at)
         count += 1
     }
@@ -421,25 +426,25 @@ priv fn Writer.parameter_annotations(mut w: Writer, mut names: Names, store: Ann
     let count = 0u16
     if lists.len() > 255 { fail .Members }
     for retention in [Retention.Runtime, .Binary] {
-        if !lists.any({ list => retained(store, list, retention) }) { continue }
+        if !lists.any({ list => retained(store, list, retention, ON_PARAMETER) }) { continue }
         let label = if retention == .Runtime { "RuntimeVisibleParameterAnnotations" } else { "RuntimeInvisibleParameterAnnotations" }
         let at = w.attribute(mut names, label)?
         w.body.push_byte(lists.len().to_u8())
-        for list in lists { w.annotation_list(mut names, store, list, retention)? }
+        for list in lists { w.annotation_list(mut names, store, list, retention, ON_PARAMETER)? }
         w.finish(at)
         count += 1
     }
     count
 }
 
-priv fn Writer.annotation_list(mut w: Writer, mut names: Names, store: Annotations, list: u32, retention: Retention) fails { Limit } {
+priv fn Writer.annotation_list(mut w: Writer, mut names: Names, store: Annotations, list: u32, retention: Retention, target: u16) fails { Limit } {
     let at = w.body.len()
     w.body.push_u16_be(0)
     if list == 0 { return }
     let count = 0u16
     for id in store.lists[list.to_u64() - 1] {
         let entry = store.entries[id.to_u64()]
-        if entry.retention != retention { continue }
+        if entry.retention != retention || entry.targets & target == 0 { continue }
         if count == std.u16.MAX { fail .Members }
         w.annotation(mut names, store, entry)?
         count += 1
@@ -483,4 +488,34 @@ priv fn Writer.element(mut w: Writer, mut names: Names, store: Annotations, id: 
             for child in items { w.element(mut names, store, child)? }
         }
     }
+}
+
+priv fn Writer.type_annotations(mut w: Writer, mut names: Names, store: Annotations, uses: [TypeAnnotation]) -> u16 fails { Limit } {
+    let count = 0u16
+    for retention in [Retention.Runtime, .Binary] {
+        if !uses.any({ item => store.entries[item.id.to_u64()].retention == retention }) { continue }
+        let label = if retention == .Runtime { "RuntimeVisibleTypeAnnotations" } else { "RuntimeInvisibleTypeAnnotations" }
+        let at = w.attribute(mut names, label)?
+        let start = w.body.len()
+        w.body.push_u16_be(0)
+        let n = 0u16
+        for item in uses {
+            let entry = store.entries[item.id.to_u64()]
+            if entry.retention != retention { continue }
+            if n == std.u16.MAX { fail .Members }
+            match item.site {
+                .Field => w.body.push_byte(0x13)
+                .Return => w.body.push_byte(0x14)
+                .Parameter(index) => { w.body.push_byte(0x16); w.body.push_byte(index) }
+            }
+            w.body.push_byte(item.rank)
+            for _ in 0..item.rank { w.body.push_u16_be(0) }
+            w.annotation(mut names, store, entry)?
+            n += 1
+        }
+        w.body.put_u16_be(start, n)
+        w.finish(at)
+        count += 1
+    }
+    count
 }

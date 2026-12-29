@@ -28,17 +28,20 @@ namespace jolt_compiler
 
 // A Java override matches parameter types. A JVM call also names the
 // result type, so a covariant override can require a forwarding method.
-priv fn bridge_body(mut trees: Trees, pos: Position, owner: Name, parent: Option<Name>, interface: bool,
-    implementation: MethodSymbol, inherited: bool) -> Block {
+priv fn bridge_body(mut trees: Trees, mut names: Names, pos: Position, owner: Name, parent: Option<Name>, interface: bool,
+    contract: MethodSymbol, implementation: MethodSymbol, inherited: bool) -> Block {
     let site = if inherited { parent ?? owner } else { owner }
     let target: Option<ExprId> = if inherited {
         .Some(add_expr(mut trees, Expr { pos, kind: .Super, ty: Type { base: .Class(site) } }))
     } else { .None }
     let start = trees.arguments.len().to_u32()
     let slot = 1u16
-    for ty in implementation.params {
-        let arg = add_expr(mut trees, Expr { pos, ty, kind: .Local(slot) })
-        trees.arguments.push(arg)
+    for i in 0..contract.params.len() {
+        let ty = contract.params[i]
+        let local = Expr { pos, ty, kind: .Local(slot) }
+        let arg = specialized_read(mut names, mut trees, local, implementation.params[i], false)
+        let id = add_expr(mut trees, arg)
+        trees.arguments.push(id)
         slot += slots(ty)
     }
     let args = Arguments { start, end: trees.arguments.len().to_u32() }
@@ -78,6 +81,15 @@ priv fn add_bridges(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     needs { std.sys.Fs } fails { classpath.Error } {
     let order = bridge_order(mut symbols, mut path, decl.binary)?
     if order.is_empty() { return }
+    // Compute the receiver substitution once per declaring class. In
+    // Source<String>.copy(T) the override key is copy(String), while the
+    // JVM still invokes the bridge through copy(Object).
+    let substitutions: Vec<Bindings> = []
+    let site = Type { base: .Class(decl.binary) }
+    for index in order {
+        let name = symbols.classes.keys_view()[index]
+        substitutions.push(member_bindings(mut symbols, mut path, site, name)?)
+    }
     let classes = symbols.classes.values_view()
     let owner = classes[order[0]]
     let implementations: Map<(Name, Name), MethodId> = Map.new()
@@ -98,23 +110,35 @@ priv fn add_bridges(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         }
     }
     let extra: Vec<MethodSymbol> = []
-    for index in order {
-        if index == order[0] { continue }
+    for j in 1..order.len() {
+        let index = order[j]
         let class = classes[index]
         for i in 0..class.methods.len() {
             let method = class.methods[class.methods.len() - 1 - i]
             if method.flags & (PRIVATE | STATIC | SYNTHETIC) != 0 || symbols.names.text(method.name) == "<init>" { continue }
-            let .Some(id) = implementations.get_view((method.name, method.parameter_key)) else { continue }
+            let key = if substitutions[j].values.is_empty() || method.params.is_empty() { method.parameter_key }
+                else {
+                    let specialized = instantiate(mut symbols.types, method, substitutions[j])
+                    method_descriptor(mut symbols.names, specialized.params, VOID)
+                }
+            let .Some(id) = implementations.get_view((method.name, key)) else { continue }
             let target = method_at(classes, id)
             // Reflection needs a public declaring class to invoke a method
             // inherited unchanged from a package-private superclass.
             let expose = id.class == index && owner.flags & PUBLIC != 0 && class.flags & PUBLIC == 0 &&
                 method.flags & (PUBLIC | ABSTRACT | FINAL) == PUBLIC
-            if !expose && (target.result == method.result || !reference(target.result) || !reference(method.result)) { continue }
+            if !expose && (target.descriptor == method.descriptor || id.class == index) { continue }
+            if target.result != method.result && (!reference(target.result) || !reference(method.result)) { continue }
             if !emitted.insert((method.name, method.descriptor)) { continue }
-            let body = bridge_body(mut trees, decl.start, owner.name, owner.parent, owner.flags & INTERFACE != 0, target, id.class != order[0])
+            let body = bridge_body(mut trees, mut symbols.names, decl.start, owner.name, owner.parent, owner.flags & INTERFACE != 0, method, target, id.class != order[0])
             let flags = (target.flags & ACCESS) | SYNTHETIC | BRIDGE
-            decl.methods.push(MethodDecl { name: method.name, flags, result: method.result, pos: decl.pos, body: .Some(body) })
+            let bridge = MethodDecl { name: method.name, flags, result: method.result, pos: decl.pos, body: .Some(body) }
+            if id.class == order[0] {
+                let original = decl.methods[id.index]
+                bridge.annotations = original.annotations
+                bridge.params = original.params.clone()
+            }
+            decl.methods.push(move bridge)
             extra.push(MethodSymbol {
                 name: method.name
                 flags

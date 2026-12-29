@@ -65,6 +65,17 @@ priv fn enter_annotations(mut ctx: Context, mut path: classpath.ClassPath) needs
                     "java/lang/annotation/Retention" => {
                         if value is .Enum(_, name) { classes[index].retention = retention_policy(ctx.symbols.names.text(name)) }
                     }
+                    "java/lang/annotation/Target" => {
+                        if value is .Array(_, ids) {
+                            let targets = 0u16
+                            for id in ids {
+                                if ctx.trees.annotations.values[id.to_u64()] is .Enum(_, name) {
+                                    targets |= element_target(ctx.symbols.names.text(name))
+                                }
+                            }
+                            classes[index].targets = targets
+                        }
+                    }
                     "java/lang/annotation/Repeatable" => {
                         if value is .Class(descriptor) {
                             let text = ctx.symbols.names.text(descriptor).to_owned()
@@ -97,7 +108,10 @@ priv fn enter_annotations(mut ctx: Context, mut path: classpath.ClassPath) needs
         }
     }
     for ann in mut ctx.trees.annotations.entries {
-        if ctx.symbols.classes.get_view(ann.name) is .Some(class) { ann.retention = class.retention }
+        if ctx.symbols.classes.get_view(ann.name) is .Some(class) {
+            ann.retention = class.retention
+            ann.targets = class.targets
+        }
     }
 }
 

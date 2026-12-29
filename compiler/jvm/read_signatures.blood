@@ -156,6 +156,19 @@ priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.Clas
                         if data.u1()? != 'e' { fail Malformed { at: 0 } }
                         let _ = data.u2()?
                         symbol.retention = retention_policy(file.text(data.u2()?)?)
+                    } else if entry == "Ljava/lang/annotation/Target;" && key == "value" {
+                        if data.u1()? != '[' { fail Malformed { at: 0 } }
+                        symbol.targets = 0
+                        for _ in 0..data.u2()?.to_u64() {
+                            if data.u1()? != 'e' { fail Malformed { at: 0 } }
+                            let _ = data.u2()?
+                            symbol.targets |= element_target(file.text(data.u2()?)?)
+                        }
+                    } else if entry == "Ljava/lang/annotation/Repeatable;" && key == "value" {
+                        if data.u1()? != 'c' { fail Malformed { at: 0 } }
+                        let at = 0u64
+                        let ty = read_type(mut names, file.text(data.u2()?)?, mut at, false)?
+                        if ty.base is .Class(name) { symbol.container = .Some(name) }
                     } else { skip_element(mut data, 0)? }
                 }
             }
