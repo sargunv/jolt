@@ -43,6 +43,7 @@ priv fn field_constant(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         is_static: field.flags & STATIC != 0
     }
     attr_init(mut symbols, mut path, mut trees, mut log, mut env, init.expr, field.ty)?
+    if !env.thrown.is_empty() { trees.initializer_throws.insert(init.expr, move env.thrown) }
     let .Literal(value) = expression(trees, init.expr).kind else { return .None }
     let classes = symbols.classes.values_view_mut()
     classes[index].fields[init.index].constant = .Some(value)

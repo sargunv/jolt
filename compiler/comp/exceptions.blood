@@ -46,15 +46,24 @@ priv fn record_throws(mut env: Env, symbols: Symbols, id: MethodId, pos: Positio
     }
 }
 
-priv fn check_thrown(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
-    owner: u64, method: u64, thrown: [Thrown], implicit: bool) needs { std.sys.Fs } fails { classpath.Error } {
-    for site in thrown {
-        if unchecked(mut symbols, mut path, site.ty)? { continue }
-        let handled = for i in 0..symbols.classes.values_view()[owner].methods[method].exceptions.len() {
-            let name = symbols.classes.values_view()[owner].methods[method].exceptions[i]
-            if convertible(mut symbols, mut path, site.ty, Type { base: .Class(name) })? { break true }
+// An instance initializer may throw a checked exception only when
+// every constructor declares it. Static initializers have no such target.
+priv fn declared_by_all(mut symbols: Symbols, mut path: classpath.ClassPath, ty: Type, methods: [MethodId]) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    for id in methods {
+        let handled = for i in 0..method_at(symbols.classes.values_view(), id).exceptions.len() {
+            let name = method_at(symbols.classes.values_view(), id).exceptions[i]
+            if convertible(mut symbols, mut path, ty, Type { base: .Class(name) })? { break true }
         } else { false }
-        if handled { continue }
+        if !handled { return false }
+    }
+    !methods.is_empty()
+}
+
+priv fn check_thrown(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    methods: [MethodId], thrown: [Thrown], implicit: bool = false) needs { std.sys.Fs } fails { classpath.Error } {
+    for site in thrown {
+        if unchecked(mut symbols, mut path, site.ty)? || declared_by_all(mut symbols, mut path, site.ty, methods)? { continue }
         let text = type_text(symbols.names, site.ty)
         if site.resource is .Some(resource) {
             let name = symbols.names.text(resource)

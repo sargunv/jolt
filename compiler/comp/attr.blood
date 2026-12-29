@@ -404,6 +404,10 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     needs { std.sys.Fs } fails { classpath.Error } {
     let decl = declarations[declaration]
     check_bodies(mut log, symbols, decl)
+    let .Some(class_index) = symbols.classes.index_of_opt(decl.binary) else { return }
+    let constructors: Vec<MethodId> = []
+    let initializers: Vec<(bool, Vec<Thrown>)> = []
+    let methods: Vec<(MethodId, Vec<Thrown>)> = []
     for def in decl.definitions {
         match def {
             .Field(i) => {
@@ -412,14 +416,19 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 let field = symbols.classes.values_view()[index].fields[i]
                 if constant_type(symbols.names, field.ty) && field.flags & FINAL != 0 {
                     let _ = field_constant(mut symbols, mut path, mut trees, mut log, field)?
+                    if trees.initializer_throws.remove(id) is .Some(thrown) {
+                        initializers.push((field.flags & STATIC != 0, move thrown))
+                    }
                 } else {
                     let env = Env { owner: decl.binary, package: decl.package, initializing: .Some(field.offset), result: field.ty, is_static: field.flags & STATIC != 0 }
                     attr_init(mut symbols, mut path, mut trees, mut log, mut env, id, field.ty)?
+                    if !env.thrown.is_empty() { initializers.push((env.is_static, move env.thrown)) }
                 }
             }
             .Initializer(is_static, body) => {
                 let env = Env { owner: decl.binary, package: decl.package, initializing: .Some(body.open), result: VOID, is_static, slot: if is_static { 0 } else { 1 } }
                 let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
+                if !env.thrown.is_empty() { initializers.push((is_static, move env.thrown)) }
             }
             .Member(_) | .Method(_) => {}
         }
@@ -455,9 +464,20 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         let .Some(body) = method.body else { continue }
         env.slot = slot
         let returns = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
-        let .Some(class_index) = symbols.classes.index_of_opt(decl.binary) else { return }
-        check_thrown(mut symbols, mut path, mut log, class_index, i, env.thrown, method.pos == decl.pos)?
+        let id = MethodId { site: decl.binary, class: class_index, index: i }
+        if env.constructor { constructors.push(id) }
+        if !env.thrown.is_empty() { methods.push((id, move env.thrown)) }
         if !returns && env.result != VOID { log.error(body.end, "missing.ret.stmt", "missing return statement") }
+    }
+    for shared in [true, false] {
+        for (is_static, thrown) in initializers {
+            if is_static != shared { continue }
+            if shared { check_thrown(mut symbols, mut path, mut log, [], thrown)? }
+            else { check_thrown(mut symbols, mut path, mut log, constructors, thrown)? }
+        }
+    }
+    for (id, thrown) in methods {
+        check_thrown(mut symbols, mut path, mut log, [id], thrown, decl.methods[id.index].pos == decl.pos)?
     }
     check_constructors(mut log, symbols, trees, decl)
 }

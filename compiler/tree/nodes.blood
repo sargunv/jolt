@@ -232,6 +232,7 @@ priv enum Reference {
 }
 
 priv struct Trees {
+    priv initializer_throws: Map<ExprId, Vec<Thrown>> = Map.new()
     priv constant_refs: Map<ExprId, Reference> = Map.new()
     priv tries: Vec<TryTree> = []
     priv switches: Vec<Switch> = []
