@@ -458,8 +458,9 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: T
             }
             if !kinds.is_empty() && kinds[i] is .Lambda(count) &&
                 sam.ty.params.len() != count { return .Function(.Parameters, variable) }
-            if !functions.is_empty() {
-                if !function_applicable(mut symbols, mut path, trees, functions[i], sam, entry.variables)? { return .Function(.Parameters, variable) }
+            if (!functions.is_empty() || !kinds.is_empty() && kinds[i] is .Lambda(_)) &&
+                function_rejection(mut symbols, mut path, trees, call.functions[i], sam, entry.variables)? is .Some(kind) {
+                return .Function(kind, variable)
             }
             if kinds.is_empty() || !(kinds[i] is .Branches(_)) { continue }
         }
@@ -682,7 +683,9 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     if functional {
         for i in 0..actual.len() {
             let arg = trees.arguments[args.start.to_u64() + i]
-            if actual[i] == ERROR && (ids.len() > 1 || !(expression(trees, arg).kind is .Lambda(_))) {
+            let implicit = expression(trees, arg).kind is .Lambda(index) &&
+                trees.lambdas[index.to_u64()].params.get_view(0) is .Some(param) && param.inferred
+            if actual[i] == ERROR && (ids.len() > 1 || implicit || !(expression(trees, arg).kind is .Lambda(_))) {
                 call.functions.push(function_argument(mut symbols, mut path, mut trees, mut log, mut env, arg)?)
             } else { call.functions.push(FunctionArgument {}) }
         }
@@ -693,6 +696,13 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let .Some((winner, other)) = lookup.best else {
         let (key, message, detail) = lookup_diagnostic(mut symbols, mut path, pos, owner, name, call, actual, candidates, lookup.results, trees, .Some(args), env)?
         log.error(pos, key, move message, move detail)
+        // ResolveDeferredRecoveryMap also checks an implicit expression
+        // body against the only available descriptor after shape failure.
+        if candidates.len() == 1 && lookup.results[0] is .Function(.Missing(ty), _) && ty == VOID {
+            let varargs = variable_arity(method_at(symbols.classes.values_view(), candidates[0].id))
+            check_arguments(mut symbols, mut path, mut trees, mut log, mut env, args, actual, kinds, candidates[0],
+                pos, open, varargs, call, true, false)?
+        }
         return .None
     }
     // Finalize the first reported candidate so diagnostics in deferred

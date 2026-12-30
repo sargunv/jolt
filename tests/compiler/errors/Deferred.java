@@ -36,3 +36,18 @@ class NestedOverload {
     pick(map(String::length));
   }
 }
+
+class VoidBody {
+  static void use(java.util.function.Consumer<String> action) {}
+  static void pick(Runnable action) {}
+  static void pick(java.util.function.IntSupplier value) {}
+
+  void test(String text) {
+    Runnable literal = () -> 3;
+    Runnable wrapped = () -> (text.length());
+    Runnable call = () -> text.length();
+    use(s -> s.length() + 1);
+    use(s -> { return 3; });
+    pick(() -> new int[2]);
+  }
+}

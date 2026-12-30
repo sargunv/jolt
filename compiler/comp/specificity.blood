@@ -63,6 +63,7 @@ priv struct FunctionArgument {
     priv results: Vec<ExprId> = []
     priv referent: Type = ERROR
     priv thrown: Vec<Type> = []
+    priv expression: bool = false
     priv accepts_void: bool = true
     priv accepts_value: bool = true
 }
@@ -142,7 +143,8 @@ priv fn function_argument(mut symbols: Symbols, mut path: classpath.ClassPath, m
             info.accepts_value = !empty
         }
         .Expression(value, _) => {
-            info.accepts_void = expression(trees, value).kind is .Call(_, _, _, _) | .Assign(_, _, _) | .Update(_, _, _) | .Constructor(_, _)
+            info.expression = true
+            info.accepts_void = statement_expression(trees, value)
             info.results.push(value)
         }
     }
@@ -172,15 +174,19 @@ priv fn function_argument(mut symbols: Symbols, mut path: classpath.ClassPath, m
     info
 }
 
-priv fn function_applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees,
-    info: FunctionArgument, descriptor: FunctionDescriptor, variables: Parameters) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+priv fn function_rejection(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees,
+    info: FunctionArgument, descriptor: FunctionDescriptor, variables: Parameters) -> Option<FunctionFailureKind> needs { std.sys.Fs } fails { classpath.Error } {
     for branch in info.branches {
-        if !function_applicable(mut symbols, mut path, trees, branch, descriptor, variables)? { return false }
+        if function_rejection(mut symbols, mut path, trees, branch, descriptor, variables)? is .Some(kind) { return .Some(kind) }
     }
     let function = descriptor.ty
-    if function.result == VOID && !info.accepts_void || function.result != VOID && !info.accepts_value { return false }
-    if !info.exact { return true }
-    if info.inputs.len() != function.params.len() { return false }
+    if function.result == VOID && !info.accepts_void {
+        if info.expression { return if info.exact { .Some(.StatementExpected) } else { .Some(.Missing(VOID)) } }
+        return if info.exact { .Some(.Unexpected) } else { .Some(.VoidReturn) }
+    }
+    if function.result != VOID && !info.accepts_value { return .Some(.Missing(function.result)) }
+    if !info.exact { return .None }
+    if info.inputs.len() != function.params.len() { return .Some(.Parameters) }
     let free: Vec<u32> = []
     for i in 0..info.inputs.len() {
         let input = function.params[i]
@@ -188,35 +194,38 @@ priv fn function_applicable(mut symbols: Symbols, mut path: classpath.ClassPath,
         if !free.is_empty() { free.clear(); continue }
         if info.inputs[i] == input { continue }
         if !info.method || !convertible(mut symbols, mut path, input, info.inputs[i])? &&
-            !boxing_conversion(mut symbols, mut path, input, info.inputs[i])? { return false }
+            !boxing_conversion(mut symbols, mut path, input, info.inputs[i])? { return .Some(.Parameters) }
     }
     let result = function.result
-    if result == VOID { return true }
+    if result == VOID { return .None }
     free_variables(symbols.types, variables, result, mut free)
     if !free.is_empty() {
         // A proper lower bound from the body must fit the declared
         // upper bound even before the inference variable is solved.
-        let .Some(index) = type_variable(symbols.types, result) else { return true }
-        if result.rank != 0 { return true }
+        let .Some(index) = type_variable(symbols.types, result) else { return .None }
+        if result.rank != 0 { return .None }
         result = declared_bound(mut symbols.types, index)
         free.clear()
         free_variables(symbols.types, variables, result, mut free)
-        if !free.is_empty() { return true }
+        if !free.is_empty() { return .None }
     }
     for returned in info.nested {
         if !returned.exact { continue }
-        let .Found(target) = function_descriptor(mut symbols, mut path, result)? else { return false }
-        if !function_applicable(mut symbols, mut path, trees, returned, target, variables)? { return false }
+        let .Found(target) = function_descriptor(mut symbols, mut path, result)? else { return .Some(.Parameters) }
+        if function_rejection(mut symbols, mut path, trees, returned, target, variables)? is .Some(kind) { return .Some(kind) }
     }
     if info.method {
-        return convertible(mut symbols, mut path, info.referent, result)? || boxing_conversion(mut symbols, mut path, info.referent, result)?
+        if convertible(mut symbols, mut path, info.referent, result)? || boxing_conversion(mut symbols, mut path, info.referent, result)? { return .None }
+        return .Some(.Inconvertible(info.referent, result))
     }
     for id in info.results {
         let value = expression(trees, id)
         if value.ty == ERROR { continue }
-        if assignment_conversion(mut symbols, mut path, value, result)? is .Invalid { return false }
+        if assignment_conversion(mut symbols, mut path, value, result)? is .Invalid {
+            return .Some(.Result(.Return, ConversionFailure { pos: value.pos, source: value.ty, target: result }))
+        }
     }
-    true
+    .None
 }
 
 // Resolve.MostSpecificCheckContext. The second signature has one set

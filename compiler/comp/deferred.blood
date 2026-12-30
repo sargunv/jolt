@@ -654,7 +654,7 @@ priv fn check_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut
                 let value = attr_lambda(mut symbols, mut path, mut trees, mut log, mut env, index, expr.pos, formal, mut problems, recovery)?
                 if !problems.is_empty() {
                     let kind = problems[0].kind
-                    let deferred = kind is .Inconvertible(_, _) || kind is .Result(_, _) &&
+                    let deferred = kind is .Inconvertible(_, _) || kind is .Result(_, _) | .StatementExpected &&
                         trees.lambdas[index.to_u64()].params.get_view(0) is .Some(param) && param.inferred
                     problem = .Some(ArgumentFailure { reason: function_reason(symbols, kind), deferred })
                 }

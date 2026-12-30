@@ -46,7 +46,31 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/LambdaToMethod.java, comp/Attr.java, comp/Lower.java
+// /*
+//  * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/LambdaToMethod.java, comp/Attr.java, comp/Lower.java, tree/TreeInfo.java
 
 namespace jolt_compiler
 
@@ -54,6 +78,7 @@ namespace jolt_compiler
 // body. Keep the result expressions for conversion after inference.
 // Captures and checked exceptions belong to that same visit.
 priv struct CheckedLambda {
+    priv non_statement: Option<Position> = .None
     priv pending_calls: Vec<u64> = []
     priv params: Vec<Parameter>
     priv returns: Vec<ExprId>
@@ -82,6 +107,13 @@ priv fn lambda_env(enclosing: Env, result: Type) -> Env {
     }
 }
 
+// TreeInfo.isExpressionStatement, JLS 14.8 and 15.27.2. Parentheses
+// make a new expression even when the enclosed call can stand alone.
+priv fn statement_expression(trees: Trees, id: ExprId) -> bool {
+    !trees.parenthesized.contains(id) && expression(trees, id).kind is
+        .Call(_, _, _, _) | .Assign(_, _, _) | .Update(_, _, _) | .Constructor(_, _) | .Error
+}
+
 priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
     mut enclosing: Env, index: u32, pos: Position, inputs: [Type], result: Type, formal: Type = ERROR, variables: Parameters = Parameters {}, provisional: Type = ERROR) -> CheckedLambda
     needs { std.sys.Fs } fails { classpath.Error } {
@@ -106,6 +138,7 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
         enter_local(mut env, symbols.names, param.name, Local { pos: param.pos, ty, index: env.slot, finality: finality(param, .Parameter) })
         env.slot += slots(ty)
     }
+    let non_statement: Option<Position> = .None
     let body = match form {
         .Block(block) => {
             let end = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
@@ -113,6 +146,7 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
             block
         }
         .Expression(id, at) => {
+            if !statement_expression(trees, id) { non_statement = .Some(expression_position(expression(trees, id))) }
             let kind: StatementKind = if result == VOID {
                 let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, .Discard)?
                 .Exec(id)
@@ -126,7 +160,7 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
     if !env.pending_returns.is_empty() {
         complete_returns(mut symbols, mut path, mut trees, mut log, mut env, formal, variables, provisional)?
     }
-    let checked = CheckedLambda { params: move params, returns: move env.returns, body, thrown: move env.thrown,
+    let checked = CheckedLambda { non_statement, params: move params, returns: move env.returns, body, thrown: move env.thrown,
         free: move env.free, pending_calls: move env.pending_calls, instance: env.uses_this, problems: move env.rejected }
     leave_capture_scope(mut symbols.nests, mut enclosing)
     checked
@@ -174,6 +208,9 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     }
     problems = std.mem.take(mut checked.problems)
     if result == VOID && trees.lambdas[index.to_u64()].body is .Expression(value, _) {
+        if checked.non_statement is .Some(at) && expression(trees, value).ty != ERROR {
+            problems.push(FunctionFailure { pos: at, kind: .StatementExpected })
+        }
         trees.statements[checked.body.start.to_u64()].kind = .Exec(value)
         checked.returns.clear()
     }
@@ -400,6 +437,8 @@ priv enum FunctionFailureKind {
     NoGround(Type)
     Inconvertible(Type, Type)
     Parameters
+    StatementExpected
+    VoidReturn
     Unexpected
     Missing(Type)
     Bound(BoundConflict)
@@ -449,6 +488,8 @@ priv fn function_reason(symbols: Symbols, kind: FunctionFailureKind) -> str {
         .NoGround(target) => return "(compiler.misc.no.suitable.functional.intf.inst: ${type_text(symbols, target)})"
         .Inconvertible(source, target) => return conversion_reason(symbols, source, target)
         .Parameters => return "(compiler.misc.incompatible.arg.types.in.lambda)"
+        .StatementExpected => return "(compiler.misc.stat.expr.expected)"
+        .VoidReturn => return "(compiler.misc.unexpected.ret.val)"
         .Unexpected => "(compiler.misc.unexpected.ret.val)"
         .Missing(ty) => "(compiler.misc.missing.ret.val: ${type_text(symbols, ty)})"
         .Result(context, problem) => result_reason(symbols, context, problem)
