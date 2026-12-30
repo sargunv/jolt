@@ -60,6 +60,7 @@ priv struct LambdaMethod {
 }
 
 priv struct ClassSymbol {
+    priv assertion: Option<Member> = .None
     priv sealed: bool = false
     priv permitted: Set<Name> = Set.new()
     priv bridges: Vec<(MethodId, MethodId)> = []
@@ -71,7 +72,7 @@ priv struct ClassSymbol {
     priv bases: Vec<Type> = []
     priv signature: Option<Name> = .None
     priv lambdas: Vec<LambdaMethod> = []
-    priv constant_owners: Vec<Name> = []
+    priv pruned: Vec<ExprId> = []
     priv captures: Vec<Capture> = []
     priv flags: u16
     priv name: Name

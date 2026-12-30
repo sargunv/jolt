@@ -1,0 +1,142 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Attr.java, comp/Lower.java
+
+namespace jolt_compiler
+
+// The flag is per class, but the JVM assertion status belongs to the
+// top-level declaration. An interface cannot have a non-public field, so
+// its first assertion creates a holder shared by interfaces in this nest.
+priv fn assertion_status(mut names: Names, mut trees: Trees, host: Name, pos: Position) -> ExprId {
+    let class = names.intern("java/lang/Class")
+    let receiver = add_expr(mut trees, Expr { pos, kind: .Literal(.Class(host)), ty: Type { base: .Class(class) } })
+    let method = Member { owner: class, name: names.intern("desiredAssertionStatus"), descriptor: names.intern("()Z"), flags: PUBLIC }
+    let args = Arguments { start: 0, end: 0 }
+    let call = add_expr(mut trees, Expr { pos, kind: .Invoke(.Some(receiver), method, args), ty: BOOLEAN })
+    add_expr(mut trees, Expr { pos, kind: .Unary(.Bang, call), ty: BOOLEAN })
+}
+
+priv fn assertion_field(mut symbols: Symbols, mut trees: Trees, owner: Name, index: u64, pos: Position) -> Member {
+    if symbols.classes.values_view()[index].assertion is .Some(field) { return field }
+    let interface = symbols.classes.values_view()[index].flags & INTERFACE != 0
+    if interface && trees.interface_assertion is .Some((field, _)) { return field }
+    let host = nest_host(symbols.nests, owner)
+    let container = if interface { nest_helper(mut symbols, host) } else { owner }
+    let field = Member { owner: container, name: symbols.names.intern("\u{24}assertionsDisabled"),
+        descriptor: symbols.names.intern("Z"), flags: STATIC | FINAL | SYNTHETIC }
+    if interface {
+        let left = add_expr(mut trees, Expr { pos, kind: .Field(.None, field), ty: BOOLEAN })
+        let right = assertion_status(mut symbols.names, mut trees, host, pos)
+        let set = add_expr(mut trees, Expr { pos, kind: .Assign(.Assign, left, right), ty: BOOLEAN })
+        let body = finish_block(mut trees, [Statement { pos, kind: .Exec(set) }], pos, pos)
+        trees.interface_assertion = .Some((field, body))
+    }
+    let classes = symbols.classes.values_view_mut()
+    classes[index].assertion = .Some(field)
+    field
+}
+
+priv fn enter_assertion_field(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut decl: ClassDecl) {
+    let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
+    let .Some(field) = symbols.classes.values_view()[index].assertion else { return }
+    let pos = decl.start
+    let defs = std.mem.take(mut decl.definitions)
+    if field.owner != decl.binary {
+        // Reading the flag during interface initialization fixes its value
+        // even if the class loader changes assertion status afterwards.
+        let truth = add_expr(mut trees, Expr { pos, kind: .Field(.None, field), ty: BOOLEAN })
+        let empty = finish_block(mut trees, [], pos, pos)
+        let body = finish_block(mut trees, [Statement { pos, kind: .If(truth, empty, empty) }], pos, pos)
+        decl.definitions.push(.Initializer(true, body))
+    } else {
+        for old in decl.fields {
+            if old.variable.name != field.name { continue }
+            let owner = symbols.names.text(decl.binary).to_owned().replace("/", ".")
+            let name = symbols.names.text(field.name)
+            for at in [decl.pos, old.variable.pos] {
+                log.error(at, "cannot.generate.class", "synthetic field $name conflicts with a declared field", "$owner, (compiler.misc.synthetic.name.conflict: $name, $owner)")
+            }
+            return
+        }
+        let host = nest_host(symbols.nests, decl.binary)
+        let init = assertion_status(mut symbols.names, mut trees, host, pos)
+        let variable = Parameter { pos, type_offset: pos.offset, name: field.name, flags: field.flags, ty: BOOLEAN }
+        decl.definitions.push(.Field(decl.fields.len()))
+        decl.fields.push(VarDecl { start: pos, variable, init: .Some(init) })
+        let classes = symbols.classes.values_view_mut()
+        classes[index].fields.push(FieldSymbol { owner: decl.binary, name: field.name, descriptor: field.descriptor,
+            ty: BOOLEAN, flags: field.flags, initialized: true })
+    }
+    decl.definitions.append_move(move defs)
+}
+
+priv fn attr_assert(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env,
+    index: u64, cond: ExprId, message: Option<ExprId>) needs { std.sys.Fs } fails { classpath.Error } {
+    let pos = trees.statements[index].pos
+    let start = env.patterns.len()
+    let slot = env.slot
+    let locals = env.locals.len()
+    env.collecting = true
+    attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
+    let truth = constant_condition(trees, cond)
+    let discarded = env.discarded
+    env.discarded = discarded || truth == .Some(true)
+    if message is .Some(id) {
+        expose_patterns(mut env, trees, cond, false)
+        let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)?
+        if ty == VOID { log.error(expression(trees, id).pos, "void.not.allowed.here", "void type not allowed here") }
+        leave_locals(mut env, locals)
+    }
+    env.discarded = discarded
+    if discarded || truth == .Some(true) || log.errors != 0 {
+        finish_patterns(mut env, mut trees, start, slot, cond, true)
+        return
+    }
+    let .Some(class) = symbols.classes.index_of_opt(env.owner) else { return }
+    let field = assertion_field(mut symbols, mut trees, env.owner, class, pos)
+    let flag = add_expr(mut trees, Expr { pos, kind: .Field(.None, field), ty: BOOLEAN })
+    let enabled = add_expr(mut trees, Expr { pos, kind: .Unary(.Bang, flag), ty: BOOLEAN })
+    let check = enabled
+    if truth.is_none() {
+        let failed = add_expr(mut trees, Expr { pos, kind: .Unary(.Bang, cond), ty: BOOLEAN })
+        check = add_expr(mut trees, Expr { pos, kind: .Binary(.AndAnd, enabled, failed), ty: BOOLEAN })
+    }
+    finish_patterns(mut env, mut trees, start, slot, check, true)
+    let params: Vec<Type> = []
+    let args = Arguments { start: trees.arguments.len().to_u32(), end: trees.arguments.len().to_u32() }
+    if message is .Some(id) {
+        let ty = expression(trees, id).ty
+        params.push(if reference(ty) { Type { base: .Class(symbols.names.intern("java/lang/Object")) } }
+            else if ty.base is .Byte | .Short { INT } else { ty })
+        trees.arguments.push(id)
+        args.end += 1
+    }
+    let owner = symbols.names.intern("java/lang/AssertionError")
+    let ctor = Member { owner, name: symbols.names.intern("<init>"), descriptor: method_descriptor(mut symbols.names, params, VOID), flags: PUBLIC }
+    let error = add_expr(mut trees, Expr { pos, kind: .Construct(ctor, args), ty: Type { base: .Class(owner) } })
+    let yes = finish_block(mut trees, [Statement { pos, kind: .Throw(error) }], pos, pos)
+    let no = finish_block(mut trees, [], pos, pos)
+    trees.statements[index].kind = .If(check, yes, no)
+}

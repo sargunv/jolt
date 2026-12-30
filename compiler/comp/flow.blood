@@ -316,6 +316,18 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
                     f.state[index] = .Assigned
                 }
             }
+            .Assert(cond, message) => {
+                let keep = f.bind_patterns(cond)
+                let exit = f.state.clone()
+                let failed = f.condition(mut log, cond)
+                join_assignments(mut exit, f.state)
+                if message is .Some(id) {
+                    f.state = move failed
+                    f.expr(mut log, id)
+                }
+                f.state = move exit
+                f.leave(keep)
+            }
             .If(cond, yes, no) => {
                 let keep = f.bind_patterns(cond)
                 let entry = f.condition(mut log, cond)

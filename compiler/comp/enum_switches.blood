@@ -48,7 +48,7 @@ priv struct EnumMaps {
     priv tables: Map<Name, EnumMap> = Map.new()
 }
 
-priv fn switch_helper(mut symbols: Symbols, host: Name) -> Name {
+priv fn nest_helper(mut symbols: Symbols, host: Name) -> Name {
     let empty = symbols.names.intern("")
     let number = symbols.nests.numbering.lookup((host, empty)) ?? 0
     loop {
@@ -64,6 +64,7 @@ priv fn switch_helper(mut symbols: Symbols, host: Name) -> Name {
 
 priv fn lower_enum_switches(mut symbols: Symbols, mut trees: Trees, host: Name) -> EnumMaps {
     let maps = EnumMaps {}
+    if trees.interface_assertion is .Some((field, _)) { maps.helper = .Some(field.owner) }
     let direct: Map<(Name, Name), u32> = Map.new()
     let known: Set<Name> = Set.new()
     let pending = std.mem.take(mut trees.enum_switches)
@@ -85,7 +86,7 @@ priv fn lower_enum_switches(mut symbols: Symbols, mut trees: Trees, host: Name) 
         let args = Arguments { start: 0, end: 0 }
         let ordinal = add_expr(mut trees, Expr { pos, ty: INT, kind: .Invoke(.Some(selector), member, args) })
         if !same && !maps.tables.contains(owner) {
-            let helper = if maps.helper is .Some(name) { name } else { switch_helper(mut symbols, host) }
+            let helper = if maps.helper is .Some(name) { name } else { nest_helper(mut symbols, host) }
             maps.helper = .Some(helper)
             let text = symbols.names.text(owner).to_owned().replace("/", "\u{24}")
             let name = symbols.names.intern("\u{24}SwitchMap\u{24}$text")

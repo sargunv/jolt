@@ -135,6 +135,7 @@ priv enum StatementKind {
     Try(u32)
     Switch(u32)
     Yield(ExprId)
+    Assert(ExprId, Option<ExprId>)
     Throw(ExprId)
     Break
     Continue
@@ -326,6 +327,7 @@ priv struct PatternScope {
 priv enum CaptureSite { Lambda, Class, Guard }
 
 priv struct Trees {
+    priv interface_assertion: Option<(Member, Block)> = .None
     priv enum_switches: Vec<u64> = []
     priv loop_labels: Map<Position, Name> = Map.new()
     priv patterns: Vec<TypePattern> = []

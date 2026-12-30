@@ -663,6 +663,11 @@ priv fn Parser.statement(p: Parser, mut ctx: Context, mut items: Vec<Statement>,
         }
         .TryStatement | .TryWithResourcesStatement | .SynchronizedStatement => .Try(p.try_tree(mut ctx, node))
         .SwitchStatement => .Switch(p.switch_tree(mut ctx, node, false))
+        .AssertStatement => {
+            let cond = p.expr(mut ctx, t.child(node, .Condition))
+            let message = t.child(node, .Message)
+            .Assert(cond, if message == .Empty { .None } else { .Some(p.expr(mut ctx, message)) })
+        }
         .ThrowStatement => .Throw(p.expr(mut ctx, t.child(node, .Expression)))
         .YieldStatement => .Yield(p.expr(mut ctx, t.child(node, .Expression)))
         .LabeledStatement => {

@@ -56,7 +56,7 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         }
     trees.switches[i].dispatch = dispatch
     trees.switches[i].enumeration = enumeration
-    if enumeration && !patterns && !nullable { trees.enum_switches.push(i) }
+    if !env.discarded && enumeration && !patterns && !nullable { trees.enum_switches.push(i) }
     trees.switches[i].nullable = nullable
     if dispatch == .Integral { let _ = unbox(mut trees, mut symbols.names, selector) }
     let saved = (env.breakable, env.continuable, env.has_break, env.yielding)

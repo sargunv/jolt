@@ -26,6 +26,20 @@
 
 namespace jolt_compiler
 
+// A folded condition no longer emits instructions, but its class
+// references are still part of the enclosing class's constant pool.
+priv fn record_pruned(mut symbols: Symbols, trees: Trees, env: Env, id: ExprId) {
+    if env.discarded || !trees.constant_refs.contains(id) { return }
+    if symbols.classes.index_of_opt(env.owner) is .Some(index) {
+        let classes = symbols.classes.values_view_mut()
+        classes[index].pruned.push(id)
+    }
+}
+
+priv fn constant_condition(trees: Trees, id: ExprId) -> Option<bool> {
+    if expression(trees, id).kind is .Literal(.Integer(n)) { .Some(n != 0) } else { .None }
+}
+
 // A constant can refer to another class declared later in the same batch.
 // Take its initializer before attribution to stop cycles at the first back
 // edge. Class references of an initializer belong to its own compilation.

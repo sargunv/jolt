@@ -171,7 +171,10 @@ priv fn attr_binary(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             expose_patterns(mut env, trees, part, op == .AndAnd)
         }
         previous = .Some(op)
+        let discarded = env.discarded
+        if op is .AndAnd | .OrOr && constant_condition(trees, left) == .Some(op == .OrOr) { env.discarded = true }
         let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, right)?
+        env.discarded = discarded
         if op is .AndAnd | .OrOr && !env.patterns.is_empty() {
             check_split_bindings(trees, mut log, expr.pos, left, right, op == .OrOr)
         }

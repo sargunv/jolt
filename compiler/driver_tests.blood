@@ -28,7 +28,7 @@ test "source compilation matches javac and passes JVM verification" {
         let sources: Vec<Source> = []
         let cmd = std.sys.command("javac")
         cmd.args = ["-proc:none", "-d", dir.path()]
-        for file in ["Example.java", "Main.java", "Operators.java", "Control.java", "Counter.java", "Initializers.java", "Blank.java", "Overloads.java", "Arrays.java", "Strings.java", "Parent.java", "Child.java", "Numeric.java", "Exposure.java", "Bindings.java", "Switches.java", "Stream.java", "Cleanup.java", "ProtectedYield.java", "Constants.java", "Resources.java", "Qualified.java", "Locals.java", "Closures.java", "Updates.java", "Refs.java", "Boxing.java", "Varargs.java", "Generics.java", "Uses.java", "Labels.java", "Records.java", "Enums.java", "Iteration.java", "Operands.java", "Patterns.java", "Shapes.java"] {
+        for file in ["Example.java", "Main.java", "Operators.java", "Control.java", "Counter.java", "Initializers.java", "Blank.java", "Overloads.java", "Arrays.java", "Strings.java", "Parent.java", "Child.java", "Numeric.java", "Exposure.java", "Bindings.java", "Switches.java", "Stream.java", "Cleanup.java", "ProtectedYield.java", "Constants.java", "Resources.java", "Qualified.java", "Locals.java", "Closures.java", "Updates.java", "Refs.java", "Boxing.java", "Varargs.java", "Generics.java", "Uses.java", "Labels.java", "Records.java", "Enums.java", "Iteration.java", "Operands.java", "Patterns.java", "Shapes.java", "Assertions.java"] {
             let path = "tests/compiler/$file"
             cmd.args.push(path.clone())
             sources.push(Source { path, text: std.sys.Fs.read_text(path)? })
@@ -40,7 +40,7 @@ test "source compilation matches javac and passes JVM verification" {
         assert result.diagnostics.errors == 0
         check_files(dir.path(), result.files)?
         let run = std.sys.command("java")
-        run.args = ["-Xverify:all", "-cp", dir.path(), "Main"]
+        run.args = ["-Xverify:all", "-ea", "-cp", dir.path(), "Main"]
         let _ = std.sys.Process.run(run)?
     }
 }

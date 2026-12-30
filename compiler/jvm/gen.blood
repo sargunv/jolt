@@ -190,8 +190,11 @@ priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
                 emit(mut code, 0x82 + family(expr.ty), width * 2, expr.ty)?
             }
         }
-        .Binary(op, _, _) if comparison(op) || op is .AndAnd | .OrOr =>
-            boolean_value(mut code, mut pool, mut names, trees, id)?
+        .Binary(op, left, right) if comparison(op) || op is .AndAnd | .OrOr => {
+            if op is .AndAnd | .OrOr && constant_condition(trees, left) is .Some(value) {
+                emit_expr(mut code, mut pool, mut names, trees, if value == (op == .OrOr) { left } else { right })?
+            } else { boolean_value(mut code, mut pool, mut names, trees, id)? }
+        }
         .Binary(op, left, right) => {
             emit_expr(mut code, mut pool, mut names, trees, left)?
             emit_expr(mut code, mut pool, mut names, trees, right)?
@@ -461,7 +464,7 @@ priv struct Abrupt {}
 priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, result: Type, stmt: Statement) -> bool
     fails { Limit, Abrupt } {
     let abrupt = false
-    if !(stmt.kind is .Empty | .LocalClass(_) | .Block(_) | .Initializer(_) | .Label(_, _, _)) &&
+    if !(stmt.kind is .Assert(_, _) | .Empty | .LocalClass(_) | .Block(_) | .Initializer(_) | .Label(_, _, _)) &&
         !(!code.pending.is_empty() && stmt.kind is .Break | .Continue | .Jump(_, _)) {
         mark_line(mut code, line_number(trees, stmt.pos))
     }
@@ -607,7 +610,7 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
             }
         }
         .ForEach(_) => fail .Code
-        .Empty | .LocalClass(_) => {}
+        .Assert(_, _) | .Empty | .LocalClass(_) => {}
     }
     if end is .Some(scope) { release_patterns(mut code, scope) }
     abrupt
@@ -615,9 +618,6 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
 
 priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, class: ClassSymbol, nests: Nests) -> Vec<u8> fails { Limit } {
     let pool = Pool {}
-    // Lowering substitutes unqualified constants from enclosing scopes
-    // before generating any method, retaining each declaring type.
-    for owner in class.constant_owners { let _ = pool.put(names, .Class(owner))? }
     let flags = decl.flags & (PUBLIC | FINAL | ABSTRACT | INTERFACE | ANNOTATION | ENUM)
     let info = ClassInfo { components: decl.components, annotations: decl.annotations, signature: class.signature, name: decl.binary, flags, source: decl.source, parent: class.parent }
     if flags & INTERFACE == 0 { info.flags |= SUPER }
@@ -639,6 +639,11 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
             descriptor: field.descriptor, value: field.constant }
         collect_type_annotations(mut item.type_annotations, trees.annotations, item.annotations, .Field, field.ty.rank)
         info.fields.push(move item)
+    }
+    // Lower prepends each pruned tree. Visit the list after field
+    // constants and before any method bodies.
+    for i in 0..class.pruned.len() {
+        constant_refs(mut pool, names, trees, class.pruned[class.pruned.len() - 1 - i])?
     }
     for capture in class.captures {
         let field = capture.field
@@ -757,6 +762,9 @@ priv fn branch_if(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
             return branch_pair(mut code, mut pool, mut names, trees, left, right, op == .OrOr, on_true, mut exits)?
         }
         .Conditional(cond, yes, no, _, _) => {
+            if constant_condition(trees, cond) is .Some(value) {
+                return branch_if(mut code, mut pool, mut names, trees, if value { yes } else { no }, on_true, mut exits)?
+            }
             if expression(trees, no).kind is .Literal(.Integer(0)) {
                 return branch_pair(mut code, mut pool, mut names, trees, cond, yes, false, on_true, mut exits)?
             }
@@ -826,6 +834,9 @@ priv fn branch_if(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
 
 priv fn branch_pair(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, left: ExprId, right: ExprId, disjunction: bool, on_true: bool, mut exits: Vec<u64>) -> Vec<Type>
     fails { Limit, Abrupt } {
+    if constant_condition(trees, left) is .Some(value) {
+        return branch_if(mut code, mut pool, mut names, trees, if value == disjunction { left } else { right }, on_true, mut exits)?
+    }
     let skip: Vec<u64> = []
     let short = if on_true == disjunction {
         branch_if(mut code, mut pool, mut names, trees, left, disjunction, mut exits)?
