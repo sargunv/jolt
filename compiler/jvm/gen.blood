@@ -713,6 +713,9 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
         item.annotations = declaration.annotations
         item.default_value = declaration.default_value
         collect_type_annotations(mut item.type_annotations, trees.annotations, item.annotations, .Return, declaration.result.rank)
+        if declaration.receiver is .Some(receiver) {
+            collect_type_annotations(mut item.type_annotations, trees.annotations, receiver.annotations, .Receiver, 0)
+        }
         if declaration.params.any({ p => p.annotations != 0 }) {
             if declaration.params.len() > 255 { fail .Members }
             for j in 0..declaration.params.len() {

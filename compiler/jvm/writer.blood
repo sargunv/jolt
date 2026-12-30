@@ -212,6 +212,7 @@ priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: N
     }
     w.count(info.interfaces.len())?
     for interface in info.interfaces { w.constant(names, .Class(interface))? }
+    let before_members = w.pool.indices.len()
     w.members(mut names, info, annotations)?
     let count_at = w.body.len()
     w.body.push_u16_be(0)
@@ -232,7 +233,6 @@ priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: N
         w.finish(at)
         count += 1
     }
-    let before_nest = w.pool.indices.len()
     if w.nest(mut names, nests, info.name)? { count += 1 }
     if info.components is .Some(n) {
         let at = w.attribute(mut names, "Record")?
@@ -259,7 +259,7 @@ priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: N
         count += 1
     }
     if bootstrap { w.bootstrap_methods(mut names)?; count += 1 }
-    if w.inner_classes(mut names, nests, info, bootstrap, before_nest)? { count += 1 }
+    if w.inner_classes(mut names, nests, info, bootstrap, before_members)? { count += 1 }
     w.body.put_u16_be(count_at, count)
     let out = std.bytes.Bytes.new()
     out.push_u32_be(0xcafebabe)
@@ -436,22 +436,24 @@ priv fn enter_descriptor(names: Names, nests: Nests, mut entries: Map<Name, Inne
 // JVMS 4.7.6. Record each referenced inner class once, in pool order,
 // with its enclosing class first. A descriptor can also be the sole
 // reference to an inner type.
-priv fn Writer.inner_classes(mut w: Writer, mut names: Names, nests: Nests, info: ClassInfo, bootstrap: bool, before_nest: u64) -> bool fails { Limit } {
+priv fn Writer.inner_classes(mut w: Writer, mut names: Names, nests: Nests, info: ClassInfo, bootstrap: bool, before_members: u64) -> bool fails { Limit } {
     let entries: Map<Name, Inner> = Map.new()
     if !nests.inner.is_empty() {
         let keys = w.pool.indices.keys_view()
-        for key in keys[0..before_nest] {
+        for key in keys[0..before_members] {
             if key is .Class(name) { enter_inner(nests, mut entries, name) }
             if key is .NameAndType(_, descriptor) { enter_descriptor(names, nests, mut entries, descriptor) }
-            if key is .Utf8(descriptor) && w.annotation_types.contains(descriptor) {
-                enter_descriptor(names, nests, mut entries, descriptor)
-            }
         }
+        // ClassWriter enters the class scope after emitting bytecode
+        // and interfaces, before writing any member annotations.
         let direct: Vec<Name> = []
         push_children(nests, info.name, mut direct)
         while (try direct.pop()).ok() is .Some(name) { enter_inner(nests, mut entries, name) }
-        for key in keys[before_nest..keys.len()] {
+        for key in keys[before_members..keys.len()] {
             if key is .Class(name) { enter_inner(nests, mut entries, name) }
+            if key is .Utf8(descriptor) && w.annotation_types.contains(descriptor) {
+                enter_descriptor(names, nests, mut entries, descriptor)
+            }
         }
         for name in info.declared_types { enter_inner(nests, mut entries, name) }
     }
@@ -595,6 +597,7 @@ priv fn Writer.type_annotations(mut w: Writer, mut names: Names, store: Annotati
             match item.site {
                 .Field => w.body.push_byte(0x13)
                 .Return => w.body.push_byte(0x14)
+                .Receiver => w.body.push_byte(0x15)
                 .Local(pc, length, slot) => {
                     w.body.push_byte(0x40)
                     w.body.push_u16_be(1)

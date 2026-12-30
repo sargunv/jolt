@@ -96,7 +96,20 @@ priv struct Thrown {
 @derive(Copy, Eq)
 priv enum MethodRole { Ordinary, Anonymous, Implicit, Compact, Canonical, ObjectMethod, Accessor, AccessBridge, EnumValues, EnumLookup, EnumArray }
 
+// A receiver describes an existing instance. It consumes no argument
+// slot and doesn't participate in overload resolution or the descriptor.
+@derive(Copy)
+priv struct Receiver {
+    priv flags: u16
+    priv annotations: u32
+    priv ty: Type
+    priv type_pos: Position
+    priv pos: Position
+    priv qualifier: Option<(Name, Position)> = .None
+}
+
 priv struct MethodDecl {
+    priv receiver: Option<Receiver> = .None
     priv role: MethodRole = .Ordinary
     priv default_value: Option<u32> = .None
     priv annotations: u32 = 0

@@ -45,6 +45,9 @@ priv fn enter_annotations(mut ctx: Context, mut path: classpath.ClassPath) needs
                 .Method(i) => {
                     let method = decl.methods[i]
                     check_annotations(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut env, method.annotations)?
+                    if method.receiver is .Some(receiver) {
+                        check_annotations(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut env, receiver.annotations)?
+                    }
                     if method.role is .Implicit | .Compact { continue }
                     for param in method.params {
                         check_annotations(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut env, param.annotations)?
@@ -127,6 +130,9 @@ priv fn enter_annotations(mut ctx: Context, mut path: classpath.ClassPath) needs
             ann.targets = class.targets
         }
     }
+    for decl in ctx.classes {
+        check_declaration_targets(mut ctx.log, ctx.symbols, ctx.trees.annotations, decl)
+    }
 }
 
 // Resolve class annotations in the header scope. Their element values
@@ -142,8 +148,9 @@ priv fn resolve_annotation(mut symbols: Symbols, mut path: classpath.ClassPath, 
 
 // Local annotations are attributed in their lexical scope. Multiple
 // declarators of the same type share a single modifier list.
-priv fn check_local_annotations(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, list: u32)
+priv fn check_local_annotations(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, variable: Parameter)
     needs { std.sys.Fs } fails { classpath.Error } {
+    let list = variable.annotations
     if list == 0 { return }
     let index = list.to_u64() - 1
     if trees.annotations.entries[trees.annotations.lists[index][0].to_u64()].name_offset.is_none() { return }
@@ -156,6 +163,7 @@ priv fn check_local_annotations(mut symbols: Symbols, mut path: classpath.ClassP
             trees.annotations.entries[id.to_u64()].targets = class.targets
         }
     }
+    check_targets(mut log, symbols, trees.annotations, list, if variable.inferred { ON_LOCAL } else { ON_LOCAL | ON_TYPE_USE })
 }
 
 priv fn check_annotations(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,

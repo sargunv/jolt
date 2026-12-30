@@ -3,6 +3,17 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 class Uses {
+  @java.lang.annotation.Target(java.lang.annotation.ElementType.TYPE_USE)
+  @interface Checked {}
+
+  class Nested {
+    Nested(@Checked Uses Uses.this) {}
+  }
+
+  int length(@Checked Uses this, String input) {
+    return input.length();
+  }
+
   static <T> T apply(Function<String, T> function, String s) {
     return function.apply(s);
   }

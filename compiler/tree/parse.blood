@@ -971,6 +971,21 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
     for i in start..end {
         let param = t.slots[i].child
         if t.kind(param) == .Comma { continue }
+        if t.kind(param) == .ReceiverParameter {
+            let qualifier = t.child(param, .Qualifier)
+            let pos = p.position(t.child(param, if qualifier == .Empty { .ThisKeyword } else { .Dot }))
+            let node = t.child(param, .Type)
+            let receiver = Receiver {
+                flags: p.modifiers(mut ctx.log, param)
+                pos
+                type_pos: p.type_position(node)
+                ty: p.ty(mut ctx, node)
+                annotations: p.annotations(mut ctx, param)
+            }
+            if qualifier != .Empty { receiver.qualifier = .Some((p.identifier(qualifier, mut ctx.symbols.names), p.position(qualifier))) }
+            method.receiver = .Some(receiver)
+            continue
+        }
         if t.kind(param) != .FormalParameter {
             p.unsupported(mut ctx.log, param)
             continue
@@ -1375,7 +1390,7 @@ priv fn Parser.witnesses(p: Parser, mut ctx: Context, id: ExprId, list: jolt.Ele
 
 priv fn Parser.annotations(p: Parser, mut ctx: Context, item: jolt.Element) -> u32 {
     let t = p.tree
-    let list: jolt.Field = if t.kind(item) == .EnumConstant { .Annotations } else { .Modifiers }
+    let list: jolt.Field = if t.kind(item) is .EnumConstant | .ReceiverParameter { .Annotations } else { .Modifiers }
     let (a, b) = t.bounds(t.child(item, list))
     let ids: Vec<u32> = []
     for i in a..b {

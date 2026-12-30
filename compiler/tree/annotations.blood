@@ -130,7 +130,7 @@ priv fn element_target(name: str) -> u16 {
 }
 
 @derive(Copy)
-priv enum TypeSite { Field, Return, Parameter(u8), Local(u16, u16, u16) }
+priv enum TypeSite { Field, Return, Receiver, Parameter(u8), Local(u16, u16, u16) }
 
 @derive(Copy)
 priv struct TypeAnnotation {

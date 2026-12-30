@@ -80,7 +80,7 @@ test "member signatures queue sources early and superclasses are attributed befo
 
 test "invalid programs match javac diagnostics in order and location" {
     provide { std.sys.Host } {
-        for fixture in ["Assignment", "Boxed", "Inference", "Invocation", "Exceptions", "PreciseRethrow", "InitializerFailure", "Capture", "CaptureFlow", "Ambiguous", "Erasure", "Wildcards", "References", "Deferred", "Annotations", "Records", "Conditional", "Component", "Header", "Unrelated", "EnumClashes", "Iteration", "Bounds", "MemberTypes", "NestedNames", "Hierarchy", "Contracts", "Recursive", "UnsafeTest", "Overlapping", "Dominated", "Disjoint"] { check_diagnostics(["tests/compiler/errors/$fixture.java"], false)? }
+        for fixture in ["Assignment", "Boxed", "Inference", "Invocation", "Exceptions", "PreciseRethrow", "InitializerFailure", "Capture", "CaptureFlow", "Ambiguous", "Erasure", "Wildcards", "References", "Deferred", "Annotations", "Records", "Conditional", "Component", "Header", "Unrelated", "EnumClashes", "Iteration", "Bounds", "MemberTypes", "NestedNames", "Hierarchy", "Contracts", "Recursive", "UnsafeTest", "Overlapping", "Dominated", "Disjoint", "Receivers"] { check_diagnostics(["tests/compiler/errors/$fixture.java"], false)? }
     }
 }
 

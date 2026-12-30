@@ -50,7 +50,7 @@ priv fn attr_foreach(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
     let expr = expression(trees, iterable)
     let pos = if expr.kind is .ErasedRead(_) { expr.pos } else { expression_start(expr) }
     let v = loop_tree.variable
-    check_local_annotations(mut symbols, mut path, mut trees, mut log, mut env, v.annotations)?
+    check_local_annotations(mut symbols, mut path, mut trees, mut log, mut env, v)?
     if duplicate_local(symbols.nests, env, v.name) {
         duplicate_variable(mut log, symbols, env, v)
         return loop_tree.body

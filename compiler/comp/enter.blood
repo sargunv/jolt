@@ -193,12 +193,60 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
         }
         return result
     }
-    let simple = symbols.names.text(name)
     if symbols.classes.contains(owner) {
-        let text = class_text(symbols, owner)
+        let site = self_type(mut symbols, owner)
+        let text = type_text(symbols, site)
+        let simple = symbols.names.text(name)
         log.error(pos, "cant.resolve.location", "cannot find class $simple", "kindname.class, $simple, , , (compiler.misc.location: kindname.class, $text, null)")
-    } else { log.error(pos, "cant.resolve", "cannot find class $simple", "kindname.class, $simple, , ") }
+    } else {
+        let simple = symbols.names.text(name)
+        log.error(pos, "cant.resolve", "cannot find class $simple", "kindname.class, $simple, , ")
+    }
     ERROR
+}
+
+// MemberEnter.checkReceiver. An inner constructor names its enclosing
+// instance. A method names the instance of the declaring class.
+priv fn check_receiver(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, decl: ClassDecl,
+    method: MethodDecl, receiver: Receiver) needs { std.sys.Fs } fails { classpath.Error } {
+    check_flags(mut log, receiver.pos, receiver.flags, 0)
+    let pos = receiver.type_pos
+    let at = if symbols.types.sites.get_view((pos, receiver.ty.form)) is .Some(site) { site.open } else { pos }
+    let actual = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, receiver.ty, pos, .Some(decl.binary))?
+    let target = decl.binary
+    let available = method.flags & STATIC == 0
+    if receiver.qualifier is .Some((name, where)) {
+        let found = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, Type { base: .Class(name) }, where)?
+        let .Class(owner) = found.base else { return }
+        target = owner
+        let current = decl.binary
+        while current != target {
+            let .Some(parent) = enclosing_type(symbols.nests, current) else { available = false; break }
+            current = parent
+        }
+    }
+    if !available {
+        log.error(receiver.pos, "non-static.cant.be.ref", "non-static variable this cannot be referenced from a static context", "kindname.variable, this")
+    }
+    let ctor = symbols.names.text(method.name) == "<init>"
+    let owner = decl.binary
+    if ctor {
+        let .Some(inner) = symbols.nests.inner.lookup(owner) else {
+            log.error(receiver.pos, "receiver.parameter.not.applicable.constructor.toplevel.class", "a top-level constructor cannot have a receiver parameter")
+            return
+        }
+        owner = inner.owner
+    }
+    let expected = self_type(mut symbols, owner)
+    if actual != ERROR && actual != expected {
+        let key = if ctor { "incorrect.constructor.receiver.type" } else { "incorrect.receiver.type" }
+        log.error(at, key, "incorrect receiver type", "${type_text(symbols, expected)}, ${type_text(symbols, actual)}")
+    }
+    if available && target != owner {
+        let key = if ctor { "incorrect.constructor.receiver.name" } else { "incorrect.receiver.name" }
+        let named = self_type(mut symbols, target)
+        log.error(receiver.pos, key, "incorrect receiver name", "${type_text(symbols, expected)}, ${type_text(symbols, named)}")
+    }
 }
 
 priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut decl: ClassDecl)
@@ -250,6 +298,9 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
                         duplicate_parameter(mut log, symbols, decl, method.name, param.pos, param.name, "variable")
                     }
                     params.push(resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, param.ty, Position { file: decl.pos.file, offset: param.type_offset }, .Some(decl.binary))?)
+                }
+                if method.receiver is .Some(receiver) {
+                    check_receiver(mut symbols, mut path, mut log, decl, method, receiver)?
                 }
                 let result = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, method.result, Position { file: decl.pos.file, offset: method.result_offset }, .Some(decl.binary))?
                 let signature = method_descriptor(mut symbols.names, params, result)

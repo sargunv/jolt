@@ -147,6 +147,55 @@ priv fn check_class_bounds(mut symbols: Symbols, mut log: Diagnostics, decl: Cla
     move seen
 }
 
+// Check.validateAnnotations runs after all @Target declarations have
+// been attributed. A record component can contribute annotations to
+// its field, accessor and constructor parameter. Check it only once.
+priv fn check_declaration_targets(mut log: Diagnostics, symbols: Symbols, store: Annotations, decl: ClassDecl) {
+    let allowed = ON_TYPE | ON_TYPE_USE
+    if decl.flags & ANNOTATION != 0 { allowed |= ON_ANNOTATION }
+    check_targets(mut log, symbols, store, decl.annotations, allowed)
+    for def in decl.definitions {
+        match def {
+            .Field(i) => {
+                let field = decl.fields[i]
+                if i != 0 && decl.fields[i - 1].start == field.start { continue }
+                let targets = ON_FIELD | ON_TYPE_USE
+                if i < (decl.components ?? 0) { targets |= ON_COMPONENT | ON_PARAMETER | ON_METHOD }
+                check_targets(mut log, symbols, store, field.variable.annotations, targets)
+            }
+            .Method(i) => {
+                let method = decl.methods[i]
+                if method.role is .Implicit | .Accessor { continue }
+                let ctor = symbols.names.text(method.name) == "<init>"
+                let targets = if ctor { ON_CONSTRUCTOR | ON_TYPE_USE } else if method.result == VOID { ON_METHOD } else { ON_METHOD | ON_TYPE_USE }
+                check_targets(mut log, symbols, store, method.annotations, targets)
+                if method.receiver is .Some(receiver) {
+                    check_targets(mut log, symbols, store, receiver.annotations, ON_PARAMETER | ON_TYPE_USE, true)
+                }
+                if method.role == .Compact { continue }
+                for param in method.params {
+                    check_targets(mut log, symbols, store, param.annotations, ON_PARAMETER | ON_TYPE_USE)
+                }
+            }
+            .Member(_) | .Initializer(_, _) => {}
+        }
+    }
+}
+
+priv fn check_targets(mut log: Diagnostics, symbols: Symbols, store: Annotations, list: u32, allowed: u16, type_only: bool = false) {
+    if list == 0 { return }
+    for id in store.lists[list.to_u64() - 1] {
+        let ann = store.entries[id.to_u64()]
+        if ann.name_offset.is_some() || !symbols.classes.contains(ann.name) { continue }
+        if type_only && ann.targets & ON_TYPE_USE == 0 && (allowed == ON_TYPE_USE || ann.targets & allowed != 0) {
+            let text = class_text(symbols, ann.name)
+            log.error(ann.pos, "annotation.type.not.applicable.to.type", "annotation @$text is not applicable in this type context", move text)
+        } else if ann.targets & allowed == 0 {
+            log.error(ann.pos, "annotation.type.not.applicable", "annotation is not applicable to this kind of declaration")
+        }
+    }
+}
+
 priv fn check_has_main(mut log: Diagnostics, names: Names, class: ClassSymbol, pos: Position) {
     for method in class.methods {
         if method.flags & PRIVATE != 0 || names.text(method.name) != "main" || method.result != VOID { continue }
