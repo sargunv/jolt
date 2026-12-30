@@ -18,3 +18,10 @@ class MethodEntry {
         Object bad = MethodEntry.this;
     }
 }
+
+class Varargs {
+    int first() { return "bad"; }
+    @SafeVarargs Varargs() {}
+    @SafeVarargs void virtual(String... args) {}
+    @SafeVarargs private <T> void safe(T... args) {}
+}

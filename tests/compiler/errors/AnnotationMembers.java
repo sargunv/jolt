@@ -5,3 +5,14 @@
   String clone();
   Class<? extends Number> numeric() default String.class;
 }
+
+@interface RecursiveElement {
+  MoreElements nested();
+  int self(RecursiveElement this);
+  int getClass();
+}
+
+@interface MoreElements {
+  RecursiveElement[] root();
+  MoreElements[] entries();
+}

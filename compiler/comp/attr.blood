@@ -980,7 +980,6 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             log.error(decl.pos, "enum.types.not.extensible", "enum types cannot be extended")
         }
     }
-    check_annotation_contracts(mut symbols, mut path, mut log, trees.annotations, decl)?
     warn_strictfp(mut log, decl.pos, decl.flags)
     let overrides = check_overrides(mut symbols, mut path, mut log, trees.annotations, decl)?
     let .Some(class_index) = symbols.classes.index_of_opt(decl.binary) else { return }
@@ -1054,7 +1053,14 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         let method_id = MethodId { site: decl.binary, class: class_index, index: i }
         check_method_overrides(mut symbols, mut path, mut log, decl, trees.annotations, overrides, method_id)?
         let signature = symbols.classes.values_view()[class_index].methods[i]
-        check_varargs(mut log, symbols, trees.annotations, method, signature)
+        if decl.flags & ANNOTATION != 0 {
+            let param: Option<Position> = if !method.params.is_empty() { .Some(method.params[0].pos) }
+                else if method.receiver is .Some(receiver) { .Some(receiver.pos) } else { .None }
+            if param is .Some(pos) {
+                log.error(pos, "intf.annotation.members.cant.have.params", "annotation elements cannot have parameters")
+            }
+        }
+        check_varargs(mut log, symbols, trees.annotations, decl.binary, method, signature)
         // RecordPhase binds explicit accessors and constructors. Attr
         // validates them in declaration order, along with other methods.
         if decl.components is .Some(count) {
@@ -1064,6 +1070,9 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             } else if method.role != .Implicit && symbols.names.text(method.name) == "<init>" {
                 check_record_constructor(mut log, symbols, trees, decl, method, signature, fields[0..count])
             }
+        }
+        if decl.flags & ANNOTATION != 0 {
+            check_annotation_method(mut log, symbols, method, symbols.classes.values_view()[class_index], i)
         }
         if method.role is .Ordinary | .ExplicitAccessor(_) | .Canonical {
             check_type_use(mut log, symbols, Position { file: method.pos.file, offset: method.result_offset }, decl.binary, signature.result)
@@ -1124,8 +1133,12 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         check_thrown(mut symbols, mut path, mut trees.exceptions, [id], thrown, decl.methods[id.index].pos == decl.pos)?
     }
     check_constructors(mut log, symbols, trees, decl)
+    if decl.flags & ANNOTATION != 0 { check_annotation_cycle(mut symbols, mut log, decl) }
     log.suppressed = class_lint
     check_deprecated_annotation(mut log, decl.pos, symbols.classes.values_view()[class_index].deprecation)
+    if decl.flags & (INTERFACE | ANNOTATION) == INTERFACE {
+        check_functional_annotation(mut symbols, mut path, mut log, trees.annotations, decl)?
+    }
     if symbols.implicit.contains(decl.binary) {
         check_has_main(mut log, symbols.names, symbols.classes.values_view()[class_index], decl.pos)
     }

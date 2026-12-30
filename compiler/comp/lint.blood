@@ -116,14 +116,22 @@ priv fn mandatory_notes(mut log: Diagnostics, sources: [Source]) {
     }
 }
 
-priv fn check_varargs(mut log: Diagnostics, symbols: Symbols, store: Annotations, decl: MethodDecl, method: MethodSymbol) {
-    if !variable_arity(method) || reifiable(symbols, method.params[method.params.len() - 1]) { return }
+priv fn check_varargs(mut log: Diagnostics, symbols: Symbols, store: Annotations, owner: Name, decl: MethodDecl, method: MethodSymbol) {
+    let varargs = variable_arity(method)
     if decl.annotations != 0 {
         for id in store.lists[decl.annotations.to_u64() - 1] {
-            if symbols.names.text(store.entries[id.to_u64()].name) == "java/lang/SafeVarargs" { return }
+            if symbols.names.text(store.entries[id.to_u64()].name) != "java/lang/SafeVarargs" { continue }
+            let ctor = symbols.names.text(method.name) == "<init>"
+            if varargs && (ctor || method.flags & (STATIC | FINAL | PRIVATE) != 0) { return }
+            let reason = if varargs { "virtual.varargs" } else { "non.varargs.meth" }
+            let text = method_text(symbols, method)
+            if ctor { text = text.replace("<init>", class_text(symbols, owner)) }
+            log.error(decl.pos, "varargs.invalid.trustme.anno", "invalid SafeVarargs annotation on $text",
+                "java.lang.SafeVarargs, (compiler.misc.varargs.trustme.on.$reason: $text)")
+            return
         }
     }
-    note_unchecked(mut log, decl.pos)
+    if varargs && !reifiable(symbols, method.params[method.params.len() - 1]) { note_unchecked(mut log, decl.pos) }
 }
 
 // A call through a raw type is unchecked only when erasure changed a
