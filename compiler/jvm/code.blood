@@ -123,6 +123,7 @@ priv struct Code {
     priv locals: Vec<Type> = []
     priv stack: Vec<Type> = []
     priv depth: u16 = 0
+    priv temp_base: u16 = 0
     priv capture_base: u16 = 0
     priv mapping: Slots = Slots {}
     priv spill: Spill = Spill {}

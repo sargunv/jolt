@@ -251,6 +251,14 @@ priv fn Flow.value(mut f: Flow, mut log: Diagnostics, id: ExprId) {
                 f.expr(mut log, right)
             }
         }
+        .Let(defs, exec, value) => {
+            for i in defs.start..defs.end {
+                let init = f.trees.arguments[i.to_u64()]
+                f.expr(mut log, init)
+            }
+            if exec is .Some(store) { f.expr(mut log, store) }
+            f.expr(mut log, value)
+        }
         .ReadTarget(left) => {
             let target = expression(f.trees, left)
             if f.variable(target) is .Some(i) { f.read(mut log, target.pos, i) }

@@ -62,7 +62,7 @@ priv fn check_diagnostics(file: str, valid: bool) needs { std.sys.Fs, std.sys.Pr
 
 test "invalid programs match javac diagnostics in order and location" {
     provide { std.sys.Host } {
-        for fixture in ["Assignment", "Inference", "Exceptions", "InitializerFailure", "Capture", "Ambiguous", "Erasure", "Wildcards", "References", "Deferred", "Annotations", "Records", "Conditional", "Component", "Header", "Unrelated", "EnumClashes", "Iteration", "Bounds", "MemberTypes", "Contracts", "Recursive", "UnsafeTest", "Overlapping", "Dominated", "Disjoint"] { check_diagnostics("tests/compiler/errors/$fixture.java", false)? }
+        for fixture in ["Assignment", "Boxed", "Inference", "Exceptions", "InitializerFailure", "Capture", "Ambiguous", "Erasure", "Wildcards", "References", "Deferred", "Annotations", "Records", "Conditional", "Component", "Header", "Unrelated", "EnumClashes", "Iteration", "Bounds", "MemberTypes", "Contracts", "Recursive", "UnsafeTest", "Overlapping", "Dominated", "Disjoint"] { check_diagnostics("tests/compiler/errors/$fixture.java", false)? }
     }
 }
 

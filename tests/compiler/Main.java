@@ -24,6 +24,7 @@ public class Main {
     new Early().new Inner(7L);
     System.out.println(new Early.Child(new Early()).get());
     System.out.println(Updates.compute());
+    Updates.boxedUpdates();
     System.out.println(Refs.compute("method"));
     System.out.println(new Adapter().test());
     System.out.println(Compound.read(true) + Compound.read(false));

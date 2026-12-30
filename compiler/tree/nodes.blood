@@ -200,6 +200,8 @@ priv enum ExprKind {
     Concat(ExprId, ExprId)
     Assign(jolt.Kind, ExprId, ExprId)
     ReadTarget(ExprId)
+    Let(Arguments, Option<ExprId>, ExprId)
+    Temp(u16)
     Update(ExprId, i32, bool)
     Array(ArrayKind, Arguments, Option<Name>)
     Index(ExprId, ExprId)

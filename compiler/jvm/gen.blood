@@ -289,6 +289,23 @@ priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
         }
         .Super(_) => emit(mut code, 0x2a, 0, code.locals[0])?
         .Null => emit(mut code, 0x01, 0, Type { base: .Null })?
+        .Let(defs, exec, value) => {
+            let base = code.locals.len()
+            let previous = code.temp_base
+            code.temp_base = base.to_u16()
+            for init in arguments(trees, defs) {
+                emit_expr(mut code, mut pool, mut names, trees, init)?
+                let _ = store_temp(mut code, expression(trees, init).ty)?
+            }
+            if exec is .Some(store) { emit_discard(mut code, mut pool, mut names, trees, store)? }
+            emit_expr(mut code, mut pool, mut names, trees, value)?
+            code.temp_base = previous
+            code.locals.truncate(base)
+        }
+        .Temp(offset) => {
+            let slot = code.temp_base + offset
+            local_access(mut code, expr.ty, slot, false)?
+        }
         .ReadTarget(left) => load_target(mut code, mut pool, names, expression(trees, left))?
         .Update(_, _, _) | .Assign(_, _, _) => emit_assignment(mut code, mut pool, mut names, trees, expr, true)?
         .CaptureParam(offset) => {
@@ -371,6 +388,16 @@ priv fn emit_arguments(mut code: Code, mut pool: Pool, mut names: Names, trees: 
         consumed += slots(expression(trees, arg).ty)
     }
     consumed
+}
+
+priv fn emit_discard(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId) fails { Limit, Abrupt } {
+    let expr = expression(trees, id)
+    if expr.kind is .Update(_, _, _) | .Assign(_, _, _) {
+        emit_assignment(mut code, mut pool, mut names, trees, expr, false)?
+    } else {
+        emit_expr(mut code, mut pool, mut names, trees, id)?
+        drop_value(mut code, expr.ty)?
+    }
 }
 
 priv fn emit_receiver(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, target: Option<ExprId>, is_static: bool) fails { Limit, Abrupt } {
@@ -614,15 +641,7 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
             join_here(mut code, done)
             abrupt = !post_exit && done.is_empty()
         }
-        .Exec(id) => {
-            let expr = expression(trees, id)
-            if expr.kind is .Update(_, _, _) | .Assign(_, _, _) {
-                emit_assignment(mut code, mut pool, mut names, trees, expr, false)?
-            } else {
-                emit_expr(mut code, mut pool, mut names, trees, id)?
-                drop_value(mut code, expr.ty)?
-            }
-        }
+        .Exec(id) => emit_discard(mut code, mut pool, mut names, trees, id)?
         .ForEach(_) => fail .Code
         .Assert(_, _) | .Empty | .LocalClass(_) => {}
     }

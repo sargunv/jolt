@@ -124,7 +124,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 log.error(failure.pos, "prob.found.req", "incompatible lambda expression", lambda_reason(symbols, failure))
             }
         }
-        .Closure(_, _) | .ReadTarget(_) => return expr.ty
+        .Closure(_, _) | .ReadTarget(_) | .Let(_, _, _) | .Temp(_) => return expr.ty
         .Switch(index) => {
             let _ = attr_switch(mut symbols, mut path, mut trees, mut log, mut env, index, true, expected)?
             expr.ty = trees.switches[index.to_u64()].result
@@ -288,6 +288,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 let locals = env.locals.values_view_mut()
                 locals[index].assigned = true
             }
+            let stable = if op == .Assign { StableAddress {} } else { stable_address(trees, env, symbols.names, left) }
             let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, left, if op == .Assign { .Store } else { .Update })?
             let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, right, .Value, ty)?
             let destination = expression(trees, left).kind
@@ -328,6 +329,12 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     .UnsignedRShiftEq => .UnsignedRShift
                     _ => .Unknown
                 }
+                if unboxed(symbols.names, ty) != ty {
+                    expr.ty = ty
+                    expr = boxed_update(mut symbols, mut trees, mut log, mut env, expr, left, stable, access, operator, right)
+                    trees.expressions[id.index.to_u64()] = expr
+                    return expr.ty
+                }
                 let load = add_expr(mut trees, Expr { pos: expr.pos, ty, kind: .ReadTarget(left) })
                 let operation = Expr { pos: expr.pos, kind: .Binary(operator, load, right) }
                 binary(mut trees, mut log, mut symbols.names, mut operation, operator, load, right)
@@ -360,8 +367,17 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         .Update(operand, delta, prefix) => {
             check_writable(mut log, symbols.names, env, expression(trees, operand))
+            let stable = stable_address(trees, env, symbols.names, operand)
             expr.ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand, .Update)?
-            if trees.field_accesses.remove(operand) is .Some(plan) && numeric(expr.ty) {
+            let access = trees.field_accesses.remove(operand)
+            if reference(expr.ty) && numeric(unboxed(symbols.names, expr.ty)) && expression(trees, operand).kind is .Local(_) | .Field(_, _) | .Index(_, _) {
+                let one = add_expr(mut trees, Expr { pos: expr.pos, ty: INT, kind: .Literal(.Integer(1)) })
+                let op: jolt.Kind = if delta > 0 { .Plus } else { .Minus }
+                expr = boxed_update(mut symbols, mut trees, mut log, mut env, expr, operand, stable, access, op, one)
+                trees.expressions[id.index.to_u64()] = expr
+                return expr.ty
+            }
+            if access is .Some(plan) && numeric(expr.ty) {
                 let field = expression(trees, operand)
                 let call = field_accessor(mut symbols, mut trees, mut log, mut env, expr.pos, field, plan, .Update(delta, prefix), .None)
                 trees.expressions[id.index.to_u64()] = call
