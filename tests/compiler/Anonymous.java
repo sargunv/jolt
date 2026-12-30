@@ -1,4 +1,18 @@
 class Anonymous {
+  void checkOwner() {
+    class Local {
+      Anonymous owner() { return Anonymous.this; }
+    }
+    class Child extends Anonymous {
+      void check() {
+        java.util.function.Supplier<Local> factory = Local::new;
+        assert new Local() {}.owner() == Anonymous.this;
+        assert factory.get().owner() == Anonymous.this;
+      }
+    }
+    new Child().check();
+  }
+
   interface Source<T> {
     T read();
   }
@@ -55,6 +69,7 @@ class Anonymous {
   }
 
   static int run(int n) {
+    new Anonymous().checkOwner();
     assert factory().get(new Factory.Key(n)) == n;
     assert label().read().length() == 5;
     assert inferred("ok").equals("ok");

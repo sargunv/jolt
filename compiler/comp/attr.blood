@@ -971,7 +971,7 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         }
         check_identity_call(mut log, symbols, trees, method.id, id, call.explicit, args, params)
         if anonymous is .Some(child) {
-            let body = AnonymousBody { child, selected: method.id, implements, diamond: diamond_open, qualified: target is .New(_, .Some(_), _) }
+            let body = AnonymousBody { child, selected: method.id, implements, diamond: diamond_open, implicit, qualified: target is .New(_, .Some(_), _) }
             // ArgumentAttr uses the inferred base for overload selection.
             // Enter the body once its target has fixed the class arguments.
             if argument && diamond && trees.partial_calls.contains(id) {

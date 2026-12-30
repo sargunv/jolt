@@ -405,11 +405,12 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     check_function(mut symbols, mut path, mut log, env, sam, pos)?
     let function_type = sam.ty
     let constructor = symbols.names.text(name) == "<init>"
+    let implicit: Option<Name> = .None
     if constructor && !check_class_type(mut log, symbols, expression(trees, receiver).pos, site, true, true) { return error }
     if constructor && site.rank == 0 && site.base is .Class(owner) {
         if !instantiable(mut log, symbols, expression(trees, receiver).pos, owner, false) { return error }
         let before = log.errors
-        let _ = resolve_enclosing(mut symbols, mut path, mut log, env, owner, pos)?
+        implicit = resolve_enclosing(mut symbols, mut path, mut log, env, owner, pos)?
         if log.errors != before { return error }
     }
     let call = call_site(mut symbols, mut path, mut log, trees, env, id, pos, site, function_type.result)?
@@ -529,7 +530,7 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     }
     if adapter {
         let value = reference_adapter(mut symbols, mut path, mut trees, mut log, mut env, pos, move sam,
-            selected, receiver, arg, name, constructor)?
+            selected, receiver, arg, name, constructor, implicit)?
         value.unchecked_result = unchecked_result
         return value
     }

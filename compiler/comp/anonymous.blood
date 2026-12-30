@@ -101,6 +101,7 @@ priv struct AnonymousBody {
     priv selected: MethodId
     priv implements: bool
     priv diamond: Option<u32>
+    priv implicit: Option<Name>
     priv qualified: bool
 }
 
@@ -187,15 +188,15 @@ priv fn attr_anonymous(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     }
     let method = method_at(symbols.classes.values_view(), selected)
     let params: Vec<Type> = []
-    let enclosing = enclosing_type(symbols.nests, parent.owner)
     if qualified && actual.start < actual.end { params.push(expression(trees, trees.arguments[actual.start.to_u64()]).ty) }
     for ty in method.params { params.push(substitute(mut symbols.types, bindings, ty)) }
     let descriptor = method_descriptor(mut symbols.names, params, VOID)
     let start = trees.arguments.len().to_u32()
     let slot: u16 = if constant { 3 } else if outer.is_some() { 2 } else { 1 }
-    if !qualified && enclosing is .Some(owner) {
+    // Use the receiver chosen at the creation site. A local superclass
+    // needs its lexical enclosing instance even inside a subtype.
+    if definition.implicit is .Some(scope) {
         let ctor = Env { owner: binary, package: env.package, constructor: true, is_static: false, result: VOID }
-        let scope = enclosing_subclass(mut symbols, mut path, binary, owner)?
         let arg = enclosing_instance(mut symbols, mut trees, mut log, mut ctor, scope, pos)
         trees.arguments.push(arg)
     }
