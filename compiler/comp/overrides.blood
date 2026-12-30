@@ -224,6 +224,7 @@ priv fn signature_clash(mut symbols: Symbols, mut log: Diagnostics, pos: Positio
         "$first, $second")
 }
 
+@derive(Copy)
 priv enum OverrideResult { Clash, Incompatible(Type, Type), Unchecked, Compatible }
 
 // MethodSymbol.overrides requires a substitutable result for

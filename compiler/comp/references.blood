@@ -469,8 +469,8 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         } else if resolution is .Ambiguous(left, right) {
             let (_, details) = ambiguity(symbols, name, left, right)
             "(compiler.misc.ref.ambiguous: $details)"
-        } else if resolution is .WrongKind(id) {
-            reference_kind_reason(symbols, id, bound)
+        } else if resolution is .WrongKind(method) {
+            reference_kind_reason(symbols, method, bound)
         } else if constructor && site.rank != 0 {
             let params = function_type.params
             let reason = if params.len() == 1 {

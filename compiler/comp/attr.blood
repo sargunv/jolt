@@ -785,10 +785,10 @@ priv fn attr_select(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
 }
 
 priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut env: Env, id: ExprId, usage: Use, target: ConstructorTarget, args: Arguments, expected: Type) -> Type
+    mut env: Env, id: ExprId, usage: Use, target: ConstructorTarget, source_args: Arguments, expected: Type) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     let expr = expression(trees, id)
-    let nonnull = target is .New(_, .Some(id), _) | .Super(.Some(id)) && direct_receiver(expression(trees, id))
+    let nonnull = target is .New(_, .Some(qualifier), _) | .Super(.Some(qualifier)) && direct_receiver(expression(trees, qualifier))
     let site = ERROR
     let type_pos = expr.pos
     let applied = expr.pos
@@ -874,9 +874,9 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
                 "$text, (compiler.misc.$reason: $text)")
             invalid_application = true
         }
-    } else if implements && type_arguments(symbols.types, site) is .Some(args) {
+    } else if implements && type_arguments(symbols.types, site) is .Some(type_args) {
         let params = applied_parameters(symbols, owner)
-        invalid_application = (params.end - params.start).to_u64() != args.len()
+        invalid_application = (params.end - params.start).to_u64() != type_args.len()
     }
     // An erroneous applied type recovers as an anonymous superclass.
     // TypeEnter checks the original declaration in the extends clause.
@@ -916,8 +916,8 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         if expr.start != std.u32.MAX && symbols.classes.get_view(env.owner) is .Some(class) && class.flags & ENUM != 0 {
             log.error(expression_start(expr), "call.to.super.not.allowed.in.enum.ctor", "call to super not allowed in enum constructor")
         }
-        enum_arguments(mut trees, mut symbols.names, expr.pos, args, .None)
-    } else { args }
+        enum_arguments(mut trees, mut symbols.names, expr.pos, source_args, .None)
+    } else { source_args }
     let params = attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)?
     if invalid_outer { return ERROR }
     let call = call_site(mut symbols, mut path, mut log, trees, env, id, expr.pos, site, expected)?

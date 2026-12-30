@@ -42,6 +42,7 @@ priv fn loop_call(mut trees: Trees, mut names: Names, pos: Position, receiver: E
     add_expr(mut trees, Expr { pos, kind: .Invoke(.Some(receiver), method, args), ty })
 }
 
+@derive(Copy)
 priv struct Iteration {
     priv element: Type
     priv iterator: Option<Member> = .None
@@ -166,11 +167,11 @@ priv fn lower_foreach(mut symbols: Symbols, mut path: classpath.ClassPath, mut t
         let length = add_expr(mut trees, Expr { pos, kind: .Length(array), ty: INT })
         let limit = loop_temp(mut trees, mut setup, slot + 1, pos, temp, length)
         let zero = add_expr(mut trees, Expr { pos, kind: .Literal(.Integer(0)), ty: INT })
-        let index = loop_temp(mut trees, mut setup, slot + 2, pos, temp, zero)
-        let condition = add_expr(mut trees, Expr { pos, kind: .Binary(.Lt, index, limit), ty: BOOLEAN })
-        let update = add_expr(mut trees, Expr { pos, kind: .Update(index, 1, false), ty: INT })
+        let counter = loop_temp(mut trees, mut setup, slot + 2, pos, temp, zero)
+        let condition = add_expr(mut trees, Expr { pos, kind: .Binary(.Lt, counter, limit), ty: BOOLEAN })
+        let update = add_expr(mut trees, Expr { pos, kind: .Update(counter, 1, false), ty: INT })
         steps.push(Statement { pos, kind: .Exec(update) })
-        let value = add_expr(mut trees, Expr { pos: expr.pos, kind: .Index(array, index), ty: info.element })
+        let value = add_expr(mut trees, Expr { pos: expr.pos, kind: .Index(array, counter), ty: info.element })
         (condition, value)
     }
     // Attr already checked the element against the variable. An iterator

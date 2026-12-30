@@ -1264,8 +1264,8 @@ priv fn constant_refs(mut pool: Pool, names: Names, trees: Trees, refs: Option<R
         return
     }
     let pending: Vec<Reference> = [root]
-    while (try pending.pop()).ok() is .Some(refs) {
-        match refs {
+    while (try pending.pop()).ok() is .Some(reference) {
+        match reference {
             .Owner(name) => { let _ = pool.put(names, .Class(name))? }
             .Operands(a, b) => {
                 if trees.constant_refs.lookup(b) is .Some(right) { pending.push(right) }

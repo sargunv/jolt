@@ -97,6 +97,7 @@ priv fn alternative_guard(mut trees: Trees, mut log: Diagnostics, alternatives: 
     result
 }
 
+@derive(Copy)
 priv struct CaseBindings {
     priv named: bool = false
     priv guard: bool = false

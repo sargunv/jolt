@@ -251,9 +251,9 @@ priv fn resolve_type_tree(mut symbols: Symbols, mut path: classpath.ClassPath, m
                 }
                 if !check_intersection(symbols, mut log, pos, bounds, loc.positions) { return ERROR }
                 let base = bounds[0].base
-                let ty = Type { base, form: intern_form(mut symbols.types, .Intersection(move bounds)) }
-                check_intersection_members(mut symbols, mut path, mut log, pos, ty)?
-                return ty
+                let intersection = Type { base, form: intern_form(mut symbols.types, .Intersection(move bounds)) }
+                check_intersection_members(mut symbols, mut path, mut log, pos, intersection)?
+                return intersection
             }
             .Variable(index) => {
                 let simple = symbols.types.variables[index.to_u64()].name

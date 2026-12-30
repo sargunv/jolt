@@ -115,21 +115,18 @@ priv fn conditional_type(mut symbols: Symbols, mut path: classpath.ClassPath, tr
     // one narrow type can qualify, so this needs at most two scans.
     let narrow = ERROR
     let promoted = ERROR
-    let primitives = true
     for id in arms {
         let ty = expression(trees, id).ty
         if ty == ERROR { return ERROR }
         let value = unboxed(symbols.names, ty)
         if !primitive(value) || promoted != ERROR && (value == BOOLEAN) != (promoted == BOOLEAN) {
-            primitives = false
             break
         }
         if value.base is .Byte | .Short | .Char { narrow = value }
         promoted = if promoted == ERROR || promoted == value { value }
             else if promoted.base is .Short | .Byte && value.base is .Short | .Byte { Type { base: .Short } }
             else { promote(promoted, value) }
-    }
-    if primitives {
+    } else {
         if narrow != ERROR && arms.all({ id =>
             let e = expression(trees, id)
             unboxed(symbols.names, e.ty) == narrow || e.ty == INT && fits(e, narrow)
@@ -299,6 +296,7 @@ priv fn unchecked_conversion(mut symbols: Symbols, mut path: classpath.ClassPath
 
 // JLS 5.2. Checking a constant case label or a speculative lambda
 // result must not insert conversions into the expression tree.
+@derive(Copy)
 priv enum AssignmentConversion { Direct, BoxOrUnbox, NarrowAndBox(Type), Invalid }
 
 priv fn assignment_conversion(mut symbols: Symbols, mut path: classpath.ClassPath, expr: Expr, to: Type)
@@ -385,6 +383,7 @@ priv fn convertible(mut symbols: Symbols, mut path: classpath.ClassPath, source:
     true
 }
 
+@derive(Copy)
 priv struct ConversionStep {
     priv source: Type
     priv target: Type

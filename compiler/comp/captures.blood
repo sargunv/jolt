@@ -87,6 +87,7 @@ priv struct FreeSlot {
 // checks arguments first and can defer an entire lambda. Order by first
 // source use within the class or lambda. Several synthetic reads at one
 // creation site use the captured declaration's parameter order.
+@derive(Copy)
 priv struct CaptureSlot {
     priv first: (u32, u64)
     priv width: u16

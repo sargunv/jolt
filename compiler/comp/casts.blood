@@ -67,6 +67,7 @@ priv fn skip_type_vars(mut types: Types, source: Type) -> Type {
 
 // JLS 5.5. Both a cast and a pattern use the same conversion test.
 // A cast from Object to int checks for Integer before unboxing.
+@derive(Copy)
 priv enum CastConversion { Direct, Reference, BoxOrUnbox, NarrowAndUnbox(Type), Invalid }
 
 priv fn cast_conversion(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, target: Type) -> CastConversion

@@ -854,9 +854,9 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         let reference = expression(trees, arg)
         let .MethodReference(receiver, member) = reference.kind else { continue }
         let site = expression(trees, receiver).ty
-        let .Class(owner) = site.base else { continue }
+        let .Class(receiver_class) = site.base else { continue }
         let lookup = call_site(mut symbols, mut path, mut log, trees, env, arg, reference.pos, site, ERROR)?
-        let (key, _, detail) = lookup_diagnostic(mut symbols, mut path, reference.pos, owner, member, lookup, [], [], [], trees, .None, env)?
+        let (key, _, detail) = lookup_diagnostic(mut symbols, mut path, reference.pos, receiver_class, member, lookup, [], [], [], trees, .None, env)?
         log.error(reference.pos, "invalid.mref", "missing method in reference", "kindname.method, (compiler.misc.$key: $detail)")
         return .None
     }

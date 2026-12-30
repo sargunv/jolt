@@ -84,6 +84,7 @@ priv fn register_closure(mut symbols: Symbols, mut trees: Trees, owner: Name, ta
 // Each capturing class has one synthetic method. Its string switch
 // groups overloads by implementation name, then checks all remaining
 // linkage fields before rebuilding the original invokedynamic call.
+@derive(Copy)
 priv struct Deserializer {
     priv pos: Position
     priv parameter: ExprId

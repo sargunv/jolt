@@ -166,8 +166,8 @@ priv fn resolve_self(mut log: Diagnostics, symbols: Symbols, pos: Position, owne
     let blocked = is_static
     while current != target {
         let .Some(inner) = symbols.nests.inner.lookup(current) else {
-            let name = class_text(symbols, target)
-            log.error(pos, "not.encl.class", "$name is not an enclosing class", move name)
+            let enclosing = class_text(symbols, target)
+            log.error(pos, "not.encl.class", "$enclosing is not an enclosing class", move enclosing)
             return false
         }
         blocked = blocked || inner.static_context || inner.flags & STATIC != 0

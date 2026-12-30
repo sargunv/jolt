@@ -659,10 +659,10 @@ priv fn flow(mut log: Diagnostics, mut facts: FlowFacts, symbols: Symbols, trees
                 let field = class.fields[j]
                 if field.flags & FINAL == 0 || field.initialized || (field.flags & STATIC != 0) != shared { continue }
                 let v = decl.fields[j].variable
-                let index = f.track(v, false)
-                f.variables[index].origin = .Field
-                f.declarations.insert(v.pos, index)
-                f.fields.insert(v.name, index)
+                let variable = f.track(v, false)
+                f.variables[variable].origin = .Field
+                f.declarations.insert(v.pos, variable)
+                f.fields.insert(v.name, variable)
             }
         }
         f.inherit(outer, method.role != .Anonymous)

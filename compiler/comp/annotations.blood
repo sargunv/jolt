@@ -458,8 +458,8 @@ priv fn check_annotation(mut symbols: Symbols, mut path: classpath.ClassPath, mu
         let value = trees.annotations.entries[index].pairs[0].value
         if trees.annotations.values[value.to_u64()] is .Array(_, ids) {
             let targets = 0u16
-            for id in ids {
-                let .Enum(_, key, at) = trees.annotations.values[id.to_u64()] else { continue }
+            for element in ids {
+                let .Enum(_, key, at) = trees.annotations.values[element.to_u64()] else { continue }
                 let target = element_target(symbols.names.text(key))
                 if targets & target != 0 {
                     trees.annotations.validation.push(Diagnostic { severity: .Error, position: .Some(at),

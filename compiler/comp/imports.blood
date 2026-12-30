@@ -353,6 +353,7 @@ priv fn finish_imports(mut log: Diagnostics, symbols: Symbols, classes: [ClassDe
     }
 }
 
+@derive(Copy)
 priv struct NamedImport {
     priv pos: Position
     priv simple: Name

@@ -168,7 +168,7 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
     }
     trees.exception_regions[section].body = env.thrown.len()
     for j in 0..trees.tries[i].catches.len() {
-        let pos = trees.tries[i].catches[j].pos
+        let catch_pos = trees.tries[i].catches[j].pos
         let param = trees.tries[i].catches[j].parameter
         attribute_annotations(mut symbols, mut path, mut trees, mut log, mut env, param.annotations, ON_PARAMETER | ON_TYPE_USE, .Variable(param.name))?
         let multi = trees.tries[i].catches[j].alternatives.len() > 1
@@ -209,7 +209,7 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
         // bound of all alternatives, including shared interfaces.
         let common = least_upper_bound(mut symbols, mut path, alternatives)?
         trees.tries[i].catches[j].parameter.ty = common
-        if env.slot == std.u16.MAX { log.error(pos, "limit.locals", "too many local variables"); break }
+        if env.slot == std.u16.MAX { log.error(catch_pos, "limit.locals", "too many local variables"); break }
         trees.tries[i].catches[j].slot = env.slot
         let duplicate = duplicate_local(symbols.nests, env, param.name)
         if duplicate { duplicate_variable(mut log, symbols, env, param) }
@@ -370,7 +370,7 @@ priv fn ExceptionFlow.scan_try(mut f: ExceptionFlow, mut symbols: Symbols, mut p
         let arm = f.trees.tries[i].catches[j]
         let param = arm.parameter.pos
         let assigned = f.reassigned.contains(param)
-        let start = caught.len()
+        let first = caught.len()
         for item in arm.alternatives {
             if item.ty == ERROR { continue }
             check_catch(mut symbols, mut path, mut log, item, caught, raised)?
@@ -379,9 +379,9 @@ priv fn ExceptionFlow.scan_try(mut f: ExceptionFlow, mut symbols: Symbols, mut p
         if !assigned {
             let remaining: Vec<Type> = []
             for ty in raised {
-                if !covered(mut symbols, mut path, ty, caught[0..start])? { remaining.push(ty) }
+                if !covered(mut symbols, mut path, ty, caught[0..first])? { remaining.push(ty) }
             }
-            let precise = intersect_thrown(mut symbols, mut path, caught[start..caught.len()], remaining)?
+            let precise = intersect_thrown(mut symbols, mut path, caught[first..caught.len()], remaining)?
             f.precise.insert(param, move precise)
         }
         // Captured catch parameters retain their precise types
