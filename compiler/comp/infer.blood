@@ -237,3 +237,22 @@ priv fn incorporate(mut symbols: Symbols, mut path: classpath.ClassPath, params:
     }
 }
 
+
+// ArgumentAttr.ResolvedMethodType. A nested call may still have
+// inference variables in its result. Each overload supplies a target,
+// without attributing the invocation or its arguments a second time.
+priv fn complete_result(mut symbols: Symbols, mut path: classpath.ClassPath, params: Parameters, result: Type, expected: Type) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let projected = result
+    if expected.base is .Class(owner) && expected.form != 0 && type_arguments(symbols.types, result).is_some() {
+        projected = as_super(mut symbols, mut path, result, owner)?
+    }
+    let bindings = Bindings {}
+    infer_type(mut symbols.names, symbols.types, params, projected, expected, mut bindings)
+    for i in 0..bindings.values.len() {
+        let index = bindings.values.keys_view()[i]
+        let value = bindings.values.values_view()[i]
+        if violated_bound(mut symbols, mut path, bindings, index, value)?.is_some() { return ERROR }
+    }
+    substitute(mut symbols.types, bindings, result)
+}

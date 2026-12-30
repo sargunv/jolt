@@ -65,6 +65,18 @@ class Producers {
 }
 
 class Failures {
+  static String read(java.util.Optional<String> value) throws java.io.IOException {
+    return value.orElseThrow(java.io.IOException::new);
+  }
+
+  static String missing() {
+    try {
+      return read(java.util.Optional.empty());
+    } catch (java.io.IOException failure) {
+      return "empty";
+    }
+  }
+
   static <E extends Exception> void raise(java.util.function.Supplier<E> error) throws E {
     throw error.get();
   }

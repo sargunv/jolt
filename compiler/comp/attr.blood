@@ -82,7 +82,7 @@ priv fn missing_member(mut log: Diagnostics, names: Names, pos: Position, kind: 
 }
 
 @derive(Copy, Eq)
-priv enum Use { Value, Store, Receiver, Discard }
+priv enum Use { Value, Argument, Store, Receiver, Discard }
 
 priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, id: ExprId, usage: Use = .Value, expected: Type = ERROR) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
@@ -677,6 +677,14 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                         let wildcard = intern_form(mut symbols.types, .Wildcard(.Extends, bound))
                         result.form = intern_form(mut symbols.types, .Applied([Type { base: .Class(declaring.name), form: wildcard }]))
                     }
+                    if usage == .Argument && call.explicit.is_empty() && result.form != 0 {
+                        let params = declaring.methods[method.id.index].type_params
+                        if params.start != params.end {
+                            let open: Vec<u32> = []
+                            free_variables(symbols.types, params, result, mut open)
+                            if !open.is_empty() { trees.partial_calls.insert(id, params) }
+                        }
+                    }
                     expr = specialized_read(mut trees, expr, result)
                 }
             }
@@ -1097,7 +1105,7 @@ priv fn attr_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             }
             params.push(ERROR)
         }
-        else { params.push(attr_expr(mut symbols, mut path, mut trees, mut log, mut env, arg)?) }
+        else { params.push(attr_expr(mut symbols, mut path, mut trees, mut log, mut env, arg, .Argument)?) }
     }
     params
 }
