@@ -131,20 +131,7 @@ priv fn function_argument(mut symbols: Symbols, mut path: classpath.ClassPath, m
             site = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
             unbound = expression(trees, receiver).kind is .Type(_)
         }
-        let .Some(id) = exact_reference(mut symbols, mut path, site, name)? else { return info }
-        let owner = symbols.classes.keys_view()[id.class]
-        let bindings = member_bindings(mut symbols, mut path, site, owner)?
-        let method = method_at(symbols.classes.values_view(), id)
-        let constructor = symbols.names.text(name) == "<init>"
-        if !constructor && method.flags & STATIC == 0 && unbound { info.inputs.push(site) }
-        let ty = instantiate(mut symbols.types, method, bindings)
-        for input in ty.params { info.inputs.push(input) }
-        info.exact = true
-        info.method = true
-        info.thrown = move ty.thrown
-        info.referent = if constructor { site } else { ty.result }
-        info.accepts_value = info.referent != VOID
-        return info
+        return exact_reference(mut symbols, mut path, trees, env.owner, site, name, unbound, qualifier.kind is .Super(_))?
     }
     let .Lambda(index) = expr.kind else { return info }
     let lambda = trees.lambdas[index.to_u64()]

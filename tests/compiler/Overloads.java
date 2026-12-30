@@ -17,6 +17,16 @@ class Overloads {
 }
 
 class Specificity {
+  interface Size { int size(); }
+  interface Metric { int size(); }
+  interface Both extends Size, Metric {}
+  interface Counter<T> { int count(T value); }
+  interface StringCounter extends Counter<String> { int count(String value); }
+
+  static int measure(Both size, StringCounter counter) {
+    return pick(size::size) + length(counter::count);
+  }
+
   interface Whole {
     int get();
   }
@@ -63,6 +73,7 @@ class Specificity {
       return number;
     });
     assert result == 1.5;
+    assert measure(() -> 38, String::length) == 42;
     assert value(() -> 42) == 42;
     assert length(String::length) == 4;
     assert pick(flag ? "abc"::length : () -> 7) == 7;

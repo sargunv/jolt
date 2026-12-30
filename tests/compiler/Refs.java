@@ -1,6 +1,11 @@
 import java.util.function.*;
 class Refs {
     static class Text extends java.util.ArrayList<String> {}
+    interface ArrayMaker { Object make(int count); }
+    interface Strings { String[] make(int count); }
+    static int create(ArrayMaker maker) { return -1; }
+    static int create(Strings maker) { return maker.make(5).length; }
+    static int create(Supplier<String[]> maker) { return maker.get().length; }
     interface Len { int length(String s); }
     interface Build { Refs make(); }
     static int twice(int value) { return value * 2; }
@@ -12,6 +17,9 @@ class Refs {
         Text text = new Text();
         text.add(value);
         assert get.apply(text, 0) == value;
+        String[] values = {value};
+        assert create(String[]::new) == 5;
+        assert create(values::clone) == 1;
         Len len = String::length;
         IntSupplier size = value::length;
         Build build = Refs::new;

@@ -117,7 +117,7 @@ priv fn function_descriptor(mut symbols: Symbols, mut path: classpath.ClassPath,
     } else { pending.push(target) }
     let roots = pending.len()
     let seen: Set<Name> = Set.new()
-    let members: Map<(Name, Name), Vec<MethodId>> = Map.new()
+    let members: Map<Name, Vec<MethodId>> = Map.new()
     let serializable = false
     let object = symbols.names.intern("java/lang/Object")
     let weaker: Option<(MethodId, MethodId)> = .None
@@ -139,7 +139,7 @@ priv fn function_descriptor(mut symbols: Symbols, mut path: classpath.ClassPath,
         for i in 0..class.methods.len() {
             let method = class.methods[i]
             if method.flags & (STATIC | PRIVATE | SYNTHETIC) != 0 { continue }
-            let signature = (method.name, method.parameter_key)
+            let name = method.name
             let id = MethodId { site: owner, class: index, index: i }
             if matching_method(symbols, object, method) is .Some(base) {
                 // JLS 9.8 excludes public Object methods. A protected
@@ -148,8 +148,8 @@ priv fn function_descriptor(mut symbols: Symbols, mut path: classpath.ClassPath,
                 if method_at(symbols.classes.values_view(), base).flags & PUBLIC != 0 { continue }
                 if method.flags & ABSTRACT == 0 { weaker = .Some((base, id)) }
             }
-            if members.index_of_opt(signature) is .Some(n) { let groups = members.values_view_mut(); groups[n].push(id) }
-            else { members.insert(signature, [id]) }
+            if members.index_of_opt(name) is .Some(n) { let groups = members.values_view_mut(); groups[n].push(id) }
+            else { members.insert(name, [id]) }
         }
     }
     let declaration = if intersection {
@@ -163,11 +163,20 @@ priv fn function_descriptor(mut symbols: Symbols, mut path: classpath.ClassPath,
         Type { base: target.base, form: intern_form(mut symbols.types, .Intersection(move bounds)) }
     } else if target.base is .Class(owner) { self_type(mut symbols, owner) } else { return .Invalid }
     let abstracts: Vec<MethodId> = []
+    let derived: Map<(Name, Name), bool> = Map.new()
     for group in members.values_view() {
         for id in group {
             if method_at(symbols.classes.values_view(), id).flags & ABSTRACT == 0 { continue }
+            // Types.findDescriptorInternal. A subinterface can override
+            // a generic declaration with a different erased descriptor.
+            // Its own bridge handles that signature at run time.
             let overridden = for other in group {
-                if other.site != id.site && convertible(mut symbols, mut path, Type { base: .Class(other.site) }, Type { base: .Class(id.site) })? { break true }
+                if !more_derived(symbols, mut derived, other.site, id.site) { continue }
+                let site = member_bindings(mut symbols, mut path, declaration, other.site)?
+                let parent = member_bindings(mut symbols, mut path, declaration, id.site)?
+                let classes = symbols.classes.values_view()
+                let rename = Bindings {}
+                if subsignature(mut symbols.types, method_at(classes, other), site, method_at(classes, id), parent, mut rename) { break true }
             } else { false }
             if overridden { continue }
             abstracts.push(id)

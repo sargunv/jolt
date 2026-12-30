@@ -330,7 +330,7 @@ priv fn deferred(kind: ExprKind) -> bool {
 }
 
 @derive(Copy, Eq)
-priv enum Phase { Strict, Loose, Variable }
+priv enum Phase { Any, Strict, Loose, Variable }
 
 // A lambda or method reference inside a poly expression gets the
 // invocation parameter type just as it would as a direct argument.
@@ -439,16 +439,21 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: T
         return .Mismatch(actual[i], formal)
     }
     if expanded && actual.len() + 1 < n { return .Arity }
-    let owner = symbols.classes.keys_view()[id.class]
-    let flags = method_at(symbols.classes.values_view(), id).flags
-    // JLS 6.6.2.2 permits super(...) even across package boundaries.
-    if !member_accessible(symbols, caller, call.receiver, owner, flags) {
-        if flags & PROTECTED == 0 { return .Hidden }
-        if !call.super_call && (symbols.names.text(method_at(symbols.classes.values_view(), id).name) == "<init>" ||
-            protected_scope(mut symbols, mut path, caller, owner, id.site, flags)?.is_none()) { return .Hidden }
-    }
+    if !method_accessible(mut symbols, mut path, caller, call.receiver, id, call.super_call)? { return .Hidden }
     entry.unchecked = unchecked
     .Applicable
+}
+
+priv fn method_accessible(mut symbols: Symbols, mut path: classpath.ClassPath, caller: Name, site: Type,
+    id: MethodId, super_call: bool) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    let owner = symbols.classes.keys_view()[id.class]
+    let method = method_at(symbols.classes.values_view(), id)
+    let flags = method.flags
+    if member_accessible(symbols, caller, site, owner, flags) { return true }
+    if flags & PROTECTED == 0 { return false }
+    // JLS 6.6.2.2 permits super(...) even across package boundaries.
+    super_call || symbols.names.text(method.name) != "<init>" &&
+        protected_scope(mut symbols, mut path, caller, owner, id.site, flags)?.is_some()
 }
 
 priv fn signature_parameter(entry: Candidate, i: u64, expanded: bool) -> Type {
@@ -495,10 +500,11 @@ priv enum Preference { Left, Right, Neither }
 // declaration or a concrete implementation can break. Inherited abstract
 // contracts are merged only if the ambiguity survives selection.
 priv fn preferred(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, functions: [FunctionArgument],
-    a: Candidate, b: Candidate, expanded: bool) -> Preference needs { std.sys.Fs } fails { classpath.Error } {
+    a: Candidate, b: Candidate, phase: Phase) -> Preference needs { std.sys.Fs } fails { classpath.Error } {
     if a.id.class == b.id.class && a.id.index == b.id.index { return .Left }
-    let left = more_specific(mut symbols, mut path, trees, functions, a, b, expanded)?
-    let right = more_specific(mut symbols, mut path, trees, functions, b, a, expanded)?
+    let expanded = phase == .Variable
+    let left = phase == .Any || more_specific(mut symbols, mut path, trees, functions, a, b, expanded)?
+    let right = phase == .Any || more_specific(mut symbols, mut path, trees, functions, b, a, expanded)?
     if left != right { return if left { .Left } else { .Right } }
     if !left { return .Neither }
     let classes = symbols.classes.values_view()
@@ -523,7 +529,7 @@ priv fn preferred(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Tr
 // scope. Once two overloads tie, a later method must beat every member
 // of the ambiguity. Preserve the original pair for diagnostics.
 priv fn select_best(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, functions: [FunctionArgument],
-    mut candidates: Vec<Candidate>, results: [Applicability], expanded: bool, receiver: Type) -> Option<(u64, Option<u64>)>
+    mut candidates: Vec<Candidate>, results: [Applicability], phase: Phase, receiver: Type) -> Option<(u64, Option<u64>)>
     needs { std.sys.Fs } fails { classpath.Error } {
     let best: Option<u64> = .None
     let ties: Vec<u64> = []
@@ -533,9 +539,9 @@ priv fn select_best(mut symbols: Symbols, mut path: classpath.ClassPath, trees: 
         while end < candidates.len() && candidates[end].id.class == candidates[start].id.class { end += 1 }
         for j in 0..end - start {
             let i = end - 1 - j
-            if !(results[i] is .Applicable) { continue }
+            if phase != .Any && !(results[i] is .Applicable) { continue }
             let .Some(previous) = best else { best = .Some(i); continue }
-            let choice = preferred(mut symbols, mut path, trees, functions, candidates[i], candidates[previous], expanded)?
+            let choice = preferred(mut symbols, mut path, trees, functions, candidates[i], candidates[previous], phase)?
             if ties.is_empty() {
                 if choice == .Neither { ties.push(previous) }
                 if choice != .Right { best = .Some(i) }
@@ -545,7 +551,7 @@ priv fn select_best(mut symbols: Symbols, mut path: classpath.ClassPath, trees: 
             let loses = choice == .Right
             for other in ties {
                 if !wins && !loses { break }
-                let result = preferred(mut symbols, mut path, trees, functions, candidates[i], candidates[other], expanded)?
+                let result = preferred(mut symbols, mut path, trees, functions, candidates[i], candidates[other], phase)?
                 wins = wins && result == .Left
                 loses = loses && result == .Right
             }
@@ -599,7 +605,7 @@ priv fn lookup_methods(mut symbols: Symbols, mut path: classpath.ClassPath, tree
             let result = applicable(mut symbols, mut path, trees, functions, caller, mut candidates[i], actual, phase, kinds, call)?
             if phase == .Strict { failures.push(result) } else { failures[i] = result }
         }
-        best = select_best(mut symbols, mut path, trees, functions, mut candidates, failures, expanded, call.receiver)?
+        best = select_best(mut symbols, mut path, trees, functions, mut candidates, failures, phase, call.receiver)?
         if best.is_some() { break }
     }
     MethodLookup { candidates: move candidates, results: move failures, best, expanded }
@@ -617,9 +623,6 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             let arg = expression(trees, id)
             if actual[i] == ERROR && !functional_argument(trees, id) { return .None }
             kinds.push(if arg.kind is .Lambda(index) { .Lambda(trees.lambdas[index.to_u64()].params.len()) }
-                else if arg.kind is .MethodReference(receiver, name) && array_operation(symbols.names, expression(trees, receiver).ty, name) {
-                    .Lambda(if expression(trees, receiver).kind is .Type(_) { 1 } else { 0 })
-                }
                 else if trees.partial_calls.remove(id) is .Some(kind) { move kind }
                 else if captured_argument(symbols.types, actual[i]) {
                     let upper = upper_bound(symbols.types, actual[i])
