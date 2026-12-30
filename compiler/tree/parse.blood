@@ -630,7 +630,8 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             let op = t.kind(t.child(item, .Operator))
             let operand = p.expr(mut ctx, t.child(item, .Operand), op == .Minus)
             if op is .PlusPlus | .MinusMinus {
-                .Update(operand, if op == .PlusPlus { 1 } else { -1 }, t.kind(item) == .UnaryExpression)
+                let kind = ExprKind.Update(operand, if op == .PlusPlus { 1 } else { -1 }, t.kind(item) == .UnaryExpression)
+                return add_expr(mut ctx.trees, Expr { pos: p.position(t.child(item, .Operator)), kind })
             } else { .Unary(op, operand) }
         }
         .AssignmentExpression => {
@@ -685,7 +686,7 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             let cond = p.expr(mut ctx, t.child(item, .Condition))
             let a = p.expr(mut ctx, t.child(item, .ThenExpression))
             let b = p.expr(mut ctx, t.child(item, .ElseExpression))
-            .Conditional(cond, a, b, false, ERROR)
+            return add_expr(mut ctx.trees, Expr { pos: p.position(t.child(item, .Question)), kind: .Conditional(cond, a, b, false, ERROR) })
         }
         .InstanceofExpression => {
             let target = t.child(item, .Target)

@@ -233,6 +233,32 @@ priv fn check_bodies(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl) {
     }
 }
 
+// Attr.checkAssignable. The original expression identifies this
+// even after attribution has lowered it to local slot zero.
+priv fn variable_target(mut log: Diagnostics, names: Names, original: Expr, dest: Expr) -> bool {
+    if original.kind is .This || original.kind is .Select(_, name) && names.text(name) == "this" {
+        log.error(original.pos, "cant.assign.val.to.this", "cannot assign to this")
+    } else if dest.kind is .Length(_) {
+        log.error(dest.pos, "cant.assign.val.to.var", "cannot assign a value to final variable length", "final, length")
+    } else if dest.kind is .Local(_) | .Field(_, _) | .Index(_, _) | .CapturedTarget(_, _) {
+        return true
+    } else {
+        log.error(original.pos, "unexpected.type", "expected a variable, found a value", "kindname.variable, kindname.value")
+    }
+    false
+}
+
+// Attr.isAssignableAsBlankFinal. Flow decides whether the variable
+// is definitely unassigned only after the write is legal here.
+priv fn check_final_store(mut log: Diagnostics, names: Names, env: Env, field: FieldSymbol, pos: Position, through_this: bool) {
+    let shared = field.flags & STATIC != 0
+    if through_this && field.owner == env.owner && shared == env.is_static && !field.initialized &&
+        (env.constructor || env.initializing.is_some()) && env.compact.is_none() && !env.lambda { return }
+    let access = if shared { "static final" } else { "final" }
+    let name = names.text(field.name)
+    log.error(pos, "cant.assign.val.to.var", "cannot assign a value to $access variable $name", "$access, $name")
+}
+
 priv fn check_writable(mut trees: Trees, mut log: Diagnostics, names: Names, env: Env, dest: Expr) {
     if env.guard_slot is .Some(first) && dest.kind is .Ident(name) | .Select(_, name) {
         if !(dest.kind is .Ident(_) && env.locals.get_view(name) is .Some(local) && local.index >= first) {

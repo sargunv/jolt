@@ -341,7 +341,8 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         .Binary(_, _, _) => return attr_binary(mut symbols, mut path, mut trees, mut log, mut env, id)?
         .Assign(op, left, right) => {
-            check_writable(mut trees, mut log, symbols.names, env, expression(trees, left))
+            let original = expression(trees, left)
+            check_writable(mut trees, mut log, symbols.names, env, original)
             if expression(trees, left).kind is .Ident(name) && env.locals.index_of_opt(name) is .Some(index) {
                 let locals = env.locals.values_view_mut()
                 locals[index].assigned = true
@@ -350,15 +351,8 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, left, if op == .Assign { .Store } else { .Update })?
             let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, right, .Value, ty)?
             let destination = expression(trees, left).kind
-            if env.compact.is_some() && destination is .Field(_, field) && field.owner == env.owner && field.flags & (STATIC | FINAL) == FINAL {
-                let name = symbols.names.text(field.name)
-                log.error(expression(trees, left).pos, "cant.assign.val.to.var", "cannot assign a value to final variable $name", "final, $name")
-            }
             if ty == ERROR { return ERROR }
-            if !(destination is .Local(_) | .Field(_, _) | .Index(_, _) | .CapturedTarget(_, _)) {
-                log.report(Diagnostic { severity: .Unsupported, position: .Some(expr.pos), key: "jolt.unsupported", message: "unsupported assignment target" })
-                return ERROR
-            }
+            if !variable_target(mut log, symbols.names, original, expression(trees, left)) { return ERROR }
             let operand = expression(trees, right)
             if destination is .Local(_) && op is .PlusEq | .MinusEq && ty == INT && operand.ty == INT && operand.kind is .Literal(.Integer(bits)) {
                 let delta = if op == .PlusEq { bits } else { bits.wrapping_neg() }
@@ -424,7 +418,8 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             }
         }
         .Update(operand, delta, prefix) => {
-            check_writable(mut trees, mut log, symbols.names, env, expression(trees, operand))
+            let original = expression(trees, operand)
+            check_writable(mut trees, mut log, symbols.names, env, original)
             let stable = stable_address(trees, env, symbols.names, operand)
             expr.ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand, .Update)?
             let access = trees.field_accesses.remove(operand)
@@ -442,8 +437,12 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 return call.ty
             }
             if expr.ty == ERROR { return ERROR }
-            if !numeric(expr.ty) || !(expression(trees, operand).kind is .Local(_) | .Field(_, _) | .Index(_, _) | .CapturedTarget(_, _)) {
-                log.report(Diagnostic { severity: .Unsupported, position: .Some(expr.pos), key: "jolt.unsupported", message: "unsupported increment or decrement" })
+            if !variable_target(mut log, symbols.names, original, expression(trees, operand)) { return ERROR }
+            if !numeric(expr.ty) {
+                let op = if delta > 0 { "++" } else { "--" }
+                let arg = type_text(symbols, expr.ty)
+                log.error(expr.pos, "operator.cant.be.applied", "bad operand type $arg for unary operator '$op'", "$op, $arg")
+                return ERROR
             }
         }
         .Ident(name) => {
@@ -568,7 +567,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     let text = symbols.names.text(name)
                     log.error(expr.pos, "non-static.cant.be.ref", "non-static field $text referenced from a static context", "kindname.variable, $text")
                 }
-                return attr_field(mut symbols, mut path, mut trees, mut log, mut env, id, usage, lookup, site, .Some(receiver))?
+                return attr_field(mut symbols, mut path, mut trees, mut log, mut env, id, usage, lookup, site, .Some(receiver), qualifier is .This)?
             } else {
                 missing_member(mut log, symbols.names, expr.pos, "variable", name, owner)
             }
@@ -773,6 +772,11 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 if static_only && method.flags & STATIC == 0 {
                     let signature = method_text(symbols, method_at(symbols.classes.values_view(), method.id))
                     log.error(expr.pos, "non-static.cant.be.ref", "non-static method $signature referenced from a static context", "kindname.method, $signature")
+                }
+                if method.interface && method.flags & STATIC != 0 && target.is_some() && !static_only {
+                    let text = type_text(symbols, site)
+                    log.error(Position { file: expr.pos.file, offset: open }, "illegal.static.intf.meth.call",
+                        "static interface method must be qualified by $text", move text)
                 }
                 record_throws(mut env, method.thrown, Position { file: expr.pos.file, offset: open })
                 expr.pos.offset = open
@@ -1163,6 +1167,10 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 if ty == VOID && expression(trees, id).kind is .Construct(_, _) { env.early = false }
             }
             .Return(value) => {
+                if env.initializing.is_some() && !env.lambda {
+                    log.error(stmt.pos, "ret.outside.meth", "return outside method")
+                    continue
+                }
                 if env.yielding { log.error(stmt.pos, "return.outside.switch.expression", "cannot return out of a switch expression") }
                 if env.constructor && env.early {
                     log.error(stmt.pos, "return.before.superclass.initialized", "cannot return before superclass is initialized")
@@ -1316,7 +1324,7 @@ priv fn field_access_error(mut log: Diagnostics, symbols: Symbols, field: FieldS
 // The expression retains the declared storage type for writes. The
 // caller checks the assigned value against the type viewed at the site.
 priv fn attr_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut env: Env, id: ExprId, usage: Use, lookup: FieldLookup, site: Type, receiver: Option<ExprId>) -> Type
+    mut env: Env, id: ExprId, usage: Use, lookup: FieldLookup, site: Type, receiver: Option<ExprId>, explicit_this: bool = false) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     let .Class(owner) = site.base else { return ERROR }
     let expr = expression(trees, id)
@@ -1331,6 +1339,9 @@ priv fn attr_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
         if scope != env.owner { access = .Some(access_site(mut symbols.nests, scope, false)) }
     } else {
         field_access_error(mut log, symbols, field, pos)
+    }
+    if writing && field.flags & FINAL != 0 {
+        check_final_store(mut log, symbols.names, env, field, pos, receiver.is_none() || explicit_this)
     }
     check_deprecated(mut log, symbols, pos, .Some(env.owner), field.owner, field.deprecation, .Field(field.name))
     // TransTypes.visitSelect uses the declaring class for a compound

@@ -108,7 +108,9 @@ priv fn parse_assignment(mut p: Parser) -> Completed {
     }
 
     let assignment = lhs.first
-    if !is_assignment_target_syntax(lhs.kind) || (lhs.kind == .ParenthesizedExpression && p.mode != .Compiler) {
+    // In compiler mode attribution diagnoses a non-variable target at
+    // the operator of the offending expression (javac Parser.termRest).
+    if p.mode != .Compiler && (!is_assignment_target_syntax(lhs.kind) || lhs.kind == .ParenthesizedExpression) {
         p.error_expected("expected assignment left-hand side")
         p.reduce(assignment, .Bogus)
     }
@@ -126,8 +128,19 @@ priv fn parse_conditional_expression(mut p: Parser) -> Completed {
     let conditional = condition.first
     let _ = parse_expression(mut p)
     p.expect(.Colon, "expected `:` in conditional expression")
-    let _ = parse_expression(mut p)
+    // JLS 15.25. An unparenthesized assignment after the colon
+    // assigns to the entire conditional. The last arm can be a lambda.
+    if p.mode != .Compiler {
+        let _ = parse_expression(mut p)
+    } else if p.nested(parse_conditional_arm).is_none() {
+        let _ = p.recover_too_deep(expression_stops())
+    }
     p.complete(conditional, .ConditionalExpression)
+}
+
+priv fn parse_conditional_arm(mut p: Parser) -> Completed {
+    if starts_lambda_expression(p) { return parse_lambda_expression(mut p) }
+    parse_conditional_expression(mut p)
 }
 
 priv fn parse_binary_expression(mut p: Parser, minimum_precedence: u8) -> Completed {

@@ -960,7 +960,7 @@ pub fn Builder.fixed(mut b: Builder, kind: Kind) {
             b.require(.CloseBrace, b.current() == .RBrace)
         }
         .AssignmentExpression => {
-            b.require(.Left, is_assignment_target_syntax(b.current()))
+            b.require(.Left, is_expression(b.current()))
             b.require(.Operator, is_assignment_operator(b.current()))
             b.require(.Right, is_expression(b.current()))
         }
