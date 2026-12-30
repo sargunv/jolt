@@ -1,4 +1,12 @@
 class Anonymous {
+  class Base<T> {
+    Base(long id, final T value) {}
+  }
+
+  Object forwarded(Anonymous owner) {
+    return owner.new Base<String>(1L, "ok") {};
+  }
+
   void checkOwner() {
     class Local {
       Anonymous owner() { return Anonymous.this; }

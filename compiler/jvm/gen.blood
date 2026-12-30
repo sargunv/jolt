@@ -46,7 +46,55 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: jvm/Gen.java, comp/LambdaToMethod.java, comp/Lower.java, jvm/Code.java
+// /*
+//  * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2003, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: jvm/Gen.java, comp/LambdaToMethod.java, comp/Lower.java, jvm/Code.java, jvm/ClassWriter.java, comp/TypeEnter.java
 
 namespace jolt_compiler
 
@@ -968,12 +1016,16 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
         let captures: [Capture] = class.captures[0..if ctor { class.captures.len() } else { 0 }]
         if ctor {
             item.descriptor = external_constructor(mut names, class, outer, method.descriptor)
-            if (declaration.role != .Anonymous || !class.interfaces.is_empty() && !nests.diamonds.contains(decl.binary)) && !captures.is_empty() && item.signature.is_none() { item.signature = .Some(method.descriptor) }
+            // Only an explicit interface type uses the basic constructor
+            // helper for an anonymous class. ANONCONSTR omits Signature.
+            let basic = declaration.role != .Anonymous || (!class.interfaces.is_empty() && !nests.diamonds.contains(decl.binary))
+            if basic && (!captures.is_empty() || decl.flags & ENUM != 0) && item.signature.is_none() {
+                item.signature = .Some(method.descriptor)
+            }
         }
         if declaration.role == .EnumLookup {
             item.parameters.push((.None, MANDATED))
         } else if ctor && decl.flags & ENUM != 0 {
-            if declaration.role != .Anonymous && item.signature.is_none() { item.signature = .Some(method.descriptor) }
             item.parameters.push((.None, SYNTHETIC))
             item.parameters.push((.None, SYNTHETIC))
         }
@@ -983,7 +1035,8 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
                 item.parameters.push((.None, FINAL | extra))
             }
             for j in 0..method.params.len() {
-                let flags = if declaration.params.get_view(j) is .Some(p) { p.flags & FINAL } else { 0 }
+                let flags = if declaration.params.get_view(j) is .Some(p) { p.flags & FINAL }
+                    else if trees.forwarded_final.contains((decl.binary, j)) { FINAL } else { 0 }
                 item.parameters.push((.None, flags))
             }
             for _ in captures { item.parameters.push((.None, FINAL | SYNTHETIC)) }

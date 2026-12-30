@@ -441,6 +441,7 @@ priv struct Trees {
     priv parenthesized: Set<ExprId> = Set.new()
     priv anonymous: Map<ExprId, u64> = Map.new()
     priv pending_anonymous: Map<ExprId, AnonymousBody> = Map.new()
+    priv forwarded_final: Set<(Name, u64)> = Set.new()
     priv interface_assertion: Option<(Member, Block)> = .None
     priv enum_switches: Vec<u64> = []
     priv class_arms: Set<(ExprId, bool)> = Set.new()

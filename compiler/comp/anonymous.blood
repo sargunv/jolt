@@ -189,6 +189,14 @@ priv fn attr_anonymous(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let method = method_at(symbols.classes.values_view(), selected)
     let params: Vec<Type> = []
     if qualified && actual.start < actual.end { params.push(expression(trees, trees.arguments[actual.start.to_u64()]).ty) }
+    // AnonClassConstructorHelper copies the selected formals' modifiers.
+    // An explicit enclosing instance precedes those formals.
+    if symbols.classes.values_view()[selected.class].source_decl is .Some(origin) {
+        let formals = env.declarations[origin].methods[selected.index].params
+        for i in 0..formals.len() {
+            if formals[i].flags & FINAL != 0 { let _ = trees.forwarded_final.insert((binary, params.len() + i)) }
+        }
+    }
     for ty in method.params { params.push(substitute(mut symbols.types, bindings, ty)) }
     let descriptor = method_descriptor(mut symbols.names, params, VOID)
     let start = trees.arguments.len().to_u32()
