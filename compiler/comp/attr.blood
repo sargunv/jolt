@@ -49,6 +49,8 @@ priv struct Env {
     priv patterns: Vec<u32> = []
     priv compact: Option<Position> = .None
     priv lambda: bool = false
+    priv returns: Vec<ExprId> = []
+    priv pending_returns: Vec<DeferredReturn> = []
     priv rejected: Option<LambdaFailure> = .None
     priv uses_this: bool = false
     priv free: Map<FreeVariable, u16> = Map.new()
@@ -1027,10 +1029,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                         "(compiler.misc.compact), <init>, (compiler.misc.canonical.cant.have.return.statement)")
                 }
                 if value is .Some(id) {
-                    let result = env.result
-                    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, .Value, result)?
-                    if result == VOID { log.error(stmt.pos, "unexpected.ret.val", "unexpected return value") }
-                    else { assign_result(mut trees, mut log, mut symbols, mut path, mut env, id, result, .Return)? }
+                    attr_return(mut symbols, mut path, mut trees, mut log, mut env, id, stmt.pos)?
                 } else if env.result != VOID {
                     log.error(stmt.pos, "missing.ret.val", "missing return value")
                 }

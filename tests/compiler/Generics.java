@@ -90,3 +90,32 @@ class Failures {
     return "unreachable";
   }
 }
+
+class Mapping {
+  static <T> java.util.function.Supplier<T> pick(
+      java.util.function.Function<T, java.util.function.Supplier<T>> fn) {
+    return fn.apply(null);
+  }
+
+  static <T> T wrap(java.util.function.Function<String, java.util.function.Supplier<T>> fn) {
+    return fn.apply("nested").get();
+  }
+
+  static java.util.function.Supplier<String> make(Object unused) {
+    return () -> "exact";
+  }
+
+  static String run(int offset) {
+    var lengths = List.of("one", "two").stream().map(String::length).map(n -> {
+      int sum = n + offset;
+      return sum;
+    }).toList();
+    java.util.function.Supplier<String> fallback = () -> "unused";
+    var value = wrap((String s) -> {
+      if (offset > 0) return pick(x -> () -> s);
+      return fallback;
+    });
+    var exact = pick(Mapping::make);
+    return lengths.get(0) + value + exact.get();
+  }
+}

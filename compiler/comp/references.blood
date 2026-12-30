@@ -50,6 +50,21 @@
 
 namespace jolt_compiler
 
+// JLS 15.13.1. Overridden declarations are already collapsed by
+// methods_named. A raw receiver still needs its descriptor to infer
+// class arguments, even for a single constructor.
+priv fn exact_reference(mut symbols: Symbols, mut path: classpath.ClassPath, site: Type, name: Name)
+    -> Option<MethodId> needs { std.sys.Fs } fails { classpath.Error } {
+    let .Class(owner) = site.base else { return .None }
+    let ids = methods_named(mut symbols, mut path, owner, name)?
+    if ids.len() != 1 { return .None }
+    let params = applied_parameters(symbols, owner)
+    if site.form == 0 && params.start != params.end { return .None }
+    let method = method_at(symbols.classes.values_view(), ids[0])
+    if variable_arity(method) || method.type_params.start != method.type_params.end { return .None }
+    .Some(ids[0])
+}
+
 // A type-qualified reference may be a static call or an unbound
 // instance call. Only the latter consumes the first function parameter
 // as a receiver. A bound receiver is evaluated at the capture site.
@@ -101,7 +116,7 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     check_method_use(mut log, symbols, pos, env.owner, chosen)
     let result = if constructor { site } else { selected.ty.result }
     let required = function_type.result
-    if required != VOID && !convertible(mut symbols, mut path, result, required)? {
+    if required != VOID && !convertible(mut symbols, mut path, result, required)? && !boxing_conversion(mut symbols, mut path, result, required)? {
         log.error(pos, "prob.found.req", "incompatible return type in method reference")
         return error
     }

@@ -80,6 +80,78 @@ priv fn function_method(mut symbols: Symbols, mut path: classpath.ClassPath, tar
     found
 }
 
+// Once the function inputs are proper, attribution can resolve its
+// body. Keep the result expressions for conversion after inference.
+// Captures and checked exceptions belong to that same visit.
+priv struct CheckedLambda {
+    priv params: Vec<Parameter>
+    priv returns: Vec<ExprId>
+    priv body: Block
+    priv thrown: Vec<Thrown>
+    priv free: Map<FreeVariable, u16>
+    priv instance: bool
+    priv problem: Option<LambdaFailure>
+}
+
+priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut enclosing: Env, index: u32, pos: Position, inputs: [Type], result: Type, formal: Type = ERROR, variables: Parameters = Parameters {}) -> CheckedLambda
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let owner = enclosing.owner
+    let problem: Option<LambdaFailure> = .None
+    let lambda = trees.lambdas[index.to_u64()]
+    enter_capture_scope(mut symbols.nests, mut enclosing, true)
+    let env = Env {
+        declarations: enclosing.declarations
+        owner
+        package: enclosing.package
+        is_static: enclosing.is_static
+        method: enclosing.method
+        initializing: enclosing.initializing
+        early: enclosing.early
+        lambda: true
+        slot: 1
+        result
+    }
+    let params: Vec<Parameter> = []
+    for i in 0..lambda.params.len() {
+        let param = lambda.params[i]
+        let ty = inputs[i]
+        if !param.inferred && resolve_type(mut symbols, mut path, mut log, owner, env.package, param.ty, param.pos)? != ty {
+            problem = .Some(LambdaFailure { pos, kind: .Parameters })
+        }
+        param.ty = ty
+        if duplicate_local(symbols.nests, env, param.name) { duplicate_variable(mut log, symbols, env, param) }
+        params.push(param)
+        env.locals.insert(param.name, Local { pos: param.pos, ty, index: env.slot })
+        env.slot += slots(ty)
+    }
+    let form = lambda.body
+    let body = match form {
+        .Block(block) => {
+            let returns = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
+            if result != VOID && !returns { problem = .Some(LambdaFailure { pos, kind: .Missing(result) }) }
+            block
+        }
+        .Expression(id, at) => {
+            let kind: StatementKind = if result == VOID {
+                let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, .Discard)?
+                .Exec(id)
+            } else {
+                attr_return(mut symbols, mut path, mut trees, mut log, mut env, id, at)?
+                .Return(.Some(id))
+            }
+            finish_block(mut trees, [Statement { pos: at, kind }], pos, at)
+        }
+    }
+    if !env.pending_returns.is_empty() {
+        complete_returns(mut symbols, mut path, mut trees, mut log, mut env, formal, variables)?
+    }
+    leave_capture_scope(mut symbols.nests, mut enclosing)
+    if problem.is_none() { problem = env.rejected }
+    CheckedLambda { params: move params, returns: move env.returns, body, thrown: move env.thrown,
+        free: move env.free, instance: env.uses_this, problem }
+}
+
 priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
     mut enclosing: Env, index: u32, pos: Position, target: Type, mut problem: Option<LambdaFailure>, recovery: bool = false) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
     let error = Expr { pos, kind: .Error }
@@ -106,60 +178,24 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         let method = symbols.classes.values_view()[class_index].methods[enclosing.method].name
         if symbols.names.text(method) == "<init>" { symbols.names.intern("new") } else { method }
     }
-    enter_capture_scope(mut symbols.nests, mut enclosing, true)
-    let env = Env {
-        declarations: enclosing.declarations
-        owner
-        package: enclosing.package
-        is_static: enclosing.is_static
-        method: enclosing.method
-        initializing: enclosing.initializing
-        early: enclosing.early
-        lambda: true
-        slot: 1
-        result
+    let checked = if trees.checked_lambdas.remove(index) is .Some(saved) { move saved } else {
+        check_lambda_body(mut symbols, mut path, mut trees, mut log, mut enclosing, index, pos, method.params, result)?
     }
-    let params: Vec<Parameter> = []
-    for i in 0..lambda.params.len() {
-        let param = lambda.params[i]
-        let ty = method.params[i]
-        if !param.inferred && resolve_type(mut symbols, mut path, mut log, owner, env.package, param.ty, param.pos)? != ty {
-            problem = .Some(LambdaFailure { pos, kind: .Parameters })
-        }
-        param.ty = ty
-        if duplicate_local(symbols.nests, env, param.name) { duplicate_variable(mut log, symbols, env, param) }
-        params.push(param)
-        env.locals.insert(param.name, Local { pos: param.pos, ty, index: env.slot })
-        env.slot += slots(ty)
-    }
-    let form = lambda.body
-    let body = match form {
-        .Block(block) => {
-            let returns = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
-            if result != VOID && !returns { problem = .Some(LambdaFailure { pos, kind: .Missing(result) }) }
-            block
-        }
-        .Expression(id, at) => {
-            let kind: StatementKind = if result == VOID {
-                let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)?
-                .Exec(id)
-            } else {
-                let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, .Value, result)?
-                assign_result(mut trees, mut log, mut symbols, mut path, mut env, id, result, .Return)?
-                .Return(.Some(id))
-            }
-            finish_block(mut trees, [Statement { pos: at, kind }], pos, at)
+    problem = checked.problem
+    for id in checked.returns {
+        if assignment(mut trees, mut log, mut symbols, mut path, id, result)? is .Some(failure) && problem.is_none() {
+            problem = .Some(LambdaFailure { pos: failure.pos, kind: .Result(.Return, failure) })
         }
     }
-    if !recovery { check_thrown(mut symbols, mut path, mut log, [], env.thrown, false, method.thrown)? }
+    if !recovery { check_thrown(mut symbols, mut path, mut log, [], checked.thrown, false, method.thrown)? }
     let exceptions: Vec<Name> = []
     for ty in method.thrown {
         if ty.base is .Class(name) { exceptions.push(name) }
     }
-    let instance = env.uses_this
-    let free_vars = move env.free
-    leave_capture_scope(mut symbols.nests, mut enclosing)
-    if problem.is_none() { problem = env.rejected }
+    let instance = checked.instance
+    let body = checked.body
+    let params = move checked.params
+    let free_vars = move checked.free
     if problem.is_some() { return error }
     let start = trees.arguments.len().to_u32()
     let types: Vec<Type> = []
@@ -269,6 +305,10 @@ priv struct LambdaFailure {
 
 priv fn assign_result(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols, mut path: classpath.ClassPath,
     mut env: Env, id: ExprId, target: Type, context: ResultContext) needs { std.sys.Fs } fails { classpath.Error } {
+    if env.lambda && target == ERROR && context is .Return {
+        env.returns.push(id)
+        return
+    }
     let .Some(problem) = assignment(mut trees, mut log, mut symbols, mut path, id, target)? else { return }
     if !env.lambda || env.result != target {
         report_conversion(mut log, symbols, problem)

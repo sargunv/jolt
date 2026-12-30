@@ -341,6 +341,7 @@ priv struct Trees {
     priv witnesses: Map<ExprId, Vec<Type>> = Map.new()
     priv captured: Map<Position, Vec<(Position, CaptureSite)>> = Map.new()
     priv lambdas: Vec<Lambda> = []
+    priv checked_lambdas: Map<u32, CheckedLambda> = Map.new()
     priv closures: Vec<Closure> = []
     priv initializer_throws: Map<ExprId, Vec<Thrown>> = Map.new()
     priv constant_refs: Map<ExprId, Reference> = Map.new()
