@@ -136,13 +136,6 @@ priv fn local_accessible(nests: Nests, env: Env, owner: Name) -> bool {
     false
 }
 
-priv fn check_local_creation(mut log: Diagnostics, symbols: Symbols, env: Env, owner: Name, pos: Position) {
-    let .Some(inner) = symbols.nests.inner.lookup(owner) else { return }
-    if !inner.local || inner.flags & STATIC != 0 || local_accessible(symbols.nests, env, inner.owner) { return }
-    let text = class_text(symbols, owner)
-    log.error(pos, "local.cant.be.inst.static", "local class $text cannot be instantiated from a static context", "kindname.class, $text")
-}
-
 // Free variables are recorded in first-use order. A nested class that
 // allocates another local class may itself need to carry its captures.
 priv fn captured_local(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env, name: Name, pos: Position, direct: Option<Use> = .None,

@@ -219,7 +219,9 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let function_type = sam.ty
     let constructor = symbols.names.text(name) == "<init>"
     if constructor && site.rank == 0 && site.base is .Class(owner) {
-        check_local_creation(mut log, symbols, env, owner, pos)
+        let before = log.errors
+        let _ = resolve_enclosing(mut symbols, mut path, mut log, env, owner, pos)?
+        if log.errors != before { return error }
     }
     let call = call_site(mut symbols, mut path, mut log, trees, env, id, pos, site, function_type.result)?
     place_code_type(mut log, symbols, mut trees.annotations, pos, site, call.explicit)

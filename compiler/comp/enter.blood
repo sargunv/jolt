@@ -373,6 +373,7 @@ priv fn missing_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut l
 // instance. A method names the instance of the declaring class.
 priv fn check_receiver(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, decl: ClassDecl,
     method: MethodDecl, receiver: Receiver) needs { std.sys.Fs } fails { classpath.Error } {
+    defer check_flags(mut log, receiver.pos, receiver.flags, 0)
     let pos = receiver.type_pos
     let at = if symbols.types.sites.get_view((pos, receiver.ty.form)) is .Some(site) { site.open } else { pos }
     let actual = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, receiver.ty, pos, .Some(decl.binary))?
@@ -457,9 +458,8 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
                     params.push(ty)
                 }
                 let result = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, method.result, Position { file: decl.pos.file, offset: method.result_offset }, .Some(decl.binary))?
-                if method.receiver is .Some(receiver) {
+                if method.receiver is .Some(receiver) && !(symbols.nests.inner.lookup(decl.binary) is .Some(inner) && inner.local) {
                     check_receiver(mut symbols, mut path, mut log, decl, method, receiver)?
-                    check_flags(mut log, receiver.pos, receiver.flags, 0)
                 }
                 let signature = method_descriptor(mut symbols.names, params, result)
                 let key = method_descriptor(mut symbols.names, params, VOID)

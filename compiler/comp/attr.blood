@@ -795,9 +795,12 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             parent
         }
     }
-    if target is .New(_, .None, _) | .Super(.None) {
-        check_local_creation(mut log, symbols, env, owner, expr.pos)
-    }
+    let before = log.errors
+    let implicit: Option<Name> = if target is .New(_, .None, _) | .Super(.None) {
+        let at = if target is .Super(_) { expression_start(expr) } else { expr.pos }
+        resolve_enclosing(mut symbols, mut path, mut log, env, owner, at, target is .Super(_))?
+    } else { .None }
+    let invalid_outer = log.errors != before
     // Check.checkDiamond runs before constructor resolution, even for
     // anonymous classes and explicit arguments on a non-generic class.
     if diamond_open is .Some(offset) {
@@ -846,6 +849,7 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         enum_arguments(mut trees, mut symbols.names, expr.pos, args, .None)
     } else { args }
     let params = attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)?
+    if invalid_outer { return ERROR }
     let call = call_site(mut symbols, mut path, mut log, trees, env, id, expr.pos, site, expected)?
     place_code_type(mut log, symbols, mut trees.annotations, expression_position(expr), site, call.explicit)
     call.argument = usage == .Argument && anonymous.is_none()
@@ -860,7 +864,7 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             let first = if target is .New(_, .Some(receiver), _) | .Super(.Some(receiver)) {
                 if nonnull { receiver } else { null_checked(mut trees, receiver) }
             } else {
-                outer_argument(mut symbols, mut path, mut trees, mut log, mut env, outer, expr.pos)?
+                enclosing_instance(mut symbols, mut trees, mut log, mut env, implicit ?? outer, expr.pos)
             }
             actual = prepend_argument(mut trees, first, actual)
         }
@@ -1013,7 +1017,12 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     let class_lint = enclosing_lint | suppressions(symbols.names, trees.annotations, decl.annotations)
     log.suppressed = class_lint
     if symbols.nests.inner.lookup(decl.binary) is .Some(inner) && inner.local {
+        // Attr.visitClassDef enters local members in the declaring block.
+        // Only here is the enclosing method's static context known.
         check_parameter_names(mut log, symbols, decl, decl.type_params)
+        for method in decl.methods {
+            if method.receiver is .Some(receiver) { check_receiver(mut symbols, mut path, mut log, decl, method, receiver)? }
+        }
     }
     check_intersections(mut symbols, mut path, mut log, decl.type_params)?
     validate_parameters(mut symbols, mut path, mut log, decl.type_params)?

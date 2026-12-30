@@ -19,6 +19,12 @@ class Receivers<T> {
     Nested(Receivers<T> this) {}
     void check(Nested Receivers.this) {}
   }
+
+  static void local() {
+    class Local {
+      Local(Receivers Receivers.this) {}
+    }
+  }
 }
 
 @Target(ElementType.TYPE_USE)
