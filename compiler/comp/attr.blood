@@ -48,9 +48,9 @@ priv struct Env {
     // Dead arms still participate in type checking and definite assignment.
     // Only the code that survives lowering can require synthetic fields.
     priv discarded: bool = false
-    priv labels: Vec<(Name, bool)> = []
+    priv targets: Vec<JumpTarget> = []
     priv label_boundary: u64 = 0
-    priv jumps: Vec<Name> = []
+    priv jumps: Vec<(u64, bool)> = []
     priv guard_slot: Option<u16> = .None
     priv collecting: bool = false
     priv patterns: Vec<u32> = []
@@ -64,10 +64,6 @@ priv struct Env {
     priv pending_calls: Vec<u64> = []
     priv declarations: [ClassDecl] = []
     priv thrown: Vec<Thrown> = []
-    priv breakable: bool = false
-    priv continuable: bool = false
-    priv has_break: bool = false
-    priv has_continue: bool = false
     priv yielding: bool = false
     priv yield_target: Type = ERROR
     priv argument_base: u64 = 0
@@ -1391,39 +1387,22 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 live = .Dead
             }
             .Label(name, inner, loop_label) => {
-                let at = env.labels.len()
-                if env.labels.any({ entry => entry.0 == name }) {
+                let at = env.targets.len()
+                if env.targets.any({ entry => entry.label == .Some(name) }) {
                     let text = symbols.names.text(name)
                     log.error(stmt.pos, "label.already.in.use", "label $text already in use", text.to_owned())
                 }
-                env.labels.push((name, loop_label))
-                let start = env.jumps.len()
+                env.targets.push(JumpTarget { label: .Some(name), loop_target: loop_label, start: env.jumps.len() })
                 let stopped = attr_block(mut symbols, mut path, mut trees, mut log, mut env, inner, true, .Some(labels ?? at))?
                 if loop_label { label_loop(mut trees, inner, name) }
-                env.labels.truncate(at)
-                let exits = false
-                let kept = start
-                for j in start..env.jumps.len() {
-                    if env.jumps[j] == name { exits = true }
-                    else { env.jumps[kept] = env.jumps[j]; kept += 1 }
-                }
-                env.jumps.truncate(kept)
-                live = if exits { .Alive } else { stopped }
+                live = if resolve_jumps(mut env).breaks { .Alive } else { stopped }
             }
             .Jump(name, step) => {
-                check_jump(mut env, mut log, symbols.names, stmt.pos, name, step)
+                check_jump(mut env, mut log, symbols.names, stmt.pos, .Some(name), step, live == .Alive)
                 live = .Dead
             }
-            .Break => {
-                if env.breakable { env.has_break = true }
-                else if env.yielding { jump_from_switch(mut log, stmt.pos, false) }
-                else { log.error(stmt.pos, "break.outside.switch.loop", "break outside switch or loop") }
-                live = .Dead
-            }
-            .Continue => {
-                if env.continuable { env.has_continue = true }
-                else if env.yielding { jump_from_switch(mut log, stmt.pos, true) }
-                else { log.error(stmt.pos, "cont.outside.loop", "continue outside loop") }
+            .Break | .Continue => {
+                check_jump(mut env, mut log, symbols.names, stmt.pos, .None, stmt.kind is .Continue, live == .Alive)
                 live = .Dead
             }
             .Yield(id) => {
@@ -1465,7 +1444,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                     else if post { exits.condition } else { .Alive }
                 end_scope(mut env, saved, locals)
                 if condition is .Some(cond) {
-                    if !exits.breaks && !crossed_label(env, labels) { preserve_patterns(mut env, mut trees, cond, false) }
+                    if !exits.crossed && !crossed_label(env, labels) { preserve_patterns(mut env, mut trees, cond, false) }
                     finish_patterns(mut env, mut trees, start, saved, cond, true)
                 }
             }
@@ -1527,23 +1506,16 @@ priv fn attr_loop_test(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
 @derive(Copy)
 priv struct LoopExits {
     priv breaks: bool
+    priv crossed: bool
     priv condition: Liveness
 }
 
 priv fn attr_loop_body(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, block: Block) -> LoopExits
     needs { std.sys.Fs } fails { classpath.Error } {
-    let saved = (env.breakable, env.continuable, env.has_break, env.has_continue)
-    env.breakable = true
-    env.continuable = true
-    env.has_break = false
-    env.has_continue = false
+    env.targets.push(JumpTarget { loop_target: true, start: env.jumps.len() })
     let end = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
-    let exits = LoopExits { breaks: env.has_break, condition: if env.has_continue { .Alive } else { end } }
-    env.has_continue = saved.3
-    env.breakable = saved.0
-    env.continuable = saved.1
-    env.has_break = saved.2
-    exits
+    let exits = resolve_jumps(mut env)
+    LoopExits { breaks: exits.breaks, crossed: exits.crossed, condition: if exits.continues { .Alive } else { end } }
 }
 
 priv fn end_scope(mut env: Env, slot: u16, base: u64) {

@@ -1,4 +1,15 @@
 class Transfers {
+  int blockedBreak(Object input) {
+    outer: if (!(input instanceof String s)) {
+      try {
+        break outer;
+      } finally {
+        return 0;
+      }
+    }
+    return s.length();
+  }
+
   void jumps(int i) {
     outer: while (i > 0) {
       int j = switch (i) {

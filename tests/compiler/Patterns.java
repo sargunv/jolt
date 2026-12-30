@@ -40,6 +40,19 @@ class Patterns {
     return label.length();
   }
 
+  static int readOrExit(Object input) {
+    if (!(input instanceof String label)) {
+      while (true) {
+        try {
+          break;
+        } finally {
+          return -1;
+        }
+      }
+    }
+    return label.length();
+  }
+
   static boolean either(Object value) {
     return value instanceof String text && !text.isEmpty() || value instanceof Integer number && number > 0;
   }

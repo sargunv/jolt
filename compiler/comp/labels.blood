@@ -26,15 +26,49 @@
 
 namespace jolt_compiler
 
-// An abrupt arm does not establish a binding after a labeled statement
-// when a break reaches the same point without matching the pattern.
+// A reachable break restricts pattern scope even if a finally
+// prevents it from completing. Only pending transfers contribute to
+// liveness. Keep both facts on the target chosen by Attr.
+@derive(Copy)
+priv struct JumpTarget {
+    priv label: Option<Name> = .None
+    priv loop_target: bool = false
+    priv crossed: bool = false
+    priv start: u64
+}
+
+@derive(Copy)
+priv struct Transfers {
+    priv breaks: bool = false
+    priv continues: bool = false
+    priv crossed: bool
+}
+
 priv fn crossed_label(env: Env, labels: Option<u64>) -> bool {
     let .Some(first) = labels else { return false }
-    for i in first..env.labels.len() {
-        let name = env.labels[i].0
-        if env.jumps.contains(name) { return true }
+    for i in first..env.targets.len() {
+        if env.targets[i].crossed { return true }
     }
     false
+}
+
+// Flow.resolveBreaks and resolveContinues. Only transfers leaving a
+// construct survive to the enclosing target. Each jump is visited at
+// most once per enclosing statement, bounded by parser nesting.
+priv fn resolve_jumps(mut env: Env) -> Transfers {
+    let index = env.targets.len() - 1
+    let target = env.targets[index]
+    env.targets.truncate(index)
+    let exits = Transfers { crossed: target.crossed }
+    let kept = target.start
+    for i in target.start..env.jumps.len() {
+        let (dest, step) = env.jumps[i]
+        if dest != index { env.jumps[kept] = (dest, step); kept += 1 }
+        else if step { exits.continues = true }
+        else { exits.breaks = true }
+    }
+    env.jumps.truncate(kept)
+    exits
 }
 
 priv fn jump_from_switch(mut log: Diagnostics, pos: Position, step: bool) {
@@ -42,21 +76,32 @@ priv fn jump_from_switch(mut log: Diagnostics, pos: Position, step: bool) {
     else { log.error(pos, "break.outside.switch.expression", "attempt to break out of a switch expression") }
 }
 
-priv fn check_jump(mut env: Env, mut log: Diagnostics, names: Names, pos: Position, name: Name, step: bool) {
-    let text = names.text(name)
-    for j in 0..env.labels.len() {
-        let i = env.labels.len() - 1 - j
-        let (label, loop_label) = env.labels[i]
-        if label != name { continue }
-        if step && !loop_label {
+priv fn check_jump(mut env: Env, mut log: Diagnostics, names: Names, pos: Position,
+    label: Option<Name>, step: bool, reachable: bool) {
+    for j in 0..env.targets.len() {
+        let i = env.targets.len() - 1 - j
+        let target = env.targets[i]
+        if target.label != label { continue }
+        if step && !target.loop_target {
+            let .Some(name) = label else { continue }
+            let text = names.text(name)
             log.error(pos, "not.loop.label", "not a loop label: $text", text.to_owned())
-        } else if i < env.label_boundary {
-            jump_from_switch(mut log, pos, step)
-        } else if step { env.has_continue = true }
-        else { env.jumps.push(name) }
+            return
+        }
+        if i < env.label_boundary { jump_from_switch(mut log, pos, step); return }
+        // A labeled continue targets the loop immediately inside the
+        // label. A labeled break exits the labeled statement itself.
+        if !step && reachable { env.targets[i].crossed = true }
+        let dest = if step && label.is_some() { i + 1 } else { i }
+        env.jumps.push((dest, step))
         return
     }
-    log.error(pos, "undef.label", "undefined label: $text", text.to_owned())
+    if label is .Some(name) {
+        let text = names.text(name)
+        log.error(pos, "undef.label", "undefined label: $text", text.to_owned())
+    } else if env.yielding { jump_from_switch(mut log, pos, step) }
+    else if step { log.error(pos, "cont.outside.loop", "continue outside loop") }
+    else { log.error(pos, "break.outside.switch.loop", "break outside switch or loop") }
 }
 
 // The enhanced for loop is lowered inside a synthetic block.

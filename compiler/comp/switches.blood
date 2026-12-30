@@ -64,19 +64,17 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     if !env.discarded && enumeration && !patterns && !nullable { trees.enum_switches.push(i) }
     trees.switches[i].nullable = nullable
     if dispatch == .Integral { let _ = unbox(mut trees, mut symbols.names, selector) }
-    let saved = (env.breakable, env.continuable, env.has_break, env.yielding)
-    env.breakable = !value
-    env.has_break = false
+    let yielding = env.yielding
+    let exits = false
     let boundary = env.label_boundary
     let outer_target = env.yield_target
     let outer_use = env.yield_use
     if value {
-        env.label_boundary = env.labels.len()
+        env.label_boundary = env.targets.len()
         env.yield_target = expected
         env.yield_use = if argument { .Argument } else { .Value }
-        env.continuable = false
         env.yielding = true
-    }
+    } else { env.targets.push(JumpTarget { start: env.jumps.len() }) }
     let slot = env.slot
     let scope = env.locals.len()
     let seen: Set<Constant> = Set.new()
@@ -144,7 +142,7 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         if patterned { leave_locals(mut env, locals) }
         if trees.switches[i].cases[j].rule && live != .Dead {
             if value && live == .Alive { trees.liveness.error(body.end, "rule.completes.normally", "switch rule completes without yielding a value") }
-            env.has_break = true
+            exits = true
         } else if value && live == .Alive && j + 1 == trees.switches[i].cases.len() {
             trees.liveness.error(trees.switches[i].end, "switch.expression.completes.normally", "switch expression completes without yielding a value")
         }
@@ -209,10 +207,7 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         env.yield_use = outer_use
     }
     end_scope(mut env, slot, scope)
-    let exits = env.has_break
-    env.breakable = saved.0
-    env.continuable = saved.1
-    env.has_break = saved.2
-    env.yielding = saved.3
+    if !value && resolve_jumps(mut env).breaks { exits = true }
+    env.yielding = yielding
     if fallback && !exits { live } else { .Alive }
 }
