@@ -527,7 +527,14 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
         // would incorrectly redirect calls through the base class.
         if target.parameter_key != method.parameter_key && levels.lookup(id.class) is .Some(level) {
             let rename = Bindings {}
-            if !subsignature(mut symbols.types, target, substitutions[level], method, substitutions[member.level], mut rename) { continue }
+            // Check an implementation found through a raw superclass
+            // with the same declaration bindings used to select it.
+            let matches = if raw.get_view(id.site) is .Some(derived) && raw.get_view(member.id.site) is .Some(parent) {
+                subsignature(mut symbols.types, target, derived, method, parent, mut rename)
+            } else {
+                subsignature(mut symbols.types, target, substitutions[level], method, substitutions[member.level], mut rename)
+            }
+            if !matches { continue }
         }
         if id.class == order[0] && method.params.len() == target.params.len() {
             let binary = (method.name, method.parameter_key)
