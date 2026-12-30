@@ -264,7 +264,7 @@ priv fn check_intersection_members(mut symbols: Symbols, mut path: classpath.Cla
             let method = class.methods[k]
             if method.flags & (SYNTHETIC | PRIVATE) != 0 || symbols.names.text(method.name) == "<init>" { continue }
             let id = MethodId { site: name, class: index, index: k }
-            let params = override_key(mut symbols.types, mut symbols.names, method, site)
+            let params = override_key(symbols.types, mut symbols.names, method, site)
             if interface {
                 if method.flags & STATIC == 0 { members.push(SuperMethod { id, level: j, params }) }
             } else {
@@ -303,7 +303,7 @@ priv fn concrete_conflict(mut symbols: Symbols, mut path: classpath.ClassPath, m
         let classes = symbols.classes.values_view()
         let method = method_at(classes, nearer.id)
         let base = method_at(classes, farther.id)
-        if override_key(mut symbols.types, mut symbols.names, base, bindings) == method.parameter_key { return false }
+        if override_key(symbols.types, mut symbols.names, base, bindings) == method.parameter_key { return false }
     }
     let classes = symbols.classes.values_view()
     let a = method_at(classes, nearer.id)

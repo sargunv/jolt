@@ -69,12 +69,35 @@ priv fn hierarchy_order(mut symbols: Symbols, mut path: classpath.ClassPath, own
     order
 }
 
+// Types.substBounds followed by erasure. In Base<T>.<E extends T>m(E),
+// the parameter at Base<String> erases to String for overriding. The
+// declaration descriptor used by a bridge still names Object.
+priv fn member_erasure(types: Types, params: Parameters, site: Bindings, ty: Type) -> Type {
+    let value = ty
+    if !site.raw {
+        // Follow only leftmost bounds of method variables. A class
+        // variable is substituted once at the receiver site.
+        for _ in params.start..params.end {
+            let .Some(index) = type_variable(types, value) else { break }
+            if index < params.start || index >= params.end { break }
+            let .Some(bound) = types.variables[index.to_u64()].bounds.get_view(0) else { break }
+            if bound.rank > 255 - value.rank { return ERROR }
+            value = Type { base: bound.base, rank: value.rank + bound.rank, form: bound.form }
+        }
+        if type_variable(types, value) is .Some(index) && site.values.lookup(index) is .Some(bound) {
+            if bound.rank > 255 - value.rank { return ERROR }
+            return Type { base: bound.base, rank: value.rank + bound.rank }
+        }
+    }
+    Type { base: value.base, rank: value.rank }
+}
+
 // An inherited method and an overriding method must be compared at the
 // same site, even when their declarations have different erasures.
-priv fn override_key(mut types: Types, mut names: Names, method: MethodSymbol, bindings: Bindings) -> Name {
+priv fn override_key(types: Types, mut names: Names, method: MethodSymbol, bindings: Bindings) -> Name {
     if bindings.values.is_empty() || method.params.is_empty() { return method.parameter_key }
     let params: Vec<Type> = []
-    for ty in method.params { params.push(substitute(mut types, bindings, ty)) }
+    for ty in method.params { params.push(member_erasure(types, method.type_params, bindings, ty)) }
     method_descriptor(mut names, params, VOID)
 }
 
@@ -158,8 +181,7 @@ priv fn subsignature(mut types: Types, method: MethodSymbol, site: Bindings, oth
     let b = other.type_params
     if a.start == a.end && method.params.all({ ty => ty.form == 0 }) {
         for i in 0..method.params.len() {
-            let y = substitute(mut types, parent, other.params[i])
-            if method.params[i].base != y.base || method.params[i].rank != y.rank { return false }
+            if method.params[i] != member_erasure(types, b, parent, other.params[i]) { return false }
         }
         return true
     }
@@ -219,7 +241,7 @@ priv fn override_result(mut symbols: Symbols, mut path: classpath.ClassPath,
     let a = method.type_params
     let b = other.type_params
     let erased = a.start == a.end && b.start != b.end
-    let required = if erased { Type { base: expected.base, rank: expected.rank } } else { expected }
+    let required = if erased { member_erasure(symbols.types, b, parent, other.result) } else { expected }
     if actual == expected { return .Compatible }
     if !reference(actual) || !reference(required) { return .Incompatible(actual, expected) }
     let captured = capture_type(mut symbols, mut path, actual)?
@@ -311,7 +333,7 @@ priv fn hidden_implementation(mut symbols: Symbols, mut path: classpath.ClassPat
         let site = self_type(mut symbols, owner)
         let bindings = member_bindings(mut symbols, mut path, site, member.id.site)?
         let base = method_at(symbols.classes.values_view(), member.id)
-        let params = override_key(mut symbols.types, mut symbols.names, base, bindings)
+        let params = override_key(symbols.types, mut symbols.names, base, bindings)
         for j in 0..count {
             let method = symbols.classes.values_view()[order[i]].methods[j]
             if method.flags & (SYNTHETIC | STATIC | PRIVATE) != 0 || method.name != name { continue }
@@ -400,7 +422,7 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
                 let _ = emitted.insert((method.name, method.descriptor))
                 declared.insert((method.name, method.parameter_key), id)
             } else if method.flags & PRIVATE != 0 || method.flags & STATIC != 0 && class.flags & INTERFACE != 0 { continue }
-            let key = (method.name, override_key(mut symbols.types, mut symbols.names, method, substitutions[j]))
+            let key = (method.name, override_key(symbols.types, mut symbols.names, method, substitutions[j]))
             if j != 0 {
                 if owner.flags & INTERFACE != 0 && method.flags & PUBLIC == 0 { continue }
                 let member = SuperMethod { id, level: j, params: key.1 }
@@ -471,7 +493,7 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
         let key = (method.name, member.params)
         let selected = implementations.lookup(key)
         if selected.is_none() && raw.get_view(class.name) is .Some(site) {
-            let params = override_key(mut symbols.types, mut symbols.names, method, site)
+            let params = override_key(symbols.types, mut symbols.names, method, site)
             if implementations.lookup((method.name, params)) is .Some(id) && raw.contains(id.site) {
                 selected = .Some(id)
             }

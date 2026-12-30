@@ -77,6 +77,8 @@ class Inferred {
   }
 
   static int run() {
+    Choice<Number> choice = new LastNumber();
+    assert choice.pick(1, 2) == 2;
     assert reversed(entry -> entry.getValue().length() == entry.getKey(), 3, "abc");
     assert keys(String.CASE_INSENSITIVE_ORDER).add("value");
     assert copied(List.of("item")).equals("item");
@@ -395,6 +397,15 @@ class CommonTypes {
 
 class IdentityBase<V> {
   V identity(V value) { return value; }
+}
+
+abstract class Choice<T> {
+  abstract <E extends T> E pick(E first, E last);
+}
+
+class LastNumber extends Choice<Number> {
+  @Override
+  <E extends Number> E pick(E first, E last) { return last; }
 }
 
 class ForwardBounds<X extends Y, Y extends Comparable<X>> extends IdentityBase<X> {
