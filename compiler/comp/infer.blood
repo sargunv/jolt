@@ -208,7 +208,13 @@ priv fn infer_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, id: Me
         free_variables(symbols.types, params, open, mut variables)
         if !variables.is_empty() { partial = .Some(.Poly(params, open)) }
     }
-    solve_bounds(mut context, mut symbols, mut path, mut bindings)?
+    let required: Vec<u32> = []
+    if argument {
+        for index in params.start..params.end {
+            if symbols.types.variables[index.to_u64()].throws { required.push(index) }
+        }
+    }
+    solve_bounds(mut context, mut symbols, mut path, mut bindings, if argument { .Constrained } else { .All }, required)?
     partial
 }
 

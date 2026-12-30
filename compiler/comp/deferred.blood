@@ -253,36 +253,32 @@ priv fn complete_returns(mut symbols: Symbols, mut path: classpath.ClassPath, mu
     }
 }
 
-// DeferredAttrContext.pickDeferredNode. Follow dependencies from the
-// first stuck body to the first strongly connected component in Tarjan
-// order. A singleton runs first. For a cycle javac uses argument order.
-// We stop at the first component, so every visited node is still active.
-priv fn first_dependency(items: [Deferred], bindings: Bindings) -> u64 {
-    let indices = Vec.filled<u64>(items.len(), 0)
-    let low = Vec.filled<u64>(items.len(), 0)
-    let stack: Vec<(u64, u64)> = [(0, 0)]
-    let count = 0u64
-    while (try stack.pop()).ok() is .Some((i, start)) {
-        if start == 0 {
-            count += 1
-            indices[i] = count
-            low[i] = count
-        } else { low[i] = std.num.min(low[i], low[start - 1]) }
-        let child: Option<u64> = for j in start..items.len() {
-            if i == j { continue }
-            let depends = items[i].inputs.any { v => !bindings.values.contains(v) && items[j].outputs.contains(v) }
-            if !depends { continue }
-            if indices[j] == 0 { break .Some(j) }
-            low[i] = std.num.min(low[i], indices[j])
-        } else { .None }
-        if child is .Some(j) {
-            stack.push((i, j + 1))
-            stack.push((j, 0))
-        } else if low[i] == indices[i] {
-            return if indices[i] == count { i } else { 0 }
+// DeferredAttrContext.pickDeferredNode. A body depends on every
+// expression whose outputs can affect the closure of its stuck inputs.
+// A singleton leaf runs first. For a cycle javac uses argument order.
+priv fn first_dependency(types: Types, params: Parameters, items: [Deferred], bindings: Bindings) -> u64 {
+    if items.len() == 1 { return 0 }
+    let variables = dependencies(types, params, bindings)
+    let edges: Vec<Vec<u64>> = []
+    for i in 0..items.len() {
+        let closure: Set<u32> = Set.new()
+        for index in items[i].inputs {
+            if !bindings.values.contains(index) { let _ = closure.insert(index) }
         }
+        let n = 0u64
+        while n < closure.len() {
+            let index = closure.items_view()[n]
+            for j in variables[(index - params.start).to_u64()] { let _ = closure.insert(params.start + j.to_u32()) }
+            n += 1
+        }
+        let deps: Vec<u64> = []
+        for j in 0..items.len() {
+            if i != j && items[j].outputs.any({ index => closure.contains(index) }) { deps.push(j) }
+        }
+        edges.push(move deps)
     }
-    0
+    let groups = components(edges, [0])
+    if groups[0].len() == 1 { groups[0][0] } else { 0 }
 }
 
 priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env,
@@ -327,11 +323,10 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     for i in 0..bindings.values.len() {
         initial.values.insert(bindings.values.keys_view()[i], bindings.values.values_view()[i])
     }
-    solve_bounds(mut context, mut symbols, mut path, mut initial)?
+    solve_bounds(mut context, mut symbols, mut path, mut initial, if call.argument { .Constrained } else { .All }, inputs.items_view())?
     for index in params.start..params.end {
         if outputs.contains(index) { continue }
         if initial.values.lookup(index) is .Some(ty) { bindings.values.insert(index, ty) }
-        else if !call.argument || inputs.contains(index) { default_inference(mut symbols, mut path, params, mut bindings, index)? }
     }
     while !pending.is_empty() {
         let next: Vec<Deferred> = []
@@ -362,21 +357,18 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         if next.len() == count {
             // Solve only the chosen inputs. Other variables can still
             // receive lower bounds from the body this makes ready.
-            let node = first_dependency(next, bindings)
-            for index in next[node].inputs {
-                if bindings.values.contains(index) { continue }
-                if initial.values.lookup(index) is .Some(value) { bindings.values.insert(index, value) }
-                else { default_inference(mut symbols, mut path, params, mut bindings, index)? }
-            }
+            let node = first_dependency(symbols.types, params, next, bindings)
+            solve_bounds(mut context, mut symbols, mut path, mut bindings, .Inputs, next[node].inputs)?
         } else { solve_bounds(mut context, mut symbols, mut path, mut bindings)? }
         pending = move next
     }
     if primitive { return_constraints(mut context, mut symbols, mut path, open.result, call.expected)? }
-    solve_bounds(mut context, mut symbols, mut path, mut bindings)?
-    for index in params.start..params.end {
-        if call.argument && !outputs.contains(index) && !symbols.types.variables[index.to_u64()].throws { continue }
-        default_inference(mut symbols, mut path, params, mut bindings, index)?
+    if call.argument {
+        for index in params.start..params.end {
+            if symbols.types.variables[index.to_u64()].throws { let _ = outputs.insert(index) }
+        }
     }
+    solve_bounds(mut context, mut symbols, mut path, mut bindings, if call.argument { .Constrained } else { .All }, outputs.items_view())?
     // A descriptor input constrained by an exact reference must satisfy
     // its inferred upper bound, even if another argument fixed it first.
     for bound in context.bounds.items_view() {

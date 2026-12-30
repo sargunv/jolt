@@ -243,3 +243,20 @@ class ArgumentBounds {
     Class<? extends T> result = narrow(token);
   }
 }
+
+class DependentBounds {
+  static <A extends List<B>, B extends Number> A left() { return null; }
+  static <B extends Number, A extends List<B>> A right() { return null; }
+  static <A extends List<B>, B extends List<C>, C extends Number> A chain(C value) { return null; }
+  static <A extends Comparable<B>, B extends Comparable<A>> A cycle(A a, B b) { return a; }
+
+  static void check() {
+    var first = left();
+    var second = right();
+    var third = chain(1);
+    first.add(1);
+    second.add(1);
+    third.add(List.of(2));
+    System.out.println(cycle(3, 7));
+  }
+}

@@ -265,44 +265,95 @@ priv fn bind_equalities(context: InferenceContext, mut bindings: Bindings) {
 }
 
 priv struct BoundSet {
+    priv required: bool = false
     priv lower: Vec<Type> = []
     priv upper: Vec<Type> = []
 }
 
-// InferenceStep.EQ and LOWER take precedence over UPPER. Delay
-// declaration-only defaults until the target and deferred arguments
-// have had a chance to contribute bounds.
-priv fn solve_bounds(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath, mut bindings: Bindings)
+// Only the open side of each reduced constraint contains local
+// variables. Its dependencies come from the declaration, including
+// variables mentioned inside a parameterized bound.
+priv fn dependencies(types: Types, params: Parameters, bindings: Bindings) -> Vec<Vec<u64>> {
+    let edges: Vec<Vec<u64>> = []
+    for i in params.start..params.end {
+        let deps: Vec<u64> = []
+        if !bindings.values.contains(i) {
+            let free: Vec<u32> = []
+            for bound in types.variables[i.to_u64()].bounds { free_variables(types, params, bound, mut free) }
+            for j in free {
+                if i != j && !bindings.values.contains(j) { deps.push((j - params.start).to_u64()) }
+            }
+        }
+        edges.push(move deps)
+    }
+    move edges
+}
+
+@derive(Copy, Eq)
+priv enum Solve { All, Constrained, Inputs }
+
+// InferenceStep.EQ and LOWER have proper bounds already. Commit
+// them before taking any upper bounds, including those on variables
+// that precede their dependencies in declaration order.
+priv fn solve_bounds(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath, mut bindings: Bindings,
+    mode: Solve = .Constrained, required: [u32] = [])
     needs { std.sys.Fs } fails { classpath.Error } {
     for i in 0..bindings.values.len() {
         add_bound(mut context, bindings.values.keys_view()[i], .Equal, bindings.values.values_view()[i])
     }
     incorporate(mut context, mut symbols, mut path)?
     bind_equalities(context, mut bindings)
-    let sets: Map<u32, BoundSet> = Map.new()
+    let params = context.params
+    let sets: Vec<BoundSet> = []
+    for _ in params.start..params.end { sets.push(BoundSet {}) }
+    for index in required { sets[(index - params.start).to_u64()].required = true }
     for bound in context.bounds.items_view() {
         if bindings.values.contains(bound.index) { continue }
-        if !sets.contains(bound.index) { sets.insert(bound.index, BoundSet {}) }
-        let .Some(i) = sets.index_of_opt(bound.index) else { continue }
-        let entries = sets.values_view_mut()
-        if bound.kind == .Lower { entries[i].lower.push(bound.value) }
-        else { entries[i].upper.push(bound.value) }
+        let i = (bound.index - params.start).to_u64()
+        if bound.kind == .Lower { sets[i].lower.push(bound.value) }
+        else { sets[i].upper.push(bound.value) }
     }
+    let roots: Vec<u64> = []
     for i in 0..sets.len() {
-        let set = sets.values_view()[i]
-        let index = sets.keys_view()[i]
-        let ty = if !set.lower.is_empty() { least_upper_bound(mut symbols, mut path, set.lower)? }
-            else { solve_upper(mut symbols, mut path, context.params, bindings, index, set.upper)? }
-        bindings.values.insert(index, ty)
+        let index = params.start + i.to_u32()
+        if bindings.values.contains(index) { continue }
+        let bounded = !sets[i].upper.is_empty() || !sets[i].lower.is_empty()
+        if mode == .All || sets[i].required || mode == .Constrained && bounded { roots.push(i) }
+    }
+    if roots.is_empty() { return }
+    if sets.len() == 1 {
+        let value = solve_variable(mut symbols, mut path, params, bindings, params.start, sets[0])?
+        bindings.values.insert(params.start, value)
+        return
+    }
+    // Infer.GraphSolver. A component can depend only on previously
+    // solved components. Substitute those solutions before computing
+    // the GLB, and leave unresolved members of a cycle open together.
+    let edges = dependencies(symbols.types, params, bindings)
+    for group in components(edges, roots) {
+        for i in group {
+            if sets[i].lower.is_empty() { continue }
+            let value = least_upper_bound(mut symbols, mut path, sets[i].lower)?
+            bindings.values.insert(params.start + i.to_u32(), value)
+        }
+        let values: Vec<(u32, Type)> = []
+        for i in group {
+            let index = params.start + i.to_u32()
+            if bindings.values.contains(index) { continue }
+            let value = solve_variable(mut symbols, mut path, params, bindings, index, sets[i])?
+            values.push((index, value))
+        }
+        for (index, value) in values { bindings.values.insert(index, value) }
     }
 }
 
 // InferenceStep.THROWS and UPPER. A target can tighten the
 // declaration's bounds. It cannot replace a more restrictive one.
-priv fn solve_upper(mut symbols: Symbols, mut path: classpath.ClassPath, params: Parameters,
-    bindings: Bindings, index: u32, inferred: [Type]) -> Type needs { std.sys.Fs } fails { classpath.Error } {
+priv fn solve_variable(mut symbols: Symbols, mut path: classpath.ClassPath, params: Parameters,
+    bindings: Bindings, index: u32, bounds: BoundSet) -> Type needs { std.sys.Fs } fails { classpath.Error } {
+    if !bounds.lower.is_empty() { return least_upper_bound(mut symbols, mut path, bounds.lower)? }
     let slot = index.to_u64()
-    let upper = inferred.to_vec()
+    let upper = bounds.upper.clone()
     for i in 0..symbols.types.variables[slot].bounds.len() {
         let bound = symbols.types.variables[slot].bounds[i]
         let ty = substitute(mut symbols.types, bindings, bound)
@@ -378,11 +429,4 @@ priv fn greatest_lower_bound(mut symbols: Symbols, mut path: classpath.ClassPath
         if !retry { return ERROR }
         parts = move minimal
     }
-}
-
-priv fn default_inference(mut symbols: Symbols, mut path: classpath.ClassPath, params: Parameters, mut bindings: Bindings, index: u32)
-    needs { std.sys.Fs } fails { classpath.Error } {
-    if bindings.values.contains(index) { return }
-    let value = solve_upper(mut symbols, mut path, params, bindings, index, [])?
-    bindings.values.insert(index, value)
 }

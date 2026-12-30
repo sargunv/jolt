@@ -386,9 +386,6 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
         let variables = symbols.classes.values_view()[id.class].type_params
         result = self_type(mut symbols, owner)
         partial = infer_inputs(mut symbols, mut path, id, variables, actual, kinds, mut bindings, result, target, call.argument, expanded)?
-        if !call.argument {
-            for index in variables.start..variables.end { default_inference(mut symbols, mut path, variables, mut bindings, index)? }
-        }
     }
     let failure = Applicability.Applicable
     if params.start != params.end {
@@ -398,11 +395,6 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
         } else {
             let open = infer_inputs(mut symbols, mut path, id, params, actual, kinds, mut bindings, result, target, call.argument && !diamond, expanded)?
             if !diamond { partial = open }
-            for index in params.start..params.end {
-                if symbols.types.variables[index.to_u64()].throws {
-                    default_inference(mut symbols, mut path, params, mut bindings, index)?
-                }
-            }
         }
         for index in params.start..params.end {
             let .Some(value) = bindings.values.lookup(index) else { continue }
