@@ -395,3 +395,15 @@ class DependentCapture {
     return value.left() + value.right();
   }
 }
+
+class WildcardArguments {
+  <Z, U extends List<? extends Z>> void upper(List<U> values) {}
+  <Z, U extends List<Z>> void direct(U value) {}
+  <Z> void order(Z[] values, java.util.Comparator<Z> comparator) {}
+
+  void accept(List<List<?>> values, List[] array, java.util.Comparator<List<?>> comparator) {
+    upper(values);
+    direct(values.get(0));
+    order(array, comparator);
+  }
+}

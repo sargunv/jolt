@@ -398,7 +398,8 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         }
     }
     solve_bounds(mut context, mut symbols, mut path, mut bindings, if argument { .Constrained } else { .All }, outputs.items_view())?
-    chosen.problem = check_solution(mut symbols, mut path, context, bindings)?
+    let method_params = Parameters { start: params.end - (declared.end - declared.start), end: params.end }
+    chosen.problem = check_inferred(mut symbols, mut path, context, mut bindings, method_params)?
     if chosen.problem.is_some() { chosen.failure = .Inference; return }
     chosen.unchecked = context.unchecked || unchecked_bound(mut symbols, mut path, bindings, params)?
     if argument { chosen.partial = partial_call(mut symbols, mut path, context, open.result)? }

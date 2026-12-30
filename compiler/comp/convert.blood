@@ -360,10 +360,10 @@ priv fn variable_subtype(types: Types, source: Type, target: Type) -> bool {
 
 // JLS 4.10 and 5.1.5. Array covariance applies only to reference
 // components. A primitive array itself still implements both marker interfaces.
-priv fn convertible(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, target: Type) -> bool
+priv fn convertible(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, target: Type, unchecked: bool = true) -> bool
     needs { std.sys.Fs } fails { classpath.Error } {
     let pending: Vec<ConversionStep> = []
-    if !conversion_step(mut symbols, mut path, source, target, mut pending)? { return false }
+    if !conversion_step(mut symbols, mut path, source, target, mut pending, unchecked)? { return false }
     if pending.is_empty() { return true }
     // A wildcard bound can refer back to its own type variable. A cycle
     // alone is no proof of subtyping. Reuse completed sibling proofs.
@@ -388,7 +388,7 @@ priv struct ConversionStep {
     priv finish: bool = false
 }
 
-priv fn conversion_step(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, target: Type, mut pending: Vec<ConversionStep>) -> bool
+priv fn conversion_step(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, target: Type, mut pending: Vec<ConversionStep>, unchecked: bool = false) -> bool
     needs { std.sys.Fs } fails { classpath.Error } {
     if widens(source, target) { return true }
     if target.form != 0 && generic(symbols.types, target) is .Intersection(bounds) {
@@ -427,7 +427,11 @@ priv fn conversion_step(mut symbols: Symbols, mut path: classpath.ClassPath, sou
     if source.form != 0 && generic(symbols.types, source) is .Variable(_) | .Intersection(_) | .Capture(_, _) ||
         target.form != 0 && generic(symbols.types, target) is .Applied(_, _) {
         let site = as_super(mut symbols, mut path, source, to)?
-        return site != ERROR && compatible_arguments(symbols, site, target, mut pending)
+        // Unchecked conversion applies to the outer assignment or
+        // invocation. Wildcard containment uses strict subtyping.
+        if site == ERROR { return false }
+        if site.form == 0 && parameterized(symbols.types, target) { return unchecked }
+        return compatible_arguments(symbols, site, target, mut pending)
     }
     let seen: Set<Name> = Set.new()
     let bases: Vec<Name> = [start]

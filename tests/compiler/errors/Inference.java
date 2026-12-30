@@ -35,3 +35,18 @@ class InconsistentArguments {
     join(words, numbers);
   }
 }
+
+class WildcardInference {
+  <Z, U extends java.util.List<Z>> void same(java.util.List<U> values) {}
+  <Z, U extends java.util.List<? super Z>> void lower(java.util.List<U> values) {}
+  <Z> void nested(java.util.List<java.util.List<Z>> values) {}
+  <Z> void order(Z[] values, java.util.Comparator<? super Z> comparator) {}
+
+  void reject(java.util.List<java.util.List<?>> values, java.util.List[] array,
+              java.util.Comparator<java.util.List<?>> comparator) {
+    same(values);
+    lower(values);
+    nested(values);
+    order(array, comparator);
+  }
+}

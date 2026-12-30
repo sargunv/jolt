@@ -91,6 +91,7 @@ priv struct Bound {
 // The ordered set is also the incorporation queue. Declared upper bounds
 // stay on TypeVariable and need no per-invocation copy.
 priv struct InferenceContext {
+    priv incompatible: bool = false
     priv unchecked: bool = false
     priv variables: Map<u32, Vec<u64>> = Map.new()
     priv bounds: Set<Bound> = Set.new()
@@ -174,7 +175,11 @@ priv fn reduce_constraint(mut context: InferenceContext, mut symbols: Symbols, m
         if !context.variables.contains(index) { continue }
         let bound = other
         bound.rank -= variable.rank
-        if reference(bound) { add_bound(mut context, index, relation, bound) }
+        // Types.isSameType rejects an equality between an inference
+        // variable and a wildcard. Only its capture can be a solution.
+        if bound.form != 0 && generic(symbols.types, bound) is .Wildcard(_, _) {
+            if relation == .Equal { context.incompatible = true }
+        } else if reference(bound) { add_bound(mut context, index, relation, bound) }
         direct = true
     }
     if direct || open.rank != value.rank { return }
@@ -185,7 +190,10 @@ priv fn reduce_constraint(mut context: InferenceContext, mut symbols: Symbols, m
     actual.rank = 0
     if kind != .Equal && formal.base is .Class(owner) { actual = as_super(mut symbols, mut path, actual, owner)? }
     let relation: InferenceBound = if kind == .Equal { .Equal } else { .Lower }
-    if formal.base != actual.base || formal == ERROR { return }
+    if formal.base != actual.base || formal == ERROR {
+        if kind == .Equal && actual != ERROR { context.incompatible = true }
+        return
+    }
     if actual.form == 0 {
         if kind != .Equal && !reifiable(symbols, formal) { context.unchecked = true }
         return
@@ -285,6 +293,18 @@ priv fn project_uppers(mut context: InferenceContext, mut symbols: Symbols, mut 
     }
 }
 
+// Infer.CheckBounds uses unchecked subtyping, which captures the
+// source before projecting it onto the upper declaration. It does
+// not capture nested arguments or array components (JLS 5.1.10).
+priv fn incorporate_pair(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath,
+    lower: Type, upper: Type) needs { std.sys.Fs } fails { classpath.Error } {
+    if lower == upper { return }
+    let source = if upper.rank == 0 && type_arguments(symbols.types, upper).is_some() {
+        capture_type(mut symbols, mut path, lower)?
+    } else { lower }
+    reduce_constraint(mut context, mut symbols, mut path, upper, source, .Lower)?
+}
+
 // Infer.doIncorporation. From S <: alpha and alpha <: U infer S <: U.
 // A declaration such as B extends List<A> yields constraints on A even
 // when the actual B is a subtype of List. Process each new bound once.
@@ -303,7 +323,7 @@ priv fn incorporate(mut context: InferenceContext, mut symbols: Symbols, mut pat
                 let upper = symbols.types.variables[index].bounds[j]
                 if bound.kind == .Upper {
                     project_uppers(mut context, mut symbols, mut path, upper, bound.value)?
-                } else { reduce_constraint(mut context, mut symbols, mut path, upper, bound.value, .Lower)? }
+                } else { incorporate_pair(mut context, mut symbols, mut path, bound.value, upper)? }
             }
             // Infer.CheckBounds and PropagateBounds. A pair of bounds
             // becomes actionable when its later member leaves the queue.
@@ -318,9 +338,11 @@ priv fn incorporate(mut context: InferenceContext, mut symbols: Symbols, mut pat
                     }
                     continue
                 }
-                let relation: InferenceBound = if bound.kind == other.kind { .Equal }
-                    else if bound.kind == .Upper || other.kind == .Lower { .Lower } else { .Upper }
-                reduce_constraint(mut context, mut symbols, mut path, bound.value, other.value, relation)?
+                if bound.kind == other.kind {
+                    reduce_constraint(mut context, mut symbols, mut path, bound.value, other.value, .Equal)?
+                } else if bound.kind == .Upper || other.kind == .Lower {
+                    incorporate_pair(mut context, mut symbols, mut path, other.value, bound.value)?
+                } else { incorporate_pair(mut context, mut symbols, mut path, bound.value, other.value)? }
             }
         }
     }
@@ -586,6 +608,7 @@ priv struct InferenceError {
     priv index: u32
     priv first: InferenceBound
     priv second: InferenceBound
+    priv instantiation: Type = ERROR
     priv bounds: Vec<Bound> = []
 }
 
@@ -605,13 +628,15 @@ priv fn check_solution(mut symbols: Symbols, mut path: classpath.ClassPath, cont
         let equal = context.bounds.contains(Bound { index, kind: .Equal, value })
         let first: InferenceBound = if equal { .Equal } else { .Upper }
         let second: InferenceBound = if !equal && value != ERROR { .Lower } else { bound.kind }
-        let error = InferenceError { index, first, second }
+        let error = if bound.kind == .Equal && !equal && value != ERROR {
+            InferenceError { index, first: .Equal, second: .Equal, instantiation: value }
+        } else { InferenceError { index, first, second } }
         let entries = context.bounds.items_view()
         for i in 0..entries.len() {
             let entry = entries[entries.len() - i - 1]
             if entry.index == index { error.bounds.push(entry) }
         }
-        if first == .Upper || second == .Upper {
+        if error.first == .Upper || error.second == .Upper {
             let variable = symbols.types.variables[index.to_u64()]
             if variable.bounds.is_empty() {
                 let object = Type { base: .Class(symbols.names.intern("java/lang/Object")) }
@@ -621,6 +646,53 @@ priv fn check_solution(mut symbols: Symbols, mut path: classpath.ClassPath, cont
             }
         }
         return .Some(move error)
+    }
+    .None
+}
+
+// Infer.GraphSolver and SubstBounds. A solved dependency can make
+// a declared upper bound incompatible with an equality or lower bound.
+// Retry that dependency with its upper bounds before rejecting the
+// invocation. Only failed solutions take this second pass.
+priv fn check_inferred(mut symbols: Symbols, mut path: classpath.ClassPath, context: InferenceContext,
+    mut bindings: Bindings, params: Parameters) -> Option<InferenceError> needs { std.sys.Fs } fails { classpath.Error } {
+    let problem = check_solution(mut symbols, mut path, context, bindings)?
+    if problem.is_some() { return move problem }
+    for retry in [true, false] {
+        let changed = false
+        for index in params.start..params.end {
+            let .Some(value) = bindings.values.lookup(index) else { continue }
+            for i in 0..symbols.types.variables[index.to_u64()].bounds.len() {
+                let bound = symbols.types.variables[index.to_u64()].bounds[i]
+                let limit = substitute(mut symbols.types, bindings, bound)
+                if limit == ERROR || !proper(symbols.types, context, limit) ||
+                    check_extends(mut symbols, mut path, value, limit)? { continue }
+                let deps: Vec<u32> = []
+                dependencies(symbols.types, context, bound, mut deps)
+                if retry && !deps.is_empty() {
+                    for dep in deps {
+                        if dep == index { continue }
+                        let .Some(slot) = context.variables.index_of_opt(dep) else { continue }
+                        let .Some(upper) = solve_step(mut symbols, mut path, context, mut bindings, slot, .Upper)? else { continue }
+                        if upper == ERROR || bindings.values.lookup(dep) == .Some(upper) { continue }
+                        bindings.values.insert(dep, upper)
+                        changed = true
+                    }
+                    if changed { break }
+                }
+                let equal = context.bounds.contains(Bound { index, kind: .Equal, value })
+                let first: InferenceBound = if equal { .Equal } else { .Upper }
+                let second: InferenceBound = if equal { .Upper } else { .Lower }
+                let error = InferenceError { index, first, second }
+                error.bounds.push(Bound { index, kind: .Upper, value: limit })
+                error.bounds.push(Bound { index, kind: if equal { .Equal } else { .Lower }, value })
+                return .Some(move error)
+            }
+            if changed { break }
+        }
+        if !changed { break }
+        let failure = check_solution(mut symbols, mut path, context, bindings)?
+        if failure.is_some() { return move failure }
     }
     .None
 }

@@ -543,8 +543,9 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
     let problem: Option<InferenceError> = .None
     let solution = Bindings {}
     let failure = Applicability.Applicable
+    let method_params = Parameters { start: variables.end - (params.end - params.start), end: variables.end }
     let (partial, unchecked): (Option<ArgumentKind>, bool) = if implicit {
-        infer_inputs(mut symbols, mut path, ty, variables, actual, kinds, mut solution, target, call, expanded, mut problem)?
+        infer_inputs(mut symbols, mut path, ty, variables, method_params, actual, kinds, mut solution, target, call, expanded, mut problem)?
     } else {
         if call.explicit.len() != (variables.end - variables.start).to_u64() { failure = .TypeArity }
         bind_arguments(mut solution, variables, call.explicit)
@@ -554,9 +555,8 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
     apply_solution(mut symbols.types, mut ty, solution)
     // Class arguments are checked at the creation or reference site,
     // where a diamond failure has its own diagnostic.
-    if failure is .Applicable && params.start != params.end {
-        let first = variables.end - (params.end - params.start)
-        failure = invocation_bounds(mut symbols, mut path, Parameters { start: first, end: variables.end }, solution)?
+    if !implicit && failure is .Applicable {
+        failure = invocation_bounds(mut symbols, mut path, method_params, solution)?
     }
     if problem.is_some() { failure = .Inference }
     Candidate { id, variables, formals: move formals, ty: move ty, failure, diamond, unchecked, partial: move partial, problem: move problem }

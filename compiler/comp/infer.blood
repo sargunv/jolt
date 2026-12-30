@@ -203,7 +203,7 @@ priv fn contains_type(mut symbols: Symbols, mut path: classpath.ClassPath, targe
     let pending: Vec<ConversionStep> = []
     if !contains_argument(symbols, target, source, mut pending) { return false }
     for step in pending {
-        if !convertible(mut symbols, mut path, step.source, step.target)? { return false }
+        if !convertible(mut symbols, mut path, step.source, step.target, false)? { return false }
     }
     true
 }
@@ -288,11 +288,14 @@ priv struct PartialCall {
 
 // JLS 18.5.1. In variable arity calls each trailing argument
 // constrains the element, including arguments beyond the formal list.
-priv fn infer_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, method: MethodType, params: Parameters, actual: [Type], kinds: [ArgumentKind], mut bindings: Bindings, target: Type, call: CallSite, expanded: bool, mut problem: Option<InferenceError>) -> (Option<ArgumentKind>, bool)
+priv fn infer_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, method: MethodType, params: Parameters, method_params: Parameters, actual: [Type], kinds: [ArgumentKind], mut bindings: Bindings, target: Type, call: CallSite, expanded: bool, mut problem: Option<InferenceError>) -> (Option<ArgumentKind>, bool)
     needs { std.sys.Fs } fails { classpath.Error } {
     let context = inference_context(params)
     let result = method.result
     constrain_inputs(mut context, mut symbols, mut path, method.params, actual, kinds, expanded, call.functions)?
+    // Contradictory invariant arguments fail MethodResultInfo.check
+    // before solving. Keep the open signature for the applicability error.
+    if context.incompatible { return (.None, context.unchecked) }
     return_constraints(mut context, mut symbols, mut path, result, target)?
     let argument = call.argument && !context.unchecked
     let open = result
@@ -307,7 +310,7 @@ priv fn infer_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, method
         }
     }
     solve_bounds(mut context, mut symbols, mut path, mut bindings, if argument { .Constrained } else { .All }, required)?
-    if problem.is_none() { problem = check_solution(mut symbols, mut path, context, bindings)? }
+    if problem.is_none() { problem = check_inferred(mut symbols, mut path, context, mut bindings, method_params)? }
     if !argument || open.form == 0 { return (.None, context.unchecked) }
     (partial_call(mut symbols, mut path, context, open)?, context.unchecked)
 }
