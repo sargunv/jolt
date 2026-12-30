@@ -165,7 +165,7 @@ priv fn read_binary(mut names: Names, mut types: Types, mut nests: Nests, expect
                         continue
                     }
                     if kind != "Exceptions" {
-                        read_member_annotations(file, mut data, kind, mut entry.deprecation)?
+                        classpath.read_deprecation_attribute(file, mut data, kind, mut entry.deprecation)?
                         continue
                     }
                     for _ in 0..data.u2()?.to_u64() {
@@ -186,7 +186,7 @@ priv fn read_binary(mut names: Names, mut types: Types, mut nests: Nests, expect
                         continue
                     }
                     if kind != "ConstantValue" {
-                        read_member_annotations(file, mut data, kind, mut field.deprecation)?
+                        classpath.read_deprecation_attribute(file, mut data, kind, mut field.deprecation)?
                         continue
                     }
                     if field.constant.is_some() { fail Malformed { at: 0 } }

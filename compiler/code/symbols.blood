@@ -26,15 +26,10 @@
 
 namespace jolt_compiler
 
-// A Javadoc tag and an annotation both set the classfile Deprecated
-// attribute. Only an annotation can mark the symbol for removal.
-@derive(Copy, Eq)
-priv enum Deprecation { None, Tag, Deprecated, Removal }
-
 @derive(Copy)
 priv struct FieldSymbol {
     priv lazy: bool = false
-    priv deprecation: Deprecation = .None
+    priv deprecation: classpath.Deprecation = .None
     priv constant: Option<Constant> = .None
     priv owner: Name
     priv name: Name
@@ -52,7 +47,7 @@ priv enum IdentityOwner { Class(Name), Method(Name, u64) }
 priv enum IdentityParameter { Type(u32), Argument(u32) }
 
 priv struct MethodSymbol {
-    priv deprecation: Deprecation = .None
+    priv deprecation: classpath.Deprecation = .None
     priv thrown: Vec<Type> = []
     priv has_default: bool = false
     priv type_params: Parameters = Parameters {}
@@ -85,7 +80,7 @@ priv struct ClassSymbol {
     priv value_based: bool = false
     priv proprietary: bool = false
     priv hidden: bool = false
-    priv deprecation: Deprecation = .None
+    priv deprecation: classpath.Deprecation = .None
     priv assertion: Option<Member> = .None
     priv sealed: bool = false
     priv permitted: Set<Name> = Set.new()

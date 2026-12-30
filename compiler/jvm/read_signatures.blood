@@ -163,7 +163,7 @@ priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.Clas
             for _ in 0..data.u2()?.to_u64() {
                 let entry = file.text(data.u2()?)?
                 if entry == "Ljava/lang/Deprecated;" {
-                    symbol.deprecation = read_deprecated(file, mut data)?
+                    symbol.deprecation = classpath.read_deprecated(file, mut data)?
                     continue
                 }
                 match entry {
@@ -194,7 +194,7 @@ priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.Clas
                         let at = 0u64
                         let ty = read_type(mut names, file.text(data.u2()?)?, mut at, false)?
                         if ty.base is .Class(name) { symbol.repeatability = .Container(name) }
-                    } else { skip_element(mut data, 0)? }
+                    } else { classpath.skip_element(mut data)? }
                 }
             }
             data.end()?
@@ -256,28 +256,11 @@ priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.Clas
     }
 }
 
-priv fn skip_element(mut data: classpath.Input, depth: u64) fails { Malformed } {
-    if depth > 256 { fail Malformed { at: 0 } }
-    match data.u1()? {
-        'e' => data.skip(4)?
-        '@' => {
-            data.skip(2)?
-            for _ in 0..data.u2()?.to_u64() {
-                data.skip(2)?
-                skip_element(mut data, depth + 1)?
-            }
-        }
-        '[' => { for _ in 0..data.u2()?.to_u64() { skip_element(mut data, depth + 1)? } }
-        'B' | 'C' | 'D' | 'F' | 'I' | 'J' | 'S' | 'Z' | 's' | 'c' => data.skip(2)?
-        _ => fail Malformed { at: 0 }
-    }
-}
-
 priv fn read_identity_annotation(file: classpath.ClassFile, mut data: classpath.Input, internal: bool) -> bool fails { Malformed } {
     let name = file.text(data.u2()?)?
     for _ in 0..data.u2()?.to_u64() {
         data.skip(2)?
-        skip_element(mut data, 0)?
+        classpath.skip_element(mut data)?
     }
     internal && name == "Ljdk/internal/RequiresIdentity;" || name == "Ljdk/internal/RequiresIdentity+Annotation;"
 }
@@ -299,38 +282,6 @@ priv fn read_identity_types(file: classpath.ClassFile, mut data: classpath.Input
         data.skip(depth * 2)?
         if read_identity_annotation(file, mut data, internal)? && target == parameter_target {
             parameters.push(.Type(index.to_u32()))
-        }
-    }
-    data.end()?
-}
-
-// Deprecated is a zero-length attribute, independent of the runtime
-// annotation. Either can come first, so never discard forRemoval.
-priv fn read_deprecated(file: classpath.ClassFile, mut data: classpath.Input) -> Deprecation fails { Malformed } {
-    let status = Deprecation.Deprecated
-    for _ in 0..data.u2()?.to_u64() {
-        let key = file.text(data.u2()?)?
-        if key != "forRemoval" {
-            skip_element(mut data, 0)?
-            continue
-        }
-        if data.u1()? != 'Z' { fail Malformed { at: 0 } }
-        if file.literal(data.u2()?)? is .Integer(1) { status = .Removal }
-    }
-    status
-}
-
-priv fn read_member_annotations(file: classpath.ClassFile, mut data: classpath.Input, kind: str, mut status: Deprecation) fails { Malformed } {
-    if kind == "Deprecated" && status == .None { status = .Tag }
-    if kind != "RuntimeVisibleAnnotations" { return }
-    for _ in 0..data.u2()?.to_u64() {
-        if file.text(data.u2()?)? == "Ljava/lang/Deprecated;" {
-            status = read_deprecated(file, mut data)?
-        } else {
-            for _ in 0..data.u2()?.to_u64() {
-                data.skip(2)?
-                skip_element(mut data, 0)?
-            }
         }
     }
     data.end()?

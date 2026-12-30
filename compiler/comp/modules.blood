@@ -46,7 +46,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Modules.java, comp/Check.java, comp/Attr.java
+// OpenJDK 25.0.3: comp/Modules.java, comp/Check.java, comp/Attr.java, jvm/ClassReader.java
 
 namespace jolt_compiler
 
@@ -164,6 +164,16 @@ priv fn module_graph(mut names: Names, mut path: classpath.ClassPath, mut log: D
                 log.report(Diagnostic { severity: .Error, key: "compiler.err.module.not.found",
                     message: "module not found: $text", arguments: move text })
             }
+            continue
+        }
+        // ClassReader checks the descriptor against the module name
+        // inferred from an exploded module's directory.
+        if dep.name != text {
+            let mismatch = "(compiler.misc.module.name.mismatch: ${dep.name}, $text)"
+            log.report(Diagnostic { severity: .Error, key: "compiler.err.cant.access",
+                message: "module-info.class declares ${dep.name} instead of $text",
+                arguments: "$text.module-info, (compiler.misc.bad.class.file.header: module-info.class, $mismatch)" })
+            log.error(pos, "module.not.found", "module not found: $text", move text)
             continue
         }
         if dep.incubating {
@@ -313,10 +323,16 @@ priv fn check_module_lint(mut log: Diagnostics, names: Names, mut path: classpat
             log.report(Diagnostic { severity: .Warning, position: .Some(d.pos), key: "compiler.warn.package.empty.or.not.found",
                 message: "package is empty or does not exist: $label", arguments: move label })
         }
-        if d.kind is .Requires(flags, _) && flags & REQUIRES_TRANSITIVE != 0 && lint & LINT_TRANSITIVE_AUTO == 0 &&
-            path.module(names.text(d.name).to_owned())? is .Some(dep) && dep.automatic {
-            log.report(Diagnostic { severity: .Warning, position: .Some(d.pos), key: "compiler.warn.requires.transitive.automatic",
-                message: "requires transitive directive for an automatic module" })
+        if d.kind is .Requires(flags, _) && flags & MANDATED == 0 &&
+            path.module(names.text(d.name).to_owned())? is .Some(dep) {
+            if warn_removal(mut log, d.pos, dep.deprecation, lint) {
+                log.report(Diagnostic { severity: .Warning, position: .Some(d.pos), key: "compiler.warn.has.been.deprecated.for.removal.module",
+                    message: "module ${dep.name} has been deprecated and marked for removal", arguments: dep.name.clone() })
+            }
+            if flags & REQUIRES_TRANSITIVE != 0 && lint & LINT_TRANSITIVE_AUTO == 0 && dep.automatic {
+                log.report(Diagnostic { severity: .Warning, position: .Some(d.pos), key: "compiler.warn.requires.transitive.automatic",
+                    message: "requires transitive directive for an automatic module" })
+            }
         }
     }
 }

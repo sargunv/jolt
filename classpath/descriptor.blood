@@ -9,6 +9,7 @@ pub struct Requirement {
 
 pub struct Descriptor {
     pub name: str
+    pub deprecation: Deprecation = .None
     pub version: Option<str> = .None
     pub dependencies: Vec<Requirement> = []
     pub exports: Map<str, Vec<str>> = Map.new()
@@ -95,9 +96,11 @@ pub fn Descriptor.read(bytes: [u8]) -> Descriptor fails { Malformed } {
     if input.u4()? != 0 || input.u4()? != 0 { fail Malformed { at: 0 } }
     let descriptor: Option<Descriptor> = .None
     let resolution: Option<u16> = .None
+    let deprecation: Deprecation = .None
     for _ in 0..input.u2()?.to_u64() {
         let (name, data) = input.attribute()?
-        match file.text(name)? {
+        let kind = file.text(name)?
+        match kind {
             "Module" => {
                 if descriptor.is_some() { fail Malformed { at: 0 } }
                 descriptor = .Some(module_attribute(file, mut data)?)
@@ -107,11 +110,12 @@ pub fn Descriptor.read(bytes: [u8]) -> Descriptor fails { Malformed } {
                 resolution = .Some(data.u2()?)
                 data.end()?
             }
-            _ => {}
+            _ => read_deprecation_attribute(file, mut data, kind, mut deprecation)?
         }
     }
     input.end()?
     let .Some(module) = move descriptor else { fail Malformed { at: 0 } }
+    module.deprecation = deprecation
     module.excluded_by_default = (resolution ?? 0) & 1 != 0
     module.incubating = (resolution ?? 0) & 8 != 0
     module

@@ -90,7 +90,7 @@ priv fn suppressions(names: Names, store: Annotations, list: u32) -> u16 {
     flags
 }
 
-priv fn check_deprecated_annotation(mut log: Diagnostics, pos: Position, status: Deprecation) {
+priv fn check_deprecated_annotation(mut log: Diagnostics, pos: Position, status: classpath.Deprecation) {
     if status == .Tag && log.suppressed & LINT_DEP_ANN == 0 {
         log.report(Diagnostic { severity: .Warning, position: .Some(pos), key: "compiler.warn.missing.deprecated.annotation",
             message: "deprecated item is not annotated with @Deprecated" })
@@ -259,15 +259,17 @@ priv enum UseSite { Class, Field(Name), Method(MethodId) }
 
 // Check.checkDeprecated. Ordinary deprecation is summarized by file.
 // Removal is a separate warning, even in a deprecated declaration.
-priv fn check_deprecated(mut log: Diagnostics, symbols: Symbols, pos: Position, caller: Option<Name>, owner: Name,
-    status: Deprecation, target: UseSite, suppressed: u16 = 0) {
-    if status == .None || (caller is .Some(site) && nest_host(symbols.nests, site) == nest_host(symbols.nests, owner)) { return }
+priv fn warn_removal(mut log: Diagnostics, pos: Position, status: classpath.Deprecation, suppressed: u16) -> bool {
     let lint = log.suppressed | suppressed
-    if status != .Removal {
-        if lint & LINT_DEPRECATION == 0 { let _ = log.deprecated_files.insert(pos.file) }
-        return
-    }
-    if lint & LINT_REMOVAL != 0 { return }
+    if status == .Removal { return lint & LINT_REMOVAL == 0 }
+    if status != .None && lint & LINT_DEPRECATION == 0 { let _ = log.deprecated_files.insert(pos.file) }
+    false
+}
+
+priv fn check_deprecated(mut log: Diagnostics, symbols: Symbols, pos: Position, caller: Option<Name>, owner: Name,
+    status: classpath.Deprecation, target: UseSite, suppressed: u16 = 0) {
+    if status == .None || (caller is .Some(site) && nest_host(symbols.nests, site) == nest_host(symbols.nests, owner)) { return }
+    if !warn_removal(mut log, pos, status, suppressed) { return }
     let location = class_text(symbols, owner)
     let label = match target {
         .Field(name) => symbols.names.text(name).to_owned()

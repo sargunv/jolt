@@ -134,7 +134,7 @@ priv struct Annotations {
     priv validation: Vec<Diagnostic> = []
     priv locations: Map<Position, TypeLocations> = Map.new()
     priv code: Map<Position, CodeLocations> = Map.new()
-    priv deprecated: Map<u32, Deprecation> = Map.new()
+    priv deprecated: Map<u32, classpath.Deprecation> = Map.new()
     priv lists: Vec<Vec<u32>> = []
     priv entries: Vec<Annotation> = []
     priv values: Vec<ElementValue> = []

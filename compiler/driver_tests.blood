@@ -79,7 +79,7 @@ test "generated classes preserve reflection metadata and switch fallthrough" {
     }
 }
 
-priv fn check_diagnostics(files: [str], valid: bool, library: Option<str> = .None) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, classpath.Error, std.Malformed, std.NotFound } {
+priv fn check_diagnostics(files: [str], valid: bool, library: Option<str> = .None, module_path: Option<str> = .None) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, classpath.Error, std.Malformed, std.NotFound } {
     let dir = std.r#test.TempDir.new()?
     defer std.r#test.TempDir.close_quiet(move dir)
     let sources: Vec<Source> = []
@@ -91,13 +91,19 @@ priv fn check_diagnostics(files: [str], valid: bool, library: Option<str> = .Non
         cmd.args.push(root.clone())
         roots.push(root.clone())
     }
+    let modules: Vec<str> = []
+    if module_path is .Some(root) {
+        cmd.args.push("--module-path")
+        cmd.args.push(root.clone())
+        modules.push(root.clone())
+    }
     for file in files {
         sources.push(Source { path: file.clone(), text: std.sys.Fs.read_text(file)? })
         cmd.args.push(file.clone())
     }
     let expected = std.sys.Process.run_status(cmd)?
     assert expected.status == (if valid { .Code(0) } else { .Code(1) })
-    let path = classpath.ClassPath.open(std.os.env("JAVA_HOME")?, roots, [])?
+    let path = classpath.ClassPath.open(std.os.env("JAVA_HOME")?, roots, modules)?
     defer classpath.ClassPath.close(move path)
     let result = compile(sources, mut path)?
     check_files(dir.path(), result.files)?
@@ -127,6 +133,25 @@ test "raw member types include the type parameters of enclosing classes" {
             check_diagnostics(["$root/Container.java", "$root/$client.java"], valid)?
             check_diagnostics(["$root/$client.java"], valid, .Some(dir.path()))?
         }
+    }
+}
+
+test "exploded modules use the directory name only inside a directory of modules" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = "tests/compiler/modules"
+        let child = dir.join("other")?
+        let build = std.sys.command("javac")
+        build.args = ["-proc:none", "-d", child.clone(), "$root/valid/module-info.java", "$root/valid/demo/Factory.java"]
+        let _ = std.sys.Process.run(build)?
+        let client = ["$root/consumer/module-info.java"]
+        check_diagnostics(client, true, .None, .Some(child.clone()))?
+        check_diagnostics(client, false, .None, .Some(dir.path()))?
+        check_diagnostics(["$root/misnamed/module-info.java"], false, .None, .Some(dir.path()))?
+        build.args = ["-proc:none", "-d", child.clone(), "$root/removal/module-info.java"]
+        let _ = std.sys.Process.run(build)?
+        check_diagnostics(client, true, .None, .Some(child))?
     }
 }
 

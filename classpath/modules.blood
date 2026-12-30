@@ -1,3 +1,29 @@
+// /*
+//  * Copyright (c) 2003, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: file/Locations.java
+
 namespace classpath
 
 // ModuleFinder.of derives the name from the JAR filename when the manifest
@@ -59,7 +85,16 @@ priv fn read_module(mut root: Root) -> Descriptor needs { std.sys.Fs } fails { E
 
 priv struct Module {
     priv root: Root
-    priv descriptor: Descriptor
+    priv descriptor: Option<Descriptor>
+}
+
+priv fn module_descriptor(mut entry: Module) -> view Descriptor from { entry } needs { std.sys.Fs } fails { Error } {
+    if entry.descriptor.is_none() {
+        let descriptor = read_module(mut entry.root)?
+        entry.descriptor = .Some(move descriptor)
+    }
+    let .Some(info) = entry.descriptor else { fail Error { message: "${entry.root.path}: missing module descriptor" } }
+    info
 }
 
 priv struct Modules {
@@ -87,7 +122,7 @@ priv fn candidates(path: str) -> Vec<Root> needs { std.sys.Fs } fails { Error } 
         let child = std.path.join(path, entry.name)
         let .Some(folder) = directory(child)? else { continue }
         let format: Format = if folder {
-            if !exploded(child)? { continue }
+            if !qualified_name(entry.name, ".") || !exploded(child)? { continue }
             .Directory
         } else if child.ends_with(".jar") { .Jar }
         else if child.ends_with(".jmod") { .Jmod }
@@ -104,15 +139,24 @@ priv fn discover(mut platform: Platform, paths: [str]) -> Modules needs { std.sy
         let siblings: Set<str> = Set.new()
         let roots = candidates(path)?
         while (try roots.pop()).ok() is .Some(root) {
-            let descriptor = read_module(mut root)?
-            let name = descriptor.name.clone()
+            // Locations.scanDirectory uses the child directory's name.
+            // Read its descriptor only when resolving that module.
+            let descriptor: Option<Descriptor> = .None
+            let name = if root.format == .Directory && root.path != path {
+                std.path.file_name_in(std.path.host_flavor(), root.path) ?? ""
+            } else {
+                let info = read_module(mut root)?
+                let declared = info.name.clone()
+                descriptor = .Some(move info)
+                move declared
+            }
             if !siblings.insert(name.clone()) {
                 fail Error { message: "$path: duplicate module $name in module directory" }
             }
             // Platform modules precede the path. Across top-level entries
             // the first module of a given name wins.
             if modules.entries.contains(name) || platform.module(name)?.is_some() { continue }
-            if descriptor.automatic { modules.automatic.push(name.clone()) }
+            if descriptor is .Some(info) && info.automatic { modules.automatic.push(name.clone()) }
             modules.entries.insert(move name, Module { root: move root, descriptor: move descriptor })
         }
     }
