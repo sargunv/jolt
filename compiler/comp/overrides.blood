@@ -194,6 +194,33 @@ priv fn signature_clash(mut symbols: Symbols, mut log: Diagnostics, pos: Positio
         "$first, $second")
 }
 
+priv enum OverrideResult { Clash, Incompatible(Type, Type), Unchecked, Compatible }
+
+// MethodSymbol.overrides requires a substitutable result for
+// checkAllDefined. checkImplementations also needs the method with
+// an incompatible result so it can explain the conflict.
+priv fn override_result(mut symbols: Symbols, mut path: classpath.ClassPath,
+    id: MethodId, site: Bindings, base: MethodId, parent: Bindings, mut rename: Bindings)
+    -> OverrideResult needs { std.sys.Fs } fails { classpath.Error } {
+    let method = method_at(symbols.classes.values_view(), id)
+    let other = method_at(symbols.classes.values_view(), base)
+    if !subsignature(mut symbols.types, method, site, other, parent, mut rename) { return .Clash }
+    let actual = substitute(mut symbols.types, site, method.result)
+    let result = substitute(mut symbols.types, parent, other.result)
+    let expected = substitute(mut symbols.types, rename, result)
+    let a = method.type_params
+    let b = other.type_params
+    let erased = a.start == a.end && b.start != b.end
+    let required = if erased { Type { base: expected.base, rank: expected.rank } } else { expected }
+    if actual == expected { return .Compatible }
+    if !reference(actual) || !reference(required) { return .Incompatible(actual, expected) }
+    let captured = capture_type(mut symbols, mut path, actual)?
+    if !convertible(mut symbols, mut path, captured, required)? { return .Incompatible(actual, expected) }
+    if erased && !convertible(mut symbols, mut path, captured, expected)? ||
+        unchecked_conversion(mut symbols, mut path, actual, expected)? { return .Unchecked }
+    .Compatible
+}
+
 // JLS 8.4.8.3. Compare return and throws types after adapting the
 // overridden method's type variables to the overriding declaration.
 priv fn check_override(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, pos: Position,
@@ -220,28 +247,26 @@ priv fn check_override(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             "${cannot_override(symbols, id, base)}, $access")
         return
     }
-    let a = method.type_params
-    let b = other.type_params
     let rename = Bindings {}
-    if !subsignature(mut symbols.types, method, site, other, parent, mut rename) {
-        signature_clash(mut symbols, mut log, pos, id, site, base, parent)
-        return
+    match override_result(mut symbols, mut path, id, site, base, parent, mut rename)? {
+        .Clash => {
+            signature_clash(mut symbols, mut log, pos, id, site, base, parent)
+            return
+        }
+        .Incompatible(actual, expected) => {
+            let got = type_text(symbols, actual)
+            let want = type_text(symbols, expected)
+            let detail = cannot_override(symbols, id, base, flags & inherited & STATIC != 0)
+            log.error(pos, "override.incompatible.ret", "return type $got is incompatible with $want", "$detail, $got, $want")
+            return
+        }
+        .Unchecked => note_unchecked(mut log, pos)
+        .Compatible => {}
     }
-    let actual = substitute(mut symbols.types, site, method.result)
-    let result = substitute(mut symbols.types, parent, other.result)
-    let expected = substitute(mut symbols.types, rename, result)
-    let erased = a.start == a.end && b.start != b.end
-    let required = if erased { Type { base: expected.base, rank: expected.rank } } else { expected }
+    let method = method_at(symbols.classes.values_view(), id)
+    let other = method_at(symbols.classes.values_view(), base)
     let thrown = if method.exceptions.is_empty() { [] } else { instantiate(mut symbols.types, method, site).thrown }
     let allowed = if thrown.is_empty() { [] } else { instantiate(mut symbols.types, other, parent).thrown }
-    let captured = if actual == required { actual } else { capture_type(mut symbols, mut path, actual)? }
-    if actual != required && !(reference(actual) && reference(required) && convertible(mut symbols, mut path, captured, required)?) {
-        let got = type_text(symbols, actual)
-        let want = type_text(symbols, expected)
-        let detail = cannot_override(symbols, id, base, flags & inherited & STATIC != 0)
-        log.error(pos, "override.incompatible.ret", "return type $got is incompatible with $want", "$detail, $got, $want")
-        return
-    }
     for ty in thrown {
         if unchecked(mut symbols, mut path, ty)? { continue }
         let covered = for exception in allowed {
@@ -410,7 +435,7 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
     let inherited: Set<(Name, Name)> = Set.new()
     let deprecated: Vec<(u64, MethodId)> = []
     let concrete = decl.flags & (ABSTRACT | INTERFACE) == 0
-    let missing: Option<SuperMethod> = .None
+    let obligations: Vec<(SuperMethod, Option<MethodId>)> = []
     let enumeration = decl.flags & ENUM != 0 && decl.sealing == .Sealed
     let clashes: Set<u64> = Set.new()
     for member in inherited_methods {
@@ -437,20 +462,15 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
                 }
             }
         }
-        if selected is .Some(impl_id) && impl_id.class != order[0] && method.flags & ABSTRACT != 0 {
-            let implementation = method_at(classes, impl_id)
-            if implementation.flags & ABSTRACT == 0 {
-                if implementation.result != method.result && (!reference(implementation.result) || !reference(method.result)) {
-                    selected = .None
-                } else if owner.flags & INTERFACE == 0 && class.flags & INTERFACE != 0 {
-                    checks.push((impl_id, member))
-                }
+        if method.flags & ABSTRACT != 0 {
+            if selected is .Some(impl_id) && impl_id.class != order[0] &&
+                method_at(classes, impl_id).flags & ABSTRACT == 0 &&
+                owner.flags & INTERFACE == 0 && class.flags & INTERFACE != 0 {
+                checks.push((impl_id, member))
             }
-        }
-        if concrete && method.flags & ABSTRACT != 0 && !(selected.is_none() && defaults.contains(key)) &&
-            !(selected is .Some(impl_id) && method_at(classes, impl_id).flags & ABSTRACT == 0) {
-            missing = .Some(member)
-            concrete = false
+            if concrete && !(selected.is_none() && defaults.contains(key)) {
+                obligations.push((member, selected))
+            }
         }
         let .Some(id) = selected else { continue }
         let target = method_at(classes, id)
@@ -469,12 +489,6 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
                 else { !inherited.contains(key) || owner.interfaces.contains(class.name) }
             if direct && method.deprecation != .None {
                 deprecated.push((id.index, member.id))
-            }
-            if target.result.form == 0 && method.result.form != 0 &&
-                (type_variable(symbols.types, method.result) is .Some(v) && v >= method.type_params.start && v < method.type_params.end ||
-                type_arguments(symbols.types, method.result).is_some() && !reifiable(symbols, method.result) && method.result.base == target.result.base) &&
-                suppressions(symbols.names, store, decl.methods[id.index].annotations) & LINT_UNCHECKED == 0 {
-                note_unchecked(mut log, decl.methods[id.index].pos)
             }
             if owner.flags & INTERFACE != 0 && symbols.names.text(class.name) == "java/lang/Object" &&
                 decl.methods[id.index].flags & DEFAULT != 0 && method.flags & PUBLIC != 0 {
@@ -512,7 +526,22 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
             items[slot].push(id)
         } else { deferred.deprecated.insert(i, [id]) }
     }
-    if decl.flags & (ABSTRACT | INTERFACE) == 0 {
+    let missing: Option<SuperMethod> = .None
+    if concrete {
+        for (member, selected) in obligations {
+            if selected is .Some(id) && method_at(symbols.classes.values_view(), id).flags & ABSTRACT == 0 &&
+                levels.lookup(id.class) is .Some(level) {
+                let rename = Bindings {}
+                let result = if raw.get_view(id.site) is .Some(derived) && raw.get_view(member.id.site) is .Some(parent) {
+                    override_result(mut symbols, mut path, id, derived, member.id, parent, mut rename)?
+                } else {
+                    override_result(mut symbols, mut path, id, substitutions[level], member.id, substitutions[member.level], mut rename)?
+                }
+                if result is .Compatible | .Unchecked { continue }
+            }
+            missing = .Some(member)
+            break
+        }
         for member in hidden {
             if missing is .Some(first) && first.level <= member.level { break }
             if !hidden_implementation(mut symbols, mut path, order, member)? {
@@ -554,7 +583,7 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
     if !deferred.contracts.is_empty() { deferred.sites = move substitutions }
     let entries = symbols.classes.values_view_mut()
     entries[order[0]].bridges = move bridges
-    if enumeration && (!concrete || missing.is_some()) { entries[order[0]].flags |= ABSTRACT }
+    if enumeration && missing.is_some() { entries[order[0]].flags |= ABSTRACT }
     deferred
 }
 
