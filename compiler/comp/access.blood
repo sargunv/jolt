@@ -26,19 +26,76 @@
 
 namespace jolt_compiler
 
+// JLS 6.6.2.1. Outside its package, protected access is through
+// an enclosing subclass. An instance receiver must itself be a
+// subtype of that subclass, even when it inherits the same member.
+priv fn protected_scope(mut symbols: Symbols, mut path: classpath.ClassPath, caller: Name, declaring: Name, site: Name,
+    flags: u16) -> Option<Name> needs { std.sys.Fs } fails { classpath.Error } {
+    let scope = caller
+    loop {
+        let ty = Type { base: .Class(scope) }
+        if convertible(mut symbols, mut path, ty, Type { base: .Class(declaring) })? &&
+            (flags & STATIC != 0 || convertible(mut symbols, mut path, Type { base: .Class(site) }, ty)?) {
+            return .Some(scope)
+        }
+        let .Some(inner) = symbols.nests.inner.lookup(scope) else { return .None }
+        scope = inner.owner
+    }
+}
+
 // Lower.accessSymbol records the calls that need a synthetic method
 // on the enclosing class. The subclass, not its nestmate, has the
 // authority to invoke a superclass method non-virtually.
-priv struct AccessMethod {
-    priv target: Member
-    priv symbol: MethodSymbol
+@derive(Copy)
+priv struct AccessSite {
+    priv owner: Name
+    priv number: u32
     priv special: bool
 }
 
-priv fn access_method(mut symbols: Symbols, owner: Name, target: Member, special: bool, code: u8,
+@derive(Copy)
+priv enum AccessOp {
+    Invoke
+    Read
+    Write
+    Update(i32, bool)
+    Compound(jolt.Kind, Type, Type)
+}
+
+priv struct AccessMethod {
+    priv target: Member
+    priv symbol: MethodSymbol
+    priv site: AccessSite
+    priv op: AccessOp
+}
+
+// Lower.accessCode assigns an even code to each operation. The low
+// bit distinguishes qualified super access from ordinary selection.
+priv fn access_code(op: AccessOp) -> u8 {
+    match op {
+        .Invoke | .Read => 0
+        .Write => 2
+        .Update(delta, prefix) => if prefix { if delta > 0 { 4 } else { 6 } } else if delta > 0 { 8 } else { 10 }
+        .Compound(operator, promoted, rhs) => {
+            if reference(promoted) { return 84 }
+            let opcode = binary_opcode(operator) + family(promoted)
+            if operator is .LShift | .RShift | .UnsignedRShift && rhs == LONG { return 86 + (opcode - 0x78) * 2 }
+            12 + (opcode - 0x60) * 2
+        }
+    }
+}
+
+priv fn access_site(mut nests: Nests, owner: Name, special: bool) -> AccessSite {
+    let number = nests.access_number
+    nests.access_number += 1
+    AccessSite { number, owner, special }
+}
+
+priv fn access_method(mut symbols: Symbols, site: AccessSite, target: Member, op: AccessOp,
     move params: Vec<Type>, result: Type, move exceptions: Vec<Name>) -> Member {
-    let index = symbols.nests.access_number
-    symbols.nests.access_number += 1
+    let owner = site.owner
+    let index = site.number
+    let code = access_code(op) + if site.special { 1u8 } else { 0u8 }
     let suffix = if code < 10 { "0$code" } else { "$code" }
     let name = symbols.names.intern("access\u{24}$index$suffix")
     let descriptor = method_descriptor(mut symbols.names, params, result)
@@ -48,13 +105,13 @@ priv fn access_method(mut symbols: Symbols, owner: Name, target: Member, special
         parameter_key: key }
     if symbols.classes.index_of_opt(owner) is .Some(i) {
         let classes = symbols.classes.values_view_mut()
-        classes[i].accessors.push(AccessMethod { target, special, symbol: move symbol })
+        classes[i].accessors.push(AccessMethod { target, site, op, symbol: move symbol })
     }
     Member { owner, name, descriptor, flags }
 }
 
-priv fn method_invocation(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env,
-    pos: Position, receiver: Option<ExprId>, id: MethodId, args: Arguments) -> Expr {
+priv fn method_invocation(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env,
+    pos: Position, receiver: Option<ExprId>, id: MethodId, args: Arguments) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
     let declaring = symbols.classes.values_view()[id.class]
     let method = declaring.methods[id.index]
     let result = method.result
@@ -64,33 +121,54 @@ priv fn method_invocation(mut symbols: Symbols, mut trees: Trees, mut log: Diagn
     let owner = if !interface && (object_method || direct && declaring.flags & INTERFACE == 0) { declaring.name } else { id.site }
     let target = Member { owner, name: method.name, descriptor: method.descriptor, flags: method.flags, interface,
         implicit_object: interface && object_method }
-    if receiver is .Some(value) && expression(trees, value).kind is .Super(.Some(scope)) {
+    let declared = declaring.name
+    let access: Option<Name> = .None
+    if receiver is .Some(value) && expression(trees, value).kind is .Super(.Some(scope)) { access = .Some(scope) }
+    else if !direct && method.flags & PROTECTED != 0 && !accessible(symbols, env.owner, declaring.name, method.flags) &&
+        protected_scope(mut symbols, mut path, env.owner, declared, id.site, target.flags)? is .Some(scope) && scope != env.owner {
+        access = .Some(scope)
+        target.owner = scope
+    }
+    if access is .Some(scope) {
+        let method = method_at(symbols.classes.values_view(), id)
         let shared = method.flags & STATIC != 0
         let params: Vec<Type> = []
         if !shared { params.push(Type { base: .Class(scope) }) }
         for param in method.params { params.push(Type { base: param.base, rank: param.rank }) }
         let exceptions = method.exceptions.clone()
-        let accessor = access_method(mut symbols, scope, target, true, 1, move params, result, move exceptions)
-        let actual = args
-        if !shared {
-            let base = enclosing_instance(mut symbols, mut trees, mut log, mut env, scope, pos)
-            actual = prepend_argument(mut trees, base, args)
-        }
-        return Expr { pos, ty: result, kind: .Invoke(.None, accessor, actual) }
+        let site = access_site(mut symbols.nests, scope, direct)
+        let accessor = access_method(mut symbols, site, target, .Invoke, move params, result, move exceptions)
+        return access_call(mut symbols, mut trees, mut log, mut env, site, pos, receiver, accessor, shared, args, result)
     }
     Expr { pos, ty: result, kind: .Invoke(receiver, target, args) }
+}
+
+// Preserve explicit receiver evaluation for a static member. For
+// an instance member the receiver becomes the first argument instead.
+priv fn access_call(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env, site: AccessSite,
+    pos: Position, receiver: Option<ExprId>, accessor: Member, shared: bool, args: Arguments, result: Type) -> Expr {
+    let base: Option<ExprId> = if site.special {
+        .Some(enclosing_instance(mut symbols, mut trees, mut log, mut env, site.owner, pos))
+    } else { receiver }
+    let actual = args
+    if !shared && base is .Some(id) {
+        actual = prepend_argument(mut trees, id, args)
+        base = .None
+    }
+    Expr { pos, ty: result, kind: .Invoke(base, accessor, actual) }
 }
 
 priv fn lower_accessors(mut symbols: Symbols, mut trees: Trees, mut decl: ClassDecl) {
     let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
     let classes = symbols.classes.values_view_mut()
     let pending = std.mem.take(mut classes[index].accessors)
+    pending.sort_by_key { access => access.site.number }
     let pos = decl.start
     for access in move pending {
         let method = access.symbol
         let shared = access.target.flags & STATIC != 0
         let receiver: Option<ExprId> = if shared { .None } else {
-            let kind: ExprKind = if access.special { .Super(.None) } else { .Local(0) }
+            let kind: ExprKind = if access.site.special && access.op is .Invoke { .Super(.None) } else { .Local(0) }
             .Some(add_expr(mut trees, Expr { pos, ty: method.params[0], kind }))
         }
         let start = trees.arguments.len().to_u32()
@@ -104,10 +182,57 @@ priv fn lower_accessors(mut symbols: Symbols, mut trees: Trees, mut decl: ClassD
         }
         let args = Arguments { start, end: trees.arguments.len().to_u32() }
         let result = method.result
-        let call = add_expr(mut trees, Expr { pos, ty: result, kind: .Invoke(receiver, access.target, args) })
+        let call = if access.op is .Invoke {
+            add_expr(mut trees, Expr { pos, ty: result, kind: .Invoke(receiver, access.target, args) })
+        } else {
+            let field = add_expr(mut trees, Expr { pos, ty: result, kind: .Field(receiver, access.target) })
+            accessor_body(mut trees, pos, field, args, access.op)
+        }
         let kind: StatementKind = if result == VOID { .Exec(call) } else { .Return(.Some(call)) }
         let body = finish_block(mut trees, [Statement { pos, kind }], pos, pos)
         decl.methods.push(MethodDecl { role: .AccessBridge, pos, name: method.name, flags: method.flags, result, body: .Some(body) })
         classes[index].methods.push(move access.symbol)
     }
+}
+
+// Reserve the name when visiting the lvalue, before any accesses
+// inside its right operand. The operation and its promoted parameter
+// type become known once that operand has been attributed.
+priv fn field_accessor(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env,
+    pos: Position, field: Expr, site: AccessSite, op: AccessOp, rhs: Option<ExprId>) -> Expr {
+    let .Field(receiver, target) = field.kind else { return field }
+    let params: Vec<Type> = []
+    let start = trees.arguments.len().to_u32()
+    let shared = target.flags & STATIC != 0
+    if !shared { params.push(Type { base: .Class(site.owner) }) }
+    if rhs is .Some(id) {
+        let ty = if op is .Compound(_, _, param) { param } else { field.ty }
+        params.push(ty)
+        trees.arguments.push(id)
+    }
+    if !site.special { target.owner = site.owner }
+    let args = Arguments { start, end: trees.arguments.len().to_u32() }
+    let accessor = access_method(mut symbols, site, target, op, move params, field.ty, [])
+    access_call(mut symbols, mut trees, mut log, mut env, site, pos, receiver, accessor, shared, args, field.ty)
+}
+
+priv fn accessor_body(mut trees: Trees, pos: Position, field: ExprId, args: Arguments, op: AccessOp) -> ExprId {
+    let ty = expression(trees, field).ty
+    let kind: ExprKind = match op {
+        .Invoke | .Read => return field
+        .Write => .Assign(.Assign, field, arguments(trees, args)[0])
+        .Update(delta, prefix) => .Update(field, delta, prefix)
+        .Compound(operator, promoted, _) => {
+            let right = arguments(trees, args)[0]
+            let left = add_expr(mut trees, Expr { pos, ty, kind: .ReadTarget(field) })
+            let operation: ExprKind = if reference(promoted) { .Concat(left, right) } else {
+                convert(mut trees, left, promoted)
+                .Binary(operator, left, right)
+            }
+            let value = add_expr(mut trees, Expr { pos, ty: promoted, kind: operation })
+            convert(mut trees, value, if ty == BOOLEAN { Type { base: .Byte } } else { ty })
+            .Assign(.Assign, field, value)
+        }
+    }
+    add_expr(mut trees, Expr { pos, ty, kind })
 }

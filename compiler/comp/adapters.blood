@@ -166,6 +166,6 @@ priv fn adapter_expression(mut symbols: Symbols, mut path: classpath.ClassPath, 
     if receiver is .Some(value) && !(expression(trees, value).kind is .Super(_)) {
         convert_reference(mut symbols, mut path, mut trees, value, Type { base: .Class(owner) })?
     }
-    let call = method_invocation(mut symbols, mut trees, mut log, mut env, pos, receiver, id, args)
+    let call = method_invocation(mut symbols, mut path, mut trees, mut log, mut env, pos, receiver, id, args)?
     if env.result == VOID { call } else { specialized_read(mut trees, call, selected.ty.result) }
 }

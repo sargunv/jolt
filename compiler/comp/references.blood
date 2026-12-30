@@ -117,11 +117,7 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, ca
             } else if !constructor { call.receiver = site }
             let entry = candidate(mut symbols, mut path, id, call, actual)?
             let declaring = symbols.classes.keys_view()[id.class]
-            let caller_type = Type { base: .Class(caller) }
-            let protected_access = flags & PROTECTED != 0 && !constructor &&
-                convertible(mut symbols, mut path, caller_type, Type { base: .Class(declaring) })? &&
-                (shared || call.super_call || convertible(mut symbols, mut path, site, caller_type)?)
-            if !(applicable(mut symbols, mut path, caller, entry, actual, phase, [], protected_access)? is .Applicable) { continue }
+            if !(applicable(mut symbols, mut path, caller, entry, actual, phase, [], call.super_call)? is .Applicable) { continue }
             if best is .Some(previous) {
                 if (method_at(symbols.classes.values_view(), previous.id).flags & STATIC != 0) != shared { return .None }
                 if more_specific(mut symbols, mut path, previous, entry, expanded)? { continue }

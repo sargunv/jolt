@@ -26,6 +26,23 @@
 
 namespace jolt_compiler
 
+priv fn binary_opcode(op: jolt.Kind) -> u8 {
+    match op {
+        .Plus => 0x60
+        .Minus => 0x64
+        .Star => 0x68
+        .Slash => 0x6c
+        .Percent => 0x70
+        .LShift => 0x78
+        .RShift => 0x7a
+        .UnsignedRShift => 0x7c
+        .Amp => 0x7e
+        .Bar => 0x80
+        .Caret => 0x82
+        _ => 0
+    }
+}
+
 priv fn family(ty: Type) -> u8 {
     if ty.rank > 0 { return 4 }
     match ty.base {
@@ -203,20 +220,8 @@ priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
                 emit(mut code, 0x88, 2, INT)?
                 rhs = INT
             }
-            let opcode: u8 = match op {
-                .Plus => 0x60
-                .Minus => 0x64
-                .Star => 0x68
-                .Slash => 0x6c
-                .Percent => 0x70
-                .LShift => 0x78
-                .RShift => 0x7a
-                .UnsignedRShift => 0x7c
-                .Amp => 0x7e
-                .Bar => 0x80
-                .Caret => 0x82
-                _ => fail .Code
-            }
+            let opcode = binary_opcode(op)
+            if opcode == 0 { fail .Code }
             emit(mut code, opcode + family(expr.ty), slots(expr.ty) + slots(rhs), expr.ty)?
         }
         .RequireNonNull(operand) => {

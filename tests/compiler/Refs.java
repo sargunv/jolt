@@ -87,3 +87,19 @@ class Overridden extends Provided<String> implements DefaultText {
         String read() { return inherited.get() + Overridden.super.get() + get(); }
     }
 }
+
+class Counters {
+    int n = 3;
+    long wide = 5;
+    static int shared = 7;
+}
+class CounterOwner extends Counters {
+    int n = -1;
+    class Worker {
+        long update() {
+            CounterOwner.super.wide <<= 2L;
+            CounterOwner.super.n += CounterOwner.super.shared++;
+            return CounterOwner.super.wide + CounterOwner.super.n + n;
+        }
+    }
+}

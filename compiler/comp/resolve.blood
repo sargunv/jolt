@@ -236,7 +236,11 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, caller: 
     let owner = symbols.classes.keys_view()[id.class]
     let flags = method_at(symbols.classes.values_view(), id).flags
     // JLS 6.6.2.2 permits super(...) even across package boundaries.
-    if !(super_call && flags & PROTECTED != 0) && !accessible(symbols, caller, owner, flags) { return .Hidden }
+    if !accessible(symbols, caller, owner, flags) {
+        if flags & PROTECTED == 0 { return .Hidden }
+        if !super_call && (symbols.names.text(method_at(symbols.classes.values_view(), id).name) == "<init>" ||
+            protected_scope(mut symbols, mut path, caller, owner, id.site, flags)?.is_none()) { return .Hidden }
+    }
     .Applicable
 }
 
@@ -300,7 +304,7 @@ priv fn site_methods(mut symbols: Symbols, mut path: classpath.ClassPath, owner:
 }
 
 priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut env: Env, owner: Name, name: Name, args: Arguments, pos: Position, actual: [Type], call: CallSite, unqualified: bool = false, open: Option<u32> = .None) -> Option<Selected>
+    mut env: Env, owner: Name, name: Name, args: Arguments, pos: Position, actual: [Type], move call: CallSite, unqualified: bool = false, open: Option<u32> = .None) -> Option<Selected>
     needs { std.sys.Fs } fails { classpath.Error } {
     let caller = env.owner
     let kinds: Vec<ArgumentKind> = []
@@ -324,6 +328,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         scope = inner.owner
         ids = methods_named(mut symbols, mut path, scope, name)?
     }
+    if scope != owner && !ids.is_empty() { call.receiver = self_type(mut symbols, scope) }
     if ids.is_empty() && unqualified {
         for site in static_imports(symbols, pos.file, name) {
             let imported = methods_named(mut symbols, mut path, site, name)?

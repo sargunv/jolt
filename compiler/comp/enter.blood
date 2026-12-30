@@ -117,6 +117,18 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
     if find_class(mut symbols, mut path, mut log, owner, package, name, pos)? is .Some((binary, qualifier)) {
         let result = Type { base: .Class(binary), rank: ty.rank, form }
         if log.errors != before { return result }
+        if symbols.nests.inner.lookup(binary) is .Some(member) && !member.local &&
+            !accessible(symbols, owner, member.owner, member.flags) {
+            let parent = member.owner
+            let flags = member.flags
+            if flags & PROTECTED == 0 || protected_scope(mut symbols, mut path, owner, parent, parent, flags | STATIC)?.is_none() {
+                let what = class_text(symbols, binary)
+                let where = class_text(symbols, parent)
+                let access = modifiers_text(flags & ACCESS)
+                let at = Position { file: pos.file, offset: type_offset ?? pos.offset }
+                log.error(at, "report.access", "$what has $access access in $where", "$what, $access, $where")
+            }
+        }
         if enclosing_argument(symbols.types, result) == ERROR &&
             symbols.nests.inner.lookup(binary) is .Some(inner) && !inner.local && inner.flags & STATIC == 0 {
             let parent = inner.owner
