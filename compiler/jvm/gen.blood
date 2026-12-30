@@ -829,14 +829,14 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
     abrupt
 }
 
-priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, class: ClassSymbol, nests: Nests) -> Vec<u8> fails { Limit } {
+priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, class: ClassSymbol, nests: Nests) -> (Pool, ClassInfo) fails { Limit } {
     let pool = Pool {}
     let flags = decl.flags & (PUBLIC | FINAL | ABSTRACT | INTERFACE | ANNOTATION | ENUM | SYNTHETIC)
     let info = ClassInfo { target: decl.target, components: decl.components, annotations: decl.annotations, signature: class.signature, name: decl.binary, flags, source: decl.source, parent: class.parent }
     if decl.target == ON_MODULE {
         info.flags = MODULE
         info.parent = .None
-        return write_class(mut names, move pool, info, nests, trees.annotations, trees.module)?
+        return (move pool, move info)
     }
     if flags & INTERFACE == 0 { info.flags |= SUPER }
     if decl.flags & PROTECTED != 0 { info.flags |= PUBLIC }
@@ -1019,7 +1019,7 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
         info.methods.append_move(move others)
     }
     if enumeration { order_enum_methods(mut info, decl) }
-    write_class(mut names, move pool, info, nests, trees.annotations)?
+    (move pool, move info)
 }
 
 // Gen.visitIf and genLoop emit the body only on a reachable true edge.

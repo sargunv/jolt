@@ -1,6 +1,10 @@
 package a.b;
 
-public class Example {}
+public class Example {
+  public Object state(java.lang.management.ThreadInfo info) {
+    return info.getThreadState();
+  }
+}
 
 interface I {}
 

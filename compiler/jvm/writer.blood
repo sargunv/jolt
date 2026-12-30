@@ -276,7 +276,7 @@ priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: N
     if info.target & ON_TYPE != 0 { count += w.deprecated(mut names, annotations, info.annotations)? }
     count += w.annotations(mut names, annotations, info.annotations, info.target)?
     count += w.type_annotations(mut names, annotations, info.type_annotations)?
-    if module is .Some(descriptor) {
+    if info.target == ON_MODULE && module is .Some(descriptor) {
         w.module_attribute(mut names, descriptor)?
         count += 1
     }
@@ -476,17 +476,39 @@ priv fn enter_inner(nests: Nests, mut entries: Map<Name, Inner>, name: Name) {
 
 // The owner of a member reference is a Class entry. Its parameter
 // and return types occur only in the NameAndType descriptor.
-priv fn enter_descriptor(names: Names, nests: Nests, mut entries: Map<Name, Inner>, descriptor: Name) {
+priv fn descriptor_class(names: Names, descriptor: Name, mut at: u64) -> Option<Name> {
     let text = names.text(descriptor)
-    let at = 0u64
     while (try text[at..text.len()].find("L")).ok() is .Some(offset) {
         let start = at + offset + 1
         let .Some(size) = (try text[start..text.len()].find(";")).ok() else { break }
-        if names.table.index_of_str_opt(text[start..start + size]) is .Some(index) {
-            enter_inner(nests, mut entries, Name { index: index.to_u32() })
-        }
         at = start + size + 1
+        if names.table.index_of_str_opt(text[start..start + size]) is .Some(index) {
+            return .Some(Name { index: index.to_u32() })
+        }
     }
+    .None
+}
+
+// PoolWriter.enterInner completes the symbol before inspecting its owner.
+// An erased member descriptor can mention a binary type that attribution
+// never needed to open. Only the binary's InnerClasses proves membership.
+priv fn complete_pool_types(mut symbols: Symbols, mut path: classpath.ClassPath, pool: Pool)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    for key in pool.indices.keys_view() {
+        let .NameAndType(_, descriptor) = key else { continue }
+        if !symbols.names.text(descriptor).contains("\u{24}") { continue }
+        let at = 0u64
+        while descriptor_class(symbols.names, descriptor, mut at) is .Some(name) {
+            if !symbols.nests.inner.contains(name) && symbols.names.text(name).contains("\u{24}") {
+                let _ = complete(mut symbols, mut path, name)?
+            }
+        }
+    }
+}
+
+priv fn enter_descriptor(names: Names, nests: Nests, mut entries: Map<Name, Inner>, descriptor: Name) {
+    let at = 0u64
+    while descriptor_class(names, descriptor, mut at) is .Some(name) { enter_inner(nests, mut entries, name) }
 }
 
 // JVMS 4.7.6. Record each referenced inner class once, in pool order,

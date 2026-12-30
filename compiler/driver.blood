@@ -195,7 +195,7 @@ priv fn compile_queue(mut ctx: Context, mut path: classpath.ClassPath, mut files
                 if roots.lookup(host) is .Some(parent) { pending.push((parent, false)) }
             }
         }
-        if ctx.log.errors == 0 { write_nest(mut ctx, next, helpers.remove(next.root), mut files) }
+        if ctx.log.errors == 0 { write_nest(mut ctx, mut path, next, helpers.remove(next.root), mut files)? }
     }
 }
 
@@ -261,7 +261,8 @@ priv fn analyze(mut ctx: Context, mut path: classpath.ClassPath, nest: Nest, mut
     if maps.helper.is_some() { helpers.insert(root, move maps) }
 }
 
-priv fn write_nest(mut ctx: Context, nest: Nest, helper: Option<EnumMaps>, mut files: Vec<ClassFile>) {
+priv fn write_nest(mut ctx: Context, mut path: classpath.ClassPath, nest: Nest, helper: Option<EnumMaps>, mut files: Vec<ClassFile>)
+    needs { std.sys.Fs } fails { classpath.Error } {
     let root = nest.root
     if helper is .Some(maps) && maps.helper is .Some(name) {
         let decl = ctx.classes[root]
@@ -273,7 +274,11 @@ priv fn write_nest(mut ctx: Context, nest: Nest, helper: Option<EnumMaps>, mut f
     for i in nest.start..root + 1 {
         let decl = ctx.classes[i]
         let .Some(class) = ctx.symbols.classes.get_view(decl.binary) else { continue }
-        let bytes = generate(mut ctx.symbols.names, ctx.symbols.types, ctx.trees, decl, class, ctx.symbols.nests) catch {
+        let (pool, info) = generate(mut ctx.symbols.names, ctx.symbols.types, ctx.trees, decl, class, ctx.symbols.nests) catch {
+            limit => { report_limit(mut ctx.log, decl.pos, limit); break }
+        }
+        complete_pool_types(mut ctx.symbols, mut path, pool)?
+        let bytes = write_class(mut ctx.symbols.names, move pool, info, ctx.symbols.nests, ctx.trees.annotations, ctx.trees.module) catch {
             limit => { report_limit(mut ctx.log, decl.pos, limit); break }
         }
         files.push(ClassFile { name: ctx.symbols.names.text(decl.binary).to_owned(), bytes: move bytes })
