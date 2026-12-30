@@ -169,22 +169,6 @@ pub fn ClassPath.is_package(mut path: ClassPath, name: str) -> bool needs { std.
     !path.packages.values_view()[index].sources.is_empty()
 }
 
-pub fn ClassPath.list(mut path: ClassPath, name: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
-    let index = package_index(mut path, name)?
-    let package = path.packages.values_view()[index]
-    let names: Set<str> = Set.new()
-    let modules = path.modules.entries.values_view_mut()
-    for i in 0..package.visible {
-        let items = match package.sources[i] {
-            .System(module) => path.platform.classes(module, name)?
-            .DirectoryOrJar(root) => root_list(mut path.classes[root], name)?
-            .Named(root) => root_list(mut modules[root].root, name)?
-        }
-        for item in items { names.insert(item.clone()) }
-    }
-    names.items_view().to_vec()
-}
-
 priv fn lookup(mut path: ClassPath, name: str) -> Option<Binary> needs { std.sys.Fs } fails { Error } {
     if !valid_name(name) { fail Error { message: "invalid JVM class name: $name" } }
     let package: view str = name[0..name.rfind("/") ?? 0]

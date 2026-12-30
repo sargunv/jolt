@@ -65,23 +65,14 @@ priv fn root_read(mut root: Root, name: str) -> Option<Vec<u8>> needs { std.sys.
     .Some(std.bytes.Bytes.into_vec(move bytes))
 }
 
-priv fn root_list(mut root: Root, package: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
-    if root.format != .Directory { return indexed(mut root)?.list(package) }
-    let path = std.path.join(root.path, package)
-    if directory(path)? != .Some(true) { return [] }
-    let names: Vec<str> = []
-    for entry in children(path)? {
-        if entry.kind == .File && entry.name.ends_with(".class") {
-            let simple: view str = entry.name[0..entry.name.len() - 6]
-            names.push(simple.to_owned())
-        }
-    }
-    names
-}
-
 priv fn root_package(mut root: Root, package: str) -> bool needs { std.sys.Fs } fails { Error } {
     if root.format != .Directory { return indexed(mut root)?.packages.contains(package) }
-    !root_list(mut root, package)?.is_empty()
+    let path = std.path.join(root.path, package)
+    if directory(path)? != .Some(true) { return false }
+    for entry in children(path)? {
+        if entry.kind == .File && entry.name.ends_with(".class") { return true }
+    }
+    false
 }
 
 priv fn class_roots(entries: [str]) -> Vec<Root> needs { std.sys.Fs } fails { Error } {

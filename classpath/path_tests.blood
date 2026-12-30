@@ -19,7 +19,6 @@ test "the class path can extend hidden JDK packages but cannot shadow exported o
         assert ClassFile.read(object.bytes)?.major == 69
         assert cp.visible_package("jdk/internal/misc")?
         assert !cp.exported_package("jdk/internal/misc")?
-        assert cp.list("jdk/internal/misc")?.contains("Extra")
         assert cp.load("jdk/internal/misc/Extra")? is .Some(extra) && !extra.hidden
         assert cp.load("jdk/internal/misc/Unsafe")? is .Some(unsafe_class) && unsafe_class.hidden
         assert cp.is_package("jdk/incubator/vector")?
@@ -49,7 +48,7 @@ test "named resolution isolates module roots, class path entries and their cache
         let owners: Map<str, str> = Map.new()
         owners.insert("lib", "util")
         cp.named(["java.base", "util"], move owners)?
-        assert cp.list("lib")?.contains("Api")
+        assert cp.visible_package("lib")?
         assert cp.load("lib/Api")?.is_some()
         assert cp.load("ordinary/Other")?.is_none()
         cp.unnamed()

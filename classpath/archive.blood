@@ -111,14 +111,3 @@ pub fn Archive.load(archive: Archive, name: str) -> Option<Vec<u8>> fails { zip.
     let .Some(entry) = archive.classes.get_view(name) else { return .None }
     .Some(archive.zip_file.bytes_at(entry.index, zip.Options.default())?)
 }
-
-pub fn Archive.list(archive: Archive, package: str) -> Vec<str> {
-    let names: Vec<str> = []
-    let prefix = if package.is_empty() { "" } else { "$package/" }
-    for name in archive.classes.keys_view() {
-        if !name.starts_with(prefix) { continue }
-        let simple: view str = name[prefix.len()..]
-        if !simple.contains("/") { names.push(simple.to_owned()) }
-    }
-    names
-}

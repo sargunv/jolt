@@ -9,6 +9,6 @@ test "the default graph includes dependencies without exports and excludes incub
         assert !platform.is_default("jdk.incubator.vector")?
         assert !platform.is_default("java.se")?
         assert platform.is_default("jdk.internal.jvmstat")?
-        assert platform.classes("java.base", "java/lang")?.contains("String")
+        assert platform.read("java.base", "java/lang/String")?.is_some()
     }
 }

@@ -9,7 +9,7 @@ test "JMOD and JIMAGE expose the same Java base class" {
         let object = archive.load("java/lang/Object")?.unwrap_or([])
         assert !object.is_empty()
         assert object == image.resource("/java.base/java/lang/Object.class")?.unwrap_or([])
-        assert archive.list("java/lang").contains("Object")
+        assert archive.packages.contains("java/lang")
         let info = archive.load("module-info")?.unwrap_or([])
         assert Descriptor.read(info)?.name == "java.base"
     }
@@ -26,7 +26,7 @@ test "a multi-release JAR selects the highest applicable overlay regardless of e
     let selected = archive.load("p/B")?.unwrap_or([])
     assert std.bytes.to_str(selected)? == "current"
     assert archive.automatic_name == .Some("abc")
-    assert archive.list("p").len() == 1
+    assert archive.packages.contains("p")
     assert jar.remove("META-INF/MANIFEST.MF")
     let flat = Archive.read(jar.to_bytes(), false)?
     let base = flat.load("p/B")?.unwrap_or([])

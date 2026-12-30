@@ -8,9 +8,7 @@ test "JDK image lookup distinguishes packages, prefixes, subdirectories and abse
         assert image.owners("java/lang")?.contains("java.base")
         assert image.owners("java")?.is_empty()
         assert image.modules()?.contains("java.sql")
-        let classes = image.classes("java.base", "java/lang")?
-        assert classes.contains("Object")
-        assert !classes.contains("reflect")
+        assert image.owners("java/lang/reflect")?.contains("java.base")
         assert image.find("/java.base/java/lang/Missing.class")?.is_none()
         let bytes = image.resource("/java.base/java/lang/Object.class")?.unwrap_or([])
         let file = ClassFile.read(bytes)?

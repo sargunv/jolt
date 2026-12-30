@@ -129,28 +129,18 @@ pub fn Image.owners(image: Image, package: str) -> Vec<str> needs { std.sys.Fs }
     names
 }
 
-priv fn Image.directory(image: Image, key: str, classes: bool) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
-    let .Some(bytes) = image.resource(key)? else { return [] }
+pub fn Image.modules(image: Image) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
+    let .Some(bytes) = image.resource("/modules")? else { return [] }
     if bytes.len() % 4 != 0 || bytes.len() / 4 > image.slots { fail Malformed { at: bytes.len() } }
     let names: Vec<str> = []
     for i in 0..(bytes.len() / 4) {
         let offset = std.bytes.load_u32_le(bytes, 4 * i)
         let row = image.location(offset.to_u64())?
-        if classes && (row.fields[4] == 0 || decode_text(image.string(row.fields[4])?)? != "class") { continue }
         let name = decode_text(image.string(row.fields[3])?)?
         if name.is_empty() || name.contains("/") { fail Malformed { at: offset.to_u64() } }
         names.push(move name)
     }
     names
-}
-
-pub fn Image.modules(image: Image) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
-    image.directory("/modules", false)?
-}
-
-pub fn Image.classes(image: Image, module: str, package: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Malformed } {
-    // Directory records live under /modules, individual resources at the root.
-    image.directory("/modules/$module/$package", true)?
 }
 
 // jlink can compress resources. Those images need the JMOD fallback.

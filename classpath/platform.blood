@@ -68,19 +68,6 @@ pub fn Platform.read(mut p: Platform, module: str, name: str) -> Option<Vec<u8>>
     .None
 }
 
-pub fn Platform.classes(mut p: Platform, module: str, package: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
-    if p.image is .Some(image) {
-        return image.classes(module, package) catch {
-            Malformed { .. } => fail bad_image()
-            std.sys.IoError { kind, .. } => fail io_error("lib/modules", kind)
-        }
-    }
-    for i in 0..p.names.len() {
-        if p.names[i] == module { return root_list(mut p.jmods[i], package)? }
-    }
-    []
-}
-
 pub fn Platform.owners(mut p: Platform, package: str) -> [str] from { p } needs { std.sys.Fs } fails { Error } {
     if !package.is_empty() && !valid_name(package) { fail Error { message: "invalid package $package" } }
     if !p.packages.contains(package) {
