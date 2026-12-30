@@ -1068,13 +1068,9 @@ priv fn attr_apply(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
         } else { method_invocation(mut symbols, mut path, mut trees, mut log, mut env, expr.pos, receiver, method.id, method.args)? }
         expr.kind = invocation.kind
         expr.ty = invocation.ty
-        let declaring = symbols.classes.values_view()[method.id.class]
         if usage != .Discard && !method.polymorphic {
-            let result = method.result
-            if args.start == args.end && symbols.names.text(name) == "getClass" && symbols.names.text(declaring.name) == "java/lang/Object" {
-                result = get_class_result(mut symbols.types, site, declaring.name, result)
-            }
-            let declaration = declaring.methods[method.id.index]
+            let result = invocation_result(mut symbols, site, method.id, method.result)
+            let declaration = method_at(symbols.classes.values_view(), method.id)
             if type_variable(symbols.types, declaration.result) is .Some(index) {
                 let params = declaration.type_params
                 expr.poly_operand = index >= params.start && index < params.end
@@ -1748,12 +1744,17 @@ priv fn class_literal_type(mut symbols: Symbols, target: Type) -> (Type, Type) {
     (Type { base: .Class(class), form }, arg)
 }
 
-// JLS 15.12.2.6. The return type of Object.getClass is
-// Class<? extends |T|>, where T is the type searched for the method.
-priv fn get_class_result(mut types: Types, site: Type, object: Name, declared: Type) -> Type {
+// Attr.adjustMethodReturnType (JLS 15.12.2.6, 15.13.2). An exact
+// reference contributes this result to inference before target typing.
+priv fn invocation_result(mut symbols: Symbols, site: Type, id: MethodId, declared: Type) -> Type {
+    let owner = symbols.classes.values_view()[id.class]
+    let method = owner.methods[id.index]
+    if !method.params.is_empty() || symbols.names.text(method.name) != "getClass" ||
+        (owner.flags & INTERFACE == 0 && symbols.names.text(owner.name) != "java/lang/Object") { return declared }
+    let object = symbols.names.intern("java/lang/Object")
     let bound = Type { base: site.base, rank: site.rank }
-    let wildcard = intern_form(mut types, .Wildcard(.Extends, bound))
-    let form = intern_form(mut types, .Applied(ERROR, [Type { base: .Class(object), form: wildcard }]))
+    let wildcard = intern_form(mut symbols.types, .Wildcard(.Extends, bound))
+    let form = intern_form(mut symbols.types, .Applied(ERROR, [Type { base: .Class(object), form: wildcard }]))
     Type { base: declared.base, form }
 }
 

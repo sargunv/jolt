@@ -24,6 +24,10 @@ class Refs {
     int read() { return 7; }
     IntSupplier supply() { return this::read; }
     static int compute(String value) {
+        java.util.Map<Class<? extends CharSequence>, java.util.List<CharSequence>> groups =
+            java.util.stream.Stream.<CharSequence>of(value)
+                .collect(java.util.stream.Collectors.groupingBy(CharSequence::getClass));
+        assert groups.get(String.class).getFirst() == value;
         java.util.Map<Class<? extends CharSequence>, CharSequence> samples = new java.util.HashMap<>();
         assert samples.computeIfAbsent(String.class, Refs::sample).equals("sample");
         assert Refs.<String>collect(java.util.stream.Stream.of(java.util.List.of(value))).getFirst().getFirst().equals(value);
