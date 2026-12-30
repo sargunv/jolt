@@ -10,3 +10,11 @@ class BlankCapture {
   Object e = new Object() { int y = new Object() { int z=x; }.z; };
   { class N { int g(){ return x; } } x=1; }
 }
+
+class ConstructorPaths {
+  final int value;
+  Object instance = new Object() { int read = value; };
+
+  ConstructorPaths() { value = 1; super(); }
+  ConstructorPaths(int n) { value = n; }
+}

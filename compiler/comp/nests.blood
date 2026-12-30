@@ -196,9 +196,13 @@ priv fn enclosing_field(mut symbols: Symbols, owner: Name, outer: Name) -> Membe
     field
 }
 
+priv fn use_this(mut env: Env) {
+    if !env.discarded { env.uses_this = true }
+}
+
 priv fn enclosing_instance(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env, target: Name, pos: Position, variable: Option<Name> = .None) -> ExprId {
     let capture = env.outer_parameter && env.lambda && env.owner != target
-    if !capture { env.uses_this = true }
+    if !capture { use_this(mut env) }
     let scope = env.owner
     if env.early && scope == target { early_reference(mut log, pos, "this") }
     let receiver = add_expr(mut trees, Expr { pos, kind: .Local(0), ty: Type { base: .Class(scope) } })
@@ -209,7 +213,9 @@ priv fn enclosing_instance(mut symbols: Symbols, mut trees: Trees, mut log: Diag
         }
         let .Some(outer) = enclosing_type(symbols.nests, scope) else { break }
         let ty = Type { base: .Class(outer) }
-        if capture && scope == env.owner {
+        if env.discarded {
+            receiver = add_expr(mut trees, Expr { pos, kind: .Pruned, ty })
+        } else if capture && scope == env.owner {
             let value = lambda_capture(mut trees, mut env, .Enclosing(outer), pos, ty)
             receiver = add_expr(mut trees, value)
         } else if env.constructor && scope == env.owner {

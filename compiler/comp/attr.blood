@@ -235,7 +235,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         .Length(_) => return INT
         .Concat(_, _) => return expr.ty
-        .Literal(_) | .QualifiedConstant(_, _, _) | .CheckCast(_, _) | .ErasedRead(_) | .RequireNonNull(_) | .Convert(_) | .Null | .Error | .Package(_) | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) | .Pruned | .Deferred(_) | .CaptureField(_) | .CaptureParam(_) | .CapturedTarget(_, _) => return expr.ty
+        .Literal(_) | .QualifiedConstant(_, _, _) | .CheckCast(_, _) | .ErasedRead(_) | .RequireNonNull(_) | .Convert(_) | .Null | .Error | .Package(_) | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) | .Pruned | .PrunedLambda(_) | .Deferred(_) | .CaptureField(_) | .CaptureParam(_) | .CapturedTarget(_, _) => return expr.ty
         .Match(operand, index) => {
             let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
             let guard = attr_pattern(mut symbols, mut path, mut trees, mut log, mut env, operand, source, index)?
@@ -280,7 +280,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 if !resolve_self(mut log, symbols, expr.pos, env.owner, owner, env.is_static, "this") { return ERROR }
                 if write && owner == env.owner {
                     expr.kind = .Local(0)
-                    env.uses_this = true
+                    use_this(mut env)
                 } else {
                     let outer = enclosing_instance(mut symbols, mut trees, mut log, mut env, owner, expr.pos)
                     expr.kind = expression(trees, outer).kind
@@ -297,7 +297,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             if env.is_static {
                 log.error(expr.pos, "non-static.cant.be.ref", "this cannot be referenced from a static context", "kindname.variable, this")
             }
-            env.uses_this = true
+            use_this(mut env)
             expr.kind = .Local(0)
             expr.ty = self_type(mut symbols, env.owner)
         }
@@ -409,6 +409,14 @@ priv fn boolean_or_numeric(symbols: Symbols, expr: Expr) -> bool {
     expr.kind is .Conditional(_, _, _, _, _) | .Null || primitive(unboxed(symbols.names, expr.ty))
 }
 
+// Lower.noClassDefIn keeps both arms when the discarded one contains
+// a class. The parser records this while building each arm, so even a
+// long else-if chain needs no repeated subtree walks.
+priv fn prunable_condition(trees: Trees, cond: ExprId) -> Option<bool> {
+    let .Some(truth) = constant_condition(trees, cond) else { return .None }
+    if trees.class_arms.contains((cond, !truth)) { .None } else { .Some(truth) }
+}
+
 priv fn attr_conditional(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
     mut env: Env, id: ExprId, usage: Use, cond: ExprId, yes: ExprId, no: ExprId, parens: bool, expected: Type) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
@@ -416,7 +424,7 @@ priv fn attr_conditional(mut symbols: Symbols, mut path: classpath.ClassPath, mu
     attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
     let base = env.locals.len()
     let discarded = env.discarded
-    let truth = constant_condition(trees, cond)
+    let truth = prunable_condition(trees, cond)
     let arm_use: Use = if usage == .Argument { .Argument } else { .Value }
     env.discarded = discarded || truth == .Some(false)
     expose_patterns(mut env, trees, cond, true)
@@ -629,7 +637,7 @@ priv fn attr_ident(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
         expr.ty = local.ty
     } else if member is .Some(lookup) && lookup.scope.is_some() {
         let field = lookup.field
-        if field.flags & STATIC == 0 { env.uses_this = true }
+        if field.flags & STATIC == 0 { use_this(mut env) }
         check_field_access(mut log, symbols.names, env, field, expr.pos, write)
         let site = if field.ty.form == 0 { Type { base: .Class(env.owner) } } else { self_type(mut symbols, env.owner) }
         return attr_field(mut symbols, mut path, mut trees, mut log, mut env, id, usage, lookup, site, .None)?
@@ -945,12 +953,12 @@ priv fn attr_apply(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
         let receiver = target
         if super_call {
             check_super_method(mut symbols, mut path, mut log, env.owner, method.id, expr.pos, Position { file: expr.pos.file, offset: open })?
-            if target is .Some(value) && expression(trees, value).kind is .Super(.None) { env.uses_this = true }
+            if target is .Some(value) && expression(trees, value).kind is .Super(.None) { use_this(mut env) }
         }
         if target is .Some(value) && method.owner != owner && method.flags & STATIC == 0 {
             convert_reference(mut symbols, mut path, mut trees, value, Type { base: .Class(method.owner) })?
         }
-        if target.is_none() && method.owner == env.owner && method.flags & STATIC == 0 { env.uses_this = true }
+        if target.is_none() && method.owner == env.owner && method.flags & STATIC == 0 { use_this(mut env) }
         if target.is_none() && method.owner != env.owner && method.flags & STATIC == 0 {
             receiver = .Some(enclosing_instance(mut symbols, mut trees, mut log, mut env, method.owner, expr.pos))
         }
@@ -1246,7 +1254,7 @@ priv fn attr_if(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: 
         let locals = env.locals.len()
         attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
         let discarded = env.discarded
-        let truth = constant_condition(trees, cond)
+        let truth = prunable_condition(trees, cond)
         env.discarded = discarded || truth == .Some(false)
         expose_patterns(mut env, trees, cond, true)
         let exits = attr_block(mut symbols, mut path, mut trees, mut log, mut env, yes)?
@@ -1264,7 +1272,7 @@ priv fn attr_if(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: 
     while (try frames.pop()).ok() is .Some((condition, locals, discarded, exits)) {
         leave_locals(mut env, locals)
         env.discarded = discarded
-        if constant_condition(trees, condition).is_some() { record_pruned(mut symbols, trees, env, condition) }
+        if prunable_condition(trees, condition).is_some() { record_pruned(mut symbols, trees, env, condition) }
         if (exits == .Dead) != (end == .Dead) && (condition != first || !crossed_label(env, labels)) {
             preserve_patterns(mut env, mut trees, condition, end == .Dead)
         }

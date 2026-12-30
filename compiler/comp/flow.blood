@@ -321,18 +321,25 @@ priv fn Flow.nested_class(mut f: Flow, mut log: Diagnostics, child: u64) {
 
 // Analyze lambda bodies at the source expression. Their synthetic
 // methods have a separate local namespace and no enclosing jump targets.
-priv fn Flow.lambda_body(mut f: Flow, mut log: Diagnostics, index: u64) {
-    let .Some(body) = f.decl.methods[index].body else { return }
+priv fn Flow.lambda_body(mut f: Flow, mut log: Diagnostics, index: u64, pruned: bool = false) {
     let outer = f.enclosing()
     let facts = std.mem.replace(mut f.facts, FlowFacts {})
     let inner = Flow { symbols: f.symbols, classes: f.classes, names: f.names, trees: f.trees, decl: f.decl, facts: move facts }
     inner.inherit(outer, false)
+    let (body, params) = if pruned {
+        let lambda = f.trees.lambdas[index]
+        let block: Option<Block> = if lambda.body is .Block(b) { .Some(b) } else { .None }
+        (block, lambda.params.view_of())
+    } else {
+        let method = f.decl.methods[index]
+        (method.body, method.params.view_of())
+    }
     let slot = 1u16
-    for param in f.decl.methods[index].params {
+    for param in params {
         inner.bind_local(slot, param, true, .Parameter)
         slot += slots(param.ty)
     }
-    let _ = inner.block(mut log, body)
+    if body is .Some(block) { let _ = inner.block(mut log, block) }
     f.facts = move inner.facts
 }
 
@@ -383,6 +390,7 @@ priv fn Flow.step(mut f: Flow, mut log: Diagnostics, id: ExprId) {
             f.expr(mut log, no)
             join_assignments(mut f.state, left)
         }
+        .PrunedLambda(index) => f.lambda_body(mut log, index.to_u64(), true)
         .Array(_, args, _) | .Closure(_, args) => {
             for i in args.start..args.end {
                 let arg = f.trees.arguments[i.to_u64()]
@@ -607,8 +615,12 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
 
 priv fn flow(mut log: Diagnostics, mut facts: FlowFacts, symbols: Symbols, trees: Trees, classes: [ClassDecl],
     index: u64, outer: [Tracked]) {
-    if !facts.visited.insert(index) { return }
+    let first = facts.visited.insert(index)
     let decl = classes[index]
+    // Each super() runs instance initializers with the assignments of
+    // its own constructor prologue. Only an anonymous constructor can
+    // still read an enclosing blank field on a repeated visit.
+    if !first && (!facts.anonymous.contains(decl.binary) || !outer.any({ v => v.origin is .Field })) { return }
     let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
     let names = symbols.names
     let has_static_init = !decl.methods.is_empty() && names.text(decl.methods[decl.methods.len() - 1].name) == "<clinit>"
@@ -626,6 +638,7 @@ priv fn flow(mut log: Diagnostics, mut facts: FlowFacts, symbols: Symbols, trees
         let i = if !has_static_init { step } else if step == 0 { decl.methods.len() - 1 } else { step - 1 }
         let method = decl.methods[i]
         let .Some(body) = method.body else { continue }
+        if !first && method.role != .Anonymous { continue }
         if class.methods[i].lambda_captures.is_some() { continue }
         let f = Flow { symbols, classes, names, trees, decl, facts: std.mem.replace(mut facts, FlowFacts {}) }
         let ctor = names.text(method.name) == "<init>"
@@ -660,6 +673,7 @@ priv fn flow(mut log: Diagnostics, mut facts: FlowFacts, symbols: Symbols, trees
             }
         }
     }
+    if !first { return }
     for def in decl.definitions {
         if def is .Member(child) { flow(mut log, mut facts, symbols, trees, classes, child, outer) }
     }

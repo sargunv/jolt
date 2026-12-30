@@ -22,7 +22,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: parser/JavacParser.java, comp/Enter.java, comp/Attr.java
+// OpenJDK 25.0.3: parser/JavacParser.java, comp/Enter.java, comp/Attr.java, comp/Lower.java
 
 namespace jolt_compiler
 
@@ -899,8 +899,12 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
         }
         .ConditionalExpression => {
             let cond = p.expr(mut ctx, t.child(item, .Condition))
+            let start = ctx.classes.len()
             let a = p.expr(mut ctx, t.child(item, .ThenExpression))
+            let middle = ctx.classes.len()
             let b = p.expr(mut ctx, t.child(item, .ElseExpression))
+            if start != middle { let _ = ctx.trees.class_arms.insert((cond, true)) }
+            if middle != ctx.classes.len() { let _ = ctx.trees.class_arms.insert((cond, false)) }
             return add_expr(mut ctx.trees, Expr { pos: p.position(t.child(item, .Question)), kind: .Conditional(cond, a, b, false, ERROR) })
         }
         .InstanceofExpression => {
@@ -1131,16 +1135,19 @@ priv fn Parser.statement(p: Parser, mut ctx: Context, mut items: Vec<Statement>,
             .Return(if value == .Empty { .None } else { .Some(p.expr(mut ctx, value)) })
         }
         .IfStatement => {
-            let frames: Vec<(Position, ExprId, Block)> = []
+            let frames: Vec<(Position, ExprId, Block, u64)> = []
             let current = node
             let no = loop {
                 let cond = p.expr(mut ctx, t.child(current, .Condition))
+                let start = ctx.classes.len()
                 let yes = p.block(mut ctx, t.child(current, .ThenBranch))
-                frames.push((p.position(current), cond, yes))
+                if start != ctx.classes.len() { let _ = ctx.trees.class_arms.insert((cond, true)) }
+                frames.push((p.position(current), cond, yes, ctx.classes.len()))
                 current = t.child(current, .ElseBranch)
                 if t.kind(current) != .IfStatement { break p.block(mut ctx, current) }
             }
-            while (try frames.pop()).ok() is .Some((at, cond, yes)) {
+            while (try frames.pop()).ok() is .Some((at, cond, yes, start)) {
+                if start != ctx.classes.len() { let _ = ctx.trees.class_arms.insert((cond, false)) }
                 let stmt = Statement { pos: at, kind: .If(cond, yes, no) }
                 if frames.is_empty() { items.push(stmt); return }
                 no = finish_block(mut ctx.trees, [stmt], at, at)

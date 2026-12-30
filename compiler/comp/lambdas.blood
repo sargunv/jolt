@@ -46,7 +46,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/LambdaToMethod.java, comp/Attr.java
+// OpenJDK 25.0.3: comp/LambdaToMethod.java, comp/Attr.java, comp/Lower.java
 
 namespace jolt_compiler
 
@@ -74,6 +74,7 @@ priv fn lambda_env(enclosing: Env, result: Type) -> Env {
         initializing: enclosing.initializing
         pending_var: enclosing.pending_var
         early: enclosing.early
+        discarded: enclosing.discarded
         outer_parameter: enclosing.constructor || enclosing.outer_parameter
         lambda: true
         slot: 1
@@ -186,6 +187,13 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     }
     if !recovery { check_thrown(mut symbols, mut path, mut trees.exceptions, [], checked.thrown, false, method.thrown)? }
     if !problems.is_empty() { return error }
+    // Flow sees the checked source body even when Lower discards the
+    // enclosing branch before LambdaToMethod creates its factory.
+    if enclosing.discarded {
+        trees.lambdas[index.to_u64()].params = move checked.params
+        trees.lambdas[index.to_u64()].body = .Block(checked.body)
+        return Expr { pos, ty: sam.primary, kind: .PrunedLambda(index) }
+    }
     let end = trees.lambdas[index.to_u64()].end
     finish_lambda(mut symbols, mut trees, mut log, mut enclosing, move checked, move sam, pos, end, false)
 }

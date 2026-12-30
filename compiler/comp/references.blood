@@ -318,6 +318,9 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     }
     check_identity(mut log, symbols, expression(trees, receiver).pos, target)
     if selected.id is .Some(chosen) { check_identity_call(mut log, symbols, trees, chosen, id, call.explicit) }
+    if env.discarded {
+        return Expr { pos, ty: sam.primary, kind: if bound { .Convert(receiver) } else { .Pruned } }
+    }
     let adapter = super_call || needs_adapter(symbols, env.owner, selected, function_type.params, constructor)
     let arg: Option<ExprId> = .None
     if bound && !super_call {

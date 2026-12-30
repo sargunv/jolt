@@ -20,6 +20,15 @@ class CaptureFlow {
     System.out.println(value);
   }
 
+  void discarded() {
+    if (false) {
+      Runnable task = () -> {
+        int value;
+        Runnable nested = () -> System.out.println(value);
+      };
+    }
+  }
+
   void branchReads(boolean flag) {
     int value;
     Runnable task = () -> {

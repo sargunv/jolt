@@ -66,7 +66,21 @@ class Forwarded {
     return new Second().read(1);
   }
 
+  static void discarded(int value) {
+    if (false) {
+      Runnable skipped = () -> System.out.println(value);
+    }
+    Runnable kept = () -> {
+      if (false) {
+        class Nested {}
+        System.out.println(value);
+      }
+    };
+    kept.run();
+  }
+
   static void check(String prefix, double fraction, int count, long id) {
+    discarded(count);
     assert shadowed(41) == 42;
     assert recursive(4, 35L) == 42;
     int unused;
