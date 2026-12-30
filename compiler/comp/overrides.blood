@@ -155,7 +155,13 @@ priv fn subsignature(mut types: Types, method: MethodSymbol, site: Bindings, oth
     if method.params.len() != other.params.len() { return false }
     let a = method.type_params
     let b = other.type_params
-    if a.start == a.end && method.params.all({ ty => ty.form == 0 }) { return true }
+    if a.start == a.end && method.params.all({ ty => ty.form == 0 }) {
+        for i in 0..method.params.len() {
+            let y = substitute(mut types, parent, other.params[i])
+            if method.params[i].base != y.base || method.params[i].rank != y.rank { return false }
+        }
+        return true
+    }
     if a.end - a.start != b.end - b.start { return false }
     for i in 0..a.end - a.start {
         let ty = variable_type(mut types, a.start + i)

@@ -59,3 +59,37 @@ abstract class CombinedThrows implements CombinedRead, CombinedWrite {
 interface CombinedRead { void run() throws IOException, InterruptedException; }
 interface CombinedWrite { void run() throws IOException, ReflectiveOperationException; }
 interface CombinedTask { void run() throws IOException; }
+
+class InheritedCalls {
+  interface Read {
+    CharSequence value() throws IOException;
+    <T> Number count(T value) throws IOException;
+    <E extends Exception> void fail(E e) throws E, ReflectiveOperationException;
+  }
+
+  interface Write {
+    String value() throws InterruptedException;
+    <U> Integer count(U value) throws InterruptedException;
+    <F extends Exception> void fail(F e) throws F, InterruptedException;
+  }
+
+  interface Both extends Read, Write {}
+
+  static java.util.function.Function<String, Integer> counter(Both both) {
+    return both::count;
+  }
+
+  static void fail(Both both) throws IOException {
+    both.fail(new IOException());
+  }
+
+  static <T extends Read & Write> String text(T source) {
+    java.util.function.Supplier<String> get = source::value;
+    return source.value() + get.get();
+  }
+
+  static <T extends Write & Read> String reverse(T source) {
+    java.util.function.Supplier<String> get = source::value;
+    return source.value() + get.get();
+  }
+}

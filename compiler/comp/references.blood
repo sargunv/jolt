@@ -125,7 +125,7 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, tr
     }
     let owner = if site.rank != 0 { symbols.names.intern("java/lang/Object") }
         else if site.base is .Class(binary) { binary } else { return .Missing }
-    let ids = site_methods(mut symbols, mut path, owner, name, site)?
+    let ids = methods_named(mut symbols, mut path, owner, name, site)?
     // Resolve.resolveMemberReference (JLS 15.13.1). The searches
     // have independent applicability phases. Do not filter by static
     // kind until both searches have selected their best method.
@@ -165,10 +165,11 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, tr
     let selected = move search.selected
     let method = method_at(symbols.classes.values_view(), selected.id)
     let variables = method.type_params
-    if call.expected != ERROR && call.expected != VOID && call.explicit.is_empty() && !selected.raw && !selected.unchecked &&
+    if selected.merged.is_some() || call.expected != ERROR && call.expected != VOID && call.explicit.is_empty() && !selected.raw && !selected.unchecked &&
         (selected.diamond || variables.start != variables.end) {
         let actual = if unbound { params[1..params.len()] } else { params }
-        selected = candidate(mut symbols, mut path, selected.id, call, actual, [], expanded, call.expected)?
+        let target = if selected.unchecked { ERROR } else { call.expected }
+        selected = candidate(mut symbols, mut path, selected.id, call, actual, [], expanded, target, selected.merged)?
         if !(selected.failure is .Applicable) { return .Missing }
     }
     if selected.unchecked { erase_invocation(mut selected) }
@@ -325,7 +326,9 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let implementation = Implementation { owner: owner.name, name, descriptor: method.descriptor, kind, interface }
     if symbols.names.text(owner.name) == "java/lang/Object" &&
         symbols.classes.get_view(chosen.site) is .Some(qualifier) && qualifier.flags & INTERFACE != 0 {
-        implementation.lookup = .Some((chosen.site, pos.offset))
+        implementation.lookup = .Some((chosen.site, pos.offset, true))
+    } else if chosen.synthetic_lookup {
+        implementation.lookup = .Some((owner.name, pos.offset, interface))
     }
     let instantiated = method_descriptor(mut symbols.names, function_type.params, required)
     let closure = make_closure(symbols, sam, descriptor, instantiated, implementation)

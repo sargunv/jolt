@@ -120,7 +120,7 @@ priv fn method_invocation(mut symbols: Symbols, mut path: classpath.ClassPath, m
     let direct = receiver is .Some(value) && expression(trees, value).kind is .Super(_)
     let owner = if !interface && (object_method || direct && declaring.flags & INTERFACE == 0) { declaring.name } else { id.site }
     let target = Member { owner, name: method.name, descriptor: method.descriptor, flags: method.flags, interface,
-        implicit_object: interface && object_method }
+        synthetic_lookup: id.synthetic_lookup || interface && object_method }
     let declared = declaring.name
     let access: Option<Name> = .None
     if receiver is .Some(value) && expression(trees, value).kind is .Super(.Some(scope)) { access = .Some(scope) }

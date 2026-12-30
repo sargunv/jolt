@@ -271,6 +271,9 @@ priv struct CallSite {
 }
 
 priv struct Candidate {
+    // A merged generic signature needs fresh exception variables
+    // whenever the winning declaration is opened for target inference.
+    priv merged: Option<Vec<Type>> = .None
     // Member formals before invocation inference. The same fresh
     // variables are rigid on the left of a specificity comparison
     // and solved independently on the right.
@@ -368,7 +371,7 @@ priv fn check_type_bounds(mut symbols: Symbols, mut path: classpath.ClassPath, m
 // its inference variables. Allocate the whole group before substituting
 // recursive bounds. A diamond constructor has one signature with the
 // class parameters followed by the constructor's own parameters.
-priv fn open_method(mut symbols: Symbols, id: MethodId, diamond: bool, mut site: Bindings)
+priv fn open_method(mut symbols: Symbols, id: MethodId, diamond: bool, mut site: Bindings, merged: Option<Vec<Type>>)
     -> (Parameters, MethodType) {
     let owner = symbols.classes.keys_view()[id.class]
     let class = if diamond { applied_parameters(symbols, owner) } else { Parameters {} }
@@ -396,6 +399,10 @@ priv fn open_method(mut symbols: Symbols, id: MethodId, diamond: bool, mut site:
         }
     }
     let ty = instantiate(mut symbols.types, method_at(symbols.classes.values_view(), id), site)
+    if merged is .Some(thrown) {
+        ty.thrown.clear()
+        for t in thrown { ty.thrown.push(substitute(mut symbols.types, site, t)) }
+    }
     if diamond {
         let result = self_type(mut symbols, owner)
         ty.result = substitute(mut symbols.types, site, result)
@@ -409,7 +416,7 @@ priv fn apply_solution(mut types: Types, mut ty: MethodType, solution: Bindings)
     ty.result = substitute(mut types, solution, ty.result)
 }
 
-priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: MethodId, call: CallSite, actual: [Type], kinds: [ArgumentKind] = [], expanded: bool = false, target: Type = ERROR) -> Candidate
+priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: MethodId, call: CallSite, actual: [Type], kinds: [ArgumentKind] = [], expanded: bool = false, target: Type = ERROR, merged: Option<Vec<Type>> = .None) -> Candidate
     needs { std.sys.Fs } fails { classpath.Error } {
     let owner = symbols.classes.keys_view()[id.class]
     let bindings = member_bindings(mut symbols, mut path, call.receiver, owner)?
@@ -433,7 +440,7 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
     }
     // An explicit witness fixes the applicability parameters, but
     // specificity still compares the two generic member declarations.
-    let (variables, ty) = open_method(mut symbols, id, diamond, mut bindings)
+    let (variables, ty) = open_method(mut symbols, id, diamond, mut bindings, merged)
     let problem: Option<InferenceError> = .None
     let solution = Bindings {}
     let failure = Applicability.Applicable

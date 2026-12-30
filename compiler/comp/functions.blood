@@ -64,7 +64,7 @@ priv struct FunctionDescriptor {
 }
 
 priv struct AbstractMethod {
-    priv id: MethodId
+    priv site: Bindings
     priv ty: MethodType
 }
 
@@ -162,7 +162,7 @@ priv fn function_descriptor(mut symbols: Symbols, mut path: classpath.ClassPath,
         }
         Type { base: target.base, form: intern_form(mut symbols.types, .Intersection(move bounds)) }
     } else if target.base is .Class(owner) { self_type(mut symbols, owner) } else { return .Invalid }
-    let abstracts: Vec<AbstractMethod> = []
+    let abstracts: Vec<MethodId> = []
     for group in members.values_view() {
         for id in group {
             if method_at(symbols.classes.values_view(), id).flags & ABSTRACT == 0 { continue }
@@ -170,76 +170,80 @@ priv fn function_descriptor(mut symbols: Symbols, mut path: classpath.ClassPath,
                 if other.site != id.site && convertible(mut symbols, mut path, Type { base: .Class(other.site) }, Type { base: .Class(id.site) })? { break true }
             } else { false }
             if overridden { continue }
-            let ty = function_type(mut symbols, mut path, declaration, id)?
-            if !abstracts.is_empty() {
-                let first = abstracts[0]
-                let methods = symbols.classes.values_view()
-                let a = method_at(methods, first.id)
-                let b = method_at(methods, id)
-                if a.name != b.name || first.ty.params.len() != ty.params.len() { return .Incompatible }
-                for i in 0..ty.params.len() {
-                    if !same_parameter(symbols.types, first.ty.params[i], a.type_params, ty.params[i], b.type_params) { return .Incompatible }
-                }
-                align_method(mut symbols, id, first.id, mut ty)
-            }
-            abstracts.push(AbstractMethod { id, ty: move ty })
+            abstracts.push(id)
         }
     }
     if abstracts.is_empty() { return .Empty }
-    let best: Option<MethodId> = for item in abstracts {
-        let result = item.ty.result
-        let valid = for other in abstracts {
-            let required = other.ty.result
-            if result != required && (!reference(result) || !reference(required) || !convertible(mut symbols, mut path, result, required)?) { break false }
-        } else { true }
-        if valid { break .Some(item.id) }
-    } else { .None }
-    let .Some(id) = best else { return .Incompatible }
+    let id = abstracts[0]
+    let contracts: Vec<MethodId> = []
+    let thrown: Vec<Type> = []
+    if abstracts.len() > 1 {
+        let .Some((index, merged)) = merge_abstracts(mut symbols, mut path, declaration, abstracts, false)? else { return .Incompatible }
+        id = abstracts[index]
+        contracts = move abstracts
+        thrown = move merged
+    }
     target = ground_target(mut symbols, mut path, target, id, explicit)?
     if target == ERROR { return .Invalid }
     let ty = function_type(mut symbols, mut path, target, id)?
-    let contracts: Vec<MethodId> = []
-    if abstracts.len() > 1 {
-        // The merged throws clause belongs to the declaration, even
-        // when the descriptor's parameters and return are specialized.
-        let merged = MethodType { result: ERROR, thrown: abstracts[0].ty.thrown.clone() }
-        for i in 0..abstracts.len() {
-            contracts.push(abstracts[i].id)
-            if i != 0 { merged.thrown = intersect_thrown(mut symbols, mut path, merged.thrown, abstracts[i].ty.thrown)? }
-        }
-        align_method(mut symbols, abstracts[0].id, id, mut merged)
-        ty.thrown = move merged.thrown
-    }
+    // The merged throws clause belongs to the declaration, even
+    // when the descriptor's parameters and return are specialized.
+    if !contracts.is_empty() { ty.thrown = move thrown }
     let primary = if intersection { Type { base: .Class(id.site) } } else { target }
     .Found(FunctionDescriptor { weaker, id, ty: move ty, contracts: move contracts, target, primary, serializable })
 }
 
-// Types.mergeAbstracts (JLS 15.12.2.5). Candidate instantiation has
-// substituted receiver and method arguments. An inherited method with a
-// covariant result supplies the descriptor. Every contract limits throws.
-priv fn add_candidate(mut symbols: Symbols, mut path: classpath.ClassPath, mut candidates: Vec<Candidate>,
-    mut contracts: Map<(Name, Name), u64>, move entry: Candidate) needs { std.sys.Fs } fails { classpath.Error } {
-    let method = method_at(symbols.classes.values_view(), entry.id)
-    let contract = method.flags & ABSTRACT != 0 ||
-        symbols.classes.values_view()[entry.id.class].flags & INTERFACE != 0 && method.flags & (PRIVATE | STATIC) == 0
-    if contract && entry.failure is .Applicable {
-        let key = (entry.id.site, method.parameter_key)
-        if contracts.lookup(key) is .Some(i) {
-            let prev = candidates[i].ty
-            let a = prev.result
-            let b = entry.ty.result
-            if prev.params == entry.ty.params {
-                let keep = a == b || reference(a) && reference(b) && convertible(mut symbols, mut path, a, b)?
-                if keep || reference(a) && reference(b) && convertible(mut symbols, mut path, b, a)? {
-                    let thrown = intersect_thrown(mut symbols, mut path, prev.thrown, entry.ty.thrown)?
-                    if !keep { candidates[i] = move entry }
-                    candidates[i].ty.thrown = move thrown
-                    return
-                }
-            }
-        } else { contracts.insert(key, candidates.len()) }
+// Types.mergeAbstracts (JLS 9.8 and 15.12.2.5). Compare declarations
+// as members of the receiver, before binding method variables to the
+// invocation arguments. A descriptor can span different JVM signatures.
+// An ambiguous call requires equal erased parameter lists as well.
+priv fn merge_abstracts(mut symbols: Symbols, mut path: classpath.ClassPath, site: Type,
+    ids: [MethodId], invocation: bool) -> Option<(u64, Vec<Type>)> needs { std.sys.Fs } fails { classpath.Error } {
+    let first = method_at(symbols.classes.values_view(), ids[0])
+    let generic = false
+    for id in ids {
+        let method = method_at(symbols.classes.values_view(), id)
+        if method.flags & ABSTRACT == 0 || method.name != first.name ||
+            invocation && method.parameter_key != first.parameter_key { return .None }
+        if method.type_params.start != method.type_params.end { generic = true }
     }
-    candidates.push(move entry)
+    let members: Vec<AbstractMethod> = []
+    for id in ids {
+        let owner = symbols.classes.keys_view()[id.class]
+        let bindings = member_bindings(mut symbols, mut path, site, owner)?
+        let ty = instantiate(mut symbols.types, method_at(symbols.classes.values_view(), id), bindings)
+        members.push(AbstractMethod { site: move bindings, ty: move ty })
+    }
+    // Prefer a strict subtype before allowing unchecked return conversion.
+    for relaxed in [false, true] {
+        for i in 0..ids.len() {
+            let result = members[i].ty.result
+            let thrown = members[i].ty.thrown.clone()
+            let valid = for j in 0..ids.len() {
+                if i == j { continue }
+                let a = method_at(symbols.classes.values_view(), ids[i])
+                let b = method_at(symbols.classes.values_view(), ids[j])
+                let rename = Bindings {}
+                if !subsignature(mut symbols.types, a, members[i].site, b, members[j].site, mut rename) { break false }
+                let erase = generic && a.type_params.start == a.type_params.end
+                let required = substitute(mut symbols.types, rename, members[j].ty.result)
+                if result != required {
+                    if !reference(result) || !reference(required) { break false }
+                    if !convertible(mut symbols, mut path, result, required)? {
+                        if !relaxed || !erase || result != (Type { base: required.base, rank: required.rank }) { break false }
+                    } else if !relaxed && unchecked_conversion(mut symbols, mut path, result, required)? { break false }
+                }
+                if thrown.is_empty() { continue }
+                let allowed: Vec<Type> = []
+                for ty in members[j].ty.thrown {
+                    allowed.push(if erase { Type { base: ty.base, rank: ty.rank } } else { substitute(mut symbols.types, rename, ty) })
+                }
+                thrown = intersect_thrown(mut symbols, mut path, thrown, allowed)?
+            } else { true }
+            if valid { return .Some((i, move thrown)) }
+        }
+    }
+    .None
 }
 
 // Types.intersect: keep the broadest exceptions covered by both lists.

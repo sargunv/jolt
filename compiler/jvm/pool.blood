@@ -51,9 +51,10 @@
 namespace jolt_compiler
 
 /// Symbolic references are interned before their dependencies. The key
-/// usually describes the serialized entry (JVMS 4.4). Each implicit
-/// Object method on an interface has a distinct symbol per lookup. Its
-/// source offset keeps that identity across copies of a finally block.
+/// usually describes the serialized entry (JVMS 4.4). Resolution creates
+/// fresh symbols for implicit Object methods on interfaces and merged
+/// throws clauses. The lookup offset preserves that identity when a
+/// finally block is copied.
 @derive(Copy, Eq, Hash)
 pub enum Constant {
     Utf8(Name)
@@ -69,7 +70,7 @@ pub enum Constant {
     Field(Name, Name, Name)
     Method(Name, Name, Name)
     InterfaceMethod(Name, Name, Name)
-    InterfaceLookup(Name, Name, Name, u32, bool)
+    MethodLookup(Name, Name, Name, u32, bool, bool)
     NameAndType(Name, Name)
     MethodType(Name)
     Dynamic(u16, Name, Name)
@@ -160,12 +161,12 @@ priv fn Pool.write(mut pool: Pool, names: Names, key: Constant) fails { Limit } 
             pool.reference(kind, method)?
         }
         .Field(owner, name, desc) => pool.member(9, owner, name, desc)?
-        .Method(owner, name, desc) => pool.member(10, owner, name, desc)?
-        .InterfaceLookup(owner, name, desc, pos, true) => {
+        .Method(owner, name, desc) | .MethodLookup(owner, name, desc, _, false, false) => pool.member(10, owner, name, desc)?
+        .InterfaceMethod(owner, name, desc) | .MethodLookup(owner, name, desc, _, true, false) => pool.member(11, owner, name, desc)?
+        .MethodLookup(owner, name, desc, pos, interface, true) => {
             pool.data.push_byte(15)
-            pool.reference(9, .InterfaceLookup(owner, name, desc, pos, false))?
+            pool.reference(if interface { 9 } else { 5 }, .MethodLookup(owner, name, desc, pos, interface, false))?
         }
-        .InterfaceMethod(owner, name, desc) | .InterfaceLookup(owner, name, desc, _, false) => pool.member(11, owner, name, desc)?
         .NameAndType(name, desc) => {
             pool.reference(12, .Utf8(name))?
             let index = pool.reserve(.Utf8(desc))?

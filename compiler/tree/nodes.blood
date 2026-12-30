@@ -183,7 +183,7 @@ priv struct Member {
     priv descriptor: Name
     priv flags: u16
     priv interface: bool = false
-    priv implicit_object: bool = false
+    priv synthetic_lookup: bool = false
 }
 
 @derive(Copy)
@@ -330,7 +330,7 @@ priv struct Implementation {
     priv descriptor: Name
     priv kind: u8
     priv interface: bool
-    priv lookup: Option<(Name, u32)> = .None
+    priv lookup: Option<(Name, u32, bool)> = .None
 }
 
 priv struct Closure {

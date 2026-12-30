@@ -473,8 +473,8 @@ priv fn emit_step(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
             let is_static = method.flags & STATIC != 0
             let consumed = emit_arguments(mut code, mut pool, mut names, trees, args)?
             if !is_static { consumed += 1 }
-            let reference: Constant = if method.implicit_object {
-                .InterfaceLookup(method.owner, method.name, method.descriptor, expr.pos.offset, false)
+            let reference: Constant = if method.synthetic_lookup {
+                .MethodLookup(method.owner, method.name, method.descriptor, expr.pos.offset, method.interface, false)
             } else if method.interface {
                 .InterfaceMethod(method.owner, method.name, method.descriptor)
             } else { .Method(method.owner, method.name, method.descriptor) }
