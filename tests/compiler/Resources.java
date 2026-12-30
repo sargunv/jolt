@@ -6,6 +6,18 @@ class Resources implements AutoCloseable {
     throw new IOException("close");
   }
 
+  static int transfer(boolean skip) throws IOException {
+    final int value;
+    try (var input = new StringReader("x")) {
+      if (skip) {
+        value = input.read();
+        return value;
+      }
+    }
+    value = 0;
+    return value;
+  }
+
   static int count() {
     Resources r = new Resources();
     try (r; var input = new StringReader("x")) {

@@ -196,7 +196,7 @@ priv fn normal_exit(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
 
 priv fn emit_try(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, index: u32, result: Type) -> bool fails { Limit, Abrupt } {
     let tree = trees.tries[index.to_u64()]
-    if tree.catches.is_empty() && tree.monitor.is_none() && tree.cleanup.is_none() {
+    if tree.monitor.is_none() && !has_handlers(tree) {
         return emit_block(mut code, mut pool, mut names, trees, result, tree.body)?
     }
     let level = code.regions.len()

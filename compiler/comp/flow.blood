@@ -384,7 +384,11 @@ priv fn Flow.value(mut f: Flow, mut log: Diagnostics, id: ExprId) {
 priv fn Flow.step(mut f: Flow, mut log: Diagnostics, id: ExprId) {
     let e = expression(f.trees, id)
     match e.kind {
-        .Switch(index) => { let _ = f.switch_flow(mut log, index, true) }
+        .Switch(index) => {
+            let boolean = f.trees.switches[index.to_u64()].result == BOOLEAN
+            let (_, other) = f.switch_flow(mut log, index, true, boolean)
+            if boolean { join_assignments(mut f.state, other) }
+        }
         .Conditional(cond, yes, no, _, _) => {
             let entry = f.condition(mut log, cond)
             f.expr(mut log, yes)
@@ -458,34 +462,30 @@ priv fn Flow.step(mut f: Flow, mut log: Diagnostics, id: ExprId) {
     }
 }
 
-// Flow.visitIf. Only branches which complete normally contribute
-// assignments to the join. Keep one running intersection of those exits.
+// Keep one running intersection for an if/else chain. An abrupt
+// branch normally has both DA and DU, but a finally can remove DU
+// even on a path that cannot complete normally.
 priv fn Flow.if_chain(mut f: Flow, mut log: Diagnostics, first: ExprId, then_body: Block, else_body: Block) -> bool {
     let keep = f.bind_patterns(first)
     let exits: Option<Vec<Assignment>> = .None
+    let falls = false
     let cond = first
     let yes = then_body
     let no = else_body
     loop {
         let entry = f.condition(mut log, cond)
-        let abrupt = f.block(mut log, yes)
-        if !abrupt {
-            if exits is .Some(previous) { join_assignments(mut f.state, previous) }
-            exits = .Some(std.mem.take(mut f.state))
-        }
-        f.state = move entry
+        if !f.block(mut log, yes) { falls = true }
+        if exits is .Some(previous) { join_assignments(mut f.state, previous) }
+        exits = .Some(std.mem.replace(mut f.state, move entry))
         let .Some((next, left, right)) = else_if(f.trees, no) else { break }
         cond = next
         yes = left
         no = right
     }
     let abrupt = f.block(mut log, no)
-    if exits is .Some(previous) {
-        if abrupt { f.state = move previous } else { join_assignments(mut f.state, previous) }
-        abrupt = false
-    }
+    if exits is .Some(previous) { join_assignments(mut f.state, previous) }
     f.leave(keep)
-    abrupt
+    abrupt && !falls
 }
 
 // AssignAnalyzer's speculative iteration can only change writes to a
@@ -579,14 +579,13 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
                 let falls = !f.block(mut log, inner)
                 let reaches = join_exits(mut f.state, mut f.exits.continues, steps, falls)
                 if f.trees.loop_labels.lookup(s.pos) is .Some(name) { reaches = f.join_label(name, true, reaches) }
-                if reaches {
-                    let _ = f.block(mut log, update)
-                    if post && cond is .Some(id) { entry = f.condition(mut log, id) }
-                    if log.errors == errors { f.check_back_edge(mut log, writes) }
-                }
+                let _ = f.block(mut log, update)
+                if post && cond is .Some(id) { entry = f.condition(mut log, id) }
+                if log.errors == errors { f.check_back_edge(mut log, writes) }
                 f.loop_depth -= 1
                 if outer == 0 { f.loop_writes.truncate(writes) }
                 f.state = move entry
+                if cond.is_none() { for state in mut f.state { state = .Dead } }
                 f.leave(keep)
                 f.loop_base = outer
                 let infinite = cond.is_none() || (cond is .Some(id) && expression(f.trees, id).kind is .Literal(.Integer(1)))
@@ -607,7 +606,14 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
             .LocalClass(child) => f.nested_class(mut log, child)
             .Empty => {}
         }
-        if abrupt { break }
+        if abrupt {
+            // AssignAnalyzer.recordExit saves the state at the jump and
+            // marks the path past it both assigned and unassigned.
+            if s.kind is .Break | .Continue | .Jump(_, _) | .Yield(_) | .Throw(_) | .Return(_) {
+                for state in mut f.state { state = .Dead }
+            }
+            break
+        }
     }
     if !shared {
         f.leave(base)
@@ -687,8 +693,7 @@ priv fn join_exits(mut state: Vec<Assignment>, mut exits: Vec<Vec<Assignment>>, 
     let live = falls
     for j in base..exits.len() {
         for i in 0..state.len() {
-            if !live { state[i] = exits[j][i] }
-            else { state[i] = joined(state[i], exits[j][i]) }
+            state[i] = joined(state[i], exits[j][i])
         }
         live = true
     }
@@ -710,12 +715,12 @@ priv fn Flow.switch_flow(mut f: Flow, mut log: Diagnostics, index: u32, value: b
     for j in 0..f.trees.switches[i].cases.len() {
         let body = f.trees.switches[i].cases[j].body
         fallback = fallback || f.trees.switches[i].cases[j].fallback.is_some()
-        if falls { join_assignments(mut f.state, entry) } else {
-            f.state = entry.clone()
-            while f.state.len() < f.variables.len() { f.state.push(.Unassigned) }
-        }
-        for k in entry.len()..f.state.len() {
-            if f.state[k] == .Assigned { f.state[k] = .Maybe }
+        // A direct jump to this label starts with the selector's DA.
+        // DU must also hold after the previous arm (Flow.handleSwitch).
+        for k in 0..f.state.len() {
+            let initial: Assignment = if k < entry.len() { entry[k] } else { .Unassigned }
+            f.state[k] = if f.state[k].unassigned() { initial }
+                else if initial.assigned() { .Assigned } else { .Maybe }
         }
         let base = f.variables.len()
         if f.trees.switches[i].cases[j].patterns.len() == 1 {
@@ -731,6 +736,7 @@ priv fn Flow.switch_flow(mut f: Flow, mut log: Diagnostics, index: u32, value: b
         if !shared { f.leave(base) }
         if falls && f.trees.switches[i].cases[j].rule {
             f.exits.breaks.push(f.state.clone())
+            for state in mut f.state { state = .Dead }
             falls = false
         }
     }
@@ -739,6 +745,7 @@ priv fn Flow.switch_flow(mut f: Flow, mut log: Diagnostics, index: u32, value: b
         f.conditional_yield = outer
         let live = join_exits(mut f.state, mut f.exits.yields, base, false)
         if condition {
+            for state in mut entry { state = .Dead }
             let _ = join_exits(mut entry, mut f.exits.false_yields, no, false)
             return (!live, move entry)
         }
@@ -749,24 +756,40 @@ priv fn Flow.switch_flow(mut f: Flow, mut log: Diagnostics, index: u32, value: b
 }
 
 // A catch or finally may run after any prefix of the protected block.
-// A write on even one path rules out definite unassignment (JLS 16.2.15).
+// AssignAnalyzer also intersects DU with the end of the block. A write
+// on an impossible edge can remove DU at a join without being reachable.
+priv fn Flow.end_try(mut f: Flow, entry: [Assignment]) {
+    f.writes += 1
+    for i in 0..entry.len() {
+        if entry[i].unassigned() && !f.state[i].unassigned() { f.variables[i].last_write = f.writes }
+    }
+}
+
 priv fn Flow.exception_entry(mut f: Flow, entry: [Assignment], before: u64) {
     f.state.clear()
     for i in 0..entry.len() {
+        let v = entry[i]
         let written = f.variables[i].last_write > before
-        f.state.push(if written && entry[i] == .Unassigned { .Maybe } else { entry[i] })
+        f.state.push(if !written { v } else if v.assigned() { .Assigned } else { .Maybe })
     }
 }
 
 priv fn Flow.try_flow(mut f: Flow, mut log: Diagnostics, i: u64) -> bool {
-    if f.trees.tries[i].monitor is .Some(monitor) { f.expr(mut log, monitor) }
+    let block = f.trees.tries[i].body
+    if f.trees.tries[i].monitor is .Some(monitor) {
+        f.expr(mut log, monitor)
+        return f.block(mut log, block)
+    }
+    // The synthetic close and suppression handlers in a lowered
+    // try-with-resources are not source-level assignments.
+    if f.trees.tries[i].body_only { return f.block(mut log, block) }
     let cleanup = f.trees.tries[i].cleanup
     let outer = if cleanup.is_some() { std.mem.replace(mut f.exits, Exits {}) } else { Exits {} }
     let entry = f.state.clone()
     let before = f.writes
-    let block = f.trees.tries[i].body
-    let exits: Vec<Vec<Assignment>> = []
-    if !f.block(mut log, block) { exits.push(f.state.clone()) }
+    let falls = !f.block(mut log, block)
+    f.end_try(entry)
+    let normal = std.mem.take(mut f.state)
     let count = f.trees.tries[i].catches.len()
     if count != 0 { f.exception_entry(entry, before) }
     let catch_entry = if count > 1 { f.state.clone() } else { [] }
@@ -779,22 +802,36 @@ priv fn Flow.try_flow(mut f: Flow, mut log: Diagnostics, i: u64) -> bool {
         f.bind_local(slot, param, true, if f.trees.tries[i].catches[j].alternatives.len() > 1 { .MultiCatch } else { .Parameter })
         let stops = f.block(mut log, handler)
         f.leave(var)
-        if !stops { exits.push(f.state.clone()) }
+        join_assignments(mut normal, f.state)
+        if !stops { falls = true }
     }
-    let falls = join_exits(mut f.state, mut exits, 0, false)
-    let .Some(last) = cleanup else { return !falls }
+    let .Some(last) = cleanup else {
+        f.state = move normal
+        f.end_try(entry)
+        return !falls
+    }
     let pending = std.mem.replace(mut f.exits, move outer)
-    let normal = std.mem.take(mut f.state)
     f.exception_entry(entry, before)
     // A finally that cannot complete normally discards all pending
     // transfers. Otherwise its assignments apply to each path separately.
-    if f.block(mut log, last) { return true }
+    let stops = f.block(mut log, last)
+    if stops { f.end_try(entry); return true }
+    // A pending exit retains its own DA. Its DU is also constrained by
+    // the normal paths through the try and all catch blocks.
+    for j in 0..normal.len() {
+        if !normal[j].unassigned() {
+            f.state[j] = if f.state[j].assigned() { .Assigned } else { .Maybe }
+        }
+    }
     for exit in mut pending.named { after_cleanup(mut exit.state, f.state) }
     f.exits.named.append_move(move pending.named)
     for state in mut pending.breaks { after_cleanup(mut state, f.state) }
     for state in mut pending.continues { after_cleanup(mut state, f.state) }
-    for state in mut pending.yields { after_cleanup(mut state, f.state) }
-    for state in mut pending.false_yields { after_cleanup(mut state, f.state) }
+    // A boolean yield records the two states after its operand
+    // (JLS 16.1.6), unlike an ordinary value transfer.
+    if !f.conditional_yield {
+        for state in mut pending.yields { after_cleanup(mut state, f.state) }
+    }
     for exit in mut pending.returns { after_cleanup(mut exit.1, f.state) }
     f.exits.breaks.append_move(move pending.breaks)
     f.exits.continues.append_move(move pending.continues)
@@ -803,12 +840,17 @@ priv fn Flow.try_flow(mut f: Flow, mut log: Diagnostics, i: u64) -> bool {
     f.exits.returns.append_move(move pending.returns)
     after_cleanup(mut normal, f.state)
     f.state = move normal
+    f.end_try(entry)
     !falls
 }
 
 priv fn after_cleanup(mut state: Vec<Assignment>, cleanup: [Assignment]) {
     for i in 0..std.num.min(state.len(), cleanup.len()) {
-        if cleanup[i] == .Assigned || state[i] == .Unassigned { state[i] = cleanup[i] }
+        // DA is the union at this join, DU the intersection (JLS 16.2.15).
+        let assigned = state[i].assigned() || cleanup[i].assigned()
+        let unassigned = state[i].unassigned() && cleanup[i].unassigned()
+        if !unassigned { state[i] = if assigned { .Assigned } else { .Maybe } }
+        else if state[i] == .Unassigned { state[i] = cleanup[i] }
     }
 }
 
@@ -818,8 +860,7 @@ priv fn Flow.join_label(mut f: Flow, name: Name, step: bool, falls: bool) -> boo
     for exit in move pending {
         if exit.name != name || exit.step != step { f.exits.named.push(move exit); continue }
         for i in 0..f.state.len() {
-            if !live { f.state[i] = exit.state[i] }
-            else { f.state[i] = joined(f.state[i], exit.state[i]) }
+            f.state[i] = joined(f.state[i], exit.state[i])
         }
         live = true
     }
