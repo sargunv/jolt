@@ -30,6 +30,15 @@ class Integers extends Generics<Integer> {
 }
 
 class Inferred {
+  static <E> E element(List<? extends E>[] items) {
+    return items[0].get(0);
+  }
+
+  @SafeVarargs
+  static <E> E copied(List<? extends E>... items) {
+    return element(java.util.Arrays.copyOf(items, items.length));
+  }
+
   @SafeVarargs
   static <E extends Number> E[] first(E[]... rows) {
     System.out.println(rows.getClass().getName());
@@ -50,6 +59,7 @@ class Inferred {
   }
 
   static int run() {
+    assert copied(List.of("item")).equals("item");
     Integer[] ints = {7};
     Number[] one = first(ints);
     Number[] both = first(ints, new Number[]{2});

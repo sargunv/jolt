@@ -548,8 +548,7 @@ priv fn more_specific(mut symbols: Symbols, mut path: classpath.ClassPath, trees
     if b.variables.start == b.variables.end { return true }
     let solution = Bindings {}
     solve_bounds(mut check.context, mut symbols, mut path, mut solution, .All)?
-    if check.context.unchecked || check_solution(mut symbols, mut path, check.context, solution)?.is_some() ||
-        !(invocation_bounds(mut symbols, mut path, b.variables, solution)? is .Applicable) { return false }
+    if check.context.unchecked || check_inferred(mut symbols, mut path, check.context, mut solution)?.is_some() { return false }
     for (left, right, kind) in check.pending {
         let resolved = substitute(mut symbols.types, solution, right)
         if !signature_matches(mut symbols, mut path, left, resolved, kind)? { return false }

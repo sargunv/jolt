@@ -614,7 +614,22 @@ priv struct InferenceError {
     priv bounds: Vec<Bound> = []
 }
 
-priv fn check_solution(mut symbols: Symbols, mut path: classpath.ClassPath, context: InferenceContext, bindings: Bindings)
+// Substituting a lower-bound solution can invalidate an upper bound on
+// another variable, including one imported from a nested invocation.
+priv fn retry_dependencies(types: Types, context: InferenceContext, index: u32, upper: Type, mut failed: Set<u32>) -> bool {
+    let free: Vec<u32> = []
+    dependencies(types, context, upper, mut free)
+    let retry = false
+    for dep in free {
+        if dep == index { continue }
+        let _ = failed.insert(dep)
+        retry = true
+    }
+    retry
+}
+
+priv fn check_solution(mut symbols: Symbols, mut path: classpath.ClassPath, context: InferenceContext, bindings: Bindings,
+    retry: bool, mut failed: Set<u32>)
     -> Option<InferenceError> needs { std.sys.Fs } fails { classpath.Error } {
     for bound in context.bounds.items_view() {
         let index = bound.index
@@ -627,6 +642,7 @@ priv fn check_solution(mut symbols: Symbols, mut path: classpath.ClassPath, cont
             .Equal => same_parameter(symbols.types, value, Parameters {}, target, Parameters {})
         }
         if valid { continue }
+        if retry && bound.kind == .Upper && retry_dependencies(symbols.types, context, index, bound.value, mut failed) { continue }
         let equal = context.bounds.contains(Bound { index, kind: .Equal, value })
         let first: InferenceBound = if equal { .Equal } else { .Upper }
         let second: InferenceBound = if !equal && value != ERROR { .Lower } else { bound.kind }
@@ -653,16 +669,16 @@ priv fn check_solution(mut symbols: Symbols, mut path: classpath.ClassPath, cont
 }
 
 // Infer.GraphSolver and SubstBounds. Collect the dependencies of
-// failed declarations together. Each gets at most one retry with its
+// failed upper bounds together. Each gets at most one retry with its
 // upper bounds, followed by a check of the complete solution.
 priv fn check_inferred(mut symbols: Symbols, mut path: classpath.ClassPath, context: InferenceContext,
     mut bindings: Bindings) -> Option<InferenceError> needs { std.sys.Fs } fails { classpath.Error } {
     // For diamond, the class and constructor parameters share one
     // inference context. Check both before discarding their bounds.
     for retry in [true, false] {
-        let problem = check_solution(mut symbols, mut path, context, bindings)?
-        if problem.is_some() { return move problem }
         let failed: Set<u32> = Set.new()
+        let problem = check_solution(mut symbols, mut path, context, bindings, retry, mut failed)?
+        if problem.is_some() { return move problem }
         for index in context.variables.keys_view() {
             let .Some(value) = bindings.values.lookup(index) else { continue }
             for i in 0..symbols.types.variables[index.to_u64()].bounds.len() {
@@ -670,12 +686,7 @@ priv fn check_inferred(mut symbols: Symbols, mut path: classpath.ClassPath, cont
                 let limit = substitute(mut symbols.types, bindings, bound)
                 if limit == ERROR || !proper(symbols.types, context, limit) ||
                     check_extends(mut symbols, mut path, value, limit)? { continue }
-                if retry {
-                    let deps: Vec<u32> = []
-                    dependencies(symbols.types, context, bound, mut deps)
-                    for dep in deps { if dep != index { let _ = failed.insert(dep) } }
-                    if !failed.is_empty() { continue }
-                }
+                if retry && retry_dependencies(symbols.types, context, index, bound, mut failed) { continue }
                 let equal = context.bounds.contains(Bound { index, kind: .Equal, value })
                 let first: InferenceBound = if equal { .Equal } else { .Upper }
                 let second: InferenceBound = if equal { .Upper } else { .Lower }
@@ -688,8 +699,9 @@ priv fn check_inferred(mut symbols: Symbols, mut path: classpath.ClassPath, cont
         if failed.is_empty() { break }
         for dep in failed.items_view() {
             let .Some(slot) = context.variables.index_of_opt(dep) else { continue }
-            let .Some(upper) = solve_step(mut symbols, mut path, context, mut bindings, slot, .Upper)? else { continue }
-            if upper != ERROR { bindings.values.insert(dep, upper) }
+            let .Some(previous) = bindings.values.remove(dep) else { continue }
+            let upper = solve_step(mut symbols, mut path, context, mut bindings, slot, .Upper)? ?? ERROR
+            bindings.values.insert(dep, if upper == ERROR { previous } else { upper })
         }
     }
     .None
