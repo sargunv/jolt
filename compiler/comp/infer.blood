@@ -80,6 +80,7 @@ namespace jolt_compiler
 priv struct InferenceContext {
     priv params: Parameters
     priv lower: Set<(u32, Type)> = Set.new()
+    priv upper: Map<u32, Type> = Map.new()
 }
 
 priv fn constrain_argument(mut context: InferenceContext, mut names: Names, types: Types, formal: Type, actual: Type, mut bindings: Bindings) {
@@ -194,25 +195,74 @@ priv fn least_upper_bound(mut symbols: Symbols, mut path: classpath.ClassPath, v
 
 // JLS 18.5.1. In variable arity calls each trailing argument
 // constrains the element, including arguments beyond the formal list.
-priv fn infer_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, id: MethodId, params: Parameters, actual: [Type], mut bindings: Bindings)
+priv fn infer_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, id: MethodId, params: Parameters, actual: [Type], kinds: [ArgumentKind], mut bindings: Bindings)
     needs { std.sys.Fs } fails { classpath.Error } {
     let context = InferenceContext { params }
-    constrain_inputs(mut context, mut symbols.names, symbols.types, method_at(symbols.classes.values_view(), id), actual, mut bindings)
+    constrain_inputs(mut context, mut symbols, mut path, id, actual, kinds, mut bindings)?
     solve_bounds(mut context, mut symbols, mut path, mut bindings)?
 }
 
-priv fn constrain_inputs(mut context: InferenceContext, mut names: Names, types: Types, method: MethodSymbol, actual: [Type], mut bindings: Bindings) {
+priv fn constrain_inputs(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath,
+    id: MethodId, actual: [Type], kinds: [ArgumentKind], mut bindings: Bindings) needs { std.sys.Fs } fails { classpath.Error } {
+    let method = method_at(symbols.classes.values_view(), id)
     let count = method.params.len()
     let spread = variable_arity(method) && actual.len() >= count &&
         (actual.len() != count || actual[count - 1].rank < method.params[count - 1].rank)
     let fixed = if spread { count - 1 } else { std.num.min(count, actual.len()) }
-    for i in 0..fixed {
-        constrain_argument(mut context, mut names, types, method.params[i], actual[i], mut bindings)
+    for i in 0..actual.len() {
+        let params = method_at(symbols.classes.values_view(), id).params
+        let formal = if i < fixed { params[i] } else if spread { component_type(params[fixed]) } else { break }
+        if formal.form == 0 || actual[i] == ERROR { continue }
+        let value = actual[i]
+        if !kinds.is_empty() && kinds[i] is .Partial(variables) {
+            let target = substitute(mut symbols.types, bindings, formal)
+            value = complete_result(mut symbols, mut path, variables, value, target)?
+        }
+        if type_arguments(symbols.types, formal).is_some() && formal.base is .Class(owner) && formal.rank == value.rank {
+            if value.base != formal.base { value = as_super(mut symbols, mut path, value, owner)? }
+            if !kinds.is_empty() && kinds[i] is .Diamond(variables, open) {
+                let projection = as_super(mut symbols, mut path, open, owner)?
+                constrain_diamond(mut context, mut symbols.names, symbols.types, variables, projection, formal, value, mut bindings)
+                continue
+            }
+        }
+        constrain_argument(mut context, mut symbols.names, symbols.types, formal, value, mut bindings)
     }
-    if spread {
-        let element = component_type(method.params[fixed])
-        for ty in actual[fixed..actual.len()] { constrain_argument(mut context, mut names, types, element, ty, mut bindings) }
+}
+
+// JLS 18.5.2.1. In get(Box<T>, T), a diamond Full<>(x) whose
+// supertype is Box<U> equates U and T. The constructor's lower
+// bound x <: U therefore joins the sibling's lower bound on T.
+// A fixed supertype argument instead supplies an equality.
+priv fn constrain_diamond(mut context: InferenceContext, mut names: Names, types: Types, variables: Parameters,
+    projection: Type, formal: Type, actual: Type, mut bindings: Bindings) {
+    if type_variable(types, projection) is .Some(index) && index >= variables.start && index < variables.end {
+        if actual != projection { constrain_argument(mut context, mut names, types, formal, actual, mut bindings) }
+        return
     }
+    if type_arguments(types, projection) is .Some(open) && type_arguments(types, formal) is .Some(params) &&
+        type_arguments(types, actual) is .Some(values) && params.len() == values.len() && params.len() == open.len() {
+        for i in 0..open.len() { constrain_diamond(mut context, mut names, types, variables, open[i], params[i], values[i], mut bindings) }
+    } else { infer_arguments(types, context.params, formal, actual, mut bindings) }
+}
+
+// ArgumentAttr.ResolvedConstructorType. Check the solution against the
+// lower bounds from the constructor without re-attributing its arguments.
+priv fn complete_diamond(mut symbols: Symbols, mut path: classpath.ClassPath, params: Parameters, open: Type, actual: Type,
+    expected: Type) -> Type needs { std.sys.Fs } fails { classpath.Error } {
+    let bindings = Bindings {}
+    constrain_result(mut symbols, mut path, params, open, expected, mut bindings)?
+    for index in params.start..params.end {
+        let .Some(ty) = bindings.values.lookup(index) else { continue }
+        if type_variable(symbols.types, ty).is_some() { continue }
+        if violated_bound(mut symbols, mut path, bindings, index, ty)?.is_some() { return ERROR }
+        let .Some(args) = type_arguments(symbols.types, actual) else { continue }
+        let i = (index - params.start).to_u64()
+        if i >= args.len() { continue }
+        let lower = args[i]
+        if type_variable(symbols.types, lower) != .Some(index) && !convertible(mut symbols, mut path, lower, ty)? { return ERROR }
+    }
+    if bindings.values.is_empty() { actual } else { substitute(mut symbols.types, bindings, open) }
 }
 
 // A bound of C can constrain another variable directly (C extends B)
@@ -252,6 +302,10 @@ priv fn complete_result(mut symbols: Symbols, mut path: classpath.ClassPath, par
     for i in 0..bindings.values.len() {
         let index = bindings.values.keys_view()[i]
         let value = bindings.values.values_view()[i]
+        if value.form != 0 && generic(symbols.types, value) is .Wildcard(_, bound) {
+            value = bound
+            bindings.values.insert(index, value)
+        }
         if violated_bound(mut symbols, mut path, bindings, index, value)?.is_some() { return ERROR }
     }
     substitute(mut symbols.types, bindings, result)

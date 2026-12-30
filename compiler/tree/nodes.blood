@@ -337,7 +337,7 @@ priv struct Trees {
     priv pattern_scopes: Map<ExprId, PatternScope> = Map.new()
     priv for_loops: Vec<ForEach> = []
     priv annotations: Annotations = Annotations {}
-    priv partial_calls: Map<ExprId, Parameters> = Map.new()
+    priv partial_calls: Map<ExprId, ArgumentKind> = Map.new()
     priv witnesses: Map<ExprId, Vec<Type>> = Map.new()
     priv captured: Map<Position, Vec<(Position, CaptureSite)>> = Map.new()
     priv lambdas: Vec<Lambda> = []

@@ -211,6 +211,7 @@ priv fn function_type(mut symbols: Symbols, mut path: classpath.ClassPath, targe
 }
 
 priv struct CallSite {
+    priv argument: bool = false
     priv super_call: bool = false
     priv receiver: Type = ERROR
     priv expected: Type = ERROR
@@ -236,7 +237,8 @@ priv fn infer_arguments(types: Types, params: Parameters, formal: Type, actual: 
             values.values.insert(index, item)
         }
         .Wildcard(variance, bound) => {
-            let value = if actual.form != 0 && generic(types, actual) is .Wildcard(other, ty) && variance == other { ty } else { actual }
+            let arg = if actual.form != 0 && generic(types, actual) is .Capture(_, wildcard, _) { wildcard } else { actual }
+            let value = if arg.form != 0 && generic(types, arg) is .Wildcard(other, ty) && variance == other { ty } else { arg }
             infer_arguments(types, params, bound, value, mut values)
         }
         .Applied(args) => {
@@ -292,7 +294,7 @@ priv fn check_type_bounds(mut symbols: Symbols, mut path: classpath.ClassPath, m
     }
 }
 
-priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: MethodId, call: CallSite, actual: [Type]) -> Candidate
+priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: MethodId, call: CallSite, actual: [Type], kinds: [ArgumentKind] = []) -> Candidate
     needs { std.sys.Fs } fails { classpath.Error } {
     let owner = symbols.classes.keys_view()[id.class]
     let bindings = member_bindings(mut symbols, mut path, call.receiver, owner)?
@@ -313,7 +315,12 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
     let result = method.result
     if diamond {
         let variables = symbols.classes.values_view()[id.class].type_params
-        infer_inputs(mut symbols, mut path, id, variables, actual, mut bindings)?
+        result = self_type(mut symbols, owner)
+        constrain_result(mut symbols, mut path, variables, result, call.expected, mut bindings)?
+        infer_inputs(mut symbols, mut path, id, variables, actual, kinds, mut bindings)?
+        if !call.argument {
+            for index in variables.start..variables.end { default_inference(mut symbols, mut path, mut bindings, index)? }
+        }
     }
     let failure = Applicability.Applicable
     if params.start != params.end {
@@ -321,7 +328,7 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
             if call.explicit.len() != (params.end - params.start).to_u64() { failure = .TypeArity }
             bind_arguments(mut bindings, params, call.explicit)
         } else {
-            infer_inputs(mut symbols, mut path, id, params, actual, mut bindings)?
+            infer_inputs(mut symbols, mut path, id, params, actual, kinds, mut bindings)?
             infer_type(mut symbols.names, symbols.types, params, result, call.expected, mut bindings)
             for index in params.start..params.end {
                 if symbols.types.variables[index.to_u64()].throws {
@@ -338,6 +345,7 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
         }
     }
     let ty = instantiate(mut symbols.types, method_at(symbols.classes.values_view(), id), bindings)
+    if diamond { ty.result = substitute(mut symbols.types, bindings, result) }
     Candidate { id, ty: move ty, failure, diamond }
 }
 
@@ -369,34 +377,34 @@ priv fn specialized_read(mut trees: Trees, expr: Expr, ty: Type) -> Expr {
     value
 }
 
-// The variables of a diamond constructor participate in inference. The
-// expected type constrains its result after overload selection (15.9.3).
-priv fn diamond_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, pos: Position, site: Type, expected: Type, id: MethodId, actual: [Type]) -> Type
-    needs { std.sys.Fs } fails { classpath.Error } {
-    let .Some(args) = type_arguments(symbols.types, site) else { return site }
-    if !args.is_empty() { return site }
-    let params = symbols.classes.values_view()[id.class].type_params
-    let variables: Vec<Type> = []
-    for index in params.start..params.end { variables.push(variable_type(mut symbols.types, index)) }
-    let declared = Type { base: site.base, form: intern_form(mut symbols.types, .Applied(move variables)) }
-    let bindings = Bindings {}
-    if expected.base is .Class(target) && expected.form != 0 {
-        let base = as_super(mut symbols, mut path, declared, target)?
-        infer_arguments(symbols.types, params, base, expected, mut bindings)
-        // A wildcard constrains the inferred argument without fixing it.
-        // Prefer an input bound, then use the target's upper bound.
-        for index in params.start..params.end {
-            if bindings.values.lookup(index) is .Some(ty) && ty.form != 0 && generic(symbols.types, ty) is .Wildcard(_, _) {
-                let _ = bindings.values.remove(index)
-            }
-        }
+// Resolve.findDiamond treats C(...) as a generic method returning
+// C<X,...>. A target that names a supertype constrains the corresponding
+// projection of that result. Wildcards supply bounds, not equalities.
+priv fn constrain_result(mut symbols: Symbols, mut path: classpath.ClassPath, params: Parameters, result: Type,
+    expected: Type, mut bindings: Bindings) needs { std.sys.Fs } fails { classpath.Error } {
+    let .Class(target) = expected.base else { return }
+    if expected.form == 0 || type_arguments(symbols.types, result).is_none() { return }
+    let base = if result.base == expected.base { result } else { as_super(mut symbols, mut path, result, target)? }
+    let start = bindings.values.len()
+    infer_arguments(symbols.types, params, base, expected, mut bindings)
+    let i = start
+    while i < bindings.values.len() {
+        let value = bindings.values.values_view()[i]
+        if value.form != 0 && generic(symbols.types, value) is .Wildcard(_, _) {
+            let index = bindings.values.keys_view()[i]
+            let _ = bindings.values.remove(index)
+        } else { i += 1 }
     }
-    infer_inputs(mut symbols, mut path, id, params, actual, mut bindings)?
+}
+
+priv fn check_diamond(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, pos: Position,
+    id: MethodId, result: Type) needs { std.sys.Fs } fails { classpath.Error } {
+    let params = symbols.classes.values_view()[id.class].type_params
+    let .Some(args) = type_arguments(symbols.types, result) else { return }
+    let bindings = Bindings {}
+    bind_arguments(mut bindings, params, args)
     for index in params.start..params.end {
-        let .Some(value) = bindings.values.lookup(index) else {
-            bindings.values.insert(index, Type { base: .Class(symbols.types.variables[index.to_u64()].erasure) })
-            continue
-        }
+        let .Some(value) = bindings.values.lookup(index) else { continue }
         if violated_bound(mut symbols, mut path, bindings, index, value)? is .Some(limit) {
             let where = class_text(symbols, id.site)
             let variable = symbols.names.text(symbols.types.variables[index.to_u64()].name)
@@ -404,8 +412,7 @@ priv fn diamond_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
             let upper = type_text(symbols, limit)
             log.error(pos, "cant.apply.diamond.1", "cannot infer type arguments for $where<>",
                 "(compiler.misc.diamond: $where), (compiler.misc.incompatible.bounds: $variable, (compiler.misc.upper.bounds: $upper), (compiler.misc.lower.bounds: $lower))")
-            return ERROR
+            return
         }
     }
-    substitute(mut symbols.types, bindings, declared)
 }

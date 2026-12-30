@@ -119,3 +119,24 @@ class Mapping {
     return lengths.get(0) + value + exact.get();
   }
 }
+
+class Diamonds {
+  interface Box<T> {}
+  record Item<T>(T value) implements Box<T> {}
+  record Empty<T>() implements Box<T> {}
+
+  static <T> T get(Box<T> box, T fallback) {
+    return fallback;
+  }
+
+  static String kind(String value) { return "text"; }
+  static String kind(CharSequence value) { return "sequence"; }
+  static String kind(Object value) { return "object"; }
+
+  static String run() {
+    java.util.Set<String> words = java.util.stream.Stream.of("a", "a", "b")
+        .collect(java.util.stream.Collectors.toCollection(java.util.LinkedHashSet::new));
+    return kind(get(new Empty<>(), null)) + kind(get(new Item<>(42), "text"))
+        + kind(get(new Item<>(new StringBuilder()), "text")) + words;
+  }
+}

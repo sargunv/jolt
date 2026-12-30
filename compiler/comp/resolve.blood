@@ -196,7 +196,7 @@ priv fn parameter_type(method: MethodType, i: u64, expanded: bool) -> Type {
 }
 
 @derive(Copy)
-priv enum ArgumentKind { Standalone, Lambda(u64), Partial(Parameters) }
+priv enum ArgumentKind { Standalone, Lambda(u64), Partial(Parameters), Diamond(Parameters, Type) }
 
 priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, caller: Name, entry: Candidate, actual: [Type], phase: Phase = .Strict, kinds: [ArgumentKind] = [], super_call: bool = false) -> Applicability
     needs { std.sys.Fs } fails { classpath.Error } {
@@ -213,9 +213,13 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, caller: 
                 method_at(symbols.classes.values_view(), sam).params.len() != count { return .LambdaArity }
             continue
         }
-        let value = if !kinds.is_empty() && kinds[i] is .Partial(params) {
-            complete_result(mut symbols, mut path, params, actual[i], formal)?
-        } else { actual[i] }
+        let value = if kinds.is_empty() { actual[i] } else {
+            match kinds[i] {
+                .Partial(params) => complete_result(mut symbols, mut path, params, actual[i], formal)?
+                .Diamond(params, open) => complete_diamond(mut symbols, mut path, params, open, actual[i], formal)?
+                _ => actual[i]
+            }
+        }
         if convertible(mut symbols, mut path, value, formal)? { continue }
         if phase != .Strict && boxing_conversion(mut symbols, mut path, value, formal)? { continue }
         if expanded && i + 1 >= n { return .VarargMismatch(actual[i], formal) }
@@ -275,7 +279,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             let arg = expression(trees, id)
             if actual[i] == ERROR && !functional_argument(trees, id) { return .None }
             kinds.push(if arg.kind is .Lambda(index) { .Lambda(trees.lambdas[index.to_u64()].params.len()) }
-                else if trees.partial_calls.remove(id) is .Some(params) { .Partial(params) }
+                else if trees.partial_calls.remove(id) is .Some(kind) { kind }
                 else { .Standalone })
         }
     }
@@ -319,7 +323,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         }
     }
     let candidates: Vec<Candidate> = []
-    for id in ids { candidates.push(candidate(mut symbols, mut path, id, call, actual)?) }
+    for id in ids { candidates.push(candidate(mut symbols, mut path, id, call, actual, kinds)?) }
     let failures: Vec<Applicability> = []
     let best: Option<u64> = .None
     let expanded = false
@@ -363,7 +367,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         return .None
     }
     if call.explicit.is_empty() && functional && !candidates[winner].raw {
-        infer_deferred(mut symbols, mut path, mut trees, mut log, mut env, args, call, actual, mut candidates[winner], expanded)?
+        infer_deferred(mut symbols, mut path, mut trees, mut log, mut env, args, call, actual, kinds, mut candidates[winner], expanded)?
     }
     check_invocation_lint(mut log, mut symbols, mut path, trees, candidates[winner], args, actual, expanded, pos)?
     check_arguments(mut symbols, mut path, mut trees, mut log, mut env, args, actual, candidates[winner],

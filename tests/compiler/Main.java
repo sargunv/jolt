@@ -30,6 +30,7 @@ public class Main {
     System.out.println(Inferred.run());
     System.out.println(Producers.run());
     System.out.println(Mapping.run(4));
+    System.out.println(Diamonds.run());
     System.out.println(Failures.run());
     System.out.println(Failures.missing());
     Row<String> row = new Row<>("id");
