@@ -1,10 +1,12 @@
 # OpenJDK compiler sources
 
-The [compiler package](../../compiler/) is a Blood port of parts of OpenJDK
-javac, licensed under
+The [compiler package](../../compiler/) and the class path reader’s
+[module lookup](../../classpath/modules.blood) and
+[annotation reader](../../classpath/annotations.blood) contain Blood ports of
+OpenJDK javac code licensed under
 [GPL version 2 only with the Classpath exception](LICENSE). Jolt extends the
-exception to its modifications. The independent parser, formatter, class path
-reader and CLI retain their own licenses. [NOTICES](NOTICES) preserves upstream
+exception to its modifications. The independent parser, formatter, CLI and other
+class path code retain their own licenses. [NOTICES](NOTICES) preserves upstream
 notices. [Additional license information](ADDITIONAL_LICENSE_INFO) and the
 [assembly exception](ASSEMBLY_EXCEPTION) accompany the JDK.
 
