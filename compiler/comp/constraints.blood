@@ -378,83 +378,110 @@ priv fn variable_graph(types: Types, context: InferenceContext, bindings: Bindin
     move edges
 }
 
-// Instantiate proper equalities and lower bounds before using uppers.
-// Substitutions from earlier components can make a bound proper here.
+// Infer.GraphSolver. Solve a whole component in phases. A substitution
+// can make an equality proper on a different variable, so restart with
+// equalities after every successful round. Each round binds at least one
+// previously unbound variable.
 priv fn solve_component(mut symbols: Symbols, mut path: classpath.ClassPath, context: InferenceContext,
     mut bindings: Bindings, group: [u64]) needs { std.sys.Fs } fails { classpath.Error } {
-    for i in group {
-        let index = context.variables.keys_view()[i]
-        let lower: Vec<Type> = []
-        for offset in context.variables.values_view()[i] {
-            let bound = context.bounds.items_view()[offset]
-            if bound.kind == .Upper { continue }
-            let value = substitute(mut symbols.types, bindings, bound.value)
-            if !proper(symbols.types, context, value) { continue }
-            if bound.kind == .Equal { bindings.values.insert(index, value); break }
-            lower.push(value)
+    let remaining = group.len()
+    while remaining != 0 {
+        let before = remaining
+        for step in [InferenceBound.Equal, .Lower, .Upper] {
+            for slot in group {
+                let index = context.variables.keys_view()[slot]
+                if bindings.values.contains(index) { continue }
+                let .Some(value) = solve_step(mut symbols, mut path, context, mut bindings, slot, step)? else { continue }
+                bindings.values.insert(index, value)
+                remaining -= 1
+            }
+            if remaining < before { break }
         }
-        if !bindings.values.contains(index) && !lower.is_empty() {
-            bindings.values.insert(index, least_upper_bound(mut symbols, mut path, lower)?)
-        }
-    }
-    let fresh: Vec<(u32, u32)> = []
-    for i in group {
-        let index = context.variables.keys_view()[i]
-        if bindings.values.contains(index) { continue }
-        let upper: Vec<Type> = []
-        for offset in context.variables.values_view()[i] {
-            let bound = context.bounds.items_view()[offset]
-            if bound.kind == .Lower { continue }
-            let value = substitute(mut symbols.types, bindings, bound.value)
-            if proper(symbols.types, context, value) { upper.push(value) }
-        }
-        if solve_upper(mut symbols, mut path, context, bindings, index, upper)? is .Some(value) {
-            bindings.values.insert(index, value)
-        } else {
-            let original = symbols.types.variables[index.to_u64()]
-            let variable = TypeVariable { synthetic: true, name: original.name, pos: original.pos, erasure: original.erasure }
-            let id = symbols.types.variables.len().to_u32()
-            symbols.types.variables.push(move variable)
-            fresh.push((index, id))
-        }
-    }
-    // Infer.instantiateAsUninferredVars. Allocate all the new variables
-    // before substituting any bound. For T extends Node<T> the member
-    // type is Node<Z> for this invocation's Z, never raw Node.
-    for (index, id) in fresh { bindings.values.insert(index, variable_type(mut symbols.types, id)) }
-    for (index, id) in fresh {
-        let slot = index.to_u64()
-        for j in 0..symbols.types.variables[slot].bounds.len() {
-            let bound = symbols.types.variables[slot].bounds[j]
-            let ty = substitute(mut symbols.types, bindings, bound)
-            symbols.types.variables[id.to_u64()].bounds.push(ty)
+        if remaining == before {
+            recursive_bounds(mut symbols, mut path, context, mut bindings, group)?
+            break
         }
     }
 }
 
-// InferenceStep.THROWS and UPPER. Only proper bounds can instantiate
-// the variable. A recursive declaration without a target needs a
-// fresh type variable to retain the recursive part of its bound.
-priv fn solve_upper(mut symbols: Symbols, mut path: classpath.ClassPath, context: InferenceContext,
-    bindings: Bindings, index: u32, inferred: [Type]) -> Option<Type> needs { std.sys.Fs } fails { classpath.Error } {
-    let slot = index.to_u64()
-    let upper = inferred.to_vec()
+priv fn solve_step(mut symbols: Symbols, mut path: classpath.ClassPath, context: InferenceContext,
+    mut bindings: Bindings, slot: u64, step: InferenceBound) -> Option<Type> needs { std.sys.Fs } fails { classpath.Error } {
+    let index = context.variables.keys_view()[slot]
+    let bounds: Vec<Type> = []
     let cyclic = false
-    for i in 0..symbols.types.variables[slot].bounds.len() {
-        let bound = symbols.types.variables[slot].bounds[i]
-        let ty = substitute(mut symbols.types, bindings, bound)
-        if proper(symbols.types, context, ty) { upper.push(ty) } else { cyclic = true }
+    for offset in context.variables.values_view()[slot] {
+        let bound = context.bounds.items_view()[offset]
+        if bound.kind != step { continue }
+        let value = substitute(mut symbols.types, bindings, bound.value)
+        if !proper(symbols.types, context, value) { cyclic = true; continue }
+        if step == .Equal { return .Some(value) }
+        bounds.push(value)
     }
-    if symbols.types.variables[slot].throws {
+    if step != .Upper {
+        if bounds.is_empty() { return .None }
+        return .Some(least_upper_bound(mut symbols, mut path, bounds)?)
+    }
+    let inferred = !bounds.is_empty()
+    let variable = index.to_u64()
+    for i in 0..symbols.types.variables[variable].bounds.len() {
+        let bound = symbols.types.variables[variable].bounds[i]
+        let value = substitute(mut symbols.types, bindings, bound)
+        if proper(symbols.types, context, value) { bounds.push(value) } else { cyclic = true }
+    }
+    if symbols.types.variables[variable].throws {
         let runtime = Type { base: .Class(symbols.names.intern("java/lang/RuntimeException")) }
-        let applies = for bound in upper {
+        let applies = for bound in bounds {
             if !convertible(mut symbols, mut path, runtime, bound)? { break false }
         } else { true }
         if applies { return .Some(runtime) }
     }
-    if cyclic && inferred.is_empty() { return .None }
-    if upper.is_empty() { return .Some(Type { base: .Class(symbols.types.variables[slot].erasure) }) }
-    .Some(greatest_lower_bound(mut symbols, mut path, upper)?)
+    if cyclic && !inferred { return .None }
+    if bounds.is_empty() { return .Some(Type { base: .Class(symbols.types.variables[variable].erasure) }) }
+    let value = greatest_lower_bound(mut symbols, mut path, bounds)?
+    if cyclic {
+        // A target can itself satisfy an F-bound (String implements
+        // Comparable<String>). Otherwise keep it as an additional upper
+        // bound on the fresh variable, not the solution of the cycle.
+        bindings.values.insert(index, value)
+        let conflict = violated_bound(mut symbols, mut path, bindings, index, value)?
+        let _ = bindings.values.remove(index)
+        if conflict.is_some() { return .None }
+    }
+    .Some(value)
+}
+
+// Infer.instantiateAsUninferredVars. Install every fresh variable before
+// substituting any upper bound. Both declared and inferred bounds
+// participate in the intersection, including references to other members
+// of the same component.
+priv fn recursive_bounds(mut symbols: Symbols, mut path: classpath.ClassPath, context: InferenceContext,
+    mut bindings: Bindings, group: [u64]) needs { std.sys.Fs } fails { classpath.Error } {
+    let fresh: Vec<(u64, u32)> = []
+    for slot in group {
+        let index = context.variables.keys_view()[slot]
+        if bindings.values.contains(index) { continue }
+        let original = symbols.types.variables[index.to_u64()]
+        let variable = TypeVariable { synthetic: true, name: original.name, pos: original.pos, erasure: original.erasure }
+        let id = symbols.types.variables.len().to_u32()
+        symbols.types.variables.push(move variable)
+        bindings.values.insert(index, variable_type(mut symbols.types, id))
+        fresh.push((slot, id))
+    }
+    for (slot, id) in fresh {
+        let index = context.variables.keys_view()[slot]
+        let upper: Vec<Type> = []
+        for j in 0..symbols.types.variables[index.to_u64()].bounds.len() {
+            let bound = symbols.types.variables[index.to_u64()].bounds[j]
+            upper.push(substitute(mut symbols.types, bindings, bound))
+        }
+        for offset in context.variables.values_view()[slot] {
+            let bound = context.bounds.items_view()[offset]
+            if bound.kind == .Upper { upper.push(substitute(mut symbols.types, bindings, bound.value)) }
+        }
+        let value = greatest_lower_bound(mut symbols, mut path, upper)?
+        if value == ERROR { bindings.values.insert(index, ERROR) }
+        else { symbols.types.variables[id.to_u64()].bounds.push(value) }
+    }
 }
 
 // Types.glbFlattened. Removing redundant supertypes from the combined

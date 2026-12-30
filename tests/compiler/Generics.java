@@ -275,6 +275,21 @@ class DependentBounds {
   }
 }
 
+class RecursiveBounds {
+  interface Marker {}
+  static class Node<T> {}
+  static class Child extends Node<Child> implements Marker {}
+
+  static <T extends Node<T>> T make() { return null; }
+  static <X extends Node<Y>, Y extends Node<X>> X mutual() { return null; }
+
+  static void check() {
+    Marker one = make();
+    Marker two = mutual();
+    Child concrete = make();
+  }
+}
+
 class UpperBounds {
   interface Root<A> {}
   interface Child<A> extends Root<A> {}
