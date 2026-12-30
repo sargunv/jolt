@@ -115,15 +115,29 @@ priv fn fold_integer(op: jolt.Kind, left: Constant, right: Constant) -> Option<C
     else { .Some(.Integer((result.cast_unsigned() & 0xffffffff).to_u32())) }
 }
 
-priv fn unary(mut trees: Trees, mut log: Diagnostics, mut expr: Expr, op: jolt.Kind, operand: ExprId) {
-    let ty = expression(trees, operand).ty
-    if ty == ERROR { return }
+priv fn operator_name(op: jolt.Kind) -> str {
+    match op {
+        .Plus => "+", .Minus => "-", .Star => "*", .Slash => "/", .Percent => "%"
+        .Tilde => "~", .Bang => "!", .Amp => "&", .Bar => "|", .Caret => "^"
+        .LShift => "<<", .RShift => ">>", .UnsignedRShift => ">>>"
+        .EqEq => "==", .BangEq => "!=", .AndAnd => "&&", .OrOr => "||"
+        .Lt => "<", .Gt => ">", .LtEq => "<=", .GtEq => ">="
+        _ => "?"
+    }
+}
+
+priv fn unary(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols, mut expr: Expr, op: jolt.Kind, operand: ExprId) {
+    let original = expression(trees, operand).ty
+    if original == ERROR { return }
+    let ty = unbox(mut trees, mut symbols.names, operand)
     expr.ty = match op {
         .Bang if ty == BOOLEAN => BOOLEAN
         .Tilde if integral(ty) => promote(ty, INT)
         .Plus | .Minus if numeric(ty) => promote(ty, INT)
         _ => {
-            log.error(expr.pos, "operator.cant.be.applied", "invalid operand for unary operator")
+            let name = operator_name(op)
+            let arg = type_text(symbols, original)
+            log.error(expr.pos, "operator.cant.be.applied", "bad operand type $arg for unary operator '$name'", "$name, $arg")
             return
         }
     }
@@ -194,7 +208,14 @@ priv fn attr_binary(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             trees.expressions[left.index.to_u64()].kind = .Literal(value)
             prefix = false
         }
-        binary(mut trees, mut log, mut symbols.names, mut expr, op, left, right)
+        if op is .EqEq | .BangEq && reference(a.ty) && reference(b.ty) &&
+            !possible_cast(mut symbols, mut path, a.ty, b.ty)? && !possible_cast(mut symbols, mut path, b.ty, a.ty)? {
+            let captures: Map<u32, u64> = Map.new()
+            let x = display_type(symbols, a.ty, mut captures)
+            let y = display_type(symbols, b.ty, mut captures)
+            log.error(expr.pos, "incomparable.types", "incomparable types: $x and $y", "$x, $y")
+        }
+        binary(mut trees, mut log, mut symbols, mut expr, op, left, right)
         if expr.kind is .Literal(_) && !trees.constant_refs.is_empty() { folded_references(mut trees, current) }
         trees.expressions[current.index.to_u64()] = expr
     }
@@ -206,23 +227,23 @@ priv fn attr_binary(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     expression(trees, id).ty
 }
 
-priv fn binary(mut trees: Trees, mut log: Diagnostics, mut names: Names, mut expr: Expr, op: jolt.Kind, left: ExprId, right: ExprId) {
+priv fn binary(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols, mut expr: Expr, op: jolt.Kind, left: ExprId, right: ExprId) {
     let a = expression(trees, left).ty
     let b = expression(trees, right).ty
     if a == ERROR || b == ERROR { return }
-    if op == .Plus && (is_string(names, a) || is_string(names, b)) && a != VOID && b != VOID {
-        expr.ty = if is_string(names, a) { a } else { b }
+    if op == .Plus && (is_string(symbols.names, a) || is_string(symbols.names, b)) && a != VOID && b != VOID {
+        expr.ty = if is_string(symbols.names, a) { a } else { b }
         expr.kind = .Concat(left, right)
         for id in [left, right] {
             let arg = expression(trees, id)
-            if arg.kind is .ErasedRead(inner) && !is_string(names, arg.ty) {
+            if arg.kind is .ErasedRead(inner) && !is_string(symbols.names, arg.ty) {
                 trees.expressions[id.index.to_u64()] = expression(trees, inner)
             }
         }
         if expression(trees, left).kind is .Literal(_) && expression(trees, right).kind is .Literal(_) {
             let units: Vec<u16> = []
-            if append_constant(mut units, names, expression(trees, left)) && append_constant(mut units, names, expression(trees, right)) {
-                expr.kind = .Literal(string_constant(mut names, move units))
+            if append_constant(mut units, symbols.names, expression(trees, left)) && append_constant(mut units, symbols.names, expression(trees, right)) {
+                expr.kind = .Literal(string_constant(mut symbols.names, move units))
             }
         }
         return
@@ -230,14 +251,16 @@ priv fn binary(mut trees: Trees, mut log: Diagnostics, mut names: Names, mut exp
     if reference(a) && reference(b) && op is .EqEq | .BangEq {
         expr.ty = BOOLEAN
         expr.kind = .Binary(op, erased_operand(trees, left), erased_operand(trees, right))
-        if is_string(names, a) && is_string(names, b) &&
+        if is_string(symbols.names, a) && is_string(symbols.names, b) &&
             expression(trees, left).kind is .Literal(x) && expression(trees, right).kind is .Literal(y) {
             expr.kind = .Literal(bool_constant((x == y) == (op == .EqEq)))
         }
         return
     }
-    a = unbox(mut trees, mut names, left)
-    b = unbox(mut trees, mut names, right)
+    let lhs = a
+    let rhs = b
+    a = unbox(mut trees, mut symbols.names, left)
+    b = unbox(mut trees, mut symbols.names, right)
     if a == BOOLEAN && b == BOOLEAN && op is .Amp | .Bar | .Caret | .AndAnd | .OrOr | .EqEq | .BangEq {
         expr.ty = BOOLEAN
     } else if integral(a) && integral(b) && op is .LShift | .RShift | .UnsignedRShift {
@@ -257,7 +280,11 @@ priv fn binary(mut trees: Trees, mut log: Diagnostics, mut names: Names, mut exp
         convert(mut trees, right, ty)
         expr.ty = if comparison(op) { BOOLEAN } else { ty }
     } else {
-        log.error(expr.pos, "operator.cant.be.applied.1", "invalid operands for binary operator")
+        let name = operator_name(op)
+        let captures: Map<u32, u64> = Map.new()
+        let x = display_type(symbols, lhs, mut captures)
+        let y = display_type(symbols, rhs, mut captures)
+        log.error(expr.pos, "operator.cant.be.applied.1", "bad operand types for binary operator '$name': $x, $y", "$name, $x, $y")
         return
     }
     let .Literal(x) = expression(trees, left).kind else { return }

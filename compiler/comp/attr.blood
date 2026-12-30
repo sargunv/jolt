@@ -303,8 +303,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         .Unary(op, operand) => {
             let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
-            let _ = unbox(mut trees, mut symbols.names, operand)
-            unary(mut trees, mut log, mut expr, op, operand)
+            unary(mut trees, mut log, mut symbols, mut expr, op, operand)
         }
         .Binary(_, _, _) => return attr_binary(mut symbols, mut path, mut trees, mut log, mut env, id)?
         .Assign(op, left, right) => {
@@ -362,7 +361,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 }
                 let load = add_expr(mut trees, Expr { pos: expr.pos, ty, kind: .ReadTarget(left) })
                 let operation = Expr { pos: expr.pos, kind: .Binary(operator, load, right) }
-                binary(mut trees, mut log, mut symbols.names, mut operation, operator, load, right)
+                binary(mut trees, mut log, mut symbols, mut operation, operator, load, right)
                 if access is .Some(plan) && operation.ty != ERROR {
                     let promoted = if operation.ty == BOOLEAN { INT } else { operation.ty }
                     let rhs = if operator is .LShift | .RShift | .UnsignedRShift && operand.ty == LONG {

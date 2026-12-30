@@ -103,7 +103,7 @@ priv fn boxed_update(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostic
     let load = boxed_read(mut symbols, mut trees, mut log, mut env, expr, target, mut access)
     let rhs_pos = expression(trees, right).pos
     let operation = Expr { pos, kind: .Binary(op, load, right) }
-    binary(mut trees, mut log, mut symbols.names, mut operation, op, load, right)
+    binary(mut trees, mut log, mut symbols, mut operation, op, load, right)
     if operation.ty == ERROR { return operation }
     let primitive = unboxed(symbols.names, ty)
     if expr.kind is .Assign(_, _, _) && operation.ty != primitive {
