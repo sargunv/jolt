@@ -124,6 +124,8 @@ priv struct TypeUse {
 }
 
 priv struct Types {
+    // Declarators in a comma-separated declaration share one type tree.
+    priv shared_declarations: Map<Position, Option<Type>> = Map.new()
     // Most declarations have no identity requirements.
     priv identity: Map<IdentityOwner, Vec<IdentityParameter>> = Map.new()
     // Type names resolve at an identifier or dot. Diagnostics on the

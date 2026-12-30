@@ -1269,7 +1269,7 @@ priv fn attr_local(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
         return Local { pos: v.pos, ty: ERROR, index: env.slot }
     }
     let ty = if v.inferred { ERROR } else {
-        resolve_type(mut symbols, mut path, mut log, env.owner, env.package, v.ty, Position { file: v.pos.file, offset: v.type_offset })?
+        resolve_variable_type(mut symbols, mut path, mut log, env.owner, env.package, v)?
     }
     place_variable(mut log, symbols, mut trees.annotations, v, ty, ON_LOCAL | ON_TYPE_USE)
     let local = Local {

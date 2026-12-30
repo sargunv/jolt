@@ -4,6 +4,12 @@ import java.util.List;
 class TypedMembers {
   static class Strings extends Container<String> {}
 
+  Container<String>.Item current, history[];
+
+  String previous() {
+    return current.value + history[0].value;
+  }
+
   String key(Strings.Item.View view) {
     return view.key;
   }

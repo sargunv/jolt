@@ -1394,7 +1394,11 @@ priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut va
         let pos = p.position(t.child(t.slots[start].child, .Name))
         p.declared_type(mut ctx, type_node, pos)
     }
-    if !inferred { type_locations(p, mut ctx, p.type_position(type_node), type_node) }
+    let type_pos = p.type_position(type_node)
+    if !inferred {
+        type_locations(p, mut ctx, type_pos, type_node)
+        if end > start + 1 { ctx.symbols.types.shared_declarations.insert(type_pos, .None) }
+    }
     if start < end {
         p.check_variable_type(mut ctx.log, ctx.symbols.names, type_node, ty, t.slots[start].child, t.kind(item) == .LocalVariableDeclaration)
     }
@@ -1420,7 +1424,7 @@ priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut va
         let variable = Parameter {
             annotations
             inferred
-            type_offset: p.type_position(type_node).offset
+            type_offset: type_pos.offset
             pos: p.position(token)
             name: p.identifier(token, mut ctx.symbols.names)
             flags
@@ -1649,6 +1653,9 @@ priv fn Parser.type_site(p: Parser, item: jolt.Element) -> TypePosition {
 }
 
 priv fn Parser.type_position(p: Parser, item: jolt.Element) -> Position {
+    // Array dimensions wrap the element type. Its name still resolves
+    // at the identifier or final dot recorded by Parser.ty.
+    if p.tree.kind(item) == .ArrayType { return p.type_position(p.tree.child(item, .ElementType)) }
     let (a, b) = p.tree.bounds(p.tree.child(item, .Segments))
     if b >= a + 3 { return p.position(p.tree.slots[b - 2].child) }
     if b > a {

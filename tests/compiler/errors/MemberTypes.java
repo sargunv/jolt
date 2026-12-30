@@ -9,6 +9,10 @@ class InvalidMembers {
     Outer<String>.Nested<Integer> badStatic;
     Outer<String>.Item badMember;
     Outer.Item<Integer> badOwner;
+
+    Object cast(Outer<Integer>.Item<String>[] values) {
+        return (Outer<? super Number>.Item<String>[]) values;
+    }
 }
 
 class Mixed<T> extends Outer<T> {

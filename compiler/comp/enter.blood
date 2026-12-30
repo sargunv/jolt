@@ -169,6 +169,22 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
     result
 }
 
+// JavacParser.variableDeclaratorsRest shares the base type. Resolve
+// its names and arguments once, retaining each declarator's own rank.
+priv fn resolve_variable_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    owner: Name, package: Name, variable: Parameter, defer_to: Option<Name> = .None) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let pos = Position { file: variable.pos.file, offset: variable.type_offset }
+    let shared = symbols.types.shared_declarations.lookup(pos)
+    if shared is .Some(entry) && entry is .Some(ty) {
+        if ty == ERROR { return ERROR }
+        return Type { base: ty.base, form: ty.form, rank: variable.ty.rank }
+    }
+    let ty = resolve_type(mut symbols, mut path, mut log, owner, package, variable.ty, pos, defer_to)?
+    if shared.is_some() { symbols.types.shared_declarations.insert(pos, .Some(ty)) }
+    ty
+}
+
 // Attr.checkIdInternal and visitTypeApply. The enclosing type of
 // Derived.Inner is the declaring base as inherited by Derived. Each
 // segment of a longer name becomes the site for the next selection.
@@ -403,7 +419,7 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
         match def {
             .Field(i) => {
                 let var = decl.fields[i].variable
-                let ty = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, var.ty, Position { file: decl.pos.file, offset: var.type_offset }, .Some(decl.binary))?
+                let ty = resolve_variable_type(mut symbols, mut path, mut log, decl.binary, decl.package, var, .Some(decl.binary))?
                 check_flags(mut log, var.pos, var.flags, field_mask)
                 let flags = if interface { field_mask } else { var.flags & field_mask }
                 if variables.lookup(var.name) is .Some(first) {
