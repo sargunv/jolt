@@ -134,6 +134,20 @@ priv fn local_accessible(nests: Nests, env: Env, owner: Name) -> bool {
     false
 }
 
+// CaptureAnalyzer.visitAssign, visitAssignop and visitUnary check the
+// store after evaluating the operands. A guard can only assign variables
+// declared within the guard itself, including its pattern bindings.
+priv fn record_capture_store(mut trees: Trees, env: Env, original: Expr, dest: ExprKind) {
+    let name = match original.kind { .Ident(name) | .Select(_, name) => name, _ => return }
+    let site: CaptureSite = if env.guard_slot is .Some(first) {
+        if original.kind is .Ident(_) && env.locals.get_view(name) is .Some(local) && local.index >= first { return }
+        .Guard
+    } else if dest is .CapturedTarget(_) {
+        if env.lambda { .Lambda } else { .Class }
+    } else { return }
+    trees.captures.push(CaptureUse { pos: original.pos, name, site, access: .Write })
+}
+
 // Free variables are recorded in first-use order. A nested class that
 // allocates another local class may itself need to carry its captures.
 priv fn captured_local(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env, name: Name, pos: Position, direct: Option<Use> = .None,
@@ -158,14 +172,14 @@ priv fn captured_local(mut symbols: Symbols, mut trees: Trees, mut log: Diagnost
             let write = usage is .Store | .Update
             let site: CaptureSite = if usage == .Resource { .Resource } else if env.guard_slot.is_some() { .Guard }
                 else if env.lambda { .Lambda } else { .Class }
-            if usage != .Store { trees.flow_reads.insert(pos, local.pos) }
-            let access: CaptureAccess = if write { .Write } else { .Read(local.pos) }
-            trees.captures.push(CaptureUse { pos, name, site, access })
-            // A captured store is always illegal. It creates no read of the
-            // enclosing variable and must never become a synthetic field store.
+            if usage != .Store {
+                trees.flow_reads.insert(pos, local.pos)
+                trees.captures.push(CaptureUse { pos, name, site, access: .Read(local.pos) })
+            }
             if write {
                 check_local_store(mut log, pos, symbols.names.text(name), local.finality)
-                return .Some(Expr { pos, ty, kind: .CapturedTarget(name, local.finality) })
+                let _ = trees.captured_stores.insert(local.pos)
+                return .Some(Expr { pos, ty, kind: .CapturedTarget(local.pos) })
             }
         }
         if local.value is .Some(value) { return .Some(Expr { pos, ty, kind: .Literal(value) }) }

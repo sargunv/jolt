@@ -250,7 +250,7 @@ priv enum ExprKind {
     Deferred(ExprId)
     CaptureField(ExprId)
     CaptureParam(u32)
-    CapturedTarget(Name, Finality)
+    CapturedTarget(Position)
     Field(Option<ExprId>, Member)
     Invoke(Option<ExprId>, Member, Arguments)
     Error
@@ -426,6 +426,7 @@ priv struct Trees {
     priv captures: Vec<CaptureUse> = []
     // Source reads of blank fields and captured locals, keyed before
     // lowering replaces their receivers and synthetic arguments.
+    priv captured_stores: Set<Position> = Set.new()
     priv flow_reads: Map<Position, Position> = Map.new()
     priv capture_slots: Vec<CaptureSlot> = []
     priv pending_classes: Map<Name, CaptureState> = Map.new()

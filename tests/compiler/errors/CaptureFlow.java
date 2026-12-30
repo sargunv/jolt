@@ -69,4 +69,22 @@ class CaptureFlow {
       default -> {}
     }
   }
+
+  void guardOrder(Object input, int first, int second) {
+    switch (input) {
+      case String s when (first = second++) > 0 -> {}
+      case Integer i when (first += second) > i -> {}
+      default -> {}
+    }
+  }
+
+  void nestedWrites(int value) {
+    Runnable task = () -> {
+      if (false) value = 1;
+      System.out.println(value);
+    };
+    Object obj = new Object() {
+      int next = value = value + 1;
+    };
+  }
 }

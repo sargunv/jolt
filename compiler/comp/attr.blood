@@ -233,7 +233,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         .Length(_) => return INT
         .Concat(_, _) => return expr.ty
-        .Literal(_) | .QualifiedConstant(_, _, _) | .CheckCast(_, _) | .ErasedRead(_) | .RequireNonNull(_) | .Convert(_) | .Null | .Error | .Package(_) | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) | .Pruned | .PrunedLambda(_) | .Deferred(_) | .CaptureField(_) | .CaptureParam(_) | .CapturedTarget(_, _) => return expr.ty
+        .Literal(_) | .QualifiedConstant(_, _, _) | .CheckCast(_, _) | .ErasedRead(_) | .RequireNonNull(_) | .Convert(_) | .Null | .Error | .Package(_) | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) | .Pruned | .PrunedLambda(_) | .Deferred(_) | .CaptureField(_) | .CaptureParam(_) | .CapturedTarget(_) => return expr.ty
         .Match(operand, index) => {
             let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
             let guard = attr_pattern(mut symbols, mut path, mut trees, mut log, mut env, operand, source, index)?
@@ -487,7 +487,6 @@ priv fn attr_assign(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     needs { std.sys.Fs } fails { classpath.Error } {
     let expr = expression(trees, id)
     let original = expression(trees, left)
-    check_writable(mut trees, mut log, symbols.names, env, original)
     let stable = if op == .Assign { StableAddress {} } else { stable_address(trees, env, left) }
     let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, left, if op == .Assign { .Store } else { .Update })?
     let destination = expression(trees, left).kind
@@ -497,6 +496,7 @@ priv fn attr_assign(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let expected = if valid && op == .Assign { ty } else { ERROR }
     let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, right, .Value, expected)?
     if !valid { return ERROR }
+    record_capture_store(mut trees, env, original, destination)
     let operand = expression(trees, right)
     if destination is .Local(_) && op is .PlusEq | .MinusEq && ty == INT && operand.ty == INT && operand.kind is .Literal(.Integer(bits)) {
         let delta = if op == .PlusEq { bits } else { bits.wrapping_neg() }
@@ -577,11 +577,12 @@ priv fn attr_update(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     needs { std.sys.Fs } fails { classpath.Error } {
     let expr = expression(trees, id)
     let original = expression(trees, operand)
-    check_writable(mut trees, mut log, symbols.names, env, original)
     let stable = stable_address(trees, env, operand)
     expr.ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand, .Update)?
     let access = trees.field_accesses.remove(operand)
     if expr.ty == ERROR || !variable_target(mut log, original, expression(trees, operand)) { return ERROR }
+    let destination = expression(trees, operand).kind
+    record_capture_store(mut trees, env, original, destination)
     if reference(expr.ty) && numeric(unboxed(symbols.names, expr.ty)) {
         let one = add_expr(mut trees, Expr { pos: expr.pos, ty: INT, kind: .Literal(.Integer(1)) })
         let op: jolt.Kind = if delta > 0 { .Plus } else { .Minus }
@@ -623,6 +624,7 @@ priv fn attr_ident(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
             inference_error(mut log, symbols.names, local.pos, name, "self.ref")
             return ERROR
         }
+        if usage is .Store | .Update { check_local_store(mut log, expr.pos, symbols.names.text(name), local.finality) }
         if usage == .Resource || !write && env.guard_slot is .Some(slot) && local.index < slot {
             let site: CaptureSite = if usage == .Resource { .Resource } else { .Guard }
             trees.captures.push(CaptureUse { access: .Read(local.pos), pos: expr.pos, site, name })

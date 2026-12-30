@@ -306,7 +306,7 @@ priv fn variable_target(mut log: Diagnostics, original: Expr, dest: Expr) -> boo
         log.error(original.pos, "cant.assign.val.to.this", "cannot assign to this")
     } else if dest.kind is .Length(_) {
         log.error(dest.pos, "cant.assign.val.to.var", "cannot assign a value to final variable length", "final, length")
-    } else if dest.kind is .Local(_) | .Field(_, _) | .Index(_, _) | .CapturedTarget(_, _) {
+    } else if dest.kind is .Local(_) | .Field(_, _) | .Index(_, _) | .CapturedTarget(_) {
         return true
     } else {
         log.error(expression_position(original), "unexpected.type", "expected a variable, found a value", "kindname.variable, kindname.value")
@@ -323,17 +323,6 @@ priv fn check_final_store(mut log: Diagnostics, names: Names, env: Env, field: F
     let access = if shared { "static final" } else { "final" }
     let name = names.text(field.name)
     log.error(pos, "cant.assign.val.to.var", "cannot assign a value to $access variable $name", "$access, $name")
-}
-
-priv fn check_writable(mut trees: Trees, mut log: Diagnostics, names: Names, env: Env, dest: Expr) {
-    if env.guard_slot is .Some(first) && dest.kind is .Ident(name) | .Select(_, name) {
-        if !(dest.kind is .Ident(_) && env.locals.get_view(name) is .Some(local) && local.index >= first) {
-            trees.captures.push(CaptureUse { pos: dest.pos, name, site: .Guard, access: .Write })
-        }
-    }
-    if dest.kind is .Ident(name) && env.locals.get_view(name) is .Some(local) {
-        check_local_store(mut log, dest.pos, names.text(name), local.finality)
-    }
 }
 
 priv fn check_local_store(mut log: Diagnostics, pos: Position, name: view str, kind: Finality) {
