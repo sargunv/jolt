@@ -195,3 +195,14 @@ class BoundSite<X extends BoundSite.Base<String> & BoundSite.Tag, Y extends X> {
     return item.value.length() + Y.code;
   }
 }
+
+class CheckedCasts {
+  <T extends Comparable<? extends T>> Integer number(T value) {
+    return (Integer) value;
+  }
+
+  boolean checked(List<String> names, Object other) {
+    return names instanceof java.util.ArrayList<String>
+        && other instanceof List<? extends Object>[];
+  }
+}

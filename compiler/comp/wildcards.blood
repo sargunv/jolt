@@ -124,17 +124,24 @@ priv fn upward(mut symbols: Symbols, ty: Type, mut seen: Set<u32>) -> Type {
     }
 }
 
-priv fn contains_argument(types: Types, target: Type, source: Type, mut pending: Vec<ConversionStep>) -> bool {
+priv fn unbounded_argument(symbols: Symbols, arg: Type) -> bool {
+    if arg.form == 0 { return false }
+    let .Wildcard(variance, bound) = generic(symbols.types, arg) else { return false }
+    variance == .Any || variance == .Extends && bound.form == 0 && bound.rank == 0 &&
+        bound.base is .Class(name) && symbols.names.text(name) == "java/lang/Object"
+}
+
+priv fn contains_argument(symbols: Symbols, target: Type, source: Type, mut pending: Vec<ConversionStep>) -> bool {
     if target == source { return true }
     // A recursive bound can mention its variable before the erasure
     // of that same declaration has been resolved.
-    if target.rank == source.rank && target.form == source.form && type_variable(types, target).is_some() { return true }
+    if target.rank == source.rank && target.form == source.form && type_variable(symbols.types, target).is_some() { return true }
     if target.form == 0 { return false }
-    let .Wildcard(variance, bound) = generic(types, target) else { return false }
-    if variance == .Any { return true }
-    let arg = if source.form != 0 && generic(types, source) is .Capture(_, wildcard) { wildcard } else { source }
+    let .Wildcard(variance, bound) = generic(symbols.types, target) else { return false }
+    if unbounded_argument(symbols, target) { return true }
+    let arg = if source.form != 0 && generic(symbols.types, source) is .Capture(_, wildcard) { wildcard } else { source }
     let value = arg
-    if arg.form != 0 && generic(types, arg) is .Wildcard(other, ty) {
+    if arg.form != 0 && generic(symbols.types, arg) is .Wildcard(other, ty) {
         if variance != other { return false }
         value = ty
     }
@@ -143,16 +150,16 @@ priv fn contains_argument(types: Types, target: Type, source: Type, mut pending:
     true
 }
 
-priv fn compatible_arguments(types: Types, source: Type, target: Type, mut pending: Vec<ConversionStep>) -> bool {
-    let .Some(args) = type_arguments(types, source) else { return true }
-    let .Some(params) = type_arguments(types, target) else { return true }
-    let owner = enclosing_argument(types, target)
-    let outer = enclosing_argument(types, source)
+priv fn compatible_arguments(symbols: Symbols, source: Type, target: Type, mut pending: Vec<ConversionStep>) -> bool {
+    let .Some(args) = type_arguments(symbols.types, source) else { return true }
+    let .Some(params) = type_arguments(symbols.types, target) else { return true }
+    let owner = enclosing_argument(symbols.types, target)
+    let outer = enclosing_argument(symbols.types, source)
     if owner != ERROR && outer != ERROR && owner != outer { pending.push(ConversionStep { source: outer, target: owner }) }
     if args.is_empty() || params.is_empty() { return true }
     if args.len() != params.len() { return false }
     for i in 0..args.len() {
-        if !contains_argument(types, params[i], args[i], mut pending) { return false }
+        if !contains_argument(symbols, params[i], args[i], mut pending) { return false }
     }
     true
 }

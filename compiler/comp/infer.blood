@@ -135,11 +135,17 @@ priv fn solve_bounds(mut context: InferenceContext, mut symbols: Symbols, mut pa
     incorporate(mut symbols, mut path, params, mut bindings)?
 }
 
+priv fn least_upper_bound(mut symbols: Symbols, mut path: classpath.ClassPath, values: [Type]) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let active: Set<(Type, Type)> = Set.new()
+    lub(mut symbols, mut path, values, mut active)?
+}
+
 // Types.lub, JLS 4.10.4. Intersect the erased supertype closures, then
 // remove every strict supertype from the result. Each nonminimal type
 // is a direct parent of some other common type. Keep the class first,
 // then interfaces by rank and binary name, for deterministic erasure.
-priv fn least_upper_bound(mut symbols: Symbols, mut path: classpath.ClassPath, values: [Type]) -> Type
+priv fn lub(mut symbols: Symbols, mut path: classpath.ClassPath, values: [Type], mut active: Set<(Type, Type)>) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     if values.is_empty() { return ERROR }
     if values.len() == 1 { return values[0] }
@@ -174,10 +180,10 @@ priv fn least_upper_bound(mut symbols: Symbols, mut path: classpath.ClassPath, v
         if skip.contains(name) { continue }
         let rank = if class.flags & INTERFACE != 0 { interface_rank(symbols, mut ranks, name) } else { std.u32.MAX }
         let ty = as_super(mut symbols, mut path, values[0], name)?
-        if ty.form != 0 {
-            for j in 1..values.len() {
-                if as_super(mut symbols, mut path, values[j], name)? != ty { ty = Type { base: .Class(name) }; break }
-            }
+        for j in 1..values.len() {
+            if ty.form == 0 { break }
+            let other = as_super(mut symbols, mut path, values[j], name)?
+            if ty != other { ty = merge_parameterized(mut symbols, mut path, ty, other, mut active)? }
         }
         bounds.push(ty)
         if rank > depth || rank == depth && symbols.names.text(name) < symbols.names.text(best) {
@@ -191,6 +197,58 @@ priv fn least_upper_bound(mut symbols: Symbols, mut path: classpath.ClassPath, v
     if bounds.is_empty() { return Type { base: .Class(best) } }
     if bounds.len() == 1 { return bounds[0] }
     Type { base: .Class(best), form: intern_form(mut symbols.types, .Intersection(move bounds)) }
+}
+
+priv fn contains_type(mut symbols: Symbols, mut path: classpath.ClassPath, target: Type, source: Type) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let pending: Vec<ConversionStep> = []
+    if !contains_argument(symbols, target, source, mut pending) { return false }
+    for step in pending {
+        if !convertible(mut symbols, mut path, step.source, step.target)? { return false }
+    }
+    true
+}
+
+priv fn wild_upper(types: Types, arg: Type, object: Type) -> Type {
+    if arg.form != 0 && generic(types, arg) is .Wildcard(variance, bound) {
+        return if variance == .Extends { bound } else { object }
+    }
+    arg
+}
+
+// Types.merge. For A implements I<A> and B implements I<B>, merging
+// I<A> and I<B> needs lub(A, B) again. Stop at ? on the recursive
+// edge. Expanding bounds can also generate fresh pairs indefinitely,
+// so limit the nesting of merges as in the Rust port.
+priv fn merge_parameterized(mut symbols: Symbols, mut path: classpath.ClassPath, left: Type, right: Type,
+    mut active: Set<(Type, Type)>) -> Type needs { std.sys.Fs } fails { classpath.Error } {
+    let raw = Type { base: left.base }
+    let .Some(first) = type_arguments(symbols.types, left) else { return raw }
+    let .Some(second) = type_arguments(symbols.types, right) else { return raw }
+    if first.len() != second.len() { return raw }
+    let n = first.len()
+    let parent = enclosing_argument(symbols.types, left)
+    let object = Type { base: .Class(symbols.names.intern("java/lang/Object")) }
+    let args: Vec<Type> = []
+    let pair = (left, right)
+    let expand = active.len() < 64 && active.insert(pair)
+    for i in 0..n {
+        let .Some(xs) = type_arguments(symbols.types, left) else { return raw }
+        let .Some(ys) = type_arguments(symbols.types, right) else { return raw }
+        let x = xs[i]
+        let y = ys[i]
+        if contains_type(mut symbols, mut path, x, y)? { args.push(x) }
+        else if contains_type(mut symbols, mut path, y, x)? { args.push(y) }
+        else {
+            let wildcard: Generic = if expand {
+                let upper = [wild_upper(symbols.types, x, object), wild_upper(symbols.types, y, object)]
+                .Wildcard(.Extends, lub(mut symbols, mut path, upper, mut active)?)
+            } else { .Wildcard(.Any, object) }
+            args.push(Type { base: object.base, form: intern_form(mut symbols.types, move wildcard) })
+        }
+    }
+    if expand { let _ = active.remove(pair) }
+    Type { base: left.base, form: intern_form(mut symbols.types, .Applied(parent, move args)) }
 }
 
 // JLS 18.5.1. In variable arity calls each trailing argument

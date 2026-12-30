@@ -231,6 +231,12 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             } else if reference(source) && !reference(to) && unboxed(symbols.names, source) == source {
                 let ty = wrapper(mut symbols.names, to)
                 let .Class(name) = ty.base else { return ERROR }
+                let bound = if type_variable(symbols.types, source) is .Some(index) { declared_bound(mut symbols.types, index) }
+                    else { upper_bound(symbols.types, source) }
+                if !convertible(mut symbols, mut path, ty, bound)? {
+                    report_conversion(mut log, symbols, ConversionFailure { pos: expression(trees, operand).pos, source, target: to })
+                    return ERROR
+                }
                 let at = expression_start(expression(trees, operand))
                 let cast = add_expr(mut trees, Expr { pos: at, ty, kind: .CheckCast(operand, name) })
                 let _ = unbox(mut trees, mut symbols.names, cast)
