@@ -214,7 +214,13 @@ priv fn emit_try(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees,
     } else { code.regions.push(Region { cleanup: .Catch }) }
     let start = code.instructions.len()
     let entry = code.locals.clone()
+    let outer = if tree.deconstructs { std.mem.replace(mut code.accessors, AccessorCalls { try_body: .Some(index) }) }
+        else { AccessorCalls {} }
     let abrupt = emit_block(mut code, mut pool, mut names, trees, result, tree.body)?
+    if tree.deconstructs {
+        let calls = std.mem.replace(mut code.accessors, move outer)
+        pattern_handler(mut code, mut pool, mut names, entry, calls, abrupt)?
+    }
     fix_position(mut code)?
     let end = code.instructions.len()
     let handlers = end > start || tree.monitor.is_some()

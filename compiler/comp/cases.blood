@@ -74,11 +74,14 @@ priv fn attr_case(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     needs { std.sys.Fs } fails { classpath.Error } {
     let total = false
     let count = trees.switches[i].cases[j].patterns.len()
+    let start = env.patterns.len()
+    let outer = (env.collecting, env.guard_slot)
+    let components: Option<ExprId> = .None
     for k in 0..count {
         let p = trees.switches[i].cases[j].patterns[k]
         let v = p.variable
         let pos = Position { file: v.pos.file, offset: v.type_offset }
-        let ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, v.ty, pos)?
+        let ty = pattern_type(mut symbols, mut path, mut log, env, p, source)?
         check_instanceof(mut symbols, mut path, mut log, pos, source, ty)?
         let target = Type { base: ty.base, rank: ty.rank }
         if k > 0 && (!p.unnamed || !trees.switches[i].cases[j].patterns[0].unnamed) {
@@ -90,39 +93,41 @@ priv fn attr_case(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         p.variable.ty = ty
         p.cast = !convertible(mut symbols, mut path, Type { base: source.base, rank: source.rank }, target)?
-        if !p.cast { total = true }
+        if !p.cast && p.record.is_none() { total = true }
         if source.base == .Null { p.cast = true }
         if !p.unnamed {
             if env.slot == std.u16.MAX { log.error(pos, "limit.locals", "too many local variables"); return false }
             p.slot = env.slot
             env.slot += 1
-            if duplicate_local(symbols.nests, env, v.name) { duplicate_variable(mut log, symbols, env, v) }
+            if p.record.is_some() {
+                let names: Set<Name> = Set.new()
+                components = unroll_record(mut symbols, mut path, mut trees, mut log, mut env, p, mut names)?
+                if components is .Some(guard_expr) { expose_patterns(mut env, trees, guard_expr, true) }
+            } else if duplicate_local(symbols.nests, env, v.name) { duplicate_variable(mut log, symbols, env, v) }
             else { env.locals.insert(v.name, Local { pos: v.pos, ty, index: p.slot, readonly: v.flags & FINAL != 0 }) }
         }
         trees.switches[i].cases[j].patterns[k] = p
     }
-    if trees.switches[i].cases[j].guard is .Some(guard) {
-        let outer = (env.collecting, env.guard_slot)
-        let start = env.patterns.len()
-        let saved = env.slot
+    let user = trees.switches[i].cases[j].guard
+    if user is .Some(guard) {
         env.collecting = true
-        env.guard_slot = .Some(saved)
+        env.guard_slot = .Some(env.slot)
         attr_condition(mut symbols, mut path, mut trees, mut log, mut env, guard)?
         expose_patterns(mut env, trees, guard, true)
-        let end = env.slot
-        finish_patterns(mut env, mut trees, start, saved, guard, true)
-        env.slot = end
-        env.collecting = outer.0
-        env.guard_slot = outer.1
         let condition = expression(trees, guard)
-        let .Literal(.Integer(value)) = condition.kind else { return false }
-        if value == 0 {
-            log.error(condition.pos, "guard.has.constant.expression.false", "guard is always false")
-            return false
+        if condition.kind is .Literal(.Integer(value)) {
+            if value == 0 { log.error(condition.pos, "guard.has.constant.expression.false", "guard is always false") }
+            else { user = .None }
         }
-        trees.switches[i].cases[j].guard = .None
     }
+    let guard_expr = conjunction(mut trees, components, user, trees.switches[i].cases[j].pos)
+    trees.switches[i].cases[j].guard = guard_expr
+    if guard_expr is .Some(guard) { finish_patterns(mut env, mut trees, start, env.slot, guard, true) }
+    env.collecting = outer.0
+    env.guard_slot = outer.1
+    if user.is_some() { return false }
     for pattern in trees.switches[i].cases[j].patterns {
+        if pattern.record.is_some() { continue }
         let ty = pattern.variable.ty
         let _ = covered.insert(Type { base: ty.base, rank: ty.rank })
     }

@@ -147,7 +147,10 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
     let scope = env.locals.len()
     let slot = env.slot
     let resources = attr_resources(mut symbols, mut path, mut trees, mut log, mut env, i)?
+    let enclosing = env.pattern_region
+    env.pattern_region = .Some(index)
     let abrupt = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
+    env.pattern_region = enclosing
     end_scope(mut env, slot, scope)
     if !resources.is_empty() {
         trees.tries[i].body = lower_resources(mut symbols.names, mut trees, resources, body)

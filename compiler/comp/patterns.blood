@@ -89,15 +89,15 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     ty
 }
 
-priv fn attr_pattern(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, operand: ExprId, source: Type, index: u32)
+priv fn attr_pattern(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, operand: ExprId, source: Type, index: u32) -> Option<ExprId>
     needs { std.sys.Fs } fails { classpath.Error } {
     let pattern = trees.patterns[index.to_u64()]
     let v = pattern.variable
     let pos = Position { file: v.pos.file, offset: v.type_offset }
-    let ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, v.ty, pos)?
+    let ty = pattern_type(mut symbols, mut path, mut log, env, pattern, source)?
     check_instanceof(mut symbols, mut path, mut log, expression(trees, operand).pos, source, ty)?
-    if duplicate_local(symbols.nests, env, v.name) { duplicate_variable(mut log, symbols, env, v) }
-    if env.slot == std.u16.MAX { log.error(pos, "limit.locals", "too many local variables"); return }
+    if pattern.record.is_none() && duplicate_local(symbols.nests, env, v.name) { duplicate_variable(mut log, symbols, env, v) }
+    if env.slot == std.u16.MAX { log.error(pos, "limit.locals", "too many local variables"); return .None }
     let raw = expression(trees, erased_operand(trees, operand)).ty
     pattern.cast = !convertible(mut symbols, mut path, Type { base: raw.base, rank: raw.rank }, Type { base: ty.base, rank: ty.rank })?
     pattern.variable.ty = ty
@@ -105,6 +105,9 @@ priv fn attr_pattern(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
     env.slot += 1
     env.patterns.push(index)
     trees.patterns[index.to_u64()] = pattern
+    if pattern.record.is_none() { return .None }
+    let names: Set<Name> = Set.new()
+    unroll_record(mut symbols, mut path, mut trees, mut log, mut env, pattern, mut names)?
 }
 
 // JLS 6.3.1. A conjunction proves both operands true, a disjunction
@@ -120,7 +123,10 @@ priv fn matching_patterns(trees: Trees, id: ExprId, outcome: bool) -> Vec<u32> {
                 pending.push((right, truth))
                 pending.push((left, truth))
             }
-            .Match(_, index) if truth => result.push(index)
+            .Match(_, index) if truth => {
+                let p = trees.patterns[index.to_u64()]
+                if !p.unnamed && p.record.is_none() { result.push(index) }
+            }
             _ => {}
         }
     }
@@ -156,7 +162,7 @@ priv fn finish_patterns(mut env: Env, mut trees: Trees, start: u64, saved: u16, 
             let index = env.patterns[i]
             let pattern = trees.patterns[index.to_u64()]
             if pattern.preserved != kept { continue }
-            if kept { env.slot = std.num.max(env.slot, pattern.slot + 1) }
+            if kept { env.slot = std.num.max(env.slot, pattern.slot + slots(pattern.variable.ty)) }
             indices.push(index)
         }
     }

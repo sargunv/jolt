@@ -192,6 +192,21 @@ priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.Clas
         if kind == "InnerClasses" {
             read_members(mut names, mut nests, file, mut data, symbol.name)?
         }
+        if kind == "Record" {
+            if symbol.components.is_some() { fail Malformed { at: 0 } }
+            let fields: Map<Name, u64> = Map.new()
+            for i in 0..symbol.fields.len() { fields.insert(symbol.fields[i].name, i) }
+            let components: Vec<u64> = []
+            for _ in 0..data.u2()?.to_u64() {
+                let name = names.intern(file.text(data.u2()?)?)
+                let .Some(i) = fields.lookup(name) else { fail Malformed { at: 0 } }
+                if file.text(data.u2()?)? != names.text(symbol.fields[i].descriptor) { fail Malformed { at: 0 } }
+                components.push(i)
+                for _ in 0..data.u2()?.to_u64() { let _ = data.attribute()? }
+            }
+            data.end()?
+            symbol.components = .Some(move components)
+        }
         if kind == "PermittedSubclasses" {
             if symbol.sealed || symbol.flags & FINAL != 0 { fail Malformed { at: 0 } }
             symbol.sealed = true

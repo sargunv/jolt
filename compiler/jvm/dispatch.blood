@@ -140,17 +140,26 @@ priv fn type_switch(mut code: Code, mut pool: Pool, mut names: Names, ty: Type, 
 
 // A pattern switch can become non-exhaustive if a permitted class
 // changes after compilation. The synthetic default throws MatchException.
-priv fn match_error(mut code: Code, mut pool: Pool, mut names: Names) fails { Limit } {
+priv fn match_error(mut code: Code, mut pool: Pool, mut names: Names, cause: Option<(Type, u16)> = .None) fails { Limit } {
     let owner = names.intern("java/lang/MatchException")
     let ctor = Constant.Method(owner, names.intern("<init>"), names.intern("(Ljava/lang/String;Ljava/lang/Throwable;)V"))
     let index = pool.put(names, .Class(owner))?
     let exception = Type { base: .Class(owner) }
-    code.pending_frame = true
+    if cause.is_none() { code.pending_frame = true }
     emit(mut code, 0xbb, 0, exception)?
     code.instructions.push_u16_be(index)
     emit(mut code, 0x59, 0, exception)?
-    emit(mut code, 0x01, 0, Type { base: .Null })?
-    emit(mut code, 0x01, 0, Type { base: .Null })?
+    if cause is .Some((ty, slot)) && ty.base is .Class(throwable) {
+        local_access(mut code, ty, slot, false)?
+        let call = Constant.Method(throwable, names.intern("toString"), names.intern("()Ljava/lang/String;"))
+        let method = pool.put(names, call)?
+        emit(mut code, 0xb6, 1, Type { base: .Class(names.intern("java/lang/String")) })?
+        code.instructions.push_u16_be(method)
+        local_access(mut code, ty, slot, false)?
+    } else {
+        emit(mut code, 0x01, 0, Type { base: .Null })?
+        emit(mut code, 0x01, 0, Type { base: .Null })?
+    }
     let method = pool.put(names, ctor)?
     emit(mut code, 0xb7, 3, VOID)?
     code.instructions.push_u16_be(method)
@@ -195,6 +204,11 @@ priv fn emit_case_test(mut code: Code, mut pool: Pool, mut names: Names, trees: 
         if trees.pattern_scopes.get_view(guard) is .Some(scope) { let _ = reserve_patterns(mut code, trees, scope)? }
         matched = branch_if(mut code, mut pool, mut names, trees, guard, true, mut success)?
         bind(mut code, misses)
+        if !code.falls && code.pending.is_empty() {
+            if !matched.is_empty() { code.locals = move matched }
+            join_here(mut code, success)
+            return false
+        }
     }
     mark_line(mut code, line_number(trees, arm.pos))
     load_constant(mut code, mut pool, names, .Integer(ordinal), INT)?

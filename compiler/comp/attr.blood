@@ -38,6 +38,7 @@ priv struct Local {
 }
 
 priv struct Env {
+    priv pattern_region: Option<u32> = .None
     // Dead arms still participate in type checking and definite assignment.
     // Only the code that survives lowering can require synthetic fields.
     priv discarded: bool = false
@@ -169,9 +170,13 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         .Literal(_) | .QualifiedConstant(_, _, _) | .CheckCast(_, _) | .ErasedRead(_) | .RequireNonNull(_) | .Convert(_) | .Null | .Error | .Package(_) | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) | .CaptureParam(_) => return expr.ty
         .Match(operand, index) => {
             let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
-            attr_pattern(mut symbols, mut path, mut trees, mut log, mut env, operand, source, index)?
+            let guard = attr_pattern(mut symbols, mut path, mut trees, mut log, mut env, operand, source, index)?
             expr.ty = BOOLEAN
             expr.kind = .Match(erased_operand(trees, operand), index)
+            if guard is .Some(guard_expr) {
+                let primary = add_expr(mut trees, expr)
+                expr.kind = .Binary(.AndAnd, primary, guard_expr)
+            }
         }
         .InstanceOf(operand, target) => {
             let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?

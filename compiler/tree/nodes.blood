@@ -272,6 +272,7 @@ priv struct Catch {
 }
 
 priv struct TryTree {
+    priv deconstructs: bool = false
     priv resources: Vec<VarDecl> = []
     priv body_only: bool = false
     priv monitor: Option<ExprId> = .None
@@ -328,6 +329,8 @@ priv struct ForEach {
 
 @derive(Copy)
 priv struct TypePattern {
+    priv record: Option<u32> = .None
+    priv allow_null: bool = false
     priv unnamed: bool = false
     priv variable: Parameter
     priv slot: u16 = 0
@@ -344,6 +347,8 @@ priv struct PatternScope {
 priv enum CaptureSite { Lambda, Class, Guard }
 
 priv struct Trees {
+    priv components: Vec<Vec<u32>> = []
+    priv deconstructors: Map<ExprId, Option<u32>> = Map.new()
     priv field_accesses: Map<ExprId, AccessSite> = Map.new()
     priv parenthesized: Set<ExprId> = Set.new()
     priv anonymous: Map<ExprId, u64> = Map.new()

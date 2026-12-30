@@ -56,3 +56,20 @@ class Patterns {
     return x.equals(x) && x.equals(x);
   }
 }
+
+class Deconstruct {
+  record Pair(int x, int y) {}
+  record Box<T extends CharSequence>(T value) {}
+
+  static int sum(Object value) {
+    return switch (value) {
+      case Pair(int x, int y) -> x + y;
+      default -> 0;
+    };
+  }
+
+  static int length(Box<? extends String> box) {
+    if (box instanceof Box(var text)) return text == null ? 0 : text.length();
+    return -1;
+  }
+}

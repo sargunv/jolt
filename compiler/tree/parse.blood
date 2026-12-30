@@ -620,11 +620,11 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
         .InstanceofExpression => {
             let target = t.child(item, .Target)
             let value = p.expr(mut ctx, t.child(item, .Expression))
-            if t.kind(target) == .TypePattern {
-                let variable = p.parameter(mut ctx, target, true)
-                if t.kind(t.child(target, .Name)) == .UnderscoreKw { return add_expr(mut ctx.trees, Expr { pos, kind: .InstanceOf(value, variable.ty) }) }
+            if t.kind(target) is .TypePattern | .RecordPattern {
+                let pattern = p.pattern(mut ctx, target)
+                if pattern.unnamed { return add_expr(mut ctx.trees, Expr { pos, kind: .InstanceOf(value, pattern.variable.ty) }) }
                 let index = ctx.trees.patterns.len().to_u32()
-                ctx.trees.patterns.push(TypePattern { variable })
+                ctx.trees.patterns.push(pattern)
                 return add_expr(mut ctx.trees, Expr { pos, kind: .Match(value, index) })
             }
             let ty = p.ty(mut ctx, target)
@@ -842,6 +842,34 @@ priv fn Parser.statement(p: Parser, mut ctx: Context, mut items: Vec<Statement>,
     items.push(Statement { pos, kind })
 }
 
+priv fn Parser.pattern(p: Parser, mut ctx: Context, item: jolt.Element) -> TypePattern {
+    let t = p.tree
+    if t.kind(item) == .TypePattern {
+        let variable = p.parameter(mut ctx, item, true)
+        if variable.ty.base is .Class(name) && ctx.symbols.names.text(name) == "var" { variable.inferred = true }
+        return TypePattern { variable, unnamed: t.kind(t.child(item, .Name)) == .UnderscoreKw }
+    }
+    let pos = p.position(item)
+    let variable = Parameter { pos, type_offset: pos.offset, name: ctx.symbols.names.intern(""), ty: ERROR, flags: SYNTHETIC }
+    if t.kind(item) == .MatchAllPattern {
+        variable.inferred = true
+        return TypePattern { variable, unnamed: true }
+    }
+    variable.ty = p.ty(mut ctx, t.child(item, .Type))
+    let children: Vec<u32> = []
+    let (a, b) = t.bounds(t.child(item, .Components))
+    for i in a..b {
+        let part = t.slots[i].child
+        if t.kind(part) != .ComponentPattern { continue }
+        let child = p.pattern(mut ctx, t.child(part, .Pattern))
+        children.push(ctx.trees.patterns.len().to_u32())
+        ctx.trees.patterns.push(child)
+    }
+    let record = ctx.trees.components.len().to_u32()
+    ctx.trees.components.push(move children)
+    TypePattern { variable, record: .Some(record) }
+}
+
 priv fn Parser.parameter(p: Parser, mut ctx: Context, param: jolt.Element, last: bool) -> Parameter {
     let t = p.tree
     let id = t.child(param, .Name)
@@ -1024,10 +1052,7 @@ priv fn Parser.case_label(p: Parser, mut ctx: Context, mut arm: Case, label: jol
             .CaseConstant => arm.labels.push(p.expr(mut ctx, t.child(item, .Expression)))
             .CasePattern => {
                 let pattern = t.child(item, .Pattern)
-                if t.kind(pattern) != .TypePattern { p.unsupported(mut ctx.log, pattern); continue }
-                let variable = p.parameter(mut ctx, pattern, true)
-                let unnamed = t.kind(t.child(pattern, .Name)) == .UnderscoreKw
-                arm.patterns.push(TypePattern { variable, unnamed })
+                arm.patterns.push(p.pattern(mut ctx, pattern))
             }
             .DefaultKw => arm.fallback = true
             .Comma => {}

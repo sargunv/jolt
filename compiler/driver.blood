@@ -63,7 +63,14 @@ priv fn enter(mut ctx: Context) {
             ctx.log.error(decl.pos, "duplicate.class", "duplicate class: $name", move name)
         } else {
             let parent = ctx.symbols.names.intern("java/lang/Object")
+            let components: Option<Vec<u64>> = .None
+            if decl.components is .Some(count) {
+                let fields: Vec<u64> = []
+                for i in 0..count { fields.push(i) }
+                components = .Some(move fields)
+            }
             ctx.symbols.classes.insert(decl.binary, ClassSymbol {
+                components: move components
                 source_file: .Some(decl.pos.file)
                 sealed: decl.sealing == .Sealed
                 type_params: decl.type_params

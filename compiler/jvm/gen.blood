@@ -335,10 +335,12 @@ priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
             }
             let consumed = 1 + emit_arguments(mut code, mut pool, mut names, trees, args)?
             let index = pool.put(names, .Method(method.owner, method.name, method.descriptor))?
+            if expr.ty == VOID { method_pattern_handler(mut code, mut pool, mut names, false)? }
             emit(mut code, 0xb7, consumed, VOID)?
             code.instructions.push_u16_be(index)
             if expr.ty == VOID {
                 if code.locals[0].base is .UninitializedThis(owner) { code.locals[0] = Type { base: .Class(owner) } }
+                if !code.pattern_entry.is_empty() { code.pattern_entry[0] = code.locals[0] }
             } else {
                 code.stack[code.stack.len() - 1] = expr.ty
             }
@@ -357,8 +359,17 @@ priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
             let special = target is .Some(receiver) && expression(trees, receiver).kind is .Super(_)
             let opcode: u8 = if is_static { 0xb8 } else if special { 0xb7 } else if method.interface { 0xb9 } else { 0xb6 }
             mark_line(mut code, line_number(trees, expr.pos))
+            let start = code.instructions.len()
             emit(mut code, opcode, consumed, expr.ty)?
             code.instructions.push_u16_be(index)
+            // Gen.visitApply records only invocations belonging to the
+            // active block, including when a finally is inlined here.
+            if trees.deconstructors.lookup(id) is .Some(try_body) && try_body == code.accessors.try_body {
+                let end = code.instructions.len()
+                if end > 65535 { fail .Code }
+                code.accessors.ranges.push((start.to_u16(), end.to_u16()))
+                code.accessors.line = line_number(trees, expr.pos)
+            }
             if opcode == 0xb9 {
                 code.instructions.push_byte(consumed.to_u8())
                 code.instructions.push_byte(0)
@@ -435,7 +446,10 @@ priv fn method_code(mut pool: Pool, mut names: Names, trees: Trees, owner: Name,
     }
     for capture in captures { reserve_local(mut code, capture.ty, true) }
     code.initial_locals = frame_locals(code)
-    if !emit_block(mut code, mut pool, mut names, trees, method.result, body, true)? {
+    if !trees.deconstructors.is_empty() { code.pattern_entry = code.locals.clone() }
+    let abrupt = emit_block(mut code, mut pool, mut names, trees, method.result, body, true)?
+    method_pattern_handler(mut code, mut pool, mut names, abrupt)?
+    if !abrupt {
         mark_line(mut code, line_number(trees, body.end))
         emit(mut code, 0xb1, 0, VOID)?
     }

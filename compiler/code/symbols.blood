@@ -68,6 +68,8 @@ priv struct LambdaMethod {
 }
 
 priv struct ClassSymbol {
+    // Field indices in the order of the record header or Record attribute.
+    priv components: Option<Vec<u64>> = .None
     priv serialized: Vec<SerializedSite> = []
     priv source_file: Option<u32> = .None
     priv proprietary: bool = false

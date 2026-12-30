@@ -43,6 +43,12 @@ priv struct Handler {
 @derive(Copy)
 priv enum Cleanup { Catch, Finally(Block), Monitor(u16) }
 
+priv struct AccessorCalls {
+    priv try_body: Option<u32> = .None
+    priv ranges: Vec<(u16, u16)> = []
+    priv line: u64 = 0
+}
+
 priv struct Region {
     priv cleanup: Cleanup
     priv gaps: Vec<(u64, u64)> = []
@@ -105,6 +111,8 @@ priv struct YieldTargets {
 }
 
 priv struct Code {
+    priv accessors: AccessorCalls = AccessorCalls {}
+    priv pattern_entry: Vec<Type> = []
     priv labels: Vec<LabelTarget> = []
     priv regions: Vec<Region> = []
     priv break_level: u64 = 0

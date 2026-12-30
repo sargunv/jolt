@@ -64,11 +64,12 @@ priv fn reserve_patterns(mut code: Code, trees: Trees, scope: PatternScope) -> P
     for i in 0..scope.indices.len() {
         let index = scope.indices[if scope.statement { i } else { scope.indices.len() - 1 - i }]
         let pattern = trees.patterns[index.to_u64()]
+        if code.locals.len() + slots(pattern.variable.ty).to_u64() > 65535 { fail .Code }
         let slot = code.locals.len().to_u16()
         map_slot(mut code, pattern.slot, slot)
         reserve_local(mut code, pattern.variable.ty, false)
         if pattern.preserved {
-            end.locals += 1
+            end.locals += slots(pattern.variable.ty).to_u64()
             end.mapping = code.mapping.changes.len()
         }
     }
@@ -104,30 +105,83 @@ priv fn branch_match(mut code: Code, mut pool: Pool, mut names: Names, trees: Tr
         value.kind is .Field(.None, field) && field.flags & (FINAL | SYNTHETIC) == (FINAL | SYNTHETIC)
     if !local { mark_line(mut code, line) }
     emit_expr(mut code, mut pool, mut names, trees, operand)?
-    let temp: Option<u16> = if local { .None } else {
-        let result = store_temp(mut code, value.ty)?
-        local_access(mut code, value.ty, result, false)?
-        .Some(result)
+    let temp: Option<u16> = if local { .None } else { .Some(store_temp(mut code, value.ty)?) }
+    let class = 0u16
+    let miss: Option<u64> = .None
+    if !pattern.allow_null {
+        if temp is .Some(source) { local_access(mut code, value.ty, source, false)? }
+        if reference(value.ty) {
+            class = emit_test(mut code, mut pool, mut names, target)?
+        } else {
+            // Lower evaluates an identity primitive test into a temporary
+            // and yields true. The original value supplies the binding.
+            let _ = store_temp(mut code, value.ty)?
+            emit(mut code, 0x04, 0, BOOLEAN)?
+        }
+        miss = .Some(jump(mut code, 0x99, 1)?)
     }
-    let class = emit_test(mut code, mut pool, mut names, target)?
-    let miss = jump(mut code, 0x99, 1)?
-    mark_line(mut code, line)
-    if temp is .Some(source) { local_access(mut code, value.ty, source, false)? }
-    else { emit_expr(mut code, mut pool, mut names, trees, operand)? }
-    if pattern.cast {
-        emit(mut code, 0xc0, 1, target)?
-        code.instructions.push_u16_be(class)
+    if !pattern.unnamed {
+        mark_line(mut code, line)
+        if temp is .Some(source) { local_access(mut code, value.ty, source, false)? }
+        else { emit_expr(mut code, mut pool, mut names, trees, operand)? }
+        if pattern.cast {
+            emit(mut code, 0xc0, 1, target)?
+            code.instructions.push_u16_be(class)
+        }
+        local_access(mut code, target, slot, true)?
     }
-    local_access(mut code, target, slot, true)?
     code.locals.truncate(base)
     let alternative = code.locals.clone()
-    if on_true {
-        alternative[slot.to_u64()] = target
-        exits.push(jump(mut code, 0xa7, 0)?)
-        code.pending.push(miss)
-    } else {
-        exits.push(miss)
-        code.locals[slot.to_u64()] = target
+    if !pattern.unnamed {
+        let at = slot.to_u64()
+        if on_true {
+            alternative[at] = target
+            if slots(target) == 2 { alternative[at + 1] = VOID }
+        } else {
+            code.locals[at] = target
+            if slots(target) == 2 { code.locals[at + 1] = VOID }
+        }
+    }
+    if on_true { exits.push(jump(mut code, 0xa7, 0)?) }
+    if miss is .Some(branch) {
+        if on_true { code.pending.push(branch) } else { exits.push(branch) }
     }
     move alternative
+}
+
+// A constructor's explicit this/super call changes uninitializedThis
+// to the declaring type. The verifier requires separate entry frames.
+priv fn method_pattern_handler(mut code: Code, mut pool: Pool, mut names: Names, abrupt: bool) fails { Limit } {
+    if code.accessors.ranges.is_empty() { return }
+    let calls = std.mem.replace(mut code.accessors, AccessorCalls {})
+    let entry = std.mem.take(mut code.pattern_entry)
+    pattern_handler(mut code, mut pool, mut names, entry, calls, abrupt)?
+    code.pattern_entry = move entry
+}
+
+priv fn pattern_handler(mut code: Code, mut pool: Pool, mut names: Names, entry: [Type], calls: AccessorCalls, abrupt: bool) fails { Limit } {
+    if calls.ranges.is_empty() { return }
+    let skip: Vec<u64> = []
+    if !abrupt { skip.push(jump(mut code, 0xa7, 0)?) }
+    let target = code.instructions.len()
+    if target >= 65535 { fail .Code }
+    let name = names.intern("java/lang/Throwable")
+    let ty = Type { base: .Class(name) }
+    let exception = pool.put(names, .Class(name))?
+    for (start, end) in calls.ranges {
+        code.handlers.push(Handler { start, end, target: target.to_u16(), exception })
+    }
+    let stack = std.mem.take(mut code.stack)
+    let depth = code.depth
+    code.depth = 0
+    let locals = std.mem.take(mut code.locals)
+    handler_entry(mut code, entry, ty)?
+    while code.locals.len() < locals.len() { code.locals.push(ERROR) }
+    mark_line(mut code, calls.line)
+    let slot = store_temp(mut code, ty)?
+    match_error(mut code, mut pool, mut names, .Some((ty, slot)))?
+    code.locals = move locals
+    code.stack = move stack
+    code.depth = depth
+    bind(mut code, skip)
 }
