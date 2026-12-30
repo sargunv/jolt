@@ -224,7 +224,7 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
             }
         }
     }
-    p.class_body(mut ctx, mut decl, t.child(item, .Body), false)
+    p.class_body(mut ctx, mut decl, t.child(t.child(item, .Body), .Members), false)
     if enumeration && decl.sealing == .Sealed {
         if decl.methods.any({ method => method.flags & ABSTRACT != 0 }) { decl.flags |= ABSTRACT }
     }
@@ -234,7 +234,7 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
     ctx.classes.push(move decl)
 }
 
-priv fn Parser.class_body(p: Parser, mut ctx: Context, mut decl: ClassDecl, body: jolt.Element, anonymous: bool) {
+priv fn Parser.class_body(p: Parser, mut ctx: Context, mut decl: ClassDecl, members: jolt.Element, anonymous: bool) {
     let t = p.tree
     let pos = decl.pos
     let flags = decl.flags
@@ -245,7 +245,7 @@ priv fn Parser.class_body(p: Parser, mut ctx: Context, mut decl: ClassDecl, body
     let binary = decl.binary
     let package = decl.package
     let source = decl.source
-    let (start, end) = t.bounds(t.child(body, .Members))
+    let (start, end) = t.bounds(members)
     if !interface && !record && !p.has_entry(start, end, .ConstructorDeclaration) {
         let init = ctx.symbols.names.intern("<init>")
         let block = p.constructor_body(mut ctx, .Empty, pos)
@@ -294,7 +294,7 @@ priv fn Parser.class_body(p: Parser, mut ctx: Context, mut decl: ClassDecl, body
                 ctx.static_boundary = saved
                 decl.definitions.push(.Initializer(t.kind(member) == .StaticInitializer, block))
             }
-            .EmptyDeclaration => {}
+            .EmptyDeclaration | .ImportDeclaration | .PackageDeclaration => {}
             _ => p.unsupported(mut ctx.log, member)
         }
     }
@@ -313,7 +313,7 @@ priv fn Parser.anonymous_class(p: Parser, mut ctx: Context, body: jolt.Element, 
     let decl = ClassDecl { start: pos, pos, simple, binary, package, flags, source }
     if constant.is_some() { decl.bases.push(Supertype { pos, ty: Type { base: .Class(owner) }, interface: false }) }
     let nested = Parser { tree: p.tree, file: p.file, enclosing: .Some((binary, package, source)) }
-    nested.class_body(mut ctx, mut decl, body, true)
+    nested.class_body(mut ctx, mut decl, p.tree.child(body, .Members), true)
     ctx.trees.anonymous.insert(id, ctx.classes.len())
     ctx.order[index] = ctx.classes.len()
     ctx.classes.push(move decl)
@@ -328,18 +328,27 @@ priv fn parse_unit(mut ctx: Context, file: u32, source: Source) {
     let filename = std.path.file_name_in(std.path.host_flavor(), source.path) ?? source.path.clone()
     let name = ctx.symbols.names.intern(filename)
     let package = ctx.symbols.names.intern("")
-    let (start, end) = tree.bounds(tree.field(tree.root(), .Items))
+    let items = tree.field(tree.root(), .Items)
+    let (start, end) = tree.bounds(items)
+    let compact = p.has_entry(start, end, .MethodDeclaration) || p.has_entry(start, end, .FieldDeclaration)
+    let first: Option<Position> = .None
     for i in start..end {
         let item = tree.slots[i].child
         match tree.kind(item) {
-            .PackageDeclaration => package = p.qualified_name(tree.child(item, .Name), mut ctx.symbols.names)
+            .PackageDeclaration => {
+                if compact {
+                    ctx.log.error(p.position(item), "implicit.class.should.not.have.package.declaration", "compact source file should not have a package declaration")
+                } else { package = p.qualified_name(tree.child(item, .Name), mut ctx.symbols.names) }
+            }
             .ImportDeclaration => {
-                if tree.child(item, .ModuleKeyword) != .Empty {
-                    p.unsupported(mut ctx.log, item)
-                    continue
-                }
                 let node = tree.child(item, .Name)
                 let full = p.qualified_name(node, mut ctx.symbols.names)
+                if tree.child(item, .ModuleKeyword) != .Empty {
+                    let module = ctx.symbols.names.text(full).to_owned().replace("/", ".")
+                    let owner = ctx.symbols.names.intern(module)
+                    ctx.symbols.imports[file.to_u64()].modules.push((owner, p.position(item)))
+                    continue
+                }
                 let owner = full
                 let member: Option<Name> = .None
                 if tree.child(item, .Star) == .Empty {
@@ -362,10 +371,34 @@ priv fn parse_unit(mut ctx: Context, file: u32, source: Source) {
                 }
                 ctx.symbols.imports[file.to_u64()].clauses.push(Import { pos: p.position(node), owner_offset, name_offset, owner, member, is_static })
             }
-            .ClassDeclaration | .InterfaceDeclaration | .AnnotationInterfaceDeclaration | .RecordDeclaration | .EnumDeclaration => p.class_decl(mut ctx, item, package, name)
             .EmptyDeclaration => {}
+            .MethodDeclaration | .FieldDeclaration | .ClassDeclaration | .InterfaceDeclaration | .AnnotationInterfaceDeclaration | .RecordDeclaration | .EnumDeclaration => {
+                if !compact { p.class_decl(mut ctx, item, package, name) }
+                else if first.is_none() { first = .Some(p.position(item)) }
+            }
             _ => p.unsupported(mut ctx.log, item)
         }
+    }
+    // JLS 7.3. A top-level method or field makes *all* declarations
+    // members of the implicit class, including types that precede it.
+    if compact && first is .Some(pos) {
+        let limit = if filename.ends_with(".java") { filename.len() - 5 } else { filename.len() }
+        let spelling: view str = filename[0..limit]
+        if !jolt.is_identifier(spelling) {
+            ctx.log.error(pos, "bad.file.name", "bad file name for compact source file: $spelling", spelling.to_owned())
+            return
+        }
+        let simple = ctx.symbols.names.intern(spelling)
+        let _ = ctx.symbols.implicit.insert(simple)
+        let base = ctx.symbols.names.intern("java.base")
+        ctx.symbols.imports[file.to_u64()].modules.push((base, pos))
+        let decl = ClassDecl { start: pos, pos, simple, binary: simple, package, flags: FINAL, source: name }
+        let index = ctx.order.len()
+        ctx.order.push(0)
+        let nested = Parser { tree, file, enclosing: .Some((simple, package, name)) }
+        nested.class_body(mut ctx, mut decl, items, false)
+        ctx.order[index] = ctx.classes.len()
+        ctx.classes.push(move decl)
     }
 }
 

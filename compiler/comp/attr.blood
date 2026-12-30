@@ -902,6 +902,9 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     check_constructors(mut log, symbols, trees, decl)
     log.suppressed = class_lint
     check_deprecated_annotation(mut log, decl.pos, symbols.classes.values_view()[class_index].deprecation)
+    if symbols.implicit.contains(decl.binary) {
+        check_has_main(mut log, symbols.names, symbols.classes.values_view()[class_index], decl.pos)
+    }
     log.suppressed = enclosing_lint
 }
 

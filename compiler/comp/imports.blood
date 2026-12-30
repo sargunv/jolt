@@ -106,10 +106,44 @@ priv fn qualified_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     if site.base is .Class(binary) { .Some((binary, qualifier)) } else { .None }
 }
 
+// TypeEnter.doModuleImport. A module contributes public types from
+// exported packages, including those of transitive dependencies. Keep
+// these packages in a separate scope below ordinary star imports.
+priv fn module_imports(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, file: u64)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let seen: Set<Name> = Set.new()
+    let pending: Vec<Name> = []
+    for i in 0..symbols.imports[file].modules.len() {
+        let (root, pos) = symbols.imports[file].modules[i]
+        pending.push(root)
+        while (try pending.pop()).ok() is .Some(name) {
+            if !seen.insert(name) { continue }
+            let text = symbols.names.text(name).to_owned()
+            let .Some(module) = path.default_module(text)? else {
+                if name != root { continue }
+                if path.module(text)?.is_some() {
+                    log.error(pos, "import.module.does.not.read.unnamed", "unnamed module does not read $text", move text)
+                } else { log.error(pos, "import.module.not.found", "module not found: $text", move text) }
+                continue
+            }
+            for package in module.exports.keys_view() {
+                if module.exports_to(package, "") {
+                    let prefix = symbols.names.intern(package)
+                    let _ = symbols.imports[file].module_packages.insert(prefix)
+                }
+            }
+            for dependency in module.dependencies {
+                if dependency.transitive { pending.push(symbols.names.intern(dependency.name)) }
+            }
+        }
+    }
+}
+
 priv fn enter_imports(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics)
     needs { std.sys.Fs } fails { classpath.Error } {
     let core = symbols.names.intern("java/lang")
     for file in 0..symbols.imports.len() {
+        if !symbols.imports[file].modules.is_empty() { module_imports(mut symbols, mut path, mut log, file)? }
         symbols.imports[file].on_demand.push(.Package(core))
         let stars: Set<Name> = Set.new()
         for i in 0..symbols.imports[file].clauses.len() {
@@ -192,11 +226,14 @@ priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
     let file = pos.file.to_u64()
     if symbols.imports[file].named.lookup(name) is .Some(binary) { return .Some((binary, .None)) }
     let local = qualified(mut symbols.names, package, name)
-    if complete(mut symbols, mut path, local)? { return .Some((local, .None)) }
+    if !symbols.implicit.contains(local) && complete(mut symbols, mut path, local)? { return .Some((local, .None)) }
     let found: Option<Name> = .None
     let count = symbols.imports[file].on_demand.len()
-    for i in 0..count {
-        let scope = symbols.imports[file].on_demand[count - i - 1]
+    let total = count + symbols.imports[file].module_packages.len()
+    for i in 0..total {
+        if i == count && found.is_some() { break }
+        let scope: ImportScope = if i < count { symbols.imports[file].on_demand[count - i - 1] }
+            else { .Package(symbols.imports[file].module_packages.items_view()[total - i - 1]) }
         let binary = match scope {
             .Package(prefix) => qualified(mut symbols.names, prefix, name)
             .Members(site, static_only) => {

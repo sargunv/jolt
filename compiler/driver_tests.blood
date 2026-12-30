@@ -64,6 +64,13 @@ priv fn check_diagnostics(files: [str], valid: bool) needs { std.sys.Fs, std.sys
     assert result.diagnostics.draw(sources, result.lines) == expected.stderr
 }
 
+test "compact sources import java.base and the transitive exports of explicit module imports" {
+    provide { std.sys.Host } {
+        check_diagnostics(["tests/compiler/compact/Launch.java"], true)?
+        check_diagnostics(["tests/compiler/compact/NoEntry.java"], false)?
+    }
+}
+
 test "member signatures queue sources early and superclasses are attributed before subclasses" {
     provide { std.sys.Host } {
         let dir = "tests/compiler/batch"

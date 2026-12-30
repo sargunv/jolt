@@ -147,6 +147,15 @@ priv fn check_class_bounds(mut symbols: Symbols, mut log: Diagnostics, decl: Cla
     move seen
 }
 
+priv fn check_has_main(mut log: Diagnostics, names: Names, class: ClassSymbol, pos: Position) {
+    for method in class.methods {
+        if method.flags & PRIVATE != 0 || names.text(method.name) != "main" || method.result != VOID { continue }
+        if method.params.is_empty() { return }
+        if method.params.len() == 1 && method.params[0].form == 0 && names.text(method.descriptor) == "([Ljava/lang/String;)V" { return }
+    }
+    log.error(pos, "implicit.class.does.not.have.main.method", "compact source file does not have a main method")
+}
+
 priv fn check_bodies(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl) {
     let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
     let interface = decl.flags & INTERFACE != 0
