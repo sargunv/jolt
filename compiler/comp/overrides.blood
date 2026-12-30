@@ -522,6 +522,13 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
         }
         let .Some(id) = selected else { continue }
         let target = method_at(classes, id)
+        // A projected erasure only identifies a possible implementation.
+        // In B<List<?>>, m(List<String>) overloads B<T>.m(T). A bridge
+        // would incorrectly redirect calls through the base class.
+        if target.parameter_key != method.parameter_key && levels.lookup(id.class) is .Some(level) {
+            let rename = Bindings {}
+            if !subsignature(mut symbols.types, target, substitutions[level], method, substitutions[member.level], mut rename) { continue }
+        }
         if id.class == order[0] && method.params.len() == target.params.len() {
             let binary = (method.name, method.parameter_key)
             if method.parameter_key != target.parameter_key && conflicting.lookup(binary) is .Some(other) &&

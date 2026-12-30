@@ -30,6 +30,18 @@ class Ambiguous {
   }
 }
 
+class Parent<T> {
+  void save(T value) {}
+}
+
+class Child<U> extends Parent<U> {
+  void save(String value) {}
+
+  static void test(Child<String> child) {
+    child.save("text");
+  }
+}
+
 class FunctionalTies {
   interface Read { String read(String x); }
   interface Mapper<T> { T read(T x); }

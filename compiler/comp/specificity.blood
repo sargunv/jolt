@@ -256,7 +256,9 @@ priv fn signature_matches(mut symbols: Symbols, mut path: classpath.ClassPath, l
     -> bool needs { std.sys.Fs } fails { classpath.Error } {
     if kind == .Equal { return same_parameter(symbols.types, left, Parameters {}, right, Parameters {}) }
     let (source, target) = if kind == .Lower { (left, right) } else { (right, left) }
-    convertible(mut symbols, mut path, source, target)? && !unchecked_conversion(mut symbols, mut path, source, target)?
+    // Resolve.signatureMoreSpecific rejects even a silent unchecked
+    // conversion, such as raw List to List<?>.
+    convertible(mut symbols, mut path, source, target, false)?
 }
 
 priv fn compare_signature(mut symbols: Symbols, mut path: classpath.ClassPath, mut check: Specificity,

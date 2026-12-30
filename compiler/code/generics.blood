@@ -240,11 +240,13 @@ priv fn same_parameter(types: Types, a: Type, left: Parameters, b: Type, right: 
 }
 
 priv fn same_signature(types: Types, a: MethodSymbol, b: MethodSymbol) -> bool {
-    let left = a.type_params
-    let right = b.type_params
-    if a.params.len() != b.params.len() || left.end - left.start != right.end - right.start { return false }
-    for i in 0..a.params.len() {
-        if !same_parameter(types, a.params[i], left, b.params[i], right) { return false }
+    same_parameters(types, a.params, a.type_params, b.params, b.type_params)
+}
+
+priv fn same_parameters(types: Types, a: [Type], left: Parameters, b: [Type], right: Parameters) -> bool {
+    if a.len() != b.len() || left.end - left.start != right.end - right.start { return false }
+    for i in 0..a.len() {
+        if !same_parameter(types, a[i], left, b[i], right) { return false }
     }
     for i in 0..left.end - left.start {
         let xs = types.variables[(left.start + i).to_u64()].bounds

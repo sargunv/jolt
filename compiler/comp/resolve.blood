@@ -70,7 +70,31 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Resolve.java, code/Symbol.java, comp/DeferredAttr.java, comp/TransTypes.java, comp/Attr.java, comp/TypeEnter.java, comp/Check.java
+// /*
+//  * Copyright (c) 2003, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Resolve.java, code/Symbol.java, comp/DeferredAttr.java, comp/TransTypes.java, comp/Attr.java, comp/TypeEnter.java, comp/Check.java, code/Types.java
 
 namespace jolt_compiler
 
@@ -285,7 +309,6 @@ priv fn methods_named(mut symbols: Symbols, mut path: classpath.ClassPath, owner
     needs { std.sys.Fs } fails { classpath.Error } {
     let result: Vec<MethodId> = []
     let constructor = symbols.names.text(name) == "<init>"
-    let declared: Map<Name, MethodId> = Map.new()
     let inherited: Vec<MethodId> = []
     // Intersection bounds are one lookup site. Object is the implicit
     // superclass when all bounds are interfaces. The erased receiver
@@ -321,19 +344,11 @@ priv fn methods_named(mut symbols: Symbols, mut path: classpath.ClassPath, owner
             }
             let site = if compound && interface { current } else { root }
             let id = MethodId { site, class, index }
-            if declared.lookup(method.parameter_key) is .Some(first) {
-                // A method on the site or a concrete class implementation
-                // hides the inherited method. An abstract superclass can
-                // still inherit a more specific interface contract.
-                if !interface || symbols.classes.keys_view()[first.class] == root ||
-                    method_at(symbols.classes.values_view(), first).flags & ABSTRACT == 0 { continue }
-            }
             if interface && current != root { inherited.push(id) }
             else {
                 if interface_site && !interface && inherited.any({ item =>
                     method_at(symbols.classes.values_view(), item).parameter_key == method.parameter_key
                 }) { continue }
-                declared.insert(method.parameter_key, id)
                 result.push(id)
             }
         }
@@ -355,8 +370,51 @@ priv fn methods_named(mut symbols: Symbols, mut path: classpath.ClassPath, owner
             if x == y { a.index.cmp(b.index) } else { closure_order(symbols, ranks, x, y) }
         }
     }
+    let declared = result.len()
     for id in inherited { result.push(id) }
+    if !constructor && declared > 0 && result.len() > 1 && result[0].class != result[result.len() - 1].class {
+        remove_overridden(mut symbols, mut path, root, mut result, declared)?
+    }
     result
+}
+
+// Resolve.notOverriddenIn. A superclass method m(T) can be overridden
+// by m(List) even though their declaration descriptors differ. Index
+// the class chain by erasure at the declaration of the lookup class.
+// Grouped method ids let us project each declaring class only once.
+priv fn remove_overridden(mut symbols: Symbols, mut path: classpath.ClassPath, root: Name, mut methods: Vec<MethodId>, declared: u64)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let seen: Map<Name, MethodId> = Map.new()
+    let owner = root
+    let site = Bindings {}
+    let keep = 0u64
+    for i in 0..methods.len() {
+        let id = methods[i]
+        let current = symbols.classes.keys_view()[id.class]
+        if current != owner {
+            owner = current
+            site = Bindings {}
+            if generic_declaration(symbols, current) {
+                let origin = self_type(mut symbols, root)
+                site = member_bindings(mut symbols, mut path, origin, current)?
+            }
+        }
+        let method = method_at(symbols.classes.values_view(), id)
+        let key = override_key(symbols.types, mut symbols.names, method, site)
+        if seen.lookup(key) is .Some(first) && first.class != id.class {
+            // An abstract superclass can inherit a more specific
+            // interface contract. Keep both declarations in that case.
+            let prior = method_at(symbols.classes.values_view(), first)
+            if i < declared || symbols.classes.keys_view()[first.class] == root || prior.flags & ABSTRACT == 0 {
+                if prior.parameter_key == method.parameter_key ||
+                    overrides_at_owner(mut symbols, mut path, first, id)? { continue }
+            }
+        }
+        if i < declared { seen.insert(key, id) }
+        methods[keep] = id
+        keep += 1
+    }
+    methods.truncate(keep)
 }
 
 @derive(Copy)
@@ -521,9 +579,12 @@ priv fn method_accessible(mut symbols: Symbols, mut path: classpath.ClassPath, c
         protected_scope(mut symbols, mut path, caller, owner, id.site, flags)?.is_some()
 }
 
+priv fn signature_parameters(entry: Candidate) -> [Type] from { entry } {
+    if entry.original.params.is_empty() { entry.ty.params.view_of() } else { entry.original.params.view_of() }
+}
+
 priv fn signature_parameter(entry: Candidate, i: u64, expanded: bool) -> Type {
-    if entry.original.params.is_empty() { return invocation_parameter(entry.ty.params, i, expanded) }
-    invocation_parameter(entry.original.params, i, expanded)
+    invocation_parameter(signature_parameters(entry), i, expanded)
 }
 
 // Resolve.signatureMoreSpecific. Instantiate the second signature
@@ -560,6 +621,41 @@ priv fn more_specific(mut symbols: Symbols, mut path: classpath.ClassPath, trees
 @derive(Copy, Eq)
 priv enum Preference { Left, Right, Neither }
 
+// Types.overrideEquivalent compares whole member signatures at the
+// receiver, before inference. Either one can be the erasure of the other.
+priv fn override_equivalent(types: Types, a: Candidate, b: Candidate) -> bool {
+    let x = signature_parameters(a)
+    let y = signature_parameters(b)
+    if x.len() != y.len() { return false }
+    if same_parameters(types, x, a.variables, y, b.variables) { return true }
+    let site = Bindings {}
+    let left = a.variables.start == a.variables.end
+    let right = b.variables.start == b.variables.end
+    for i in 0..x.len() {
+        left = left && x[i] == member_erasure(types, b.variables, site, y[i])
+        right = right && y[i] == member_erasure(types, a.variables, site, x[i])
+    }
+    left || right
+}
+
+// MethodSymbol.overrides compares at the declaring class. Two overloads
+// that coincide only at a particular use of a generic class still tie.
+priv fn overrides_at_owner(mut symbols: Symbols, mut path: classpath.ClassPath, a: MethodId, b: MethodId) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let classes = symbols.classes.values_view()
+    if classes[a.class].flags & INTERFACE != 0 && classes[b.class].flags & INTERFACE == 0 { return false }
+    let owner = classes[a.class].name
+    let other = classes[b.class].name
+    let site = self_type(mut symbols, owner)
+    let base = as_super(mut symbols, mut path, site, other)?
+    if base == ERROR { return false }
+    let parent = Bindings {}
+    bind_site(symbols, mut parent, base)
+    let rename = Bindings {}
+    let methods = symbols.classes.values_view()
+    subsignature(mut symbols.types, method_at(methods, a), Bindings {}, method_at(methods, b), parent, mut rename)
+}
+
 // Resolve.mostSpecific. Mutual specificity is a tie only an overriding
 // declaration or a concrete implementation can break. Inherited abstract
 // contracts are merged only if the ambiguity survives selection.
@@ -571,20 +667,14 @@ priv fn preferred(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Tr
     let right = phase == .Any || more_specific(mut symbols, mut path, trees, functions, b, a, expanded)?
     if left != right { return if left { .Left } else { .Right } }
     if !left { return .Neither }
-    let classes = symbols.classes.values_view()
-    let x = method_at(classes, a.id)
-    let y = method_at(classes, b.id)
-    if x.parameter_key != y.parameter_key && a.ty.params != b.ty.params { return .Neither }
-    let concrete_x = x.flags & ABSTRACT == 0
-    let concrete_y = y.flags & ABSTRACT == 0
+    if !override_equivalent(symbols.types, a, b) { return .Neither }
     if a.id.class != b.id.class {
-        let owner_x = classes[a.id.class].name
-        let owner_y = classes[b.id.class].name
-        let interface_x = classes[a.id.class].flags & INTERFACE != 0
-        let interface_y = classes[b.id.class].flags & INTERFACE != 0
-        if (!interface_x || interface_y) && as_super(mut symbols, mut path, Type { base: .Class(owner_x) }, owner_y)? != ERROR { return .Left }
-        if (!interface_y || interface_x) && as_super(mut symbols, mut path, Type { base: .Class(owner_y) }, owner_x)? != ERROR { return .Right }
+        if overrides_at_owner(mut symbols, mut path, a.id, b.id)? { return .Left }
+        if overrides_at_owner(mut symbols, mut path, b.id, a.id)? { return .Right }
     }
+    let classes = symbols.classes.values_view()
+    let concrete_x = method_at(classes, a.id).flags & ABSTRACT == 0
+    let concrete_y = method_at(classes, b.id).flags & ABSTRACT == 0
     if concrete_x != concrete_y { return if concrete_x { .Left } else { .Right } }
     .Neither
 }

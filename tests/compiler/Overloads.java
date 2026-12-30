@@ -82,6 +82,18 @@ class Specificity {
 }
 
 class GenericSpecificity {
+  static class Base<T> {
+    int size(T value) { return 1; }
+  }
+
+  static class Overload extends Base<java.util.List<?>> {
+    int size(java.util.List<String> value) { return 2; }
+  }
+
+  static class OverrideRaw extends Base<java.util.List<?>> {
+    @Override int size(java.util.List value) { return 3; }
+  }
+
   static <T> int read(java.util.Collection<T> c) { return 1; }
   static int read(java.util.List<String> c) { return 2; }
   static <T> int pick(Iterable<? extends T> c, T fallback) { return 3; }
@@ -101,6 +113,14 @@ class GenericSpecificity {
   static <T, R extends Number> int apply(java.util.function.Function<T, R> f, T s) { return -1; }
 
   static void check() {
+    Overload child = new Overload();
+    Base<java.util.List<?>> base = child;
+    assert child.size(java.util.List.of("x")) == 2;
+    assert base.size(java.util.List.of("x")) == 1;
+    OverrideRaw raw = new OverrideRaw();
+    assert raw.size(null) == 3;
+    base = raw;
+    assert base.size(null) == 3;
     assert value(() -> 3) == 3;
     assert apply((String s) -> s.length(), "abc") == 3;
     java.util.function.ToIntFunction<String> fn = GenericSpecificity::select;
