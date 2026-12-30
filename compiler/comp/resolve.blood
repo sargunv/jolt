@@ -46,7 +46,31 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Resolve.java, code/Symbol.java, comp/DeferredAttr.java, comp/TransTypes.java, comp/Attr.java
+// /*
+//  * Copyright (c) 2003, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Resolve.java, code/Symbol.java, comp/DeferredAttr.java, comp/TransTypes.java, comp/Attr.java, comp/TypeEnter.java
 
 namespace jolt_compiler
 
@@ -198,9 +222,13 @@ priv fn accessible(symbols: Symbols, caller: Name, owner: Name, flags: u16) -> b
 priv fn check_class_access(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
     caller: Name, binary: Name, pos: Position) -> bool needs { std.sys.Fs } fails { classpath.Error } {
     let flags = if symbols.nests.inner.lookup(binary) is .Some(member) {
-        if member.local || accessible(symbols, caller, member.owner, member.flags) { return true }
+        // TypeEnter attributes a top-level class header in its outer
+        // scope. Its package belongs to the compilation unit, even when
+        // there is no enclosing class from which to derive one.
+        if member.local || import_accessible(symbols, pos.file.to_u64(), member.owner, member.flags) { return true }
         let parent = member.owner
         let flags = member.flags
+        if flags & PRIVATE != 0 && nest_host(symbols.nests, caller) == nest_host(symbols.nests, parent) { return true }
         if flags & PROTECTED != 0 && protected_scope(mut symbols, mut path, caller, parent, parent, flags | STATIC)?.is_some() { return true }
         flags
     } else {

@@ -6,6 +6,11 @@ import java.util.List;
 @interface Element {}
 
 class Iteration {
+  static <E> E first(Iterable<E> items) {
+    for (E item : items) return item;
+    return null;
+  }
+
   static long sum(int[] array, List<Integer> values) {
     long total = 0;
     for (@Element int value :

@@ -173,7 +173,12 @@ priv fn lower_foreach(mut symbols: Symbols, mut path: classpath.ClassPath, mut t
         let value = add_expr(mut trees, Expr { pos: expr.pos, kind: .Index(array, index), ty: info.element })
         (condition, value)
     }
-    if !v.inferred { assign(mut trees, mut log, mut symbols, mut path, value, target)? }
+    // Attr already checked the element against the variable. An iterator
+    // read cast to a reference needs no further conversion, even when
+    // the cast erases to Object and emits no instruction.
+    if !v.inferred && (info.iterator.is_none() || primitive(target)) {
+        assign(mut trees, mut log, mut symbols, mut path, value, target)?
+    }
     let update = finish_block(mut trees, move steps, pos, pos)
     let variable = VarDecl { start: pos, variable: v, init: .Some(value) }
     let body = finish_block(mut trees, [
