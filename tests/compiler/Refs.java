@@ -1,5 +1,8 @@
 import java.util.function.*;
 class Refs {
+    @java.lang.annotation.Target(java.lang.annotation.ElementType.TYPE_USE)
+    @interface Mark {}
+    Supplier<java.util.ArrayList<String>> list = java.util.ArrayList<@Mark String>::new;
     static class Text extends java.util.ArrayList<String> {}
     interface ArrayMaker { Object make(int count); }
     interface Strings { String[] make(int count); }

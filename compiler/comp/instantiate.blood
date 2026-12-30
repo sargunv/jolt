@@ -70,7 +70,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: code/Types.java, comp/Infer.java, comp/Check.java, code/Type.java
+// OpenJDK 25.0.3: code/Types.java, comp/Infer.java, comp/Check.java, code/Type.java, comp/Resolve.java
 
 namespace jolt_compiler
 
@@ -146,11 +146,11 @@ priv fn with_enclosing(mut types: Types, ty: Type, outer: Type) -> Type {
     result
 }
 
-priv fn is_diamond(symbols: Symbols, ty: Type) -> bool {
-    let .Class(name) = ty.base else { return false }
-    if !(type_arguments(symbols.types, ty) is .Some(args) && args.is_empty()) { return false }
+priv fn diamond_owner(symbols: Symbols, ty: Type) -> Option<Name> {
+    let .Class(name) = ty.base else { return .None }
+    if !(type_arguments(symbols.types, ty) is .Some(args) && args.is_empty()) { return .None }
     let params = applied_parameters(symbols, name)
-    params.start != params.end
+    if params.start != params.end { .Some(name) } else { .None }
 }
 
 // A use of this in Outer<T>.Inner<U> has both sets of variables.
@@ -196,7 +196,7 @@ priv fn generic_declaration(symbols: Symbols, owner: Name) -> bool {
 priv fn bind_site(symbols: Symbols, mut bindings: Bindings, site: Type) {
     let .Class(owner) = site.base else { return }
     if !parameterized(symbols.types, site) {
-        bindings.raw = generic_declaration(symbols, owner) && !is_diamond(symbols, site)
+        bindings.raw = generic_declaration(symbols, owner) && diamond_owner(symbols, site).is_none()
         return
     }
     let ty = site
@@ -479,10 +479,11 @@ priv fn validate_applications(mut symbols: Symbols, mut path: classpath.ClassPat
 // its inference variables. Allocate the whole group before substituting
 // recursive bounds. A diamond constructor has one signature with the
 // class parameters followed by the constructor's own parameters.
-priv fn open_method(mut symbols: Symbols, id: MethodId, diamond: bool, mut site: Bindings, merged: Option<Vec<Type>>)
+// Resolve.findDiamond takes the class parameters and result from the
+// creation site. An interface borrows just the constructor from Object.
+priv fn open_method(mut symbols: Symbols, id: MethodId, diamond: Option<Name>, mut site: Bindings, merged: Option<Vec<Type>>)
     -> (Parameters, MethodType) {
-    let owner = symbols.classes.keys_view()[id.class]
-    let class = if diamond { applied_parameters(symbols, owner) } else { Parameters {} }
+    let class = if diamond is .Some(owner) { applied_parameters(symbols, owner) } else { Parameters {} }
     let method = method_at(symbols.classes.values_view(), id).type_params
     let start = symbols.types.variables.len().to_u32()
     for group in [class, method] {
@@ -511,7 +512,7 @@ priv fn open_method(mut symbols: Symbols, id: MethodId, diamond: bool, mut site:
         ty.thrown.clear()
         for t in thrown { ty.thrown.push(substitute(mut symbols.types, site, t)) }
     }
-    if diamond {
+    if diamond is .Some(owner) {
         let result = self_type(mut symbols, owner)
         ty.result = substitute(mut symbols.types, site, result)
     }
@@ -532,9 +533,9 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
     if bindings.raw {
         return Candidate { id, raw: true, ty: instantiate(mut symbols.types, method, bindings) }
     }
-    let diamond = is_diamond(symbols, call.receiver)
+    let diamond = diamond_owner(symbols, call.receiver)
     let implicit = call.explicit.is_empty()
-    if !diamond && params.start == params.end {
+    if diamond.is_none() && params.start == params.end {
         let ty = instantiate(mut symbols.types, method_at(symbols.classes.values_view(), id), bindings)
         return Candidate { id, ty: move ty }
     }
@@ -542,7 +543,7 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
     // specificity still compares the two generic member declarations.
     let (variables, ty) = open_method(mut symbols, id, diamond, mut bindings, merged)
     let original = ty.clone()
-    let entry = Candidate { id, variables, original: move original, ty: move ty, diamond }
+    let entry = Candidate { id, variables, original: move original, ty: move ty, diamond: diamond.is_some() }
     if implicit {
         infer_inputs(mut symbols, mut path, mut entry, actual, kinds, target, call, expanded)?
     } else if call.explicit.len() != (variables.end - variables.start).to_u64() {
@@ -631,12 +632,13 @@ priv struct BoundConflict {
 
 // Both new C<>() and a raw C::new infer the class arguments. Check
 // the resulting parameterization after projecting the target type.
-priv fn diamond_conflict(mut symbols: Symbols, mut path: classpath.ClassPath, id: MethodId, result: Type)
+priv fn diamond_conflict(mut symbols: Symbols, mut path: classpath.ClassPath, result: Type)
     -> Option<BoundConflict> needs { std.sys.Fs } fails { classpath.Error } {
-    let params = symbols.classes.values_view()[id.class].type_params
-    let .Some(args) = type_arguments(symbols.types, result) else { return .None }
+    let .Class(owner) = result.base else { return .None }
+    let params = applied_parameters(symbols, owner)
+    if params.start == params.end { return .None }
     let bindings = Bindings {}
-    bind_arguments(mut bindings, params, args)
+    bind_site(symbols, mut bindings, result)
     for index in params.start..params.end {
         let .Some(value) = bindings.values.lookup(index) else { continue }
         if violated_bound(mut symbols, mut path, bindings, index, value)? is .Some(limit) {
@@ -648,9 +650,10 @@ priv fn diamond_conflict(mut symbols: Symbols, mut path: classpath.ClassPath, id
 }
 
 priv fn check_diamond(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, pos: Position,
-    id: MethodId, result: Type) needs { std.sys.Fs } fails { classpath.Error } {
-    let .Some(problem) = diamond_conflict(mut symbols, mut path, id, result)? else { return }
-    let where = class_text(symbols, id.site)
+    result: Type) needs { std.sys.Fs } fails { classpath.Error } {
+    let .Some(problem) = diamond_conflict(mut symbols, mut path, result)? else { return }
+    let .Class(owner) = result.base else { return }
+    let where = class_text(symbols, owner)
     let variable = symbols.names.text(problem.variable)
     let lower = type_text(symbols, problem.value)
     let upper = type_text(symbols, problem.limit)

@@ -370,9 +370,9 @@ priv fn extensible(mut log: Diagnostics, symbols: Symbols, pos: Position, owner:
     false
 }
 
-priv fn instantiable(mut log: Diagnostics, symbols: Symbols, pos: Position, owner: Name, anonymous: bool) -> bool {
+priv fn instantiable(mut log: Diagnostics, symbols: Symbols, pos: Position, owner: Name, anonymous: bool, constant: bool = false) -> bool {
     let .Some(class) = symbols.classes.get_view(owner) else { return true }
-    if class.flags & ENUM != 0 {
+    if !constant && class.flags & ENUM != 0 {
         log.error(pos, "enum.cant.be.instantiated", "enum types cannot be instantiated")
         return false
     }

@@ -376,7 +376,8 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let declared = method_at(symbols.classes.values_view(), chosen.id).type_params
     if !chosen.diamond && declared.start == declared.end { return }
     let site = method_bindings(mut symbols, mut path, call.receiver, chosen.id)?
-    let (params, open) = open_method(mut symbols, chosen.id, chosen.diamond, mut site, chosen.merged)
+    let diamond = diamond_owner(symbols, call.receiver)
+    let (params, open) = open_method(mut symbols, chosen.id, diamond, mut site, chosen.merged)
     let bindings = Bindings {}
     let context = inference_context(params)
     context.unchecked = chosen.unchecked
@@ -578,7 +579,18 @@ priv fn commit_argument(mut symbols: Symbols, mut path: classpath.ClassPath, mut
                 if problem is .Some(error) { return .Some((value, move error)) }
                 value
             } else { complete_result(mut symbols, mut path, inner, expr.ty, formal)? }
-            if result == ERROR || result == expr.ty { return .None }
+            if result == ERROR { return .None }
+            if trees.pending_anonymous.remove(arg) is .Some(body) {
+                let base = enter_arm(mut env, trees, arg)
+                expr.ty = result
+                check_diamond(mut symbols, mut path, mut log, expr.pos, result)?
+                attr_anonymous(mut symbols, mut path, mut trees, mut log, mut env, mut expr, body)?
+                leave_locals(mut env, base)
+                let _ = trees.arm_locals.remove(arg)
+                trees.expressions[arg.index.to_u64()] = expr
+                return .None
+            }
+            if result == expr.ty { return .None }
             let erased = expression(trees, erased_operand(trees, arg))
             let resolved = specialized_read(mut trees, erased, result)
             trees.expressions[arg.index.to_u64()] = resolved

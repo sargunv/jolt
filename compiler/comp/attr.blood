@@ -22,7 +22,31 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Attr.java, comp/Check.java, comp/Flow.java, comp/Lower.java, comp/TransTypes.java, comp/Resolve.java
+// /*
+//  * Copyright (c) 2015, 2022, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Attr.java, comp/Check.java, comp/Flow.java, comp/Lower.java, comp/TransTypes.java, comp/Resolve.java, comp/ArgumentAttr.java
 
 namespace jolt_compiler
 
@@ -150,6 +174,15 @@ priv fn standalone_qualifier(kind: ExprKind) -> bool {
     kind is .Ident(_) | .Select(_, _) | .This | .Super(_) | .QualifiedThis(_) | .QualifiedSuper(_) | .Constructor(_, _) | .Call(_, _, _, _)
 }
 
+priv fn save_arm(mut trees: Trees, env: Env, id: ExprId) {
+    if env.locals.len() <= env.argument_base { return }
+    let locals: Vec<(Name, Local)> = []
+    for i in env.argument_base..env.locals.len() {
+        locals.push((env.locals.keys_view()[i], env.locals.values_view()[i]))
+    }
+    trees.arm_locals.insert(id, move locals)
+}
+
 priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, id: ExprId, usage: Use = .Value, expected: Type = ERROR, site_type: Option<Type> = .None, move prepared: Vec<Type> = []) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     let write = usage == .Store
@@ -160,13 +193,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         if expr.kind is .MethodReference(receiver, _) && standalone_qualifier(expression(trees, receiver).kind) {
             let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
         }
-        if env.locals.len() > env.argument_base {
-            let locals: Vec<(Name, Local)> = []
-            for i in env.argument_base..env.locals.len() {
-                locals.push((env.locals.keys_view()[i], env.locals.values_view()[i]))
-            }
-            trees.arm_locals.insert(id, move locals)
-        }
+        save_arm(mut trees, env, id)
         return ERROR
     }
     if env.invalid_initializer && expected == ERROR && expr.kind is .Lambda(_) | .MethodReference(_, _) { return ERROR }
@@ -775,17 +802,19 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
                 missing_member(mut log, symbols, trees, env, expr.pos, "class", simple, qualifier, .Some(receiver))
                 return ERROR
             }
-            if enclosing_type(symbols.nests, binary).is_none() {
+            if trees.anonymous.contains(id) && symbols.classes.get_view(binary) is .Some(base) && base.flags & INTERFACE != 0 {
+                log.error(expression(trees, receiver).pos, "anon.class.impl.intf.no.qual.for.new", "an anonymous implementation cannot have an enclosing instance")
+                return ERROR
+            } else if enclosing_type(symbols.nests, binary).is_none() {
                 log.error(expr.pos, "qualified.new.of.static.class", "qualified new of static class")
             }
             let member = Type { base: .BoundClass(binary), form: ty.form }
             site = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, member, expr.pos,
                 .None, .Some(offset), .Some(qualifier))?
-            if trees.anonymous.contains(id) && type_arguments(symbols.types, qualifier) is .Some(types) &&
-                types.any({ arg => arg.form != 0 && generic(symbols.types, arg) is .Wildcard(_, _) | .Capture(_, _) }) {
-                let captured = capture_type(mut symbols, mut path, qualifier)?
-                let text = type_text(symbols, captured)
-                log.error(expr.pos, "enclosing.class.type.non.denotable", "enclosing class type is not denotable", move text)
+            let enclosing = enclosing_argument(symbols.types, site)
+            if trees.anonymous.contains(id) && non_denotable(symbols.types, enclosing) {
+                let text = type_text(symbols, enclosing)
+                log.error(expression(trees, receiver).pos, "enclosing.class.type.non.denotable", "enclosing class type is not denotable", move text)
             }
             binary
         }
@@ -836,9 +865,9 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             return ERROR
         }
     }
-    if target is .New(_, _, _) {
-        let valid = instantiable(mut log, symbols, expr.pos, owner, anonymous.is_some())
-        if anonymous is .Some(child) {
+    if target is .New(_, _, _) | .EnumConstant {
+        let valid = instantiable(mut log, symbols, expr.pos, owner, anonymous.is_some(), target is .EnumConstant)
+        if target is .New(_, _, _) && anonymous is .Some(child) {
             let allowed = extensible(mut log, symbols, type_pos, owner)
             if !valid && child < env.declarations.len() {
                 log.error(env.declarations[child].pos, "enum.types.not.extensible", "enum types cannot be extended")
@@ -871,7 +900,20 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     if invalid_outer { return ERROR }
     let call = call_site(mut symbols, mut path, mut log, trees, env, id, expr.pos, site, expected)?
     place_code_type(mut log, symbols, mut trees.annotations, expression_position(expr), site, call.explicit)
-    call.argument = usage == .Argument && anonymous.is_none()
+    if implements {
+        if args.start != args.end {
+            let first = trees.arguments[args.start.to_u64()]
+            log.error(expression(trees, first).pos, "anon.class.impl.intf.no.args", "an anonymous implementation cannot take constructor arguments")
+        }
+        if trees.witnesses.get_view(id) is .Some(types) && !types.is_empty() {
+            let at = Position { file: expr.pos.file, offset: types[0].1.name }
+            log.error(at, "anon.class.impl.intf.no.typeargs", "an anonymous implementation cannot take constructor type arguments")
+        }
+        args.end = args.start
+        params.clear()
+        call.explicit.clear()
+    }
+    call.argument = usage == .Argument
     call.super_call = anonymous.is_some() || target is .Super(_)
     let pos = if target is .New(_, _, _) { expr.pos } else { expression_start(expr) }
     let argument = call.argument
@@ -895,15 +937,13 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             descriptor = creation_descriptor(mut symbols, trees, owner, method.id.class, descriptor)
         }
         expr.kind = .Construct(Member { owner, name, descriptor, flags: method.flags }, actual)
-        let diamond = is_diamond(symbols, site)
+        let diamond = diamond_owner(symbols, site).is_some()
         expr.ty = if target is .EnumConstant { site }
-        else if implements && diamond {
-            interface_diamond(mut symbols, site, expected)
-        } else if target is .New(_, _, _) {
+        else if target is .New(_, _, _) {
             if diamond {
                 if argument {
                     if method.partial is .Some(kind) { trees.partial_calls.insert(id, move kind) }
-                } else { check_diamond(mut symbols, mut path, mut log, pos, method.id, method.result)? }
+                } else { check_diamond(mut symbols, mut path, mut log, pos, method.result)? }
                 method.result
             } else { site }
         } else { VOID }
@@ -912,7 +952,15 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         }
         check_identity_call(mut log, symbols, trees, method.id, id, call.explicit, args, params)
         if anonymous is .Some(child) {
-            attr_anonymous(mut symbols, mut path, mut trees, mut log, mut env, child, mut expr, method.id, implements, diamond, target is .New(_, .Some(_), _))?
+            let body = AnonymousBody { child, selected: method.id, implements, diamond: diamond_open, qualified: target is .New(_, .Some(_), _) }
+            // ArgumentAttr uses the inferred base for overload selection.
+            // Enter the body once its target has fixed the class arguments.
+            if argument && diamond && trees.partial_calls.contains(id) {
+                save_arm(mut trees, env, id)
+                trees.pending_anonymous.insert(id, body)
+            } else {
+                attr_anonymous(mut symbols, mut path, mut trees, mut log, mut env, mut expr, body)?
+            }
             if target is .EnumConstant { expr.ty = site }
         } else if !(target is .This) {
             if expr.ty == VOID {

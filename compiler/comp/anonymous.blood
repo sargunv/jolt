@@ -91,11 +91,22 @@ priv fn attr_local_class(mut symbols: Symbols, mut path: classpath.ClassPath, mu
     leave_capture_scope(mut symbols.nests, mut env)
 }
 
+priv struct AnonymousBody {
+    priv child: u64
+    priv selected: MethodId
+    priv implements: bool
+    priv diamond: Option<u32>
+    priv qualified: bool
+}
+
 // The superclass constructor is selected at the creation expression.
 // Give the anonymous class a constructor forwarding the selected arguments,
 // then attribute its members with the original lexical scope available.
 priv fn attr_anonymous(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut env: Env, child: u64, mut expr: Expr, selected: MethodId, implements: bool, diamond: bool, qualified: bool) needs { std.sys.Fs } fails { classpath.Error } {
+    mut env: Env, mut expr: Expr, definition: AnonymousBody) needs { std.sys.Fs } fails { classpath.Error } {
+    let child = definition.child
+    let selected = definition.selected
+    let qualified = definition.qualified
     if child >= env.declarations.len() { log.error(expr.pos, "illegal.start.of.expr", "anonymous class outside declaration"); return }
     let decl = env.declarations[child]
     let binary = decl.binary
@@ -103,15 +114,19 @@ priv fn attr_anonymous(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let .Some(index) = symbols.classes.index_of_opt(binary) else { return }
     let .Construct(parent, actual) = expr.kind else { return }
     let .Class(base) = expr.ty.base else { return }
-    if diamond {
+    if definition.diamond is .Some(offset) {
         if type_arguments(symbols.types, expr.ty) is .Some(args) {
+            let invalid: Vec<Type> = []
             for ty in args {
-                if !non_denotable(symbols.types, ty) { continue }
+                if non_denotable(symbols.types, ty) { invalid.push(ty) }
+            }
+            if !invalid.is_empty() {
                 let text = class_text(symbols, base)
-                let arg = type_text(symbols, ty)
+                let arg = type_list(symbols, invalid)
+                let key = if invalid.len() == 1 { "arg" } else { "args" }
                 let target = "(compiler.misc.diamond: $text)"
-                log.error(expr.pos, "cant.apply.diamond.1", "inferred type argument is not denotable",
-                    "$target, (compiler.misc.diamond.invalid.arg: $arg, $target)")
+                log.error(Position { file: expr.pos.file, offset }, "cant.apply.diamond.1", "inferred type argument is not denotable",
+                    "$target, (compiler.misc.diamond.invalid.$key: $arg, $target)")
                 return
             }
         }
@@ -120,7 +135,7 @@ priv fn attr_anonymous(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let constant = decl.flags & ENUM != 0
     let entries = symbols.classes.values_view_mut()
     if !constant { entries[index].bases.push(expr.ty) }
-    if implements { entries[index].interfaces.push(base) }
+    if definition.implements { entries[index].interfaces.push(base) }
     else { entries[index].parent = .Some(base) }
     let sig = class_signature(symbols, symbols.classes.values_view()[index])
     if !sig.is_empty() {
@@ -207,15 +222,6 @@ priv fn attr_anonymous(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     expr.kind = .Construct(Member { owner: binary, name: parent.name, flags: 0, descriptor: desc }, actual)
     expr.ty = Type { base: .Class(binary) }
     defer_creation(mut trees, symbols, mut env, mut expr)
-}
-
-priv fn interface_diamond(mut symbols: Symbols, site: Type, expected: Type) -> Type {
-    if expected.base == site.base && expected.form != 0 { return expected }
-    let .Class(owner) = site.base else { return site }
-    let params = applied_parameters(symbols, owner)
-    let values: Vec<Type> = []
-    for index in params.start..params.end { values.push(Type { base: .Class(symbols.types.variables[index.to_u64()].erasure) }) }
-    Type { base: site.base, form: intern_form(mut symbols.types, .Applied(ERROR, move values)) }
 }
 
 priv fn non_denotable(types: Types, ty: Type) -> bool {

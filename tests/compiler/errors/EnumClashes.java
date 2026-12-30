@@ -12,3 +12,12 @@ enum EnumClashes {
     return FIRST;
   }
 }
+
+enum Operation {
+  MISSING,
+  NEGATE {
+    int apply(int x) { return -x; }
+  };
+
+  abstract int apply(int x);
+}

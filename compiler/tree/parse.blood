@@ -777,8 +777,9 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
         .MethodReferenceExpression => {
             let qualifier = t.child(item, .Receiver)
             // In a qualified type the final selection owns its arguments.
+            let arguments = t.child(item, .ReceiverTypeArguments)
             let list = if t.kind(qualifier) == .FieldAccessExpression { t.child(qualifier, .TypeArguments) }
-                else { t.child(item, .ReceiverTypeArguments) }
+                else { arguments }
             let receiver = if list != .Empty {
                 let at = p.position(list)
                 let site = ArgumentSite { open: at }
@@ -805,7 +806,7 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
                 else { p.identifier(token, mut ctx.symbols.names) }
             let id = add_expr(mut ctx.trees, Expr { pos, kind: .MethodReference(receiver, name) })
             let constructor = t.kind(token) == .NewKw
-            code_location(p, mut ctx, pos, .Reference(constructor), qualifier, .Empty, .Empty, list)
+            code_location(p, mut ctx, pos, .Reference(constructor), qualifier, .Empty, .Empty, arguments)
             p.witnesses(mut ctx, id, t.child(item, .TargetTypeArguments), pos, constructor, true)
             return id
         }

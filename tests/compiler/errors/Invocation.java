@@ -69,4 +69,6 @@ class Creation<T extends Creation<T>> {
   java.util.function.Supplier<Object> abstractClass = Base::new;
   java.util.function.Supplier<Object> enumClass = Choice::new;
   java.util.function.Supplier<Object> contract = Runnable::new;
+  Object arguments = new Runnable(1) { public void run() {} };
+  Object witnesses = new <String> Runnable() { public void run() {} };
 }
