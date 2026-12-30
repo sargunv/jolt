@@ -863,9 +863,14 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         let .Method(i) = def else { continue }
         let method = decl.methods[i]
         if method.role == .Anonymous { continue }
-        let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
-        let signature = class.methods[i]
         log.suppressed |= suppressions(symbols.names, trees.annotations, method.annotations)
+        if overrides.contracts.get_view(i) is .Some(contracts) {
+            let id = MethodId { site: decl.binary, class: class_index, index: i }
+            for member in contracts {
+                check_override(mut symbols, mut path, mut log, method.pos, id, overrides.sites[0], member.id, overrides.sites[member.level])?
+            }
+        }
+        let signature = symbols.classes.values_view()[class_index].methods[i]
         warn_strictfp(mut log, method.pos, method.flags)
         check_deprecated_annotation(mut log, method.pos, signature.deprecation)
         if !overrides.methods.contains(i) { check_override_annotation(mut log, symbols, decl, trees.annotations, method) }

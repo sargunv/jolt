@@ -134,8 +134,91 @@ priv fn bridge_clash(mut symbols: Symbols, mut log: Diagnostics, decl: ClassDecl
         "$kind, $name, $first, $second")
 }
 
+// Check.cannotOverride chooses the diagnostic from the two declarations,
+// even when the implementation was inherited from a third class.
+priv fn cannot_override(symbols: Symbols, id: MethodId, base: MethodId, hiding: bool = false) -> str {
+    let classes = symbols.classes.values_view()
+    let kind = if hiding { "cant.hide" }
+        else if classes[base.class].flags & INTERFACE == 0 { "cant.override" }
+        else if classes[id.class].flags & INTERFACE == 0 { "cant.implement" }
+        else { "clashes.with" }
+    let method = method_text(symbols, method_at(classes, id))
+    let original = method_text(symbols, method_at(classes, base))
+    "(compiler.misc.$kind: $method, ${class_text(symbols, id.site)}, $original, ${class_text(symbols, base.site)})"
+}
+
+// JLS 8.4.8.3. Compare return and throws types after adapting the
+// overridden method's type variables to the overriding declaration.
+priv fn check_override(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, pos: Position,
+    id: MethodId, site: Bindings, base: MethodId, parent: Bindings) needs { std.sys.Fs } fails { classpath.Error } {
+    let classes = symbols.classes.values_view()
+    let method = method_at(classes, id)
+    let other = method_at(classes, base)
+    let flags = method.flags
+    let inherited = other.flags
+    if flags & STATIC != 0 && inherited & STATIC == 0 {
+        log.error(pos, "override.static", "a static method cannot override an instance method", cannot_override(symbols, id, base))
+        return
+    }
+    if inherited & FINAL != 0 || flags & STATIC == 0 && inherited & STATIC != 0 {
+        let mods = modifiers_text(inherited & (STATIC | FINAL))
+        log.error(pos, "override.meth", "cannot override $mods method ${method_text(symbols, other)}",
+            "${cannot_override(symbols, id, base)}, $mods")
+        return
+    }
+    if classes[id.class].flags & ANNOTATION != 0 { return }
+    if protection(flags) > protection(inherited) {
+        let access = if inherited & ACCESS == 0 { "package" } else { modifiers_text(inherited & ACCESS) }
+        log.error(pos, "override.weaker.access", "overriding method has weaker access than $access",
+            "${cannot_override(symbols, id, base)}, $access")
+        return
+    }
+    let a = method.type_params
+    let b = other.type_params
+    let rename = Bindings {}
+    if b.end - b.start == a.end - a.start {
+        for i in 0..a.end - a.start {
+            let ty = variable_type(mut symbols.types, a.start + i)
+            rename.values.insert(b.start + i, ty)
+        }
+    }
+    let actual = substitute(mut symbols.types, site, method.result)
+    let result = substitute(mut symbols.types, parent, other.result)
+    let expected = substitute(mut symbols.types, rename, result)
+    let erased = a.start == a.end && b.start != b.end
+    let required = if erased { Type { base: expected.base, rank: expected.rank } } else { expected }
+    let thrown = if method.exceptions.is_empty() { [] } else { instantiate(mut symbols.types, method, site).thrown }
+    let allowed = if thrown.is_empty() { [] } else { instantiate(mut symbols.types, other, parent).thrown }
+    if actual != required && !(reference(actual) && reference(required) && convertible(mut symbols, mut path, actual, required)?) {
+        let got = type_text(symbols, actual)
+        let want = type_text(symbols, expected)
+        let detail = cannot_override(symbols, id, base, flags & inherited & STATIC != 0)
+        log.error(pos, "override.incompatible.ret", "return type $got is incompatible with $want", "$detail, $got, $want")
+        return
+    }
+    for ty in thrown {
+        if unchecked(mut symbols, mut path, ty)? { continue }
+        let covered = for exception in allowed {
+            let bound = substitute(mut symbols.types, rename, exception)
+            if convertible(mut symbols, mut path, ty, bound)? { break true }
+            if bound.form != 0 && convertible(mut symbols, mut path, ty, Type { base: bound.base })? {
+                note_unchecked(mut log, pos)
+                break true
+            }
+        } else { false }
+        if !covered {
+            let name = type_text(symbols, ty)
+            log.error(pos, "override.meth.doesnt.throw", "overridden method does not throw $name",
+                "${cannot_override(symbols, id, base)}, $name")
+            break
+        }
+    }
+}
+
 priv struct Overrides {
     priv methods: Set<u64> = Set.new()
+    priv contracts: Map<u64, Vec<SuperMethod>> = Map.new()
+    priv sites: Vec<Bindings> = []
     priv deprecated: Map<u64, Vec<MethodId>> = Map.new()
 }
 
@@ -158,6 +241,9 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
     let raw = raw_contracts(mut symbols, order, substitutions)
     let classes = symbols.classes.values_view()
     let owner = classes[order[0]]
+    let checks: Vec<(MethodId, SuperMethod)> = []
+    let levels: Map<u64, u64> = Map.new()
+    let declared: Map<(Name, Name), MethodId> = Map.new()
     let inherited_methods: Vec<SuperMethod> = []
     let erased: Map<(Name, Name), SuperMethod> = Map.new()
     let conflicting: Map<(Name, Name), SuperMethod> = Map.new()
@@ -168,17 +254,29 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
     for j in 0..order.len() {
         let index = order[j]
         let class = classes[index]
+        levels.insert(index, j)
         for i in 0..class.methods.len() {
-            let method = class.methods[class.methods.len() - 1 - i]
-            if method.flags & (PRIVATE | STATIC) != 0 || symbols.names.text(method.name) == "<init>" { continue }
-            if index == order[0] {
+            let n = class.methods.len() - 1 - i
+            let method = class.methods[n]
+            if method.flags & SYNTHETIC != 0 || symbols.names.text(method.name) == "<init>" { continue }
+            let id = MethodId { site: class.name, class: index, index: n }
+            if j == 0 {
                 let _ = emitted.insert((method.name, method.descriptor))
-            }
-            if method.flags & SYNTHETIC != 0 { continue }
+                declared.insert((method.name, method.parameter_key), id)
+                if method.flags & (STATIC | PRIVATE) != 0 { continue }
+            } else if method.flags & PRIVATE != 0 || method.flags & STATIC != 0 && class.flags & INTERFACE != 0 { continue }
             let key = (method.name, override_key(mut symbols.types, mut symbols.names, method, substitutions[j]))
-            let id = MethodId { site: class.name, class: index, index: class.methods.len() - 1 - i }
             if j != 0 {
                 let member = SuperMethod { id, level: j, params: key.1 }
+                if declared.lookup(key) is .Some(local) {
+                    let flags = method_at(classes, local).flags
+                    if flags & (STATIC | PRIVATE) != 0 || method.flags & STATIC != 0 {
+                        if method.flags & PROTECTED != 0 || accessible(symbols, owner.name, class.name, method.flags) {
+                            checks.push((local, member))
+                        }
+                    }
+                }
+                if method.flags & STATIC != 0 { continue }
                 inherited_methods.push(member)
                 let binary = (method.name, method.parameter_key)
                 if erased.lookup(binary) is .Some(first) {
@@ -232,7 +330,17 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
                 }
             }
         }
-        if concrete && method.flags & ABSTRACT != 0 && !defaults.contains(key) &&
+        if selected is .Some(impl_id) && impl_id.class != order[0] && method.flags & ABSTRACT != 0 {
+            let implementation = method_at(classes, impl_id)
+            if implementation.flags & ABSTRACT == 0 {
+                if implementation.result != method.result && (!reference(implementation.result) || !reference(method.result)) {
+                    selected = .None
+                } else if owner.flags & INTERFACE == 0 && class.flags & INTERFACE != 0 {
+                    checks.push((impl_id, member))
+                }
+            }
+        }
+        if concrete && method.flags & ABSTRACT != 0 && !(selected.is_none() && defaults.contains(key)) &&
             !(selected is .Some(impl_id) && method_at(classes, impl_id).flags & ABSTRACT == 0) {
             if enumeration { concrete = false; continue }
             let text = class_text(symbols, owner.name)
@@ -266,13 +374,14 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
                 suppressions(symbols.names, store, decl.methods[id.index].annotations) & LINT_UNCHECKED == 0 {
                 note_unchecked(mut log, decl.methods[id.index].pos)
             }
-            if method.flags & FINAL != 0 {
-                let derived = class_text(symbols, owner.name)
-                let base = class_text(symbols, class.name)
-                let what = method_text(symbols, target)
-                let original = method_text(symbols, method)
-                log.error(decl.methods[id.index].pos, "override.meth", "cannot override final method $original",
-                    "(compiler.misc.cant.override: $what, $derived, $original, $base), final")
+            if owner.flags & INTERFACE != 0 && symbols.names.text(class.name) == "java/lang/Object" &&
+                decl.methods[id.index].flags & DEFAULT != 0 && method.flags & PUBLIC != 0 {
+                let name = symbols.names.text(method.name)
+                let text = class_text(symbols, owner.name)
+                log.error(decl.methods[id.index].pos, "default.overrides.object.member", "default method $name overrides a member of Object",
+                    "$name, kindname.interface, $text")
+            } else {
+                checks.push((id, member))
             }
             // Erasing a generic signature is a subsignature. Adding
             // type arguments to an inherited raw parameter is not.
@@ -310,6 +419,18 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
             items[slot].push(id)
         } else { deferred.deprecated.insert(i, [id]) }
     }
+    // Check.checkImplementations visits inherited implementations at
+    // the class. Direct overrides belong to Attr.visitMethodDef.
+    for (id, member) in checks {
+        if id.class != order[0] {
+            let .Some(level) = levels.lookup(id.class) else { continue }
+            check_override(mut symbols, mut path, mut log, decl.pos, id, substitutions[level], member.id, substitutions[member.level])?
+        } else if deferred.contracts.index_of_opt(id.index) is .Some(slot) {
+            let lists = deferred.contracts.values_view_mut()
+            lists[slot].push(member)
+        } else { deferred.contracts.insert(id.index, [member]) }
+    }
+    if !deferred.contracts.is_empty() { deferred.sites = move substitutions }
     let entries = symbols.classes.values_view_mut()
     entries[order[0]].bridges = move bridges
     if enumeration && !concrete { entries[order[0]].flags |= ABSTRACT }
