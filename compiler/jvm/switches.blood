@@ -207,6 +207,7 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
         }
         abrupt = emit_block(mut code, mut pool, mut names, trees, result, arm.body, !arm.rule)?
         if !abrupt && arm.rule && i + 1 < tree.cases.len() {
+            mark_line(mut code, line_number(trees, arm.body.end))
             let exits = forward(mut code)?
             add_branches(mut code.breaks, code.locals, move exits)
         }
@@ -225,7 +226,7 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
     code.locals.truncate(scope)
     if value {
         if live {
-            mark_line(mut code, line_number(trees, if tree.dispatch == .String { tree.pos } else { tree.end }))
+            mark_line(mut code, line_number(trees, if tree.dispatch == .String || tree.enumeration { tree.pos } else { tree.end }))
             for i in 0..code.spill.stack.len() {
                 let ty = code.spill.stack[code.spill.stack.len() - 1 - i].0
                 code.stack.push(ty)

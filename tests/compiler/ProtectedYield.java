@@ -17,3 +17,19 @@ class ProtectedYield {
     });
   }
 }
+
+class MixedYield {
+  static Object read(String key) {
+    return switch (key) {
+      case "skip" -> key;
+      default -> {
+        try {
+          long divisor = Long.parseLong(key);
+          yield 42 / divisor;
+        } catch (ArithmeticException failure) {
+          yield failure.getClass().getName();
+        }
+      }
+    };
+  }
+}
