@@ -40,6 +40,18 @@ class Patterns {
     return label.length();
   }
 
+  static boolean either(Object value) {
+    return value instanceof String text && !text.isEmpty() || value instanceof Integer number && number > 0;
+  }
+
+  static java.util.function.IntSupplier size(Object value) {
+    return new java.util.function.IntSupplier() {
+      public int getAsInt() {
+        return value instanceof String text ? text.length() : 0;
+      }
+    };
+  }
+
   static boolean same(Source x) {
     return x.equals(x) && x.equals(x);
   }

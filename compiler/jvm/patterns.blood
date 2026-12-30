@@ -59,7 +59,10 @@ priv struct PatternEnd {
 priv fn reserve_patterns(mut code: Code, trees: Trees, scope: PatternScope) -> PatternEnd fails { Limit } {
     let end = PatternEnd { locals: code.locals.len(), mapping: code.mapping.changes.len() }
     if code.locals.len() + scope.indices.len() > 65535 { fail .Code }
-    for index in scope.indices {
+    // TransPatterns wraps an expression in one let per binding. The last
+    // wrapper is outermost. A statement instead has a single ordered block.
+    for i in 0..scope.indices.len() {
+        let index = scope.indices[if scope.statement { i } else { scope.indices.len() - 1 - i }]
         let pattern = trees.patterns[index.to_u64()]
         let slot = code.locals.len().to_u16()
         map_slot(mut code, pattern.slot, slot)
@@ -87,8 +90,9 @@ priv fn emit_test(mut code: Code, mut pool: Pool, mut names: Names, target: Type
     index
 }
 
-// Only a local can be read twice without repeating a side effect or
-// seeing a different value. Save every other operand at its erased type.
+// TransPatterns reuses a local even if Lower later turns it into a
+// captured constructor parameter or a final field on this. Evaluate
+// every other operand once, into a temporary of its erased type.
 priv fn branch_match(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, operand: ExprId, pattern: TypePattern, on_true: bool, mut exits: Vec<u64>)
     -> Vec<Type> fails { Limit, Abrupt } {
     let value = expression(trees, operand)
@@ -96,17 +100,20 @@ priv fn branch_match(mut code: Code, mut pool: Pool, mut names: Names, trees: Tr
     let target = pattern.variable.ty
     let line = line_number(trees, pattern.variable.pos)
     let slot = physical_slot(code, pattern.slot)
-    let source = if value.kind is .Local(index) { physical_slot(code, index) }
-        else {
-            mark_line(mut code, line)
-            emit_expr(mut code, mut pool, mut names, trees, operand)?
-            store_temp(mut code, value.ty)?
-        }
-    local_access(mut code, value.ty, source, false)?
+    let local = value.kind is .Local(_) | .CaptureParam(_) ||
+        value.kind is .Field(.None, field) && field.flags & (FINAL | SYNTHETIC) == (FINAL | SYNTHETIC)
+    if !local { mark_line(mut code, line) }
+    emit_expr(mut code, mut pool, mut names, trees, operand)?
+    let temp: Option<u16> = if local { .None } else {
+        let result = store_temp(mut code, value.ty)?
+        local_access(mut code, value.ty, result, false)?
+        .Some(result)
+    }
     let class = emit_test(mut code, mut pool, mut names, target)?
     let miss = jump(mut code, 0x99, 1)?
     mark_line(mut code, line)
-    local_access(mut code, value.ty, source, false)?
+    if temp is .Some(source) { local_access(mut code, value.ty, source, false)? }
+    else { emit_expr(mut code, mut pool, mut names, trees, operand)? }
     if pattern.cast {
         emit(mut code, 0xc0, 1, target)?
         code.instructions.push_u16_be(class)
