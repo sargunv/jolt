@@ -46,7 +46,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Check.java, code/Symbol.java, code/Types.java
+// OpenJDK 25.0.3: comp/Check.java, code/Symbol.java, code/Types.java, comp/Attr.java
 
 namespace jolt_compiler
 
@@ -309,7 +309,16 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
     // Source<String>.copy(T) the override key is copy(String), while the
     // JVM still invokes the bridge through copy(Object).
     let substitutions: Vec<Bindings> = []
-    let bases = check_class_bounds(mut symbols, mut log, decl)
+    let receiver = self_type(mut symbols, decl.binary)
+    if receiver.form != 0 && !decl.bases.is_empty() && !decl.bases[0].interface &&
+        subclass_of(mut symbols, mut path, receiver, "java/lang/Throwable")? {
+        log.error(decl.bases[0].pos, "generic.throwable", "a generic class cannot extend java.lang.Throwable")
+    }
+    let bases = check_class_bounds(mut symbols, mut log, decl.pos, [receiver])
+    check_intersections(mut symbols, mut path, mut log, decl, decl.type_params)?
+    for method in decl.methods {
+        check_intersections(mut symbols, mut path, mut log, decl, method.type_params)?
+    }
     for index in order {
         let name = symbols.classes.keys_view()[index]
         let bindings = Bindings {}
@@ -329,7 +338,6 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
     let generic_methods: Map<Name, Vec<MethodId>> = Map.new()
     let implementations: Map<(Name, Name), MethodId> = Map.new()
     let emitted: Set<(Name, Name)> = Set.new()
-    let defaults: Set<(Name, Name)> = Set.new()
     for j in 0..order.len() {
         let index = order[j]
         let class = classes[index]
@@ -362,9 +370,7 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
                     if first.params != member.params { conflicting.insert(binary, member) }
                 } else { erased.insert(binary, member) }
             }
-            if index != order[0] && class.flags & INTERFACE != 0 {
-                if method.flags & ABSTRACT == 0 { let _ = defaults.insert(key) }
-            } else {
+            if index == order[0] || class.flags & INTERFACE == 0 {
                 // Types.implementation stops at the nearest declaring class.
                 // Substitution can give two of its methods the same signature.
                 if implementations.lookup(key) is .Some(prior) &&
@@ -379,6 +385,9 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
             }
         }
     }
+    let defaults = interface_defaults(mut symbols, mut path, mut log, decl, decl.pos, substitutions, bases, inherited_methods, implementations)?
+    let classes = symbols.classes.values_view()
+    let owner = classes[order[0]]
     let bridges: Vec<(MethodId, MethodId)> = []
     let inherited: Set<(Name, Name)> = Set.new()
     let deprecated: Vec<(u64, MethodId)> = []

@@ -125,9 +125,8 @@ priv fn display_method(symbols: Symbols, method: MethodSymbol, arguments: [Type]
 // JLS 8.1.5. Visit each declaration once but check every incoming
 // edge. The resulting parameterizations also specialize inherited
 // methods without a fresh hierarchy walk for each method owner.
-priv fn check_class_bounds(mut symbols: Symbols, mut log: Diagnostics, decl: ClassDecl) -> Map<Name, Type> {
+priv fn check_class_bounds(mut symbols: Symbols, mut log: Diagnostics, pos: Position, move pending: Vec<Type>) -> Map<Name, Type> {
     let seen: Map<Name, Type> = Map.new()
-    let pending: Vec<Type> = [self_type(mut symbols, decl.binary)]
     while (try pending.pop()).ok() is .Some(ty) {
         let .Class(name) = ty.base else { continue }
         if seen.lookup(name) is .Some(previous) {
@@ -137,7 +136,7 @@ priv fn check_class_bounds(mut symbols: Symbols, mut log: Diagnostics, decl: Cla
             let first = if old.is_empty() { "" } else { type_list(symbols, old) }
             let second = if current.is_empty() { "" } else { type_list(symbols, current) }
             let text = class_text(symbols, name)
-            log.error(decl.pos, "cant.inherit.diff.arg", "$text cannot be inherited with different arguments",
+            log.error(pos, "cant.inherit.diff.arg", "$text cannot be inherited with different arguments",
                 "$text, $first, $second")
             continue
         }
