@@ -58,7 +58,7 @@ priv fn assertion_field(mut symbols: Symbols, mut trees: Trees, owner: Name, ind
     field
 }
 
-priv fn enter_assertion_field(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut decl: ClassDecl) {
+priv fn enter_assertion_field(mut symbols: Symbols, mut trees: Trees, mut decl: ClassDecl) {
     let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
     let .Some(field) = symbols.classes.values_view()[index].assertion else { return }
     let pos = decl.start
@@ -71,15 +71,6 @@ priv fn enter_assertion_field(mut symbols: Symbols, mut trees: Trees, mut log: D
         let body = finish_block(mut trees, [Statement { pos, kind: .If(truth, empty, empty) }], pos, pos)
         decl.definitions.push(.Initializer(true, body))
     } else {
-        for old in decl.fields {
-            if old.variable.name != field.name { continue }
-            let owner = symbols.names.text(decl.binary).to_owned().replace("/", ".")
-            let name = symbols.names.text(field.name)
-            for at in [decl.pos, old.variable.pos] {
-                log.error(at, "cannot.generate.class", "synthetic field $name conflicts with a declared field", "$owner, (compiler.misc.synthetic.name.conflict: $name, $owner)")
-            }
-            return
-        }
         let host = nest_host(symbols.nests, decl.binary)
         let init = assertion_status(mut symbols.names, mut trees, host, pos)
         let variable = Parameter { pos, type_offset: pos.offset, name: field.name, flags: field.flags, ty: BOOLEAN }
@@ -87,7 +78,7 @@ priv fn enter_assertion_field(mut symbols: Symbols, mut trees: Trees, mut log: D
         decl.fields.push(VarDecl { start: pos, variable, init: .Some(init) })
         let classes = symbols.classes.values_view_mut()
         classes[index].fields.push(FieldSymbol { owner: decl.binary, name: field.name, descriptor: field.descriptor,
-            ty: BOOLEAN, flags: field.flags, initialized: true })
+            ty: BOOLEAN, flags: field.flags, offset: pos.offset, initialized: true })
     }
     decl.definitions.append_move(move defs)
 }

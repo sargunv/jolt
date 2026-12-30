@@ -6,6 +6,7 @@ interface PositiveCheck {
 
 class Assertions implements PositiveCheck {
   static int count;
+  int $assertionsDisabled;
 
   static void run() {
     assert ++count == 1 : count;

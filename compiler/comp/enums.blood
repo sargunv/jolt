@@ -133,7 +133,7 @@ priv fn lower_enum(mut symbols: Symbols, mut trees: Trees, mut decl: ClassDecl) 
     let helper_name = synthetic_name(mut symbols.names, used, "\u{24}values")
     let ty = Type { base: .Class(owner), rank: 1 }
     let field = FieldSymbol { owner, name: field_name, flags: PRIVATE | STATIC | FINAL | SYNTHETIC,
-        descriptor: field_descriptor(mut symbols.names, ty), ty, initialized: true }
+        descriptor: field_descriptor(mut symbols.names, ty), ty, offset: pos.offset, initialized: true }
     let start = trees.arguments.len().to_u32()
     trees.arguments.append_move(move constants)
     let args = Arguments { start, end: trees.arguments.len().to_u32() }

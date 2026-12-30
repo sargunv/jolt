@@ -317,6 +317,65 @@ priv fn lower_enclosing(mut symbols: Symbols, mut path: classpath.ClassPath, mut
     }
 }
 
+// Lower.checkConflicts checks generated fields before source fields.
+// A JVM field is identified by its name and erased descriptor together.
+priv fn check_synthetic_fields(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl) {
+    let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
+    if class.fields.is_empty() && class.captures.is_empty() && !symbols.nests.outer_fields.contains(decl.binary) { return }
+    let generated: Map<(Name, Name), u32> = Map.new()
+    let declared: Map<(Name, Name), Name> = Map.new()
+    let own = 0u64
+    let seen: Set<Name> = Set.new()
+    let current = decl.binary
+    while seen.insert(current) && symbols.classes.get_view(current) is .Some(base) {
+        if symbols.nests.outer_fields.lookup(current) is .Some(field) {
+            let key = (field.name, field.descriptor)
+            if !generated.contains(key) { generated.insert(key, decl.pos.offset) }
+        }
+        // Lower prepends the enclosing field and each capture.
+        for i in 0..base.captures.len() {
+            let field = base.captures[base.captures.len() - 1 - i].field
+            let key = (field.name, field.descriptor)
+            if !generated.contains(key) { generated.insert(key, decl.pos.offset) }
+        }
+        for field in base.fields {
+            let key = (field.name, field.descriptor)
+            if field.flags & SYNTHETIC != 0 && !generated.contains(key) { generated.insert(key, field.offset) }
+        }
+        if current == decl.binary { own = generated.len() }
+        if own != 0 {
+            for field in base.fields {
+                if field.flags & SYNTHETIC != 0 { continue }
+                let key = (field.name, field.descriptor)
+                if generated.contains(key) && !declared.contains(key) { declared.insert(key, current) }
+            }
+        }
+        let .Some(parent) = base.parent else { break }
+        current = parent
+    }
+    if generated.is_empty() { return }
+    for i in 0..own {
+        let key = generated.keys_view()[i]
+        if declared.lookup(key) is .Some(owner) {
+            let pos = Position { file: decl.pos.file, offset: generated.values_view()[i] }
+            synthetic_conflict(mut log, symbols, pos, owner, key.0)
+        }
+    }
+    for field in class.fields {
+        if field.flags & SYNTHETIC == 0 && generated.contains((field.name, field.descriptor)) {
+            let pos = Position { file: decl.pos.file, offset: field.offset }
+            synthetic_conflict(mut log, symbols, pos, decl.binary, field.name)
+        }
+    }
+}
+
+priv fn synthetic_conflict(mut log: Diagnostics, symbols: Symbols, pos: Position, owner: Name, name: Name) {
+    let text = class_text(symbols, owner)
+    let field = symbols.names.text(name)
+    log.error(pos, "cannot.generate.class", "synthetic field $field conflicts with a declared field in $text",
+        "$text, (compiler.misc.synthetic.name.conflict: $field, $text)")
+}
+
 @derive(Copy)
 priv enum MemberLookup { Missing, Inaccessible(Name), Found(Name), Ambiguous(Name, Name) }
 
