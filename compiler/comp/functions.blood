@@ -239,6 +239,7 @@ priv fn intersect_thrown(mut symbols: Symbols, mut path: classpath.ClassPath, le
 // function descriptor could override every inherited throws clause.
 priv fn check_function(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, env: Env,
     descriptor: FunctionDescriptor, pos: Position) needs { std.sys.Fs } fails { classpath.Error } {
+    check_function_access(mut symbols, mut path, mut log, env.owner, descriptor, pos)?
     if descriptor.contracts.is_empty() || descriptor.ty.thrown.is_empty() { return }
     for id in descriptor.contracts {
         let method = function_type(mut symbols, mut path, descriptor.target, id)?

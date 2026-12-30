@@ -168,6 +168,59 @@ priv fn accessible(symbols: Symbols, caller: Name, owner: Name, flags: u16) -> b
     a[0..a.rfind("/") ?? 0] == b[0..b.rfind("/") ?? 0]
 }
 
+// Class accessibility is checked for explicit names, inferred functional
+// signatures and the target of a cast inserted by erasure (JLS 6.6.1).
+priv fn check_class_access(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    caller: Name, binary: Name, pos: Position) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    let flags = if symbols.nests.inner.lookup(binary) is .Some(member) {
+        if member.local || accessible(symbols, caller, member.owner, member.flags) { return true }
+        let parent = member.owner
+        let flags = member.flags
+        if flags & PROTECTED != 0 && protected_scope(mut symbols, mut path, caller, parent, parent, flags | STATIC)?.is_some() { return true }
+        flags
+    } else {
+        let .Some(class) = symbols.classes.get_view(binary) else { return true }
+        if import_accessible(symbols, pos.file.to_u64(), binary, class.flags) { return true }
+        class.flags
+    }
+    let what = class_text(symbols, binary)
+    let where = class_container(symbols, binary)
+    if flags & ACCESS == 0 {
+        log.error(pos, "not.def.public.cant.access", "$what is not public in $where", "$what, $where")
+    } else {
+        let access = modifiers_text(flags & ACCESS)
+        log.error(pos, "report.access", "$what has $access access in $where", "$what, $access, $where")
+    }
+    false
+}
+
+// Resolve.accessibilityChecker visits the descriptor as well as the
+// interface. Do not follow type variables back into recursive bounds.
+priv fn check_function_access(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    caller: Name, descriptor: FunctionDescriptor, pos: Position) needs { std.sys.Fs } fails { classpath.Error } {
+    let pending: Vec<Type> = [descriptor.target]
+    for ty in descriptor.ty.thrown { pending.push(ty) }
+    pending.push(descriptor.ty.result)
+    for ty in descriptor.ty.params { pending.push(ty) }
+    let seen: Set<Type> = Set.new()
+    while (try pending.pop()).ok() is .Some(ty) {
+        let .Class(name) = ty.base else { continue }
+        if !seen.insert(ty) { continue }
+        if ty.form != 0 {
+            match generic(symbols.types, ty) {
+                .Variable(_) | .Capture(_, _) => continue
+                .Wildcard(_, bound) => { pending.push(bound); continue }
+                .Intersection(parts) => { for part in parts { pending.push(part) }; continue }
+                .Applied(outer, args) => {
+                    if outer != ERROR { pending.push(outer) }
+                    for arg in args { pending.push(arg) }
+                }
+            }
+        }
+        if complete(mut symbols, mut path, name)? && !check_class_access(mut symbols, mut path, mut log, caller, name, pos)? { return }
+    }
+}
+
 // JLS 4.4. A variable inherits the accessible members of its
 // bounds. A private member is never inherited, even inside its nest.
 priv fn member_accessible(symbols: Symbols, caller: Name, site: Type, owner: Name, flags: u16) -> bool {

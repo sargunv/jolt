@@ -131,25 +131,8 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
     if resolved is .Some((binary, qualifier)) {
         let result = Type { base: .Class(binary), rank: ty.rank, form }
         if log.errors != before { return result }
-        if !symbols.nests.inner.contains(binary) && symbols.classes.get_view(binary) is .Some(class) &&
-            class.flags & PUBLIC == 0 && !import_accessible(symbols, pos.file.to_u64(), binary, class.flags) {
-            let what = class_text(symbols, binary)
-            let where = class_container(symbols, binary)
-            log.error(pos, "not.def.public.cant.access", "$what is not public in $where", "$what, $where")
-            return ERROR
-        }
-        if symbols.nests.inner.lookup(binary) is .Some(member) && !member.local &&
-            !accessible(symbols, owner, member.owner, member.flags) {
-            let parent = member.owner
-            let flags = member.flags
-            if flags & PROTECTED == 0 || protected_scope(mut symbols, mut path, owner, parent, parent, flags | STATIC)?.is_none() {
-                let what = class_text(symbols, binary)
-                let where = class_text(symbols, parent)
-                let access = modifiers_text(flags & ACCESS)
-                let at = Position { file: pos.file, offset: type_offset ?? pos.offset }
-                log.error(at, "report.access", "$what has $access access in $where", "$what, $access, $where")
-            }
-        }
+        let at = Position { file: pos.file, offset: type_offset ?? pos.offset }
+        if !check_class_access(mut symbols, mut path, mut log, owner, binary, at)? { return ERROR }
         if enclosing_argument(symbols.types, result) == ERROR &&
             symbols.nests.inner.lookup(binary) is .Some(inner) && !inner.local && inner.flags & STATIC == 0 {
             let parent = inner.owner

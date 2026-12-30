@@ -56,10 +56,15 @@ priv struct Exits {
     priv returns: Vec<(Position, Vec<Assignment>)> = []
 }
 
+priv struct FlowFacts {
+    priv reassigned: Set<Position> = Set.new()
+    priv casts: Vec<(Name, Name, Position)> = []
+}
+
 priv struct Flow {
     priv conditional_yield: bool = false
     priv writes: u64 = 0
-    priv reassigned: Set<Position> = Set.new()
+    priv facts: FlowFacts
     priv exits: Exits = Exits {}
     priv trees: view Trees
     priv names: view Names
@@ -112,7 +117,7 @@ priv fn Flow.write(mut f: Flow, mut log: Diagnostics, pos: Position, i: u64) {
     }
     if f.state[i] == .Dead { f.state[i] = .Assigned; return }
     if v.finality is .Mutable {
-        if !f.trees.captures.is_empty() && f.state[i] != .Unassigned { let _ = f.reassigned.insert(v.pos) }
+        if !f.trees.captures.is_empty() && f.state[i] != .Unassigned { let _ = f.facts.reassigned.insert(v.pos) }
     } else if f.state[i] != .Unassigned || v.finality is .Parameter | .MultiCatch {
         final_assignment(mut log, pos, f.names.text(v.name), v.finality)
     }
@@ -216,10 +221,10 @@ priv fn Flow.expr(mut f: Flow, mut log: Diagnostics, id: ExprId) {
 // Analyze lambda bodies at the source expression. Their synthetic
 // methods have a separate local namespace and no enclosing jump targets.
 priv fn Flow.lambda_body(mut f: Flow, mut log: Diagnostics, index: u64) {
-    let reassigned = std.mem.replace(mut f.reassigned, Set.new())
-    let .Some(body) = f.decl.methods[index].body else { f.reassigned = move reassigned; return }
+    let .Some(body) = f.decl.methods[index].body else { return }
+    let facts = std.mem.replace(mut f.facts, FlowFacts {})
     let fields = std.mem.replace(mut f.fields, Map.new())
-    let inner = Flow { names: f.names, trees: f.trees, decl: f.decl, fields: move fields, reassigned: move reassigned }
+    let inner = Flow { names: f.names, trees: f.trees, decl: f.decl, fields: move fields, facts: move facts }
     // JLS 16.1.10. Definite assignment is visible at the lambda
     // expression, definite unassignment is not. Keep the field prefix
     // of the state vector, leaving the enclosing locals out of scope.
@@ -238,7 +243,7 @@ priv fn Flow.lambda_body(mut f: Flow, mut log: Diagnostics, index: u64) {
     }
     let _ = inner.block(mut log, body)
     f.fields = move inner.fields
-    f.reassigned = move inner.reassigned
+    f.facts = move inner.facts
 }
 
 priv fn Flow.class_reads(mut f: Flow, mut log: Diagnostics, child: Name) {
@@ -290,7 +295,14 @@ priv fn Flow.value(mut f: Flow, mut log: Diagnostics, id: ExprId) {
             f.expr(mut log, array)
             f.expr(mut log, index)
         }
-        .RequireNonNull(value) | .Match(value, _) | .InstanceOf(value, _) | .QualifiedConstant(value, _, _) | .CheckCast(value, _) | .ErasedRead(value) | .Length(value) | .Convert(value) | .Unary(_, value) => f.expr(mut log, value)
+        .ErasedRead(value) => {
+            f.expr(mut log, value)
+            let from = expression(f.trees, value).ty
+            if (from.base != e.ty.base || from.rank != e.ty.rank) && e.ty.base is .Class(name) {
+                f.facts.casts.push((f.decl.binary, name, e.pos))
+            }
+        }
+        .RequireNonNull(value) | .Match(value, _) | .InstanceOf(value, _) | .QualifiedConstant(value, _, _) | .CheckCast(value, _) | .Length(value) | .Convert(value) | .Unary(_, value) => f.expr(mut log, value)
         .Binary(op, left, right) => {
             if op is .AndAnd | .OrOr {
                 let other = f.condition(mut log, id)
@@ -437,7 +449,7 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
                         let (index, pos) = f.loop_writes[j]
                         if index >= f.loop_base || f.state[index] is .Dead | .Unassigned || f.variables[index].reported { continue }
                         if f.variables[index].finality is .Mutable {
-                            let _ = f.reassigned.insert(f.variables[index].pos)
+                            let _ = f.facts.reassigned.insert(f.variables[index].pos)
                             continue
                         }
                         let name = f.names.text(f.variables[index].name)
@@ -474,7 +486,7 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
     abrupt
 }
 
-priv fn flow(mut log: Diagnostics, mut reassigned: Set<Position>, symbols: Symbols, trees: Trees, decl: ClassDecl, class: ClassSymbol) {
+priv fn flow(mut log: Diagnostics, mut facts: FlowFacts, symbols: Symbols, trees: Trees, decl: ClassDecl, class: ClassSymbol) {
     let names = symbols.names
     let has_static_init = !decl.methods.is_empty() && names.text(decl.methods[decl.methods.len() - 1].name) == "<clinit>"
     if !has_static_init {
@@ -492,7 +504,7 @@ priv fn flow(mut log: Diagnostics, mut reassigned: Set<Position>, symbols: Symbo
         let method = decl.methods[i]
         let .Some(body) = method.body else { continue }
         if class.methods[i].lambda_captures.is_some() { continue }
-        let f = Flow { names, trees, decl, reassigned: std.mem.replace(mut reassigned, Set.new()) }
+        let f = Flow { names, trees, decl, facts: std.mem.replace(mut facts, FlowFacts {}) }
         let ctor = names.text(method.name) == "<init>"
         let shared = names.text(method.name) == "<clinit>"
         if ctor || shared {
@@ -512,7 +524,7 @@ priv fn flow(mut log: Diagnostics, mut reassigned: Set<Position>, symbols: Symbo
         if !f.block(mut log, body) {
             f.check_exit(mut log, if shared { .None } else { .Some(body.end) }, ctor && method.pos == decl.pos)
         }
-        reassigned = move f.reassigned
+        facts = move f.facts
         for (pos, state) in f.exits.returns {
             for j in 0..state.len() {
                 if state[j] == .Assigned { continue }
