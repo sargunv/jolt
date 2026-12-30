@@ -227,8 +227,7 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
                     let slot = store_temp(mut code, p.variable.ty)?
                     map_slot(mut code, p.slot, slot)
                     reserve_shared(mut code, trees, tree, shared, i)?
-                    let line = line_number(trees, tree.cases[tree.cases.len() - 1].pos)
-                    let retry = Retry { state: base.to_u16() + 1, restart, ordinal, line }
+                    let retry = Retry { state: base.to_u16() + 1, restart, ordinal, line: shared.line }
                     component_switch(mut code, mut pool, mut names, trees, tree, group, retry, result)?
                     retried = true
                     abrupt = true
@@ -245,7 +244,10 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
         }
         let locals: LocalScope = if arm.rule { .Block } else { .SwitchGroup }
         abrupt = emit_block(mut code, mut pool, mut names, trees, result, arm.body, locals)?
-        if !abrupt && arm.rule && i + 1 < tree.cases.len() {
+        // A restart pins the last break when Gen resolves continues
+        // before it joins the switch exits.
+        let needs_break = if i + 1 == tree.cases.len() { retried } else { arm.rule }
+        if !abrupt && needs_break {
             mark_line(mut code, line_number(trees, arm.body.end))
             let exits = forward(mut code)?
             add_branches(mut code.breaks, code.locals, move exits)

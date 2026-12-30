@@ -88,7 +88,14 @@ class Deconstruct {
 }
 
 class SharedPatterns {
-  record Row(Object key, Object value) {}
+  static int reads;
+
+  record Row(Object key, Object value) {
+    public Object key() {
+      reads++;
+      return key;
+    }
+  }
 
   static int read(Object input) {
     return switch (input) {
@@ -96,6 +103,31 @@ class SharedPatterns {
       case Row(String key, Long n) -> n.intValue();
       default -> -1;
     };
+  }
+
+  static int classify(Object input) {
+    switch (input) {
+      case Row(String _, Integer i): return i;
+      case Row(String _, Long n): return n.intValue();
+      default: return -1;
+    }
+  }
+
+  static int measure(Object input) {
+    reads = 0;
+    switch (input) {
+      case Row(String key, Integer i) -> {}
+      case Row(String key, Long n) -> {}
+      default -> {}
+    }
+    return reads;
+  }
+
+  static void check() {
+    var row = new Row("key", 7L);
+    reads = 0;
+    assert classify(row) == 7 && reads == 1;
+    assert measure(row) == 2;
   }
 }
 

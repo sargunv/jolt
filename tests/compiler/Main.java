@@ -87,6 +87,7 @@ public class Main {
     System.out.println(Patterns.any(java.util.List.of("ok")));
     System.out.println(Patterns.read(null));
     System.out.println(Patterns.same(new Patterns.First()));
+    SharedPatterns.check();
     System.out.println(Blank.test(true));
     Counter counter = new Counter();
     System.out.println(counter.add(2));

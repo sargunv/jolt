@@ -121,7 +121,7 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         let outer = env.binding_base
         env.binding_base = locals
         let patterned = !trees.switches[i].cases[j].patterns.is_empty()
-        let current = CaseBindings { falls: live != .Dead }
+        let current = CaseBindings {}
         if patterned {
             attr_case(mut symbols, mut path, mut trees, mut log, mut env, i, j, source, mut current)?
             if trees.switches[i].cases[j].user_guard.is_none() {
@@ -141,6 +141,7 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         if patterns || nullable { bindings.push(current) }
         let shared = !trees.switches[i].cases[j].rule && !patterned
         live = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body, shared)?
+        trees.switches[i].cases[j].completes = live != .Dead
         env.binding_base = outer
         if patterned { leave_locals(mut env, locals) }
         if trees.switches[i].cases[j].rule && live != .Dead {

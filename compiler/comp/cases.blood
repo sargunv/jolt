@@ -100,7 +100,6 @@ priv fn alternative_guard(mut trees: Trees, mut log: Diagnostics, alternatives: 
 priv struct CaseBindings {
     priv named: bool = false
     priv guard: bool = false
-    priv falls: bool = false
 }
 
 priv fn pattern_position(p: TypePattern) -> Position {
@@ -220,7 +219,7 @@ priv fn check_case_structure(mut log: Diagnostics, trees: Trees, cases: [Case], 
         let pos = pattern_position(arm.patterns[0])
         if arm.body.start == arm.body.limit {
             if i < last { log.error(pos, "flows.through.from.pattern", "cannot fall through from a pattern binding") }
-        } else if bindings[i].falls {
+        } else if i > 0 && cases[i - 1].completes {
             log.error(pos, "flows.through.to.pattern", "cannot fall through to a pattern binding")
         }
     }

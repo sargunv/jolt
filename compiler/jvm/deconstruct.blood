@@ -76,7 +76,9 @@ priv fn first_component(trees: Trees, tree: Switch, group: PatternGroup) -> Opti
     }
     let .Match(value, index) = expression(trees, head).kind else { return .None }
     let p = trees.patterns[index.to_u64()]
-    if p.allow_null || p.unnamed { return .None }
+    // A typed underscore participates in dispatch but needs no local.
+    // A bare underscore has no type test to share.
+    if p.allow_null || (p.unnamed && p.variable.flags & SYNTHETIC != 0) { return .None }
     .Some(ComponentTest { value, index, tail })
 }
 
@@ -116,7 +118,7 @@ priv fn factor_cases(trees: Trees, tree: Switch, cases: [PatternGroup], mut alia
                 for j in i..end {
                     let item = cases[j]
                     let component = first_component(trees, tree, item) ?? initial
-                    if i != j { aliases.insert(item.binding.slot, first.slot) }
+                    if i != j && !item.binding.unnamed { aliases.insert(item.binding.slot, first.slot) }
                     let binding = trees.patterns[component.index.to_u64()]
                     nested.push(PatternGroup { first: item.first, binding, guard: component.tail })
                 }
@@ -132,6 +134,7 @@ priv fn factor_cases(trees: Trees, tree: Switch, cases: [PatternGroup], mut alia
 }
 
 priv struct SharedCases {
+    priv line: u64 = 0
     priv starts: Map<u64, PatternGroup> = Map.new()
     priv aliases: Map<u16, u16> = Map.new()
     priv skipped: Set<u64> = Set.new()
@@ -144,7 +147,9 @@ priv fn shared_cases(trees: Trees, tree: Switch) -> SharedCases {
         let run: Vec<PatternGroup> = []
         while i < tree.cases.len() {
             let arm = tree.cases[i]
-            if arm.patterns.len() != 1 || arm.patterns[0].record.is_none() || !arm.rule { break }
+            if arm.patterns.len() != 1 || arm.patterns[0].record.is_none() || arm.completes { break }
+            // Fallthrough must reach this body's statements without dispatch.
+            if !arm.rule && i > 0 && tree.cases[i - 1].completes { break }
             run.push(PatternGroup { first: i, binding: arm.patterns[0], guard: arm.guard })
             i += 1
         }
@@ -159,6 +164,19 @@ priv fn shared_cases(trees: Trees, tree: Switch) -> SharedCases {
             for j in next..i { let _ = shared.skipped.insert(j) }
         }
         i += 1
+    }
+    // processCases builds component switches at the last position
+    // set by unrollRecordPattern or appendBreakIfNeeded.
+    if !shared.starts.is_empty() {
+        let last = tree.cases[tree.cases.len() - 1]
+        if last.rule || last.completes { shared.line = line_number(trees, last.body.end) }
+        else {
+            for arm in tree.cases {
+                for p in arm.patterns {
+                    if p.record.is_some() { shared.line = line_number(trees, p.variable.pos) }
+                }
+            }
+        }
     }
     shared
 }
@@ -215,10 +233,11 @@ priv fn component_switch(mut code: Code, mut pool: Pool, mut names: Names, trees
         keys.push((i.to_i32(), i))
         labels.push(pattern_constant(mut pool, mut names, item.binding.variable.ty)?)
     }
-    mark_line(mut code, if outer.jump_line == 0 { outer.line } else { outer.jump_line })
+    let label_line = if outer.jump_line == 0 { outer.line } else { outer.jump_line }
+    mark_line(mut code, label_line)
     emit_expr(mut code, mut pool, mut names, trees, selector)?
     let input = store_temp(mut code, ty)?
-    mark_line(mut code, if outer.jump_line == 0 { outer.line } else { outer.jump_line })
+    mark_line(mut code, label_line)
     load_constant(mut code, mut pool, names, .Integer(0), INT)?
     let state = store_temp(mut code, INT)?
     let restart = code.instructions.len()
@@ -236,17 +255,20 @@ priv fn component_switch(mut code: Code, mut pool: Pool, mut names: Names, trees
         code.pending_frame = true
         let line = line_number(trees, arm.pos)
         mark_line(mut code, line)
-        load_pattern(mut code, mut pool, mut names, p, ty, input)?
-        let slot = physical_slot(code, p.slot)
-        local_access(mut code, p.variable.ty, slot, true)?
-        code.locals[slot.to_u64()] = p.variable.ty
-        if slots(p.variable.ty) == 2 { code.locals[slot.to_u64() + 1] = VOID }
+        if !p.unnamed {
+            load_pattern(mut code, mut pool, mut names, p, ty, input)?
+            let slot = physical_slot(code, p.slot)
+            local_access(mut code, p.variable.ty, slot, true)?
+            code.locals[slot.to_u64()] = p.variable.ty
+            if slots(p.variable.ty) == 2 { code.locals[slot.to_u64() + 1] = VOID }
+        }
         if item.selector.is_some() {
             retry.jump_line = line_number(trees, tree.cases[group.first].pos)
             component_switch(mut code, mut pool, mut names, trees, tree, item, retry, result)?
             continue
         }
         if item.guard.is_some() {
+            retry.line = label_line
             let _ = emit_guard(mut code, mut pool, mut names, trees, item.guard, retry, false)?
         }
         if !emit_block(mut code, mut pool, mut names, trees, result, arm.body)? {
