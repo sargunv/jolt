@@ -84,6 +84,10 @@ class Anonymous {
         this.first = first;
       }
     }
+    Pair<Source<Integer>> pair = new Pair<>(new Source<Integer>() {
+      public Integer read() { return n; }
+    }) {};
+    assert pair.first.read() == n;
     Pair<? super Integer> value = new Pair<>(n) {};
     return nested((int) value.first);
   }
