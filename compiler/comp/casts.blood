@@ -98,9 +98,31 @@ priv fn expand_bound(mut types: Types, ty: Type, other: Type, mut pending: Vec<(
 priv fn related_cast(mut symbols: Symbols, mut path: classpath.ClassPath, child: Type, parent: Type, mut pending: Vec<(Type, Type)>) -> bool
     needs { std.sys.Fs } fails { classpath.Error } {
     if parent.form == 0 || child.rank != 0 { return true }
-    let .Class(name) = parent.base else { return true }
-    let projected = as_super(mut symbols, mut path, child, name)?
-    overlap(mut symbols, mut path, projected, parent, mut pending)?
+    let .Class(name) = child.base else { return false }
+    if child.form == 0 {
+        let params = applied_parameters(symbols, name)
+        if params.start != params.end { return true }
+    }
+    // Types.isCastable compares both extremes of each captured type
+    // after expressing the supertype as an instance of the subtype.
+    // If adaptation fails, try again with type variables projected too.
+    for variables in [false, true] {
+        let low = Quantifiers { high: false, variables }
+        let high = Quantifiers { high: true, variables }
+        let lower = low.rewrite(mut symbols, parent)
+        let lo = as_sub(mut symbols, mut path, lower, name)?
+        if lo == ERROR { continue }
+        let upper = high.rewrite(mut symbols, parent)
+        let hi = if upper == lower { lo } else { as_sub(mut symbols, mut path, upper, name)? }
+        if hi == ERROR { continue }
+        let a = high.rewrite(mut symbols, child)
+        let b = low.rewrite(mut symbols, child)
+        if !overlap(mut symbols, mut path, a, hi, mut pending)? ||
+            lo != hi && !overlap(mut symbols, mut path, a, lo, mut pending)? { return false }
+        return a == b || overlap(mut symbols, mut path, b, hi, mut pending)? &&
+            (lo == hi || overlap(mut symbols, mut path, b, lo, mut pending)?)
+    }
+    convertible(mut symbols, mut path, child, parent)?
 }
 
 // Two unrelated interfaces can still require contradictory arguments
@@ -175,8 +197,12 @@ priv fn soft_subtype(mut symbols: Symbols, mut path: classpath.ClassPath, source
     needs { std.sys.Fs } fails { classpath.Error } {
     let limit = if type_variable(symbols.types, target) is .Some(index) {
         let bound = declared_bound(mut symbols.types, index)
-        let cache: Map<Type, Type> = Map.new()
-        relax_bound(mut symbols, bound, mut cache)
+        for _ in 0..symbols.types.variables.len() {
+            let .Some(next) = type_variable(symbols.types, bound) else { break }
+            bound = declared_bound(mut symbols.types, next)
+        }
+        let high = Quantifiers { high: true, variables: true }
+        high.rewrite(mut symbols, bound)
     } else { target }
     if type_variable(symbols.types, source) is .Some(index) {
         pending.push((declared_bound(mut symbols.types, index), limit))
@@ -185,41 +211,62 @@ priv fn soft_subtype(mut symbols: Symbols, mut path: classpath.ClassPath, source
     convertible(mut symbols, mut path, source, limit)?
 }
 
-// Types.relaxBound uses the upper projection of a variable's bound.
-// Re-entering a recursive bound uses its erasure. Cache shared arguments
-// such as T in Outer<T>.Inner<T> once per projection.
-priv fn relax_bound(mut symbols: Symbols, ty: Type, mut cache: Map<Type, Type>) -> Type {
-    if ty.form == 0 { return ty }
-    if cache.lookup(ty) is .Some(bound) { return bound }
-    cache.insert(ty, Type { base: ty.base, rank: ty.rank })
+// Types.Rewriter. Captures become wildcards even inside other type
+// arguments. Cache shared arguments such as T in Outer<T>.Inner<T>.
+// A recursive occurrence sees the erasure of the enclosing bound.
+priv struct Quantifiers {
+    priv high: bool
+    priv variables: bool
+    priv cache: Map<Type, Type> = Map.new()
+}
+
+priv fn Quantifiers.rewrite(mut q: Quantifiers, mut symbols: Symbols, ty: Type) -> Type {
+    if ty.form == 0 || ty.rank != 0 { return ty }
+    if q.cache.lookup(ty) is .Some(bound) { return bound }
+    q.cache.insert(ty, Type { base: ty.base })
     let result = ty
     match generic(symbols.types, ty) {
         .Variable(index) => {
-            let declared = declared_bound(mut symbols.types, index)
-            let bound = relax_bound(mut symbols, declared, mut cache)
-            let object = symbols.names.intern("java/lang/Object")
-            result = Type { base: .Class(object), form: intern_form(mut symbols.types, .Wildcard(.Extends, bound)) }
+            if q.variables {
+                let bound = declared_bound(mut symbols.types, index)
+                let projected = q.rewrite(mut symbols, bound)
+                result = projected_wildcard(mut symbols, q.high, .Extends, projected)
+            }
         }
         .Wildcard(variance, bound) => {
-            let projected = relax_bound(mut symbols, bound, mut cache)
-            if projected != bound {
-                let object = Type { base: .Class(symbols.names.intern("java/lang/Object")) }
-                result = if variance == .Super { Type { base: object.base, form: intern_form(mut symbols.types, .Wildcard(.Any, object)) } }
-                    else if projected.form != 0 && generic(symbols.types, projected) is .Wildcard(_, _) { projected }
-                    else { Type { base: object.base, form: intern_form(mut symbols.types, .Wildcard(variance, projected)) } }
+            let projected = q.rewrite(mut symbols, bound)
+            if projected != bound { result = projected_wildcard(mut symbols, q.high, variance, projected) }
+        }
+        .Capture(_, wildcard) => {
+            if generic(symbols.types, wildcard) is .Wildcard(variance, bound) {
+                let projected = q.rewrite(mut symbols, bound)
+                result = projected_wildcard(mut symbols, q.high, variance, projected)
             }
         }
         .Applied(outer, args) => {
             let values = args.clone()
-            let parent = relax_bound(mut symbols, outer, mut cache)
-            for i in 0..values.len() { values[i] = relax_bound(mut symbols, values[i], mut cache) }
+            let parent = q.rewrite(mut symbols, outer)
+            for i in 0..values.len() { values[i] = q.rewrite(mut symbols, values[i]) }
             result.form = intern_form(mut symbols.types, .Applied(parent, move values))
         }
-        .Capture(_, wildcard) => result = relax_bound(mut symbols, wildcard, mut cache)
         .Intersection(_) => {}
     }
-    cache.insert(ty, result)
+    q.cache.insert(ty, result)
     result
+}
+
+priv fn projected_wildcard(mut symbols: Symbols, high: bool, variance: Variance, bound: Type) -> Type {
+    let object = Type { base: .Class(symbols.names.intern("java/lang/Object")) }
+    let kind = if high { Variance.Extends } else { Variance.Super }
+    let limit = bound
+    if variance != kind { kind = .Any }
+    while kind != .Any && limit.form != 0 && generic(symbols.types, limit) is .Wildcard(inner, value) {
+        if inner != kind { kind = .Any; break }
+        limit = value
+    }
+    if high && limit == object { kind = .Any }
+    if kind == .Any { limit = object }
+    Type { base: object.base, form: intern_form(mut symbols.types, .Wildcard(kind, limit)) }
 }
 
 priv fn common_subclass(mut symbols: Symbols, mut path: classpath.ClassPath, left: Name, right: Name) -> bool

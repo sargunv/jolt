@@ -197,6 +197,14 @@ class BoundSite<X extends BoundSite.Base<String> & BoundSite.Tag, Y extends X> {
 }
 
 class CheckedCasts {
+  interface View<X> {
+    List<? extends List<X>> items();
+  }
+
+  boolean same(View<?> input, List<List<String>> other) {
+    return input.items() == other;
+  }
+
   <T extends Comparable<? extends T>> Integer number(T value) {
     return (Integer) value;
   }
