@@ -26,10 +26,14 @@ class Index<K> {
         }
 
         class View {
-            K key() { return key; }
-            V value() { return value; }
+            K key() { return Entry.this.key; }
+            V value() { return Entry.this.value; }
+            java.util.function.Supplier<K> reader(int Entry) {
+                return Entry.this::read;
+            }
         }
 
+        K read() { return key; }
         View view() { return new View(); }
     }
 
@@ -41,6 +45,7 @@ class Index<K> {
         Index<String> index = new Index<>();
         Index<String>.Entry<Integer> item = index.make("text");
         Index<String>.Entry<Integer>.View view = item.new View();
+        assert view.reader(0).get().equals("text");
         return view.key().length() + item.view().value();
     }
 }

@@ -101,7 +101,7 @@ priv fn outer_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log
 
 // Resolve.resolveSelf searches all lexical owners. Passing through a
 // static context rules out the instance, but not the enclosing class.
-priv fn resolve_this(mut log: Diagnostics, symbols: Symbols, pos: Position, owner: Name, target: Name, is_static: bool) -> bool {
+priv fn resolve_self(mut log: Diagnostics, symbols: Symbols, pos: Position, owner: Name, target: Name, is_static: bool, name: str) -> bool {
     let current = owner
     let blocked = is_static
     while current != target {
@@ -114,7 +114,7 @@ priv fn resolve_this(mut log: Diagnostics, symbols: Symbols, pos: Position, owne
         current = inner.owner
     }
     if blocked {
-        log.error(pos, "non-static.cant.be.ref", "non-static variable this cannot be referenced from a static context", "kindname.variable, this")
+        log.error(pos, "non-static.cant.be.ref", "non-static variable $name cannot be referenced from a static context", "kindname.variable, $name")
     }
     !blocked
 }

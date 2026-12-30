@@ -8,6 +8,10 @@ public class Container<T> {
   }
 
   public class Item extends Base<String> {
+    public class View {
+      public T key;
+    }
+
     public T value;
     public List<String> strings;
 

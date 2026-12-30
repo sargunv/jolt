@@ -278,8 +278,8 @@ priv fn check_body(mut log: Diagnostics, decl: ClassDecl, method: MethodDecl, fl
 
 // Attr.checkAssignable. The original expression identifies this
 // even after attribution has lowered it to local slot zero.
-priv fn variable_target(mut log: Diagnostics, names: Names, original: Expr, dest: Expr) -> bool {
-    if original.kind is .This || original.kind is .Select(_, name) && names.text(name) == "this" {
+priv fn variable_target(mut log: Diagnostics, original: Expr, dest: Expr) -> bool {
+    if original.kind is .This | .QualifiedThis(_) {
         log.error(original.pos, "cant.assign.val.to.this", "cannot assign to this")
     } else if dest.kind is .Length(_) {
         log.error(dest.pos, "cant.assign.val.to.var", "cannot assign a value to final variable length", "final, length")

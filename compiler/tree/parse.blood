@@ -952,21 +952,16 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             let args = p.expr_list(mut ctx, elements)
             return add_expr(mut ctx.trees, Expr { pos, ty, kind: .NewArray(form, args, .Some(at.offset)) })
         }
-        .SuperExpression => {
+        .SuperExpression | .ThisExpression => {
             let qualifier = t.child(item, .Qualifier)
+            let this = t.kind(item) == .ThisExpression
             if qualifier != .Empty {
                 let spelling = p.type_name(qualifier, mut ctx.symbols.names)
-                let name = ctx.symbols.names.intern(spelling)
-                return add_expr(mut ctx.trees, Expr { pos: p.position(t.child(item, .Dot)), kind: .Super(.Some(name)) })
+                let ty = p.named_type(mut ctx, qualifier, spelling, 0)
+                let kind: ExprKind = if this { .QualifiedThis(ty) } else { .QualifiedSuper(ty) }
+                return add_expr(mut ctx.trees, Expr { pos: p.position(t.child(item, .Dot)), kind })
             }
-            .Super(.None)
-        }
-        .ThisExpression => {
-            let qualifier = t.child(item, .Qualifier)
-            if qualifier == .Empty { .This } else {
-                let selected = ExprKind.Select(p.expr(mut ctx, qualifier), ctx.symbols.names.intern("this"))
-                return add_expr(mut ctx.trees, Expr { pos: p.position(t.child(item, .Dot)), kind: selected })
-            }
+            if this { .This } else { .Super(.None) }
         }
         .ObjectCreationExpression => {
             let qualifier = t.child(item, .Qualifier)

@@ -169,6 +169,42 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
     result
 }
 
+// Attr.checkIdInternal and visitTypeApply. The enclosing type of
+// Derived.Inner is the declaring base as inherited by Derived. Each
+// segment of a longer name becomes the site for the next selection.
+priv fn project_member_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    owner: Name, name: Name, ty: Type, qualifier: Option<Type>, pos: Position) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if type_variable(symbols.types, ty).is_some() { return ty }
+    let .Class(binary) = ty.base else { return ty }
+    let .Some(inner) = symbols.nests.inner.lookup(binary) else { return ty }
+    if inner.local { return ty }
+    if inner.flags & STATIC != 0 { return with_enclosing(mut symbols.types, ty, ERROR) }
+    let params = applied_parameters(symbols, binary)
+    if ty.form == 0 && params.start != params.end { return ty }
+    let parent = inner.owner
+    let scope = owner
+    loop {
+        let declared = if qualifier is .Some(site) { site } else { self_type(mut symbols, scope) }
+        // A variable stays the enclosing type. Its bound's arguments
+        // do not become arguments of the member type.
+        let enclosing = if type_variable(symbols.types, declared).is_some() { declared }
+            else { as_super(mut symbols, mut path, declared, parent)? }
+        if enclosing != ERROR { return with_enclosing(mut symbols.types, ty, enclosing) }
+        if qualifier.is_some() { return ty }
+        let .Some(next) = enclosing_type(symbols.nests, scope) else {
+            let params = applied_parameters(symbols, parent)
+            if params.start != params.end && inner.simple == name && symbols.nests.inner.contains(scope) {
+                let text = class_text(symbols, binary)
+                log.error(pos, "non-static.cant.be.ref", "non-static class $text cannot be referenced from a static context",
+                    "kindname.class, $text")
+            }
+            return ty
+        }
+        scope = next
+    }
+}
+
 // Check.Validator visits a type application before its arguments.
 // Reserve its place before resolving the nested types.
 priv fn resolve_type_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
@@ -250,45 +286,11 @@ priv fn resolve_type_tree(mut symbols: Symbols, mut path: classpath.ClassPath, m
         .Some((binary, .Some(selected)))
     } else { find_class(mut symbols, mut path, mut log, owner, package, name, pos)? }
     if resolved is .Some((binary, qualifier)) {
-        // A static class has no enclosing type. Its source qualifier
-        // is checked by the validator but contributes no type arguments.
-        if form != 0 && symbols.nests.inner.lookup(binary) is .Some(inner) && inner.flags & STATIC != 0 &&
-            generic(symbols.types, Type { base: ty.base, form }) is .Applied(outer, args) && outer != ERROR {
-            let values = args.clone()
-            form = if values.is_empty() { 0 } else { intern_form(mut symbols.types, .Applied(ERROR, move values)) }
-        }
         let result = Type { base: .Class(binary), rank: ty.rank, form }
         if log.errors != before { return result }
         let at = Position { file: pos.file, offset: type_offset ?? pos.offset }
         if !check_class_access(mut symbols, mut path, mut log, owner, binary, at)? { return ERROR }
-        if enclosing_argument(symbols.types, result) == ERROR &&
-            symbols.nests.inner.lookup(binary) is .Some(inner) && !inner.local && inner.flags & STATIC == 0 {
-            let parent = inner.owner
-            let scope = owner
-            loop {
-                let declared = if qualifier is .Some(site) { site } else { self_type(mut symbols, scope) }
-                // Attr.visitTypeApply normalizes class qualifiers only.
-                // A variable stays the enclosing type, so its bound's
-                // arguments do not become arguments of the member type.
-                let enclosing = if type_variable(symbols.types, declared).is_some() { declared }
-                    else { as_super(mut symbols, mut path, declared, parent)? }
-                if enclosing != ERROR {
-                    result = with_enclosing(mut symbols.types, result, enclosing)
-                    break
-                }
-                if qualifier.is_some() { break }
-                let .Some(next) = enclosing_type(symbols.nests, scope) else {
-                    let params = applied_parameters(symbols, parent)
-                    if params.start != params.end && inner.simple == name && symbols.nests.inner.contains(scope) {
-                        let text = class_text(symbols, binary)
-                        log.error(pos, "non-static.cant.be.ref", "non-static class $text cannot be referenced from a static context",
-                            "kindname.class, $text")
-                    }
-                    break
-                }
-                scope = next
-            }
-        }
+        result = project_member_type(mut symbols, mut path, mut log, owner, name, result, qualifier, pos)?
         if defer_to is .Some(declaration) && binary != declaration &&
             symbols.classes.get_view(binary) is .Some(class) && class.source_decl.is_some() {
             if !symbols.references.contains(declaration) { symbols.references.insert(declaration, Set.new()) }
@@ -362,7 +364,7 @@ priv fn check_receiver(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         let found = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, Type { base: .Class(name) }, where)?
         if found.base is .Class(owner) { .Some(owner) } else { .None }
     } else { .Some(decl.binary) }
-    if target is .Some(name) && !resolve_this(mut log, symbols, receiver.pos, decl.binary, name, method.flags & STATIC != 0) {
+    if target is .Some(name) && !resolve_self(mut log, symbols, receiver.pos, decl.binary, name, method.flags & STATIC != 0, "this") {
         target = .None
     }
     let ctor = symbols.names.text(method.name) == "<init>"

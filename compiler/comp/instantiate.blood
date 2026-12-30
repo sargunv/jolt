@@ -137,10 +137,12 @@ priv fn enclosing_argument(types: Types, ty: Type) -> Type {
 }
 
 priv fn with_enclosing(mut types: Types, ty: Type, outer: Type) -> Type {
-    if outer.form == 0 { return ty }
+    let enclosing = if outer.form == 0 { ERROR } else { outer }
+    if enclosing == enclosing_argument(types, ty) { return ty }
     let args = if type_arguments(types, ty) is .Some(items) { items.to_vec() } else { [] }
     let result = ty
-    result.form = intern_form(mut types, .Applied(outer, move args))
+    result.form = if enclosing == ERROR && args.is_empty() { 0 }
+        else { intern_form(mut types, .Applied(enclosing, move args)) }
     result
 }
 

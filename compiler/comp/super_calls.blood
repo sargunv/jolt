@@ -34,13 +34,13 @@ priv fn super_site(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
     let error = Expr { pos, kind: .Error }
     let scope = env.owner
     let base: Option<Name> = .None
-    if qualifier is .Some(name) {
-        let .Some((owner, _)) = find_class(mut symbols, mut path, mut log, env.owner, env.package, name, pos)? else {
-            let text = class_text(symbols, name)
-            log.error(pos, "not.encl.class", "$text is not an enclosing class", move text)
-            return error
-        }
+    if qualifier is .Some(owner) {
         if symbols.classes.get_view(owner) is .Some(class) && class.flags & INTERFACE != 0 {
+            if env.is_static {
+                let text = class_text(symbols, owner)
+                log.error(pos, "not.encl.class", "$text is not an enclosing class", move text)
+                return error
+            }
             let .Some(index) = symbols.classes.index_of_opt(scope) else { return error }
             let count = symbols.classes.values_view()[index].bases.len()
             for i in 0..count {
@@ -60,14 +60,8 @@ priv fn super_site(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
                 return error
             }
         } else {
-            while scope != owner {
-                let .Some(parent) = enclosing_type(symbols.nests, scope) else {
-                    let text = class_text(symbols, owner)
-                    log.error(pos, "not.encl.class", "$text is not an enclosing class", move text)
-                    return error
-                }
-                scope = parent
-            }
+            if !resolve_self(mut log, symbols, pos, env.owner, owner, env.is_static, "super") { return error }
+            scope = owner
         }
     }
     if env.early && scope == env.owner && !write { early_reference(mut log, pos, "super") }

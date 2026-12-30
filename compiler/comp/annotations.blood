@@ -461,7 +461,7 @@ priv fn annotation_expression(trees: Trees, root: ExprId) -> bool {
     let id = root
     loop {
         match expression(trees, id).kind {
-            .Ident(_) | .Literal(_) | .Null | .This | .Super(_) | .ClassLiteral(_) => {}
+            .Ident(_) | .Literal(_) | .Null | .This | .Super(_) | .QualifiedThis(_) | .QualifiedSuper(_) | .ClassLiteral(_) => {}
             .Select(child, _) | .Unary(_, child) | .Cast(_, child, _) => { id = child; continue }
             .Binary(_, left, right) => {
                 pending.push(right)
@@ -545,7 +545,7 @@ priv fn check_element_expression(mut symbols: Symbols, mut path: classpath.Class
     }
     let class_literal = expected.base is .Class(owner) && symbols.names.text(owner) == "java/lang/Class"
     if tree.kind is .ClassLiteral(target) && !trees.parenthesized.contains(expr) {
-        let ty = resolve_class_literal(mut symbols, mut path, mut log, env, tree, target)?
+        let ty = resolve_select_type(mut symbols, mut path, mut log, env, tree, target)?
         if ty == ERROR { return }
         let (actual, _) = class_literal_type(mut symbols, ty)
         if !convertible(mut symbols, mut path, actual, expected)? {

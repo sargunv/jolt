@@ -163,6 +163,7 @@ priv fn qualified_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let prefix = ""
     let budget: u64 = 64 << 20
     let part_index = 0u64
+    let previous = name
     for part in text.split("/") {
         let at = if use_site is .Some(loc) && part_index < (loc.end - loc.first).to_u64() {
             let offset = symbols.types.selections[loc.first.to_u64() + part_index]
@@ -171,6 +172,7 @@ priv fn qualified_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         part_index += 1
         let segment = symbols.names.intern(part)
         if site.base is .Class(outer) {
+            site = project_member_type(mut symbols, mut path, mut log, owner, previous, site, qualifier, pos)?
             qualifier = .Some(site)
             if symbols.classes.get_view(outer) is .Some(symbol) && symbol.source_decl is .Some(index) {
                 qualifiers.push(index)
@@ -203,6 +205,7 @@ priv fn qualified_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             let full = symbols.names.intern(prefix)
             if package_class(mut symbols, mut path, full)? { site = Type { base: .Class(full) } }
         }
+        previous = segment
     }
     if site.base is .Class(binary) { .Some((binary, qualifier)) } else { .None }
 }

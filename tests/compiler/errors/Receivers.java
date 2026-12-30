@@ -4,6 +4,14 @@ import java.lang.annotation.*;
 @interface Argument {}
 
 class Receivers<T> {
+  Object outer = T.this;
+  Object parent = T.super.toString();
+  Class<?> array = T[][].class;
+
+  static class Static {
+    Object invalid = Receivers.super.toString();
+  }
+
   void read(@Argument Receivers<T> this) {}
   <T> void shadow(Receivers<T> this) {}
 

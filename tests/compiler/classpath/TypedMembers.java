@@ -4,6 +4,10 @@ import java.util.List;
 class TypedMembers {
   static class Strings extends Container<String> {}
 
+  String key(Strings.Item.View view) {
+    return view.key;
+  }
+
   String read(Strings.Item item) {
     return item.value + item.inherited + item.echo(item.strings.get(0));
   }

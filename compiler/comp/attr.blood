@@ -124,8 +124,7 @@ priv fn attr_chain(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     let use_at = usage
     while receiver_step(expression(trees, id).kind) is .Some(receiver) {
         let child = expression(trees, receiver).kind
-        if receiver_step(child).is_none() || trees.parenthesized.contains(receiver) ||
-            use_at == .Store && child is .Select(_, name) && symbols.names.text(name) == "this" { break }
+        if receiver_step(child).is_none() || trees.parenthesized.contains(receiver) { break }
         let kind = expression(trees, id).kind
         let values: Vec<Type> = if kind is .Call(_, _, args, _) { attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)? } else { [] }
         steps.push((id, use_at, move values))
@@ -150,6 +149,10 @@ priv fn diagnostic_position(trees: Trees, id: ExprId) -> Position {
     if trees.parenthesized.contains(id) { expression_start(expr) } else { expression_position(expr) }
 }
 
+priv fn standalone_qualifier(kind: ExprKind) -> bool {
+    kind is .Ident(_) | .Select(_, _) | .QualifiedThis(_) | .QualifiedSuper(_) | .Constructor(_, _) | .Call(_, _, _, _)
+}
+
 priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, id: ExprId, usage: Use = .Value, expected: Type = ERROR, site_type: Option<Type> = .None, move prepared: Vec<Type> = []) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     let write = usage == .Store
@@ -157,8 +160,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     if usage == .Argument && deferred(expr.kind) {
         // A method reference's qualifier is standalone. Resolve it in
         // the lexical scope of the arm before deferring the descriptor.
-        if expr.kind is .MethodReference(receiver, _) &&
-            expression(trees, receiver).kind is .Ident(_) | .Select(_, _) | .Constructor(_, _) | .Call(_, _, _, _) {
+        if expr.kind is .MethodReference(receiver, _) && standalone_qualifier(expression(trees, receiver).kind) {
             let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
         }
         if env.locals.len() > env.argument_base {
@@ -177,7 +179,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     }
     match expr.kind {
         .ClassLiteral(ty) => {
-            let target = resolve_class_literal(mut symbols, mut path, mut log, env, expr, ty)?
+            let target = resolve_select_type(mut symbols, mut path, mut log, env, expr, ty)?
             if target == ERROR { return ERROR }
             let (ty, arg) = class_literal_type(mut symbols, target)
             expr.ty = ty
@@ -269,6 +271,23 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             return attr_ident(mut symbols, mut path, mut trees, mut log, mut env, id, usage, name)?
         .Select(receiver, name) =>
             return attr_select(mut symbols, mut path, mut trees, mut log, mut env, id, usage, receiver, name, site_type)?
+        .QualifiedThis(ty) | .QualifiedSuper(ty) => {
+            let target = resolve_select_type(mut symbols, mut path, mut log, env, expr, ty)?
+            let .Class(owner) = target.base else { return ERROR }
+            if expr.kind is .QualifiedSuper(_) {
+                expr = super_site(mut symbols, mut path, mut log, env, expr.pos, .Some(owner), write)?
+            } else {
+                if !resolve_self(mut log, symbols, expr.pos, env.owner, owner, env.is_static, "this") { return ERROR }
+                if write && owner == env.owner {
+                    expr.kind = .Local(0)
+                    env.uses_this = true
+                } else {
+                    let outer = enclosing_instance(mut symbols, mut trees, mut log, mut env, owner, expr.pos)
+                    expr.kind = expression(trees, outer).kind
+                }
+                expr.ty = self_type(mut symbols, owner)
+            }
+        }
         .Super(qualifier) => {
             if expr.ty != ERROR { return expr.ty }
             expr = super_site(mut symbols, mut path, mut log, env, expr.pos, qualifier, write)?
@@ -466,10 +485,10 @@ priv fn attr_assign(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         let locals = env.locals.values_view_mut()
         locals[index].assigned = true
     }
-    let stable = if op == .Assign { StableAddress {} } else { stable_address(trees, env, symbols.names, left) }
+    let stable = if op == .Assign { StableAddress {} } else { stable_address(trees, env, left) }
     let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, left, if op == .Assign { .Store } else { .Update })?
     let destination = expression(trees, left).kind
-    let valid = ty != ERROR && variable_target(mut log, symbols.names, original, expression(trees, left))
+    let valid = ty != ERROR && variable_target(mut log, original, expression(trees, left))
     // Only simple assignment provides a target type. A compound
     // assignment resolves the binary operator before converting back.
     let expected = if valid && op == .Assign { ty } else { ERROR }
@@ -556,7 +575,7 @@ priv fn attr_update(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let expr = expression(trees, id)
     let original = expression(trees, operand)
     check_writable(mut trees, mut log, symbols.names, env, original)
-    let stable = stable_address(trees, env, symbols.names, operand)
+    let stable = stable_address(trees, env, operand)
     expr.ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand, .Update)?
     let access = trees.field_accesses.remove(operand)
     if reference(expr.ty) && numeric(unboxed(symbols.names, expr.ty)) && expression(trees, operand).kind is .Local(_) | .Field(_, _) | .Index(_, _) {
@@ -573,7 +592,7 @@ priv fn attr_update(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         return call.ty
     }
     if expr.ty == ERROR { return ERROR }
-    if !variable_target(mut log, symbols.names, original, expression(trees, operand)) { return ERROR }
+    if !variable_target(mut log, original, expression(trees, operand)) { return ERROR }
     if !numeric(expr.ty) {
         let op = if delta > 0 { "++" } else { "--" }
         let arg = type_text(symbols, expr.ty)
@@ -663,8 +682,8 @@ priv fn attr_select(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let expr = expression(trees, id)
     let write = usage == .Store
     let qualifier = expression(trees, receiver).kind
-    let qualified_this = qualifier is .Select(_, part) && symbols.names.text(part) == "this"
-    let self_write = write && (qualifier is .This | .Super(_) || qualified_this)
+    let qualified_this = qualifier is .QualifiedThis(_)
+    let self_write = write && (qualifier is .This | .Super(_) | .QualifiedSuper(_) || qualified_this)
     let site = site_type ?? attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, if self_write { .Store } else { receiver_use(expr.kind, usage) })?
     if expression(trees, receiver).kind is .Package(prefix) {
         let full = qualified(mut symbols.names, prefix, name)
@@ -694,16 +713,6 @@ priv fn attr_select(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         return ERROR
     }
     if expression(trees, receiver).kind is .Type(_) {
-        if symbols.names.text(name) == "this" {
-            if write && owner == env.owner {
-                trees.expressions[id.index.to_u64()] = Expr { pos: expr.pos, kind: .Local(0), ty: site }
-                return site
-            }
-            if !resolve_this(mut log, symbols, expr.pos, env.owner, owner, env.is_static) { return ERROR }
-            let outer = enclosing_instance(mut symbols, mut trees, mut log, mut env, owner, expr.pos)
-            trees.expressions[id.index.to_u64()] = expression(trees, outer)
-            return site
-        }
         if member_type(symbols, mut log, owner, name, expr.pos, site) is .Some(binary) {
             let ty = Type { base: .Class(binary) }
             check_type_use(mut log, symbols, expr.pos, env.owner, ty)
@@ -1590,9 +1599,9 @@ priv fn infer_local(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     ERROR
 }
 
-// JLS 15.8.2. The expression type uses the boxed argument, while the
-// class constant (including an annotation value) names the original type.
-priv fn resolve_class_literal(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, env: Env, expr: Expr, ty: Type) -> Type
+// Attr.visitSelect requires a type for the qualifier of .class, .this
+// and .super. Even the element of an array cannot be a type variable.
+priv fn resolve_select_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, env: Env, expr: Expr, ty: Type) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     let before = log.errors
     let target = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, ty, expression_start(expr))?
@@ -1604,6 +1613,8 @@ priv fn resolve_class_literal(mut symbols: Symbols, mut path: classpath.ClassPat
     target
 }
 
+// JLS 15.8.2. The expression type uses the boxed argument, while the
+// class constant (including an annotation value) names the original type.
 priv fn class_literal_type(mut symbols: Symbols, target: Type) -> (Type, Type) {
     let class = symbols.names.intern("java/lang/Class")
     let arg = if reference(target) { target }

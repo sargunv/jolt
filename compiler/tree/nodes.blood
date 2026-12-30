@@ -206,6 +206,8 @@ priv enum ArrayKind { Dimensions, Elements }
 @derive(Copy)
 priv enum ExprKind {
     ClassLiteral(Type)
+    QualifiedThis(Type)
+    QualifiedSuper(Type)
     MethodReference(ExprId, Name)
     Lambda(u32)
     Closure(u32, Arguments)
