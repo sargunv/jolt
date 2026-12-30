@@ -21,8 +21,9 @@ def prepare_workspace(work: Path) -> None:
     """Stamp both builds without writing into the checkout."""
     for file in ("workspace.blood", "package.lock"):
         shutil.copy2(ROOT / file, work)
-    for package in ("src", "cli", "plugin"):
-        shutil.copytree(ROOT / package, work / package)
+    for manifest in ROOT.glob("*/package.blood"):
+        package = manifest.parent
+        shutil.copytree(package, work / package.name)
     if shutil.which("git"):
         result = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
