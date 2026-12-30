@@ -103,6 +103,17 @@ priv fn captured_argument(types: Types, ty: Type) -> bool {
     ty.form != 0 && generic(types, ty) is .Capture(id, _) && types.capture_bounds[id.to_u64()].rank == ty.rank
 }
 
+// Types.cvarLowerBound. Preserve any array dimensions outside the
+// capture when comparing component types.
+priv fn capture_lower_bound(types: Types, ty: Type) -> Option<Type> {
+    if ty.form == 0 { return .None }
+    let .Capture(id, wildcard) = generic(types, ty) else { return .None }
+    let .Wildcard(.Super, bound) = generic(types, wildcard) else { return .None }
+    let rank = types.capture_bounds[id.to_u64()].rank
+    if ty.rank < rank || ty.rank - rank > 255 - bound.rank { return .None }
+    .Some(Type { base: bound.base, form: bound.form, rank: ty.rank - rank + bound.rank })
+}
+
 // JLS 4.10.5. The type of a var declaration cannot name captures
 // or synthetic variables created by inference. Declared type variables
 // stay in scope and must retain their identity.

@@ -184,9 +184,19 @@ priv fn reduce_constraint(mut context: InferenceContext, mut symbols: Symbols, m
         } else if reference(bound) { add_bound(mut context, index, relation, bound) }
         direct = true
     }
-    if direct || open.rank != value.rank { return }
+    if direct { return }
     let formal = if kind == .Upper { value } else { open }
     let actual = if kind == .Upper { open } else { value }
+    // Types.isSubtype keeps a direct inference bound on a capture.
+    // For a structured source, reduce against its lower bound first,
+    // so e.g. List<T> <: capture of ? super List<U> yields T = U.
+    if kind != .Equal && !(actual.form != 0 && generic(symbols.types, actual) is .Intersection(_)) {
+        for _ in 0..symbols.types.capture_bounds.len() {
+            let .Some(lower) = capture_lower_bound(symbols.types, formal) else { break }
+            formal = lower
+        }
+    }
+    if formal.rank != actual.rank { return }
     if type_arguments(symbols.types, formal).is_none() { return }
     formal.rank = 0
     actual.rank = 0
@@ -593,8 +603,7 @@ priv fn greatest_lower_bound(mut symbols: Symbols, mut path: classpath.ClassPath
         }
         let retry = false
         for ty in mut minimal {
-            if ty.form != 0 && generic(symbols.types, ty) is .Capture(_, wildcard) &&
-                generic(symbols.types, wildcard) is .Wildcard(.Super, lower) {
+            if captured_argument(symbols.types, ty) && capture_lower_bound(symbols.types, ty) is .Some(lower) {
                 ty = lower
                 retry = true
             }

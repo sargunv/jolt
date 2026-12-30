@@ -409,11 +409,12 @@ priv fn conversion_step(mut symbols: Symbols, mut path: classpath.ClassPath, sou
         pending.push(ConversionStep { source, target: lower })
         return true
     }
-    if target.form != 0 && generic(symbols.types, target) is .Capture(_, wildcard) {
+    if target.form != 0 && generic(symbols.types, target) is .Capture(_, _) {
         if variable_subtype(symbols.types, source, target) { return true }
-        let .Wildcard(.Super, bound) = generic(symbols.types, wildcard) else { return false }
-        if target.rank > 255 - bound.rank { return false }
-        let lower = Type { base: bound.base, form: bound.form, rank: target.rank + bound.rank }
+        // Types.isSubtype keeps the capture itself for an intersection.
+        // A component must establish the subtype relation directly.
+        if source.form != 0 && generic(symbols.types, source) is .Intersection(_) { return false }
+        let .Some(lower) = capture_lower_bound(symbols.types, target) else { return false }
         pending.push(ConversionStep { source, target: lower })
         return true
     }

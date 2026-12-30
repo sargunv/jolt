@@ -30,6 +30,16 @@ class Integers extends Generics<Integer> {
 }
 
 class Inferred {
+  static <K, V> java.util.function.Predicate<java.util.Map.Entry<V, K>> inverse(
+      java.util.function.Predicate<? super java.util.Map.Entry<K, V>> test) {
+    return entry -> test.test(java.util.Map.entry(entry.getValue(), entry.getKey()));
+  }
+
+  static <A, B> boolean reversed(java.util.function.Predicate<? super java.util.Map.Entry<A, B>> test, A key, B value) {
+    var predicate = inverse(test);
+    return predicate.test(java.util.Map.entry(value, key));
+  }
+
   static <E, K extends E> java.util.TreeSet<K> sorted(java.util.Comparator<E> order) {
     return new java.util.TreeSet<>(order);
   }
@@ -67,6 +77,7 @@ class Inferred {
   }
 
   static int run() {
+    assert reversed(entry -> entry.getValue().length() == entry.getKey(), 3, "abc");
     assert keys(String.CASE_INSENSITIVE_ORDER).add("value");
     assert copied(List.of("item")).equals("item");
     Integer[] ints = {7};
