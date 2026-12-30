@@ -214,9 +214,7 @@ priv fn function_applicable(mut symbols: Symbols, mut path: classpath.ClassPath,
     for id in info.results {
         let value = expression(trees, id)
         if value.ty == ERROR { continue }
-        if fits(value, result) || convertible(mut symbols, mut path, value.ty, result)? || boxing_conversion(mut symbols, mut path, value.ty, result)? { continue }
-        if reference(result) && fits(value, unboxed(symbols.names, result)) { continue }
-        return false
+        if assignment_conversion(mut symbols, mut path, value, result)? is .Invalid { return false }
     }
     true
 }

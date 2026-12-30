@@ -163,7 +163,7 @@ priv fn parse_binary_expression(mut p: Parser, minimum_precedence: u8) -> Comple
                     token_set([.Semicolon, .RParen, .RBracket, .RBrace, .Comma, .Colon, .Question, .Arrow])
                 )
             } else {
-                parse_reference_type(mut p)
+                parse_test_type(mut p)
             }
         } else {
             let _ = parse_binary_expression(mut p, precedence + 1)

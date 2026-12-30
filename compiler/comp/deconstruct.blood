@@ -171,7 +171,7 @@ priv fn unroll_record(mut symbols: Symbols, mut path: classpath.ClassPath, mut t
         let v = child.variable
         let at = Position { file: v.pos.file, offset: v.type_offset }
         if source != target {
-            check_instanceof(mut symbols, mut path, mut log, at, source, target)?
+            check_pattern_cast(mut symbols, mut path, mut log, at, source, target)?
         }
         if !child.unnamed && child.record.is_none() {
             if !names.insert(v.name) { log.error(v.pos, "match.binding.exists", "illegal attempt to redefine an existing match binding") }

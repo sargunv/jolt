@@ -44,9 +44,11 @@ priv fn parse_class_type(mut p: Parser) {
     p.reduce(start, .Bogus)
 }
 
-priv fn parse_reference_type(mut p: Parser) {
+// The compiler checks primitive patterns at attribution, where it
+// also knows the operand type and the types of record components.
+priv fn parse_test_type(mut p: Parser) {
     let ty = parse_type(mut p)
-    if ty.kind == .PrimitiveType {
+    if ty.kind == .PrimitiveType && p.mode != .Compiler {
         p.error_expected("expected reference type")
         p.reduce(ty.first, .Bogus)
     }

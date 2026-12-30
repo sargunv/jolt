@@ -53,6 +53,19 @@ class Switches {
     };
   }
 
+  static int grouped(Object value) {
+    switch (value) {
+      case String _:
+      case Integer _:
+        return 1;
+      case null:
+      case Double _:
+        return 2;
+      default:
+        return 3;
+    }
+  }
+
   static int guarded(Object value, Object prefix) {
     return switch (value) {
       case null -> -1;

@@ -260,22 +260,40 @@ priv fn unchecked_conversion(mut symbols: Symbols, mut path: classpath.ClassPath
     site != ERROR && site.form == 0
 }
 
+// JLS 5.2. Checking a constant case label or a speculative lambda
+// result must not insert conversions into the expression tree.
+priv enum AssignmentConversion { Direct, BoxOrUnbox, NarrowAndBox(Type), Invalid }
+
+priv fn assignment_conversion(mut symbols: Symbols, mut path: classpath.ClassPath, expr: Expr, to: Type)
+    -> AssignmentConversion needs { std.sys.Fs } fails { classpath.Error } {
+    if convertible(mut symbols, mut path, expr.ty, to)? || fits(expr, to) { return .Direct }
+    if boxing_conversion(mut symbols, mut path, expr.ty, to)? { return .BoxOrUnbox }
+    if reference(to) {
+        let primitive = unboxed(symbols.names, to)
+        if fits(expr, primitive) { return .NarrowAndBox(primitive) }
+    }
+    .Invalid
+}
+
 priv fn assignment(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols, mut path: classpath.ClassPath, id: ExprId, to: Type) -> Option<ConversionFailure>
     needs { std.sys.Fs } fails { classpath.Error } {
     let expr = expression(trees, id)
     if expr.ty == ERROR || to == ERROR { return .None }
     if expr.kind is .Type(_) {
         log.error(expr.pos, "cant.resolve.location", "expected a value")
-    } else if convertible(mut symbols, mut path, expr.ty, to)? || fits(expr, to) {
-        if unchecked_conversion(mut symbols, mut path, expr.ty, to)? { note_unchecked(mut log, expr.pos) }
-        convert_reference(mut symbols, mut path, mut trees, id, to)?
-    } else if boxing_conversion(mut symbols, mut path, expr.ty, to)? {
-        adapt(mut trees, mut symbols.names, id, to)
-    } else if reference(to) && fits(expr, unboxed(symbols.names, to)) {
-        convert(mut trees, id, unboxed(symbols.names, to))
-        box_value(mut trees, mut symbols.names, id)
-    } else {
-        return .Some(ConversionFailure { pos: expr.pos, source: expr.ty, target: to })
+        return .None
+    }
+    match assignment_conversion(mut symbols, mut path, expr, to)? {
+        .Direct => {
+            if unchecked_conversion(mut symbols, mut path, expr.ty, to)? { note_unchecked(mut log, expr.pos) }
+            convert_reference(mut symbols, mut path, mut trees, id, to)?
+        }
+        .BoxOrUnbox => adapt(mut trees, mut symbols.names, id, to)
+        .NarrowAndBox(primitive) => {
+            convert(mut trees, id, primitive)
+            box_value(mut trees, mut symbols.names, id)
+        }
+        .Invalid => return .Some(ConversionFailure { pos: expr.pos, source: expr.ty, target: to })
     }
     .None
 }

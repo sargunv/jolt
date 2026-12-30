@@ -22,9 +22,13 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Attr.java
+// OpenJDK 25.0.3: comp/Attr.java, comp/Flow.java
 
 namespace jolt_compiler
+
+priv fn both_booleans(ty: Type, seen: Set<Constant>) -> bool {
+    ty == BOOLEAN && seen.contains(.Integer(0)) && seen.contains(.Integer(1))
+}
 
 // A switch expression introduces a yield target and hides enclosing
 // break/continue targets. A statement switch only intercepts break.
@@ -33,6 +37,7 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let i = index.to_u64()
     let selector = trees.switches[i].selector
     let pos = trees.switches[i].pos
+    let selector_pos = expression_start(expression(trees, selector))
     let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, selector)?
     if source == ERROR { return false }
     let nullable = false
@@ -51,8 +56,8 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         else if integral(ty) && ty != LONG { .Integral }
         else if reference(source) { .Dynamic }
         else {
-            log.report(Diagnostic { severity: .Unsupported, position: .Some(pos), key: "jolt.unsupported", message: "switch selector type" })
-            return false
+            primitive_pattern(mut log, selector_pos)
+            .Dynamic
         }
     trees.switches[i].dispatch = dispatch
     trees.switches[i].enumeration = enumeration
@@ -79,8 +84,8 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let seen_null = false
     let fallback = false
     let total = false
-    let covered: Set<Type> = Set.new()
-    let records = RecordCoverage {}
+    let bindings: Vec<CaseBindings> = []
+    let last_total = false
     let abrupt = true
     let mixed = false
     for j in 0..trees.switches[i].cases.len() {
@@ -89,74 +94,99 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             log.error(at, "switch.mixing.case.types", "different case kinds used in the switch")
             mixed = true
         }
-        if trees.switches[i].cases[j].fallback {
-            if total { log.error(at, "unconditional.pattern.and.default", "unconditional pattern and default label") }
+        if trees.switches[i].cases[j].fallback is .Some(at) {
             if fallback { log.error(at, "duplicate.default.label", "duplicate default label") }
+            else if total { log.error(at, "unconditional.pattern.and.default", "unconditional pattern and default label") }
+            else if both_booleans(ty, seen) {
+                log.error(at, "default.and.both.boolean.values", "default and both boolean values")
+            }
             fallback = true
         }
         for k in 0..trees.switches[i].cases[j].labels.len() {
             let label = trees.switches[i].cases[j].labels[k]
+            let label_pos = expression_start(expression(trees, label))
             if expression(trees, label).kind is .Null && nullable && reference(source) {
                 if seen_null { log.error(expression(trees, label).pos, "duplicate.case.label", "duplicate case label") }
                 seen_null = true
                 continue
             }
-            let key = case_constant(mut symbols, mut path, mut trees, mut log, mut env, label, ty, enumeration)?
+            let key = case_constant(mut symbols, mut path, mut trees, mut log, mut env, label, source, enumeration)?
             let .Some(constant) = key else { continue }
-            let at = expression_start(expression(trees, label))
-            let tested = source
-            if constant is .Field(owner, _, _) {
-                let _ = enum_labels.insert(owner)
-                tested = Type { base: .Class(owner) }
-            }
-            if !seen.insert(constant) { log.error(at, "duplicate.case.label", "duplicate case label") }
-            else if dominated(mut symbols, mut path, covered, tested)? {
-                log.error(at, "pattern.dominated", "case label is dominated by a preceding case")
+            if constant is .Field(owner, _, _) { let _ = enum_labels.insert(owner) }
+            if !seen.insert(constant) {
+                let duplicate = if constant is .Field(_, _, _) { label_pos } else { at }
+                log.error(duplicate, "duplicate.case.label", "duplicate case label")
             }
         }
         let body = trees.switches[i].cases[j].body
         let locals = env.locals.len()
         let patterned = !trees.switches[i].cases[j].patterns.is_empty()
+        let current = CaseBindings { falls: !abrupt }
         if patterned {
-            let falls = !abrupt && j > 0 && !trees.switches[i].cases[j - 1].rule && body.start != body.limit
-            if attr_case(mut symbols, mut path, mut trees, mut log, mut env, i, j, source, mut covered, fallback, falls, mut records)? {
-                total = true
-                if j + 1 == trees.switches[i].cases.len() { trees.switches[i].cases[j].fallback = true }
+            attr_case(mut symbols, mut path, mut trees, mut log, mut env, i, j, source, mut current)?
+            if trees.switches[i].cases[j].user_guard.is_none() {
+                for pattern in trees.switches[i].cases[j].patterns {
+                    if pattern.record.is_some() || !pattern_covers(mut symbols, mut path, source, pattern.variable.ty)? { continue }
+                    let where = pattern_position(pattern)
+                    if total { log.error(where, "duplicate.unconditional.pattern", "duplicate unconditional pattern") }
+                    else if fallback { log.error(where, "unconditional.pattern.and.default", "unconditional pattern and default label") }
+                    else if both_booleans(ty, seen) {
+                        log.error(where, "unconditional.pattern.and.both.boolean.values", "unconditional pattern and both boolean values")
+                    }
+                    total = true
+                    last_total = j + 1 == trees.switches[i].cases.len()
+                }
             }
         }
+        if patterns || nullable { bindings.push(current) }
         let shared = !trees.switches[i].cases[j].rule && !patterned
         abrupt = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body, shared)?
         if patterned { leave_locals(mut env, locals) }
         if trees.switches[i].cases[j].rule && !abrupt {
-            if value { log.error(body.end, "rule.completes.normally", "switch rule completes without yielding a value") }
+            if value { trees.liveness.error(body.end, "rule.completes.normally", "switch rule completes without yielding a value") }
             env.has_break = true
+        } else if value && !abrupt && j + 1 == trees.switches[i].cases.len() {
+            trees.liveness.error(trees.switches[i].end, "switch.expression.completes.normally", "switch expression completes without yielding a value")
         }
     }
+    let coverage = PatternCoverage {}
+    let remaining = 1048576u64
+    if patterns || nullable {
+        let cases = trees.switches[i].cases.view_of()
+        check_case_structure(mut log, trees, cases, bindings)
+        check_dominance(mut symbols, mut path, mut log, trees, cases, mut coverage, mut remaining)?
+    }
+    if last_total {
+        let last = trees.switches[i].cases.len() - 1
+        trees.switches[i].cases[last].fallback = .Some(trees.switches[i].cases[last].pos)
+    }
+    if both_booleans(ty, seen) { total = true }
     let enhanced = dispatch == .Dynamic && (!enumeration || nullable || patterns)
     if !fallback && !total && (value || enhanced) {
         for name in enum_labels.items_view() {
             let .Some(class) = symbols.classes.get_view(name) else { continue }
             if class.fields.all({ field => field.flags & ENUM == 0 || seen.contains(.Field(name, field.name, field.descriptor)) }) {
-                let _ = covered.insert(Type { base: .Class(name) })
+                let _ = coverage.types.insert(Type { base: .Class(name) })
                 if source.base == .Class(name) { total = true }
             }
         }
-        if !total && !records.by_type.is_empty() {
-            reduce_records(mut records, mut symbols, mut path, trees, mut covered)?
-            total = dominated(mut symbols, mut path, covered, source)?
+        if !total && !coverage.by_type.is_empty() {
+            reduce_records(mut coverage, mut symbols, mut path, trees, mut remaining)?
+            total = dominated(mut symbols, mut path, coverage.types, source)?
         }
-        if !total { total = sealed_coverage(mut symbols, mut path, source, covered)? }
+        if !total { total = sealed_coverage(mut symbols, mut path, source, coverage.types)? }
     }
-    if records.remaining == 0 {
+    if remaining == 0 {
         log.error(pos, "limit.patterns", "record pattern analysis exceeded its complexity limit")
         total = true
     }
     trees.switches[i].exhaustive = total
     fallback = fallback || total
-    if !value && enhanced && !fallback { log.error(pos, "not.exhaustive.statement", "switch statement does not cover all possible input values") }
+    if !value && enhanced && !fallback { trees.liveness.error(pos, "not.exhaustive.statement", "switch statement does not cover all possible input values") }
     if value {
-        if !fallback { log.error(pos, "not.exhaustive", "switch expression does not cover all possible input values") }
-        if trees.switches[i].yields.is_empty() { log.error(pos, "switch.expression.no.result.expressions", "switch expression has no result expressions") }
+        if trees.switches[i].cases.is_empty() { log.error(pos, "switch.expression.empty", "empty switch expression") }
+        else if trees.switches[i].yields.is_empty() { log.error(pos, "switch.expression.no.result.expressions", "switch expression has no result expressions") }
+        else if !fallback { trees.liveness.error(pos, "not.exhaustive", "switch expression does not cover all possible input values") }
         let values = trees.switches[i].yields.view_of()
         let result = if expected != ERROR { expected } else { switch_type(mut symbols, mut path, trees, values)? }
         // TransTypes.visitYield translates the value at its own erasure

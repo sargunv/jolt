@@ -199,23 +199,29 @@ priv fn compile_queue(mut ctx: Context, mut path: classpath.ClassPath, mut files
     }
 }
 
+priv fn report_flow(mut log: Diagnostics, move pending: Diagnostics) {
+    for message in move pending.messages { log.report(move message) }
+    if pending.errors > MAX_DIAGNOSTICS { log.errors += pending.errors - MAX_DIAGNOSTICS }
+    if pending.warnings > MAX_DIAGNOSTICS { log.warnings += pending.warnings - MAX_DIAGNOSTICS }
+}
+
 priv fn analyze(mut ctx: Context, mut path: classpath.ClassPath, nest: Nest, mut helpers: Map<u64, EnumMaps>)
     needs { std.sys.Fs } fails { classpath.Error } {
     let root = nest.root
     let start = nest.start
     ctx.trees.captures.clear()
-    ctx.trees.missing_returns.clear()
     ctx.trees.interface_assertion = .None
     ctx.trees.enum_switches.clear()
     ctx.trees.maker_pos = Position { file: ctx.classes[root].pos.file, offset: 0 }
     ctx.symbols.nests.access_number = 0
     attribute(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, ctx.classes, root)?
-    // Exception analysis runs after definite assignment. Keep
-    // its diagnostics only for roots that reach the flow phase.
+    // Only roots that complete attribution reach Flow. Liveness
+    // precedes definite assignment, exception analysis follows it.
+    let liveness = std.mem.replace(mut ctx.trees.liveness, Diagnostics {})
     let exceptions = std.mem.replace(mut ctx.trees.exceptions, Diagnostics {})
     let first = root + 1
     if ctx.log.errors != 0 { return }
-    for pos in ctx.trees.missing_returns { ctx.log.error(pos, "missing.ret.stmt", "missing return statement") }
+    report_flow(mut ctx.log, move liveness)
     translate_bridges(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.classes, nest)?
     let facts = FlowFacts {}
     for i in start..first {
@@ -228,9 +234,7 @@ priv fn analyze(mut ctx: Context, mut path: classpath.ClassPath, nest: Nest, mut
         let .Some(class) = ctx.symbols.classes.get_view(decl.binary) else { continue }
         flow(mut ctx.log, mut facts, ctx.symbols, ctx.trees, decl, class)
     }
-    for message in move exceptions.messages { ctx.log.report(move message) }
-    if exceptions.errors > MAX_DIAGNOSTICS { ctx.log.errors += exceptions.errors - MAX_DIAGNOSTICS }
-    if exceptions.warnings > MAX_DIAGNOSTICS { ctx.log.warnings += exceptions.warnings - MAX_DIAGNOSTICS }
+    report_flow(mut ctx.log, move exceptions)
     check_captures(mut ctx.log, ctx.symbols.names, ctx.trees.captures, facts.reassigned)
     // A flow error anywhere in a nest suppresses every class file
     // for that top-level declaration.

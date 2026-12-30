@@ -633,6 +633,7 @@ priv fn parse_switch_label(mut p: Parser) {
     let saw_any_item = false
     let saw_case_item = false
     let previous_was_pattern = false
+    let allow_default = false
     let guard = std.u64.MAX
     while !(p.current() is .Colon | .Arrow) && p.advance_loop(mut guard)
     {
@@ -647,16 +648,22 @@ priv fn parse_switch_label(mut p: Parser) {
         } else if p.at_contextual("when") && saw_case_item {
             break
         } else if pattern_start(p) is .Some(pattern_start) {
+            allow_default = false
             let case_pattern = p.pending
             parse_pattern_until(mut p, pattern_start, token_set([.Comma, .Colon, .Arrow]))
             p.reduce(case_pattern, .CasePattern)
             saw_case_item = true
             previous_was_pattern = true
         } else if p.at(.DefaultKw) {
+            if p.mode == .Compiler && !allow_default {
+                p.error("invalid_switch_default", "default may only follow a null label")
+            }
+            allow_default = false
             p.bump()
             saw_case_item = true
             previous_was_pattern = false
         } else {
+            allow_default = p.at(.NullLiteral) && p.nth(1) == .Comma
             parse_case_constant(mut p)
             saw_case_item = true
             previous_was_pattern = false

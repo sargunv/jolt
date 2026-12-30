@@ -61,6 +61,8 @@ priv fn integral(t: Type) -> bool {
 
 priv fn numeric(t: Type) -> bool { integral(t) || t == FLOAT || t == DOUBLE }
 
+priv fn primitive(ty: Type) -> bool { ty == BOOLEAN || numeric(ty) }
+
 priv fn promote(a: Type, b: Type) -> Type {
     if a == DOUBLE || b == DOUBLE { return DOUBLE }
     if a == FLOAT || b == FLOAT { return FLOAT }

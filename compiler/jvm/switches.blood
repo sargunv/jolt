@@ -96,7 +96,7 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
             let target = p.variable.ty
             let name = if target.rank > 0 { field_descriptor(mut names, target) }
                 else if target.base is .Class(binary) { binary } else { fail .Code }
-            if !tree.cases[i].fallback { keys.push((labels.len().to_i32(), i)) }
+            if tree.cases[i].fallback.is_none() { keys.push((labels.len().to_i32(), i)) }
             labels.push(.Class(name))
         }
         for label in tree.cases[i].labels {
@@ -170,13 +170,13 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
     let mapping = code.mapping.changes.len()
     let abrupt = true
     let first_arm = code.instructions.len()
-    let synthetic = tree.exhaustive && !tree.cases.any({ arm => arm.fallback })
+    let synthetic = tree.exhaustive && !tree.cases.any({ arm => arm.fallback.is_some() })
     let retried = false
     let ordinal = 0u32
     if synthetic { match_error(mut code, mut pool, mut names)? }
     for i in 0..tree.cases.len() {
         let arm = tree.cases[i]
-        if arm.fallback { fallback = i }
+        if arm.fallback.is_some() { fallback = i }
         offsets.push((code.instructions.len() - table.pc).to_u32())
         if shared.skipped.contains(i) { continue }
         for j in 0..entry.len() { code.locals[j] = entry[j] }

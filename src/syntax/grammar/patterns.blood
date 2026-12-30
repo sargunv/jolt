@@ -18,7 +18,7 @@ priv fn parse_pattern_until(mut p: Parser, start: PatternStart, stops: TokenSet)
     }
 }
 
-/// The type of a type pattern outside a record pattern: a reference type.
+/// The type of a type pattern outside a record pattern.
 priv fn parse_pattern_type(mut p: Parser) {
     if p.at_contextual("var") && p.nth(1) != .Dot {
         let bogus_type = p.pending
@@ -26,7 +26,7 @@ priv fn parse_pattern_type(mut p: Parser) {
         p.bump()
         p.reduce(bogus_type, .Bogus)
     } else {
-        parse_reference_type(mut p)
+        parse_test_type(mut p)
     }
 }
 

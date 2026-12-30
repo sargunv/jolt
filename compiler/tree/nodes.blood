@@ -271,7 +271,7 @@ priv struct Case {
     priv guard: Option<ExprId> = .None
     priv pos: Position
     priv labels: Vec<ExprId> = []
-    priv fallback: bool = false
+    priv fallback: Option<Position> = .None
     priv rule: bool
     priv body: Block
 }
@@ -417,7 +417,7 @@ priv struct Trees {
     priv enclosing_reads: Map<Name, Vec<(Name, Position)>> = Map.new()
     priv captures: Vec<CaptureUse> = []
     priv exceptions: Diagnostics = Diagnostics {}
-    priv missing_returns: Vec<Position> = []
+    priv liveness: Diagnostics = Diagnostics {}
     priv lambdas: Vec<Lambda> = []
     priv checked_lambdas: Map<u32, CheckedLambda> = Map.new()
     priv closures: Vec<Closure> = []

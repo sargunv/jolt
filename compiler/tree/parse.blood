@@ -140,6 +140,8 @@ priv fn Parser.syntax_error(p: Parser, mut log: Diagnostics, d: jolt.Diagnostic)
     }
     let key = match d.code {
         "java.parse.invalid_statement_expression" => "not.stmt"
+        "java.parse.invalid_switch_guard" => "guard.not.allowed"
+        "java.parse.invalid_switch_default" => "default.label.not.allowed"
         "java.lex.unterminated_block_comment" => "unclosed.comment"
         "java.lex.unterminated_character_literal" => "unclosed.char.lit"
         "java.lex.unterminated_string_literal" => "unclosed.str.lit"
@@ -889,7 +891,10 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             let value = p.expr(mut ctx, t.child(item, .Expression))
             if t.kind(target) is .TypePattern | .RecordPattern {
                 let pattern = p.pattern(mut ctx, target)
-                if pattern.unnamed { return add_expr(mut ctx.trees, Expr { pos, kind: .InstanceOf(value, pattern.variable.ty) }) }
+                if pattern.unnamed {
+                    let at = Position { file: pos.file, offset: pattern.variable.type_offset }
+                    return add_expr(mut ctx.trees, Expr { pos: at, kind: .InstanceOf(value, pattern.variable.ty) })
+                }
                 let index = ctx.trees.patterns.len().to_u32()
                 ctx.trees.patterns.push(pattern)
                 return add_expr(mut ctx.trees, Expr { pos, kind: .Match(value, index) })
@@ -1474,7 +1479,7 @@ priv fn Parser.constructor_body(p: Parser, mut ctx: Context, item: jolt.Element,
 
 priv fn Parser.case_label(p: Parser, mut ctx: Context, mut arm: Case, label: jolt.Element) {
     let t = p.tree
-    if t.kind(t.child(label, .Keyword)) == .DefaultKw { arm.fallback = true }
+    if t.kind(t.child(label, .Keyword)) == .DefaultKw { arm.fallback = .Some(arm.pos) }
     let guard = t.child(label, .Guard)
     if guard != .Empty { arm.guard = .Some(p.expr(mut ctx, t.child(guard, .Condition))) }
     let (a, b) = t.bounds(t.child(label, .Items))
@@ -1490,7 +1495,7 @@ priv fn Parser.case_label(p: Parser, mut ctx: Context, mut arm: Case, label: jol
                 let pattern = t.child(item, .Pattern)
                 arm.patterns.push(p.pattern(mut ctx, pattern))
             }
-            .DefaultKw => arm.fallback = true
+            .DefaultKw => arm.fallback = .Some(p.position(item))
             .Comma => {}
             _ => p.unsupported(mut ctx.log, item)
         }
@@ -1501,6 +1506,8 @@ priv fn Parser.switch_tree(p: Parser, mut ctx: Context, item: jolt.Element, valu
     let t = p.tree
     let before = ctx.trees.tries.len()
     let selector = p.expr(mut ctx, t.child(item, .Selector))
+    // javac includes the required parentheses in the selector tree.
+    ctx.trees.expressions[selector.index.to_u64()].start = p.position(t.child(item, .OpenParen)).offset
     // DeferredAttr.SwitchExpressionScanner needs every result, including
     // yields inside loops, try blocks and statement switches. Collect
     // them as we build the tree. A nested expression owns its own list.
@@ -1537,9 +1544,10 @@ priv fn Parser.switch_tree(p: Parser, mut ctx: Context, item: jolt.Element, valu
             for j in start..end {
                 let label = t.slots[j].child
                 if t.kind(label) != .SwitchLabel { continue }
-                // Trailing labels have no shared statements. Each pattern
-                // introduces an independent scope, even with an empty body.
-                if j > start && body.start == body.limit {
+                // JavacParser.switchBlockStatementGroup gives each
+                // colon label its own case. Only the last has statements.
+                if j > start {
+                    arm.body.limit = arm.body.start
                     tree.cases.push(move arm)
                     arm = Case { pos: p.position(label), rule, body }
                 }

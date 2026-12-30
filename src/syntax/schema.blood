@@ -245,7 +245,7 @@ priv fn is_object_creation_type_syntax(kind: Kind) -> bool {
 }
 
 priv fn is_instanceof_target_syntax(kind: Kind) -> bool {
-    kind is .ClassType | .ArrayType | .TypePattern | .RecordPattern | .Bogus
+    kind is .PrimitiveType | .ClassType | .ArrayType | .TypePattern | .RecordPattern | .Bogus
 }
 
 priv fn is_type(kind: Kind) -> bool {

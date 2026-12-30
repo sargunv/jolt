@@ -30,17 +30,19 @@ namespace jolt_compiler
 // can be dominated, but contributes nothing to this product. Limit
 // work on adversarial products of sealed hierarchies. Hitting the limit
 // cannot establish coverage.
-priv struct RecordCoverage {
+priv struct PatternCoverage {
     priv by_type: Map<Type, Vec<u32>> = Map.new()
-    priv remaining: u64 = 1048576
+    priv types: Set<Type> = Set.new()
 }
 
-priv fn covered_record(mut coverage: RecordCoverage, mut symbols: Symbols, mut path: classpath.ClassPath,
-    trees: Trees, ty: Type, record: u32) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+priv fn covers_pattern(coverage: PatternCoverage, mut symbols: Symbols, mut path: classpath.ClassPath,
+    trees: Trees, ty: Type, pattern: TypePattern, mut remaining: u64) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    if dominated(mut symbols, mut path, coverage.types, ty)? { return true }
+    let .Some(record) = pattern.record else { return false }
     let .Some(previous) = coverage.by_type.get_view(ty) else { return false }
     for other in previous {
-        if record_dominates(mut symbols, mut path, trees, other, record, mut coverage.remaining)? { return true }
-        if coverage.remaining == 0 { break }
+        if record_dominates(mut symbols, mut path, trees, other, record, mut remaining)? { return true }
+        if remaining == 0 { break }
     }
     false
 }
@@ -72,8 +74,8 @@ priv fn pattern_covers(mut symbols: Symbols, mut path: classpath.ClassPath, sour
     convertible(mut symbols, mut path, Type { base: source.base, rank: source.rank }, Type { base: target.base, rank: target.rank })?
 }
 
-priv fn reduce_records(mut coverage: RecordCoverage, mut symbols: Symbols, mut path: classpath.ClassPath,
-    trees: Trees, mut covered: Set<Type>) needs { std.sys.Fs } fails { classpath.Error } {
+priv fn reduce_records(mut coverage: PatternCoverage, mut symbols: Symbols, mut path: classpath.ClassPath,
+    trees: Trees, mut remaining: u64) needs { std.sys.Fs } fails { classpath.Error } {
     for i in 0..coverage.by_type.len() {
         let records = coverage.by_type.values_view()[i]
         let types = trees.records[records[0].to_u64()].types
@@ -82,8 +84,8 @@ priv fn reduce_records(mut coverage: RecordCoverage, mut symbols: Symbols, mut p
             let parts = trees.records[index.to_u64()].children
             if parts.len() == types.len() { rows.push(parts.clone()) }
         }
-        if covers_tuple(mut symbols, mut path, trees, types, rows, mut coverage.remaining, 0)? {
-            let _ = covered.insert(coverage.by_type.keys_view()[i])
+        if covers_tuple(mut symbols, mut path, trees, types, rows, mut remaining, 0)? {
+            let _ = coverage.types.insert(coverage.by_type.keys_view()[i])
         }
     }
 }

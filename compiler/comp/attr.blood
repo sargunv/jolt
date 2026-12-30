@@ -245,7 +245,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, target, expr.pos)?
             let value = expression(trees, operand)
             place_code_type(symbols, mut trees.annotations, expr.pos, ty)
-            check_instanceof(mut symbols, mut path, mut log, value.pos, source, ty)?
+            check_instanceof(mut symbols, mut path, mut log, value.pos, expr.pos, source, ty)?
             expr.ty = BOOLEAN
             expr.kind = .InstanceOf(erased_operand(trees, operand), ty)
         }
@@ -1158,7 +1158,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         let id = MethodId { site: decl.binary, class: class_index, index: i }
         if env.constructor { constructors.push(id) }
         if !env.thrown.is_empty() { methods.push((id, move env.thrown)) }
-        if !returns && env.result != VOID { trees.missing_returns.push(body.end) }
+        if !returns && env.result != VOID { trees.liveness.error(body.end, "missing.ret.stmt", "missing return statement") }
     }
     for shared in [true, false] {
         for (is_static, thrown) in initializers {

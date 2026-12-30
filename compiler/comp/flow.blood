@@ -597,7 +597,7 @@ priv fn Flow.switch_flow(mut f: Flow, mut log: Diagnostics, index: u32, value: b
     let fallback = f.trees.switches[i].exhaustive
     for j in 0..f.trees.switches[i].cases.len() {
         let body = f.trees.switches[i].cases[j].body
-        fallback = fallback || f.trees.switches[i].cases[j].fallback
+        fallback = fallback || f.trees.switches[i].cases[j].fallback.is_some()
         if falls { join_assignments(mut f.state, entry) } else {
             f.state = entry.clone()
             while f.state.len() < f.variables.len() { f.state.push(.Unassigned) }

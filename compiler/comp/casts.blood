@@ -340,11 +340,30 @@ priv fn checked_test(mut symbols: Symbols, mut path: classpath.ClassPath, source
     inferred != ERROR && convertible(mut symbols, mut path, inferred, Type { base: target.base, form: target.form })?
 }
 
-priv fn check_instanceof(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, pos: Position, source: Type, target: Type)
+// Attr.visitTypeTest checks the operand and the pattern independently.
+// A nested record component needs no preview feature for an exact match.
+priv fn check_instanceof(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    pos: Position, pattern: Position, source: Type, target: Type) needs { std.sys.Fs } fails { classpath.Error } {
+    if primitive(source) { primitive_pattern(mut log, pos) }
+    if primitive(target) { primitive_pattern(mut log, pattern) }
+    check_pattern_cast(mut symbols, mut path, mut log, pos, source, target, true)?
+}
+
+priv fn check_pattern_cast(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, pos: Position, source: Type, target: Type, type_test: bool = false)
     needs { std.sys.Fs } fails { classpath.Error } {
-    if source == ERROR || target == ERROR { return }
-    if !reference(source) || !possible_cast(mut symbols, mut path, source, target)? {
+    if source == ERROR || target == ERROR || source == target { return }
+    let valid = if reference(source) && reference(target) { possible_cast(mut symbols, mut path, source, target)? }
+        else if primitive(source) && primitive(target) { numeric(source) && numeric(target) }
+        else {
+            let bound = if type_variable(symbols.types, source) is .Some(index) { declared_bound(mut symbols.types, index) }
+                else { upper_bound(symbols.types, source) }
+            boxing_conversion(mut symbols, mut path, bound, target)? ||
+                primitive(target) && convertible(mut symbols, mut path, wrapper(mut symbols.names, target), bound)?
+        }
+    if !valid {
         report_conversion(mut log, symbols, ConversionFailure { pos, source, target })
+    } else if primitive(source) || primitive(target) {
+        if !type_test { primitive_pattern(mut log, pos) }
     } else if !checked_test(mut symbols, mut path, source, target)? {
         let a = type_text(symbols, source)
         let b = type_text(symbols, target)
