@@ -361,7 +361,12 @@ priv fn check_element(mut symbols: Symbols, mut path: classpath.ClassPath, mut t
         .Expression(expr) => {
             let tree = expression(trees, expr)
             if tree.kind is .ClassLiteral(target) {
-                let ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, target, tree.pos)?
+                let ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, target, expression_start(tree))?
+                if ty == ERROR { return }
+                let (actual, _) = class_literal_type(mut symbols, ty)
+                if !convertible(mut symbols, mut path, actual, expected)? {
+                    report_conversion(mut log, symbols, ConversionFailure { pos: tree.pos, source: actual, target: expected })
+                }
                 trees.annotations.values[index] = .Class(field_descriptor(mut symbols.names, ty))
                 return
             }
@@ -431,16 +436,7 @@ priv fn check_annotation_contracts(mut symbols: Symbols, mut path: classpath.Cla
     let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
     for i in 0..decl.methods.len() {
         if decl.flags & ANNOTATION != 0 {
-            // JLS 9.6.1 forbids elements matching a public or protected
-            // member of Annotation or Object, regardless of return type.
-            for owner in ["java/lang/annotation/Annotation", "java/lang/Object"] {
-                let name = symbols.names.intern(owner)
-                let .Some(base) = matching_method(symbols, name, class.methods[i]) else { continue }
-                let method = method_text(symbols, method_at(symbols.classes.values_view(), base))
-                let where = class_text(symbols, name)
-                log.error(decl.methods[i].pos, "intf.annotation.member.clash", "annotation element clashes with $method in $where", "$method, $where")
-                break
-            }
+            check_annotation_method(mut log, symbols, decl.methods[i], class, i)
         }
         let list = decl.methods[i].annotations
         if list == 0 { continue }
@@ -456,6 +452,44 @@ priv fn check_annotation_contracts(mut symbols: Symbols, mut path: classpath.Cla
             log.error(decl.methods[i].pos, "varargs.invalid.trustme.anno", "invalid SafeVarargs annotation on $text",
                 "java.lang.SafeVarargs, (compiler.misc.varargs.trustme.on.$reason: $text)")
         }
+    }
+}
+
+// JLS 9.6.1 allows a single dimension of any valid element type.
+priv fn annotation_element_type(symbols: Symbols, ty: Type) -> bool {
+    if ty.rank > 1 || type_variable(symbols.types, ty).is_some() { return false }
+    let .Class(name) = ty.base else { return ty.base != .Void }
+    let text = symbols.names.text(name)
+    text == "java/lang/String" || text == "java/lang/Class" ||
+        (symbols.classes.get_view(name) is .Some(class) && class.flags & (ENUM | ANNOTATION) != 0)
+}
+
+priv fn check_annotation_method(mut log: Diagnostics, symbols: Symbols, decl: MethodDecl, owner: ClassSymbol, index: u64) {
+    let method = owner.methods[index]
+    if !decl.params.is_empty() {
+        log.error(decl.params[0].pos, "intf.annotation.members.cant.have.params", "annotation elements cannot have parameters")
+    }
+    if !decl.exceptions.is_empty() {
+        log.error(decl.exceptions[0].pos, "throws.not.allowed.in.intf.annotation", "annotation elements cannot have throws clauses")
+    }
+    if decl.type_params.start != decl.type_params.end {
+        let pos = symbols.types.variables[decl.type_params.start.to_u64()].pos
+        log.error(pos, "intf.annotation.members.cant.have.type.params", "annotation elements cannot have type parameters")
+    }
+    if method.result != ERROR && !annotation_element_type(symbols, method.result) {
+        let pos = Position { file: decl.pos.file, offset: decl.result_offset }
+        log.error(pos, "invalid.annotation.member.type", "invalid type for annotation element")
+    }
+    // An annotation interface extends Annotation, whose only other
+    // inherited methods are declared by Object.
+    let .Some(object) = owner.parent else { return }
+    if owner.interfaces.is_empty() { return }
+    for name in [owner.interfaces[0], object] {
+        let .Some(base) = matching_method(symbols, name, method) else { continue }
+        let signature = method_text(symbols, method_at(symbols.classes.values_view(), base))
+        let where = class_text(symbols, name)
+        log.error(decl.pos, "intf.annotation.member.clash", "annotation element clashes with $signature in $where", "$signature, $where")
+        break
     }
 }
 

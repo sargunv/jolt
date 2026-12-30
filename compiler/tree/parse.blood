@@ -552,7 +552,8 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
                     let text = p.type_name(target, mut ctx.symbols.names)
                     p.named_type(mut ctx, target, text, 0)
                 }
-            .ClassLiteral(p.dimensions(mut ctx.log, ty, item))
+            let kind = ExprKind.ClassLiteral(p.dimensions(mut ctx.log, ty, item))
+            return add_expr(mut ctx.trees, Expr { pos: p.position(t.child(item, .Dot)), kind })
         }
         .MethodReferenceExpression => {
             let qualifier = t.child(item, .Receiver)
@@ -1003,7 +1004,8 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
         annotations: p.annotations(mut ctx, item)
         type_params
         pos: p.position(token)
-        result_offset: p.type_position(result_node).offset
+        result_offset: if element && t.kind(result_node) == .ArrayType { p.position(t.child(result_node, .Dimensions)).offset }
+            else { p.type_position(result_node).offset }
         name
         flags
         result: VOID

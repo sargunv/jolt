@@ -113,18 +113,15 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     }
     match expr.kind {
         .ClassLiteral(ty) => {
-            let target = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, ty, expr.pos)?
-            if target == ERROR { return ERROR }
+            let before = log.errors
+            let target = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, ty, expression_start(expr))?
+            if target == ERROR || log.errors != before { return ERROR }
             if type_variable(symbols.types, target).is_some() {
                 log.error(expr.pos, "type.var.cant.be.deref", "cannot select from a type variable")
                 return ERROR
             }
-            let class = symbols.names.intern("java/lang/Class")
-            let arg = if reference(target) { target }
-                else if target == VOID { Type { base: .Class(symbols.names.intern("java/lang/Void")) } }
-                else { wrapper(mut symbols.names, target) }
-            let form = intern_form(mut symbols.types, .Applied(ERROR, [arg]))
-            expr.ty = Type { base: .Class(class), form }
+            let (ty, arg) = class_literal_type(mut symbols, target)
+            expr.ty = ty
             if target.rank != 0 { expr.kind = .Literal(.Class(field_descriptor(mut symbols.names, target))) }
             else if target.base is .Class(owner) { expr.kind = .Literal(.Class(owner)) }
             else {
@@ -1301,6 +1298,17 @@ priv fn infer_local(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     if ty != VOID && ty.base != .Null { return project_type(mut symbols, ty) }
     inference_error(mut log, symbols.names, v.pos, v.name, if ty == VOID { "cant.infer.void" } else { "cant.infer.null" })
     ERROR
+}
+
+// JLS 15.8.2. The expression type uses the boxed argument, while the
+// class constant (including an annotation value) names the original type.
+priv fn class_literal_type(mut symbols: Symbols, target: Type) -> (Type, Type) {
+    let class = symbols.names.intern("java/lang/Class")
+    let arg = if reference(target) { target }
+        else if target == VOID { Type { base: .Class(symbols.names.intern("java/lang/Void")) } }
+        else { wrapper(mut symbols.names, target) }
+    let form = intern_form(mut symbols.types, .Applied(ERROR, [arg]))
+    (Type { base: .Class(class), form }, arg)
 }
 
 // JLS 15.12.2.6. The return type of Object.getClass is
