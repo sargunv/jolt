@@ -763,7 +763,9 @@ priv fn attr_select(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     }
     if find_field(mut symbols, mut path, mut log, owner, name, expr.pos, .Some(env.owner), site, expression(trees, receiver).kind is .Super(_))? is .Some(lookup) {
         let field = lookup.field
-        check_site(mut log, symbols, env.owner, owner, field.owner, expr.pos, symbols.names.text(name))
+        if inaccessible_class(mut symbols, mut path, env.owner, owner, expr.pos)?.is_some() {
+            site_access_error(mut log, symbols, field.owner, expr.pos, symbols.names.text(name))
+        }
         if self_write && env.early && (!qualified_this || owner == env.owner) {
             check_field_access(mut log, symbols.names, env, field, expr.pos, true, qualified_this)
         }

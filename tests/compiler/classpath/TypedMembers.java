@@ -2,7 +2,13 @@ import api.Container;
 import java.util.List;
 
 class TypedMembers {
-  static class Strings extends Container<String> {}
+  static class Strings extends Container<String> {
+    static class CountingReader extends Reader {
+      int next() { return super.read() + 1; }
+    }
+
+    int total() { return reader().count + reader().read(); }
+  }
 
   Container<String>.Item current, history[];
 

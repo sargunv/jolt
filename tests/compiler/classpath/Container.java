@@ -3,6 +3,13 @@ package api;
 import java.util.List;
 
 public class Container<T> {
+  protected static class Reader {
+    public int count;
+    public int read() { return count; }
+  }
+
+  public Reader reader() { return new Reader(); }
+
   public static class Base<E> {
     public E inherited;
   }

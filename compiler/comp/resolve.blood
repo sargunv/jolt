@@ -91,9 +91,7 @@ priv fn class_text(symbols: Symbols, owner: Name) -> str {
     symbols.names.text(owner).to_owned().replace("/", ".")
 }
 
-priv fn check_site(mut log: Diagnostics, symbols: Symbols, caller: Name, site: Name, owner: Name, pos: Position, member: view str) {
-    let .Some(class) = symbols.classes.get_view(site) else { return }
-    if accessible(symbols, caller, site, class.flags) { return }
+priv fn site_access_error(mut log: Diagnostics, symbols: Symbols, owner: Name, pos: Position, member: view str) {
     let where = class_text(symbols, owner)
     log.error(pos, "not.def.access.class.intf.cant.access", "$member is defined in an inaccessible class or interface", "$member, $where")
 }
@@ -217,25 +215,27 @@ priv fn accessible(symbols: Symbols, caller: Name, owner: Name, flags: u16) -> b
     a[0..a.rfind("/") ?? 0] == b[0..b.rfind("/") ?? 0]
 }
 
-// Class accessibility is checked for explicit names, inferred functional
-// signatures and the target of a cast inserted by erasure (JLS 6.6.1).
-priv fn check_class_access(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
-    caller: Name, binary: Name, pos: Position) -> bool needs { std.sys.Fs } fails { classpath.Error } {
-    let flags = if symbols.nests.inner.lookup(binary) is .Some(member) {
-        // TypeEnter attributes a top-level class header in its outer
-        // scope. Its package belongs to the compilation unit, even when
-        // there is no enclosing class from which to derive one.
-        if member.local || import_accessible(symbols, pos.file.to_u64(), member.owner, member.flags) { return true }
+// Resolve.isAccessible applies the same type check to a named class
+// and the receiver of a member selection. For nested types the access
+// flags and declaring class come from InnerClasses (JLS 6.6.1).
+priv fn inaccessible_class(mut symbols: Symbols, mut path: classpath.ClassPath,
+    caller: Name, binary: Name, pos: Position) -> Option<u16> needs { std.sys.Fs } fails { classpath.Error } {
+    if symbols.nests.inner.lookup(binary) is .Some(member) {
+        if member.local || import_accessible(symbols, pos.file.to_u64(), member.owner, member.flags) { return .None }
         let parent = member.owner
         let flags = member.flags
-        if flags & PRIVATE != 0 && nest_host(symbols.nests, caller) == nest_host(symbols.nests, parent) { return true }
-        if flags & PROTECTED != 0 && protected_scope(mut symbols, mut path, caller, parent, parent, flags | STATIC)?.is_some() { return true }
-        flags
-    } else {
-        let .Some(class) = symbols.classes.get_view(binary) else { return true }
-        if import_accessible(symbols, pos.file.to_u64(), binary, class.flags) { return true }
-        class.flags
+        if flags & PRIVATE != 0 && nest_host(symbols.nests, caller) == nest_host(symbols.nests, parent) { return .None }
+        if flags & PROTECTED != 0 && protected_scope(mut symbols, mut path, caller, parent, parent, flags | STATIC)?.is_some() { return .None }
+        return .Some(flags)
     }
+    // A top-level header has a compilation unit but no enclosing class.
+    let .Some(class) = symbols.classes.get_view(binary) else { return .None }
+    if import_accessible(symbols, pos.file.to_u64(), binary, class.flags) { .None } else { .Some(class.flags) }
+}
+
+priv fn check_class_access(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    caller: Name, binary: Name, pos: Position) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    let .Some(flags) = inaccessible_class(mut symbols, mut path, caller, binary, pos)? else { return true }
     class_access_error(mut log, symbols, binary, pos, flags)
     false
 }
@@ -830,11 +830,12 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             method_at(symbols.classes.values_view(), chosen).params.any({ ty => ty.form != 0 }) { note_unchecked(mut log, pos) }
     }
     check_method_use(mut log, symbols, pos, caller, chosen)
+    if inaccessible_class(mut symbols, mut path, caller, chosen.site, pos)?.is_some() {
+        let method = method_at(symbols.classes.values_view(), chosen)
+        site_access_error(mut log, symbols, symbols.classes.keys_view()[chosen.class], pos, method_text(symbols, method))
+    }
     let method = method_at(symbols.classes.values_view(), chosen)
     let .Some(site) = symbols.classes.get_view(chosen.site) else { return .None }
-    if !accessible(symbols, caller, chosen.site, site.flags) {
-        check_site(mut log, symbols, caller, chosen.site, symbols.classes.keys_view()[chosen.class], pos, method_text(symbols, method))
-    }
     let packed = if expanded && !polymorphic { pack_arguments(mut symbols.names, mut trees, pos, candidates[winner].ty, args) } else { args }
     let thrown: Vec<Type> = if suspend { [] } else { std.mem.take(mut candidates[winner].ty.thrown) }
     let partial = std.mem.replace(mut candidates[winner].partial, .None)
