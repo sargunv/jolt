@@ -70,7 +70,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: code/Types.java, comp/Infer.java, comp/Check.java
+// OpenJDK 25.0.3: code/Types.java, comp/Infer.java, comp/Check.java, code/Type.java
 
 namespace jolt_compiler
 
@@ -92,7 +92,11 @@ priv fn bind_arguments(mut bindings: Bindings, params: Parameters, args: [Type])
 }
 
 priv fn substitute(mut types: Types, bindings: Bindings, ty: Type) -> Type {
-    if ty.form == 0 || bindings.values.is_empty() { return ty }
+    if ty.form == 0 { return ty }
+    // JLS 4.8 erases the entire member type, including parameterized
+    // types which mention none of the declaring class's variables.
+    if bindings.raw { return Type { base: ty.base, rank: ty.rank } }
+    if bindings.values.is_empty() { return ty }
     let result = ty
     match generic(types, ty) {
         .Capture(_, _) => return ty
@@ -165,41 +169,67 @@ priv fn self_type(mut symbols: Symbols, owner: Name) -> Type {
     ty
 }
 
-priv fn bind_site(symbols: Symbols, mut bindings: Bindings, site: Type) {
-    let ty = site
-    while ty.base is .Class(name) {
+// Type.allparams includes enclosing classes up to a static boundary.
+priv fn parameterized(types: Types, ty: Type) -> bool {
+    let site = ty
+    while site.form != 0 && generic(types, site) is .Applied(outer, args) {
+        if !args.is_empty() { return true }
+        site = outer
+    }
+    false
+}
+
+priv fn generic_declaration(symbols: Symbols, owner: Name) -> bool {
+    let name = owner
+    for _ in 0..symbols.nests.inner.len() + 1 {
         let params = applied_parameters(symbols, name)
-        if type_arguments(symbols.types, ty) is .Some(args) { bind_arguments(mut bindings, params, args) }
-        else if params.start != params.end {
-            bindings.raw = true
-            for index in params.start..params.end {
-                let erasure = symbols.types.variables[index.to_u64()].erasure
-                bindings.values.insert(index, Type { base: .Class(erasure) })
-            }
-        }
+        if params.start != params.end { return true }
+        let .Some(inner) = symbols.nests.inner.lookup(name) else { break }
+        if inner.local || inner.flags & STATIC != 0 { break }
+        name = inner.owner
+    }
+    false
+}
+
+priv fn bind_site(symbols: Symbols, mut bindings: Bindings, site: Type) {
+    let .Class(owner) = site.base else { return }
+    if !parameterized(symbols.types, site) {
+        bindings.raw = generic_declaration(symbols, owner) && !is_diamond(symbols, site)
+        return
+    }
+    let ty = site
+    while ty.base is .Class(name) && type_arguments(symbols.types, ty) is .Some(args) {
+        bind_arguments(mut bindings, applied_parameters(symbols, name), args)
         ty = enclosing_argument(symbols.types, ty)
     }
 }
 
+// Types.memberType / asOuterSuper. Capture a variable's upper bound
+// before lookup. An intersection can also inherit wildcard arguments
+// through its component types, so capture the projected base there.
 priv fn member_bindings(mut symbols: Symbols, mut path: classpath.ClassPath, site: Type, owner: Name) -> Bindings
     needs { std.sys.Fs } fails { classpath.Error } {
     let bindings = Bindings {}
-    let params = applied_parameters(symbols, owner)
-    if params.start != params.end || enclosing_type(symbols.nests, owner).is_some() {
-        // Attr.visitSelect applies capture after following the receiver's
-        // type-variable bounds. A member of a wildcard-parameterized
-        // bound has fresh arguments even on the left of an assignment.
-        let receiver = site
-        for _ in 0..symbols.types.variables.len() + 1 {
-            receiver = upper_bound(symbols.types, receiver)
-            let .Some(index) = type_variable(symbols.types, receiver) else { break }
-            receiver = declared_bound(mut symbols.types, index)
+    if !generic_declaration(symbols, owner) { return bindings }
+    let receiver = skip_type_vars(mut symbols.types, site)
+    if receiver != site { receiver = capture_type(mut symbols, mut path, receiver)? }
+    while receiver.base is .Class(_) {
+        let base = as_super(mut symbols, mut path, receiver, owner)?
+        if base != ERROR {
+            if compound_bounds(symbols.types, receiver).is_some() { base = capture_type(mut symbols, mut path, base)? }
+            bind_site(symbols, mut bindings, base)
+            break
         }
-        if receiver != site { receiver = capture_type(mut symbols, mut path, receiver)? }
-        let ty = as_super(mut symbols, mut path, receiver, owner)?
-        bind_site(symbols, mut bindings, ty)
+        receiver = enclosing_argument(symbols.types, receiver)
     }
     bindings
+}
+
+priv fn method_bindings(mut symbols: Symbols, mut path: classpath.ClassPath, site: Type, id: MethodId) -> Bindings
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if method_at(symbols.classes.values_view(), id).flags & STATIC != 0 { return Bindings {} }
+    let owner = symbols.classes.keys_view()[id.class]
+    member_bindings(mut symbols, mut path, site, owner)?
 }
 
 // Walk the declared supertypes with the substitutions from the previous
@@ -249,12 +279,12 @@ priv fn push_supertypes(mut symbols: Symbols, mut pending: Vec<Type>, name: Name
     let first = 0u64
     if entry.parent is .Some(parent) && entry.bases[0].base == .Class(parent) {
         let base = entry.bases[0]
-        pending.push(if bindings.raw { Type { base: base.base } } else { substitute(mut symbols.types, bindings, base) })
+        pending.push(substitute(mut symbols.types, bindings, base))
         first = 1
     }
     for i in first..count {
         let base = entry.bases[count - 1 - i + first]
-        pending.push(if bindings.raw { Type { base: base.base } } else { substitute(mut symbols.types, bindings, base) })
+        pending.push(substitute(mut symbols.types, bindings, base))
     }
 }
 
@@ -489,19 +519,11 @@ priv fn apply_solution(mut types: Types, mut ty: MethodType, solution: Bindings)
 
 priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: MethodId, call: CallSite, actual: [Type], kinds: [ArgumentKind] = [], expanded: bool = false, target: Type = ERROR, merged: Option<Vec<Type>> = .None) -> Candidate
     needs { std.sys.Fs } fails { classpath.Error } {
-    let owner = symbols.classes.keys_view()[id.class]
-    let bindings = member_bindings(mut symbols, mut path, call.receiver, owner)?
+    let bindings = method_bindings(mut symbols, mut path, call.receiver, id)?
     let method = method_at(symbols.classes.values_view(), id)
     let params = method.type_params
-    // JLS 4.8. The entire instance method type is erased on a raw
-    // receiver, including its own type parameters.
-    if bindings.raw && method.flags & STATIC == 0 {
-        let erased: Vec<Type> = []
-        for ty in method.params { erased.push(Type { base: ty.base, rank: ty.rank }) }
-        let result = Type { base: method.result.base, rank: method.result.rank }
-        let thrown: Vec<Type> = []
-        for name in method.exceptions { thrown.push(Type { base: .Class(name) }) }
-        return Candidate { id, raw: true, ty: MethodType { params: move erased, result, thrown: move thrown } }
+    if bindings.raw {
+        return Candidate { id, raw: true, ty: instantiate(mut symbols.types, method, bindings) }
     }
     let diamond = is_diamond(symbols, call.receiver)
     let implicit = call.explicit.is_empty()

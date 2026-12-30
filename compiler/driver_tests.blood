@@ -100,6 +100,21 @@ test "a class path package does not expose hidden platform classes" {
     }
 }
 
+test "raw member types include the type parameters of enclosing classes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = "tests/compiler/classpath"
+        let build = std.sys.command("javac")
+        build.args = ["-proc:none", "-d", dir.path(), "$root/Container.java"]
+        let _ = std.sys.Process.run(build)?
+        for (client, valid) in [("RawMembers", false), ("TypedMembers", true)] {
+            check_diagnostics(["$root/Container.java", "$root/$client.java"], valid)?
+            check_diagnostics(["$root/$client.java"], valid, .Some(dir.path()))?
+        }
+    }
+}
+
 test "module descriptors resolve transitive imports and check service factories" {
     provide { std.sys.Host } {
         let dir = "tests/compiler/modules"

@@ -30,12 +30,11 @@ namespace jolt_compiler
 // variables are substituted here, even for an explicit method type witness.
 priv fn diagnostic_parameters(mut symbols: Symbols, mut path: classpath.ClassPath, receiver: Type, entry: Candidate) -> Vec<Type>
     needs { std.sys.Fs } fails { classpath.Error } {
-    let owner = symbols.classes.keys_view()[entry.id.class]
     let params: Vec<Type> = []
     if entry.raw {
         for ty in entry.ty.params { params.push(ty) }
     } else {
-        let bindings = member_bindings(mut symbols, mut path, receiver, owner)?
+        let bindings = method_bindings(mut symbols, mut path, receiver, entry.id)?
         for ty in method_at(symbols.classes.values_view(), entry.id).params {
             params.push(substitute(mut symbols.types, bindings, ty))
         }

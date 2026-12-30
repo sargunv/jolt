@@ -1,0 +1,16 @@
+import api.Container;
+import java.util.List;
+
+class TypedMembers {
+  static class Strings extends Container<String> {}
+
+  String read(Strings.Item item) {
+    return item.value + item.inherited + item.echo(item.strings.get(0));
+  }
+
+  String write(Container raw, Container.Item item) {
+    item.strings = List.of(1);
+    item.value = 2;
+    return raw.identity("ok");
+  }
+}

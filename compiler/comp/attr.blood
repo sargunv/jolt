@@ -1690,8 +1690,11 @@ priv fn attr_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     }
     let ty = field.ty
     if field.ty.form != 0 {
-        let bindings = member_bindings(mut symbols, mut path, site, field.owner)?
-        ty = substitute(mut symbols.types, bindings, field.ty)
+        if field.flags & STATIC == 0 {
+            let bindings = member_bindings(mut symbols, mut path, site, field.owner)?
+            ty = substitute(mut symbols.types, bindings, field.ty)
+            if writing && bindings.raw && ty != field.ty { note_unchecked(mut log, pos) }
+        }
         if !writing {
             ty = capture_type(mut symbols, mut path, ty)?
             expr = specialized_read(mut trees, expr, ty)

@@ -294,8 +294,7 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     pos: Position, args: Arguments, call: CallSite, actual: [Type], kinds: [ArgumentKind], mut chosen: Candidate, expanded: bool) needs { std.sys.Fs } fails { classpath.Error } {
     let declared = method_at(symbols.classes.values_view(), chosen.id).type_params
     if !chosen.diamond && declared.start == declared.end { return }
-    let owner = symbols.classes.keys_view()[chosen.id.class]
-    let site = member_bindings(mut symbols, mut path, call.receiver, owner)?
+    let site = method_bindings(mut symbols, mut path, call.receiver, chosen.id)?
     let (params, open) = open_method(mut symbols, chosen.id, chosen.diamond, mut site, chosen.merged)
     let bindings = Bindings {}
     let context = inference_context(params)

@@ -127,17 +127,6 @@ priv fn method_signature(symbols: Symbols, method: MethodSymbol, thrown: [Type])
     text
 }
 
-// ClassWriter tests allparams(), including arguments on enclosing
-// classes. A type variable used as the qualifier has none of its own.
-priv fn parameterized(types: Types, ty: Type) -> bool {
-    let site = ty
-    while site.form != 0 && generic(types, site) is .Applied(outer, args) {
-        if !args.is_empty() { return true }
-        site = outer
-    }
-    false
-}
-
 priv fn class_signature(symbols: Symbols, class: ClassSymbol) -> str {
     if class.type_params.start == class.type_params.end && !class.bases.any({ t => parameterized(symbols.types, t) }) { return "" }
     let text = ""
