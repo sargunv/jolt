@@ -71,7 +71,7 @@ priv struct ClassSymbol {
     // Field indices in the order of the record header or Record attribute.
     priv components: Option<Vec<u64>> = .None
     priv serialized: Vec<SerializedSite> = []
-    priv source_file: Option<u32> = .None
+    priv source_decl: Option<u64> = .None
     priv proprietary: bool = false
     priv hidden: bool = false
     priv deprecation: Deprecation = .None

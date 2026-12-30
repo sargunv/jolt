@@ -74,7 +74,7 @@ priv fn enter(mut ctx: Context) {
             }
             ctx.symbols.classes.insert(decl.binary, ClassSymbol {
                 components: move components
-                source_file: .Some(decl.pos.file)
+                source_decl: .Some(i)
                 sealed: decl.sealing == .Sealed
                 type_params: decl.type_params
                 name: decl.binary
@@ -213,11 +213,11 @@ priv fn analyze(mut ctx: Context, mut path: classpath.ClassPath, nest: Nest, mut
     let first = root + 1
     if ctx.log.errors != 0 { return }
     for pos in ctx.trees.missing_returns { ctx.log.error(pos, "missing.ret.stmt", "missing return statement") }
+    translate_bridges(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.classes, nest)?
     let reassigned: Set<Position> = Set.new()
     for i in start..first {
         if ctx.classes[i].flags & ENUM != 0 { lower_enum(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i]) }
         enter_assertion_field(mut ctx.symbols, mut ctx.trees, mut ctx.log, mut ctx.classes[i])
-        add_bridges(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
         lower_accessors(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
         lower_lambdas(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
         lower_initializers(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])

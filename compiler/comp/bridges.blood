@@ -22,40 +22,57 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/TransTypes.java, comp/Check.java
+// OpenJDK 25.0.3: comp/TransTypes.java, comp/Check.java, code/Symbol.java
 
 namespace jolt_compiler
 
 // A Java override matches parameter types. A JVM call also names the
 // result type, so a covariant override can require a forwarding method.
-priv fn bridge_body(mut trees: Trees, mut names: Names, pos: Position, owner: Name, parent: Option<Name>, interface: bool,
-    contract: MethodSymbol, implementation: MethodSymbol, inherited: bool) -> Block {
-    let site = if inherited { parent ?? owner } else { owner }
+priv fn bridge_body(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, pos: Position,
+    owner: u64, contract: MethodId, implementation: MethodId) -> Block needs { std.sys.Fs } fails { classpath.Error } {
+    let class = symbols.classes.values_view()[owner]
+    let inherited = implementation.class != owner
+    let site = if inherited { class.parent ?? class.name } else { class.name }
+    let impl = method_at(symbols.classes.values_view(), implementation)
+    let method = Member {
+        owner: site
+        name: impl.name
+        descriptor: impl.descriptor
+        flags: impl.flags
+        interface: class.flags & INTERFACE != 0
+    }
+    let result = impl.result
+    let signature = method_at(symbols.classes.values_view(), contract)
+    let expected = signature.result
+    let count = signature.params.len()
     let target: Option<ExprId> = if inherited {
         .Some(add_expr(mut trees, Expr { pos, kind: .Super(.None), ty: Type { base: .Class(site) } }))
     } else { .None }
     let start = trees.arguments.len().to_u32()
     let slot = 1u16
-    for i in 0..contract.params.len() {
-        let ty = contract.params[i]
-        let local = Expr { pos, ty, kind: .Local(slot) }
-        let arg = specialized_read(mut trees, local, implementation.params[i])
-        let id = add_expr(mut trees, arg)
-        trees.arguments.push(id)
+    for i in 0..count {
+        let ty = method_at(symbols.classes.values_view(), contract).params[i]
+        let to = method_at(symbols.classes.values_view(), implementation).params[i]
+        let arg = bridge_value(mut symbols, mut path, mut trees, Expr { pos, ty, kind: .Local(slot) }, to)?
+        trees.arguments.push(arg)
         slot += slots(ty)
     }
     let args = Arguments { start, end: trees.arguments.len().to_u32() }
-    let method = Member {
-        owner: site
-        name: implementation.name
-        descriptor: implementation.descriptor
-        flags: implementation.flags
-        interface
-    }
-    let ty = implementation.result
-    let call = add_expr(mut trees, Expr { pos, kind: .Invoke(target, method, args), ty })
-    let kind: StatementKind = if ty == VOID { .Exec(call) } else { .Return(.Some(call)) }
+    let call = Expr { pos, kind: .Invoke(target, method, args), ty: result }
+    let value = bridge_value(mut symbols, mut path, mut trees, call, expected)?
+    let kind: StatementKind = if result == VOID { .Exec(value) } else { .Return(.Some(value)) }
     finish_block(mut trees, [Statement { pos, kind }], pos, pos)
+}
+
+// TransTypes.coerce compares the JVM types on both sides. A superclass
+// method can implement a narrower interface result after substitution.
+priv fn bridge_value(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, expr: Expr, expected: Type) -> ExprId
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let from_ty = Type { base: expr.ty.base, rank: expr.ty.rank }
+    let to = Type { base: expected.base, rank: expected.rank }
+    if from_ty == to || convertible(mut symbols, mut path, from_ty, to)? { return add_expr(mut trees, expr) }
+    let cast = specialized_read(mut trees, expr, to)
+    add_expr(mut trees, cast)
 }
 
 // Visit a superclass and its interfaces before continuing up the chain.
@@ -85,6 +102,30 @@ priv fn override_key(mut types: Types, mut names: Names, method: MethodSymbol, b
     method_descriptor(mut names, specialized.params, VOID)
 }
 
+// MethodSymbol.implementation retries a failed search at the declaration
+// of a raw superclass. Recover that view once for all its contracts.
+priv fn raw_contracts(mut symbols: Symbols, order: [u64], bindings: [Bindings]) -> Map<Name, Bindings> {
+    let result: Map<Name, Bindings> = Map.new()
+    let pending: Vec<Type> = []
+    for j in 1..order.len() {
+        if !bindings[j].raw { continue }
+        let base = symbols.classes.values_view()[order[j]]
+        if base.flags & INTERFACE == 0 {
+            pending.push(self_type(mut symbols, base.name))
+            break
+        }
+    }
+    while (try pending.pop()).ok() is .Some(ty) {
+        let .Class(name) = ty.base else { continue }
+        if result.contains(name) { continue }
+        let site = Bindings {}
+        bind_site(symbols, mut site, ty)
+        result.insert(name, move site)
+        push_supertypes(mut symbols, mut pending, name, ty)
+    }
+    move result
+}
+
 priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, store: Annotations, decl: ClassDecl) -> Map<u64, Vec<MethodId>>
     needs { std.sys.Fs } fails { classpath.Error } {
     let order = hierarchy_order(mut symbols, mut path, decl.binary)?
@@ -101,8 +142,10 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
         if bases.lookup(name) is .Some(ty) { bind_site(symbols, mut bindings, ty) }
         substitutions.push(move bindings)
     }
+    let raw = raw_contracts(mut symbols, order, substitutions)
     let classes = symbols.classes.values_view()
     let owner = classes[order[0]]
+    let generic_methods: Map<Name, Vec<MethodId>> = Map.new()
     let implementations: Map<(Name, Name), MethodId> = Map.new()
     let emitted: Set<(Name, Name)> = Set.new()
     let defaults: Set<(Name, Name)> = Set.new()
@@ -112,15 +155,26 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
         for i in 0..class.methods.len() {
             let method = class.methods[i]
             if method.flags & (PRIVATE | STATIC) != 0 { continue }
-            if index == order[0] || method.flags & BRIDGE != 0 {
+            if index == order[0] {
                 let _ = emitted.insert((method.name, method.descriptor))
             }
             if method.flags & SYNTHETIC != 0 { continue }
             let key = (method.name, override_key(mut symbols.types, mut symbols.names, method, substitutions[j]))
             if index != order[0] && class.flags & INTERFACE != 0 {
                 if method.flags & ABSTRACT == 0 { let _ = defaults.insert(key) }
-            } else if !implementations.contains(key) {
-                implementations.insert(key, MethodId { site: class.name, class: index, index: i })
+            } else {
+                // Types.implementation stops at the nearest declaring class.
+                // Substitution can give two of its methods the same signature.
+                if implementations.lookup(key) is .Some(prior) &&
+                    (prior.class != index || method_at(classes, prior).flags & ABSTRACT == 0) { continue }
+                let id = MethodId { site: class.name, class: index, index: i }
+                implementations.insert(key, id)
+                if method.type_params.start != method.type_params.end {
+                    if generic_methods.index_of_opt(method.name) is .Some(slot) {
+                        let lists = generic_methods.values_view_mut()
+                        lists[slot].push(id)
+                    } else { generic_methods.insert(method.name, [id]) }
+                }
             }
         }
     }
@@ -140,6 +194,23 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
             if method.flags & (PRIVATE | STATIC | SYNTHETIC) != 0 || symbols.names.text(method.name) == "<init>" { continue }
             let key = (method.name, override_key(mut symbols.types, mut symbols.names, method, substitutions[j]))
             let selected = implementations.lookup(key)
+            if selected.is_none() && raw.get_view(class.name) is .Some(site) {
+                let params = override_key(mut symbols.types, mut symbols.names, method, site)
+                if implementations.lookup((method.name, params)) is .Some(id) && raw.contains(id.site) {
+                    selected = .Some(id)
+                }
+            }
+            // Permuting interface bounds changes the JVM descriptor
+            // without changing the Java signature (JLS 4.9, 8.4.2).
+            if method.type_params.start != method.type_params.end &&
+                generic_methods.get_view(method.name) is .Some(candidates) {
+                for candidate in candidates {
+                    if same_signature(symbols.types, method_at(classes, candidate), method) {
+                        selected = .Some(candidate)
+                        break
+                    }
+                }
+            }
             if concrete && method.flags & ABSTRACT != 0 && !defaults.contains(key) &&
                 !(selected is .Some(impl_id) && method_at(classes, impl_id).flags & ABSTRACT == 0) {
                 if enumeration { concrete = false; continue }
@@ -192,9 +263,10 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
             }
             // Reflection needs a public declaring class to invoke a method
             // inherited unchanged from a package-private superclass.
-            let expose = id.class == index && owner.flags & PUBLIC != 0 && class.flags & PUBLIC == 0 &&
+            let same = id.class == index && id.index == n
+            let expose = same && owner.flags & PUBLIC != 0 && class.flags & PUBLIC == 0 &&
                 method.flags & (PUBLIC | ABSTRACT | FINAL) == PUBLIC
-            if !expose && (target.descriptor == method.descriptor || id.class == index) { continue }
+            if !expose && (target.descriptor == method.descriptor || same) { continue }
             if target.result != method.result && (!reference(target.result) || !reference(method.result)) { continue }
             if !emitted.insert((method.name, method.descriptor)) { continue }
             bridges.push((MethodId { site: class.name, class: index, index: n }, id))
@@ -226,24 +298,78 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
     deferred
 }
 
-priv fn add_bridges(mut symbols: Symbols, mut trees: Trees, mut decl: ClassDecl) {
+// TransTypes.translateClass translates the superclass first, then
+// nested declarations and finally the enclosing class's own bridges.
+// A nested class can itself extend a class still being translated.
+priv fn translate_bridges(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut declarations: Vec<ClassDecl>, nest: Nest)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let pending: Vec<(Name, bool)> = [(declarations[nest.root].binary, false)]
+    let visited: Set<Name> = Set.new()
+    while (try pending.pop()).ok() is .Some((name, ready)) {
+        let .Some(class) = symbols.classes.get_view(name) else { continue }
+        let .Some(source) = class.source_decl else { continue }
+        if source < nest.start || source > nest.root { continue }
+        if ready {
+            add_bridges(mut symbols, mut path, mut trees, mut declarations, source)?
+            continue
+        }
+        if !visited.insert(name) { continue }
+        pending.push((name, true))
+        if symbols.nests.children.get_view(name) is .Some(children) {
+            for i in 0..children.len() { pending.push((children[children.len() - 1 - i], false)) }
+        }
+        if class.parent is .Some(parent) { pending.push((parent, false)) }
+    }
+}
+
+priv fn add_bridges(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut declarations: Vec<ClassDecl>, source: u64)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let decl = declarations[source]
     let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
+    let members = symbols.classes.values_view_mut()
+    let bridges = std.mem.take(mut members[index].bridges)
+    if bridges.is_empty() { return }
     let classes = symbols.classes.values_view()
     let owner = classes[index]
-    if owner.bridges.is_empty() { return }
+    // TransTypes.addBridgeIfNeeded. An inherited bridge covers an
+    // implementation only if its owner is at least as derived. Check at
+    // translation time, when superclass bridges are in the member scope.
+    let depth: Map<u64, u64> = Map.new()
+    let inherited: Map<(Name, Name), u64> = Map.new()
+    if bridges.any({ pair => pair.1.class != index }) {
+        let parent = owner.parent
+        while parent is .Some(name) && symbols.classes.index_of_opt(name) is .Some(base) {
+            if depth.contains(base) { break }
+            let level = depth.len()
+            depth.insert(base, level)
+            for method in classes[base].methods {
+                if method.flags & BRIDGE == 0 { continue }
+                let key = (method.name, method.descriptor)
+                if !inherited.contains(key) { inherited.insert(key, level) }
+            }
+            parent = classes[base].parent
+        }
+    }
+    let methods: Vec<MethodDecl> = []
     let extra: Vec<MethodSymbol> = []
-    for (contract, id) in owner.bridges {
+    for (contract, id) in bridges {
+        let method = method_at(symbols.classes.values_view(), contract)
+        if inherited.lookup((method.name, method.descriptor)) is .Some(level) &&
+            depth.lookup(id.class) is .Some(implementation) && level <= implementation { continue }
+        let body = bridge_body(mut symbols, mut path, mut trees, decl.start, index, contract, id)?
+        let classes = symbols.classes.values_view()
         let method = method_at(classes, contract)
         let target = method_at(classes, id)
-        let body = bridge_body(mut trees, mut symbols.names, decl.start, owner.name, owner.parent, owner.flags & INTERFACE != 0, method, target, id.class != index)
         let flags = (target.flags & ACCESS) | SYNTHETIC | BRIDGE
         let bridge = MethodDecl { name: method.name, flags, result: method.result, pos: decl.pos, body: .Some(body) }
-        if id.class == index {
-            let original = decl.methods[id.index]
+        // TransTypes.addBridge copies the implementation's attributes
+        // and parameter flags, even for inherited visibility bridges.
+        if classes[id.class].source_decl is .Some(origin) {
+            let original = declarations[origin].methods[id.index]
             bridge.annotations = original.annotations
             bridge.params = original.params.clone()
         }
-        decl.methods.push(move bridge)
+        methods.push(move bridge)
         extra.push(MethodSymbol {
             name: method.name
             flags
@@ -254,6 +380,7 @@ priv fn add_bridges(mut symbols: Symbols, mut trees: Trees, mut decl: ClassDecl)
             result: method.result
         })
     }
+    declarations[source].methods.append_move(move methods)
     let entries = symbols.classes.values_view_mut()
     for method in move extra { entries[index].methods.push(move method) }
 }

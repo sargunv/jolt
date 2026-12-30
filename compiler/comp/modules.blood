@@ -274,7 +274,7 @@ priv fn check_provider(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let .Some(class) = symbols.classes.get_view(binary) else { return }
     let flags = class.flags
     let text = class_text(symbols, binary)
-    if class.source_file.is_none() {
+    if class.source_decl.is_none() {
         let full = symbols.names.text(binary)
         let owner = path.package_owner(full[0..full.rfind("/") ?? 0])? ?? ""
         log.error(keyword, "service.implementation.not.in.right.module", "service provider is defined in another module: $owner", move owner)

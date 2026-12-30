@@ -3,7 +3,8 @@ interface Label {
 }
 
 class Hidden {
-  public String label(long id) {
+  @Deprecated(since = "2")
+  public @At(32) String label(@At(33) final long id) {
     return "key";
   }
 
@@ -21,5 +22,38 @@ public class Exposure extends Hidden implements Label {
 class Specialized implements Label {
   public String label(long id) {
     return "key";
+  }
+}
+
+class BoxedValue<T> {
+  public final T get() {
+    return null;
+  }
+}
+
+interface Words {
+  String[] get();
+}
+
+class WordList extends BoxedValue<String[]> implements Words {}
+
+class Dispatch {
+  static class Raw extends Generic {}
+
+  static class Generic<E extends Generic<E>> implements Action<E> {
+    public void run(E value) {}
+  }
+
+  interface Action<T> {
+    void run(T value);
+  }
+
+  static class Base {
+    <T extends Appendable & java.io.Serializable> void append(T item) {}
+  }
+
+  static class Derived extends Base {
+    @Override
+    <T extends java.io.Serializable & Appendable> void append(T item) {}
   }
 }
