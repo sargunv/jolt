@@ -265,6 +265,9 @@ priv fn emit_try(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees,
         restore_slots(mut code, mapping)
         code.locals.truncate(entry.len())
         if !stops {
+            // Gen.genCatchBlock. A branch out of an enclosing if or
+            // loop can immediately follow the last catch.
+            mark_line(mut code, line_number(trees, arm.body.end))
             let branch = tree.cleanup.is_some() || i + 1 < tree.catches.len()
             if normal_exit(mut code, mut pool, mut names, trees, level, result, last, branch, mut exits)? { continue }
             if !abrupt { merge_locals(mut code, locals) }

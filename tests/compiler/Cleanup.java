@@ -1,4 +1,17 @@
 class Cleanup {
+  static int quotient(int n, boolean divide) {
+    if (divide) {
+      try {
+        n = 42 / n;
+      } catch (ArithmeticException failure) {
+        n = -1;
+      }
+    } else {
+      n = 0;
+    }
+    return n;
+  }
+
   static int divide(Object lock, int n) {
     try {
       synchronized (lock) {
