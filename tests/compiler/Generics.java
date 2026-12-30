@@ -134,6 +134,16 @@ class Diamonds {
   record Item<T>(T value) implements Box<T> {}
   record Empty<T>() implements Box<T> {}
 
+  static class Text<T extends CharSequence> implements Box<T> {
+    <U extends T> Text(U value) {}
+  }
+
+  static <T> T identity(T value) { return value; }
+
+  static <T> List<T> nested(T value) {
+    return List.of(identity(value), identity(identity(value)));
+  }
+
   static <T> T get(Box<T> box, T fallback) {
     return fallback;
   }
@@ -146,7 +156,10 @@ class Diamonds {
     java.util.Set<String> words = java.util.stream.Stream.of("a", "a", "b")
         .collect(java.util.stream.Collectors.toCollection(java.util.LinkedHashSet::new));
     return kind(get(new Empty<>(), null)) + kind(get(new Item<>(42), "text"))
-        + kind(get(new Item<>(new StringBuilder()), "text")) + words;
+        + kind(get(new Item<>(new StringBuilder()), "text"))
+        + kind(get(new Text<>(null), null))
+        + kind(get(new Text<>("text"), new StringBuilder()))
+        + nested("item") + words;
   }
 }
 

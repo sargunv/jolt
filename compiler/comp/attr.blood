@@ -701,7 +701,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 } else if target is .New(_, _, _) {
                     if diamond {
                         if argument {
-                            if method.partial is .Some(kind) { trees.partial_calls.insert(id, kind) }
+                            if method.partial is .Some(kind) { trees.partial_calls.insert(id, move kind) }
                         } else { check_diamond(mut symbols, mut path, mut log, pos, method.id, method.result)? }
                         method.result
                     } else { site }
@@ -798,14 +798,8 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                         let params = declaration.type_params
                         expr.variable_result = index >= params.start && index < params.end
                     }
-                    if usage == .Argument && implicit && result.form != 0 {
-                        let params = declaration.type_params
-                        if params.start != params.end {
-                            let open: Vec<u32> = []
-                            free_variables(symbols.types, params, result, mut open)
-                            if !open.is_empty() { trees.partial_calls.insert(id, .Partial(params)) }
-                            else if method.partial is .Some(kind) { trees.partial_calls.insert(id, kind) }
-                        }
+                    if usage == .Argument && implicit && method.partial is .Some(kind) {
+                        trees.partial_calls.insert(id, move kind)
                     }
                     expr = specialized_read(mut trees, expr, result)
                 }

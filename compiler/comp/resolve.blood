@@ -314,8 +314,7 @@ priv fn invocation_parameter(params: [Type], i: u64, expanded: bool) -> Type {
     if expanded && i + 1 >= n { component_type(params[n - 1]) } else { params[i] }
 }
 
-@derive(Copy)
-priv enum ArgumentKind { Standalone, Captured(Type), Conditional(ExprId), Lambda(u64), Partial(Parameters), Poly(Parameters, Type) }
+priv enum ArgumentKind { Standalone, Captured(Type), Conditional(ExprId), Lambda(u64), Poly(PartialCall) }
 
 // Resolve.MethodResultInfo.check uses the same captured upper bound
 // for inference and applicability. Identity conversions keep the
@@ -372,8 +371,7 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: T
         }
         let value = if kinds.is_empty() { actual[i] } else {
             match kinds[i] {
-                .Partial(params) => complete_result(mut symbols, mut path, params, actual[i], formal)?
-                .Poly(params, open) => complete_poly(mut symbols, mut path, params, open, actual[i], formal)?
+                .Poly(inner) => complete_result(mut symbols, mut path, inner, formal)?
                 _ => invocation_value(symbols.types, kinds, i, actual[i], formal)
             }
         }
@@ -483,7 +481,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
                 else if arg.kind is .MethodReference(receiver, name) && array_operation(symbols.names, expression(trees, receiver).ty, name) {
                     .Lambda(if expression(trees, receiver).kind is .Type(_) { 1 } else { 0 })
                 }
-                else if trees.partial_calls.remove(id) is .Some(kind) { kind }
+                else if trees.partial_calls.remove(id) is .Some(kind) { move kind }
                 else if captured_argument(symbols.types, actual[i]) {
                     let upper = upper_bound(symbols.types, actual[i])
                     .Captured(capture_type(mut symbols, mut path, upper)?)
@@ -617,9 +615,9 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     // the argument will be unboxed, TransTypes.retype first casts the
     // erased return value to the inferred wrapper.
     for i in 0..kinds.len() {
-        let .Partial(params) = kinds[i] else { continue }
+        let .Poly(inner) = kinds[i] else { continue }
         let formal = invocation_parameter(candidates[winner].ty.params, i, expanded)
-        let result = complete_result(mut symbols, mut path, params, actual[i], formal)?
+        let result = complete_result(mut symbols, mut path, inner, formal)?
         if result == ERROR || result == actual[i] { continue }
         let arg = trees.arguments[args.start.to_u64() + i]
         let erased = expression(trees, erased_operand(trees, arg))
@@ -643,7 +641,8 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     }
     let packed = if expanded && !polymorphic { pack_arguments(mut symbols.names, mut trees, pos, candidates[winner].ty, args) } else { args }
     let thrown = std.mem.take(mut candidates[winner].ty.thrown)
-    .Some(Selected { polymorphic, partial: candidates[winner].partial, thrown: move thrown, args: packed, id: chosen, owner: chosen.site, descriptor: method.descriptor, flags: method.flags, result: candidates[winner].ty.result, interface: site.flags & INTERFACE != 0 })
+    let partial = std.mem.replace(mut candidates[winner].partial, .None)
+    .Some(Selected { polymorphic, partial: move partial, thrown: move thrown, args: packed, id: chosen, owner: chosen.site, descriptor: method.descriptor, flags: method.flags, result: candidates[winner].ty.result, interface: site.flags & INTERFACE != 0 })
 }
 
 priv fn type_list(symbols: Symbols, types: [Type]) -> str {

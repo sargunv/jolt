@@ -76,7 +76,7 @@ namespace jolt_compiler
 
 // A constraint is oriented relative to the open type of one invocation.
 // Lower means value <: open, Upper means open <: value, Equal means
-// open = value. Only the open side refers to this invocation's variables.
+// open = value. Either side can contain inference variables.
 @derive(Copy, Eq, Hash)
 priv enum InferenceBound { Lower, Equal, Upper }
 
@@ -91,14 +91,48 @@ priv struct Bound {
 // The ordered set is also the incorporation queue. Declared upper bounds
 // stay on TypeVariable and need no per-invocation copy.
 priv struct InferenceContext {
-    priv params: Parameters
+    priv variables: Map<u32, Vec<u64>> = Map.new()
     priv bounds: Set<Bound> = Set.new()
     priv processed: u64 = 0
 }
 
+priv fn inference_context(params: Parameters) -> InferenceContext {
+    let context = InferenceContext {}
+    for index in params.start..params.end { context.variables.insert(index, []) }
+    move context
+}
+
 priv fn add_bound(mut context: InferenceContext, index: u32, kind: InferenceBound, value: Type) {
-    if index < context.params.start || index >= context.params.end || value == ERROR || value.base == .Null { return }
-    let _ = context.bounds.insert(Bound { index, kind, value })
+    if value == ERROR || value.base == .Null { return }
+    let .Some(slot) = context.variables.index_of_opt(index) else { return }
+    let offset = context.bounds.len()
+    if context.bounds.insert(Bound { index, kind, value }) {
+        let offsets = context.variables.values_view_mut()
+        offsets[slot].push(offset)
+    }
+}
+
+// InferenceContext.dupTo. Each invocation has fresh variable identities,
+// so the enclosing candidate can use the same types with its own bounds.
+priv fn adopt(mut context: InferenceContext, inner: PartialCall) {
+    for index in inner.variables { context.variables.insert(index, []) }
+    for bound in inner.bounds { add_bound(mut context, bound.index, bound.kind, bound.value) }
+}
+
+priv fn dependencies(types: Types, context: InferenceContext, ty: Type, mut found: Vec<u32>) {
+    if ty.form == 0 { return }
+    let free: Vec<u32> = []
+    free_variables(types, Parameters { end: types.variables.len().to_u32() }, ty, mut free)
+    for index in free {
+        if context.variables.contains(index) && !found.contains(index) { found.push(index) }
+    }
+}
+
+priv fn proper(types: Types, context: InferenceContext, ty: Type) -> bool {
+    if ty.form == 0 { return true }
+    let free: Vec<u32> = []
+    dependencies(types, context, ty, mut free)
+    free.is_empty()
 }
 
 priv fn complement(kind: InferenceBound) -> InferenceBound {
@@ -110,19 +144,16 @@ priv fn complement(kind: InferenceBound) -> InferenceBound {
 // reversed for a lower-bounded wildcard (JLS 18.2.3).
 priv fn reduce_argument(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath,
     open: Type, value: Type, kind: InferenceBound) needs { std.sys.Fs } fails { classpath.Error } {
-    if open.form == 0 { return }
-    let target = if kind == .Upper { value } else { open }
-    let source = if kind == .Upper { open } else { value }
-    if target.form != 0 && generic(symbols.types, target) is .Wildcard(variance, bound) {
+    if open.form == 0 && value.form == 0 { return }
+    if open.form != 0 && generic(symbols.types, open) is .Wildcard(variance, bound) {
         if variance == .Any { return }
-        let other = source
+        let other = value
         if other.form != 0 && generic(symbols.types, other) is .Wildcard(direction, arg) {
             if direction != variance { return }
             other = arg
         } else if kind == .Equal { return }
         let relation = if variance == .Super { complement(kind) } else { kind }
-        if kind == .Upper { reduce_constraint(mut context, mut symbols, mut path, other, bound, relation)? }
-        else { reduce_constraint(mut context, mut symbols, mut path, bound, other, relation)? }
+        reduce_constraint(mut context, mut symbols, mut path, bound, other, relation)?
     } else {
         reduce_constraint(mut context, mut symbols, mut path, open, value, .Equal)?
     }
@@ -134,26 +165,30 @@ priv fn reduce_argument(mut context: InferenceContext, mut symbols: Symbols, mut
 // available at the invocation boundary.
 priv fn reduce_constraint(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath,
     open: Type, value: Type, kind: InferenceBound) needs { std.sys.Fs } fails { classpath.Error } {
-    if open.form == 0 || value == ERROR || value.base == .Null { return }
-    if type_variable(symbols.types, open) is .Some(index) {
-        if value.rank < open.rank { return }
-        let bound = value
-        bound.rank -= open.rank
-        if reference(bound) { add_bound(mut context, index, kind, bound) }
-        return
+    if open == value || open == ERROR || value == ERROR || value.base == .Null { return }
+    let direct = false
+    for (variable, other, relation) in [(open, value, kind), (value, open, complement(kind))] {
+        if variable.rank > other.rank { continue }
+        let .Some(index) = type_variable(symbols.types, variable) else { continue }
+        if !context.variables.contains(index) { continue }
+        let bound = other
+        bound.rank -= variable.rank
+        if reference(bound) { add_bound(mut context, index, relation, bound) }
+        direct = true
     }
-    if open.rank != value.rank || type_arguments(symbols.types, open).is_none() { return }
-    let formal = open
-    let actual = value
+    if direct || open.rank != value.rank { return }
+    let formal = if kind == .Upper { value } else { open }
+    let actual = if kind == .Upper { open } else { value }
+    if type_arguments(symbols.types, formal).is_none() { return }
     formal.rank = 0
     actual.rank = 0
-    if kind == .Lower && formal.base is .Class(owner) { actual = as_super(mut symbols, mut path, actual, owner)? }
-    if kind == .Upper && actual.base is .Class(owner) { formal = as_super(mut symbols, mut path, formal, owner)? }
+    if kind != .Equal && formal.base is .Class(owner) { actual = as_super(mut symbols, mut path, actual, owner)? }
+    let relation: InferenceBound = if kind == .Equal { .Equal } else { .Lower }
     if formal.base != actual.base || formal == ERROR { return }
     let parent = enclosing_argument(symbols.types, formal)
     if parent.form != 0 {
         let outer = enclosing_argument(symbols.types, actual)
-        reduce_constraint(mut context, mut symbols, mut path, parent, outer, kind)?
+        reduce_constraint(mut context, mut symbols, mut path, parent, outer, relation)?
     }
     let .Some(args) = type_arguments(symbols.types, formal) else { return }
     let .Some(values) = type_arguments(symbols.types, actual) else { return }
@@ -164,7 +199,7 @@ priv fn reduce_constraint(mut context: InferenceContext, mut symbols: Symbols, m
         let .Some(ys) = type_arguments(symbols.types, actual) else { return }
         let x = xs[i]
         let y = ys[i]
-        reduce_argument(mut context, mut symbols, mut path, x, y, kind)?
+        reduce_argument(mut context, mut symbols, mut path, x, y, relation)?
     }
 }
 
@@ -245,43 +280,79 @@ priv fn incorporate(mut context: InferenceContext, mut symbols: Symbols, mut pat
         while context.processed < end {
             let bound = context.bounds.items_view()[context.processed]
             context.processed += 1
-            if bound.kind == .Upper { continue }
             let index = bound.index.to_u64()
-            for j in 0..symbols.types.variables[index].bounds.len() {
-                let upper = symbols.types.variables[index].bounds[j]
-                if upper.form == 0 { continue }
-                reduce_constraint(mut context, mut symbols, mut path, upper, bound.value, .Lower)?
+            if bound.kind != .Upper {
+                for j in 0..symbols.types.variables[index].bounds.len() {
+                    let upper = symbols.types.variables[index].bounds[j]
+                    reduce_constraint(mut context, mut symbols, mut path, upper, bound.value, .Lower)?
+                }
+            }
+            // Infer.CheckBounds and PropagateBounds. A pair of bounds
+            // becomes actionable when its later member leaves the queue.
+            let .Some(slot) = context.variables.index_of_opt(bound.index) else { continue }
+            for j in 0..context.variables.values_view()[slot].len() {
+                let offset = context.variables.values_view()[slot][j]
+                if offset + 1 >= context.processed { break }
+                let other = context.bounds.items_view()[offset]
+                if bound.kind == other.kind && bound.kind != .Equal { continue }
+                let relation: InferenceBound = if bound.kind == other.kind { .Equal }
+                    else if bound.kind == .Upper || other.kind == .Lower { .Lower } else { .Upper }
+                reduce_constraint(mut context, mut symbols, mut path, bound.value, other.value, relation)?
             }
         }
     }
 }
 
-priv fn bind_equalities(context: InferenceContext, mut bindings: Bindings) {
+priv fn bind_equalities(types: Types, context: InferenceContext, mut bindings: Bindings) {
     for bound in context.bounds.items_view() {
-        if bound.kind == .Equal && !bindings.values.contains(bound.index) {
+        if bound.kind == .Equal && !bindings.values.contains(bound.index) && proper(types, context, bound.value) {
             bindings.values.insert(bound.index, bound.value)
         }
     }
 }
 
-priv struct BoundSet {
-    priv required: bool = false
-    priv lower: Vec<Type> = []
-    priv upper: Vec<Type> = []
+@derive(Copy, Eq)
+priv enum Solve { All, Constrained, Inputs }
+
+// Infer.GraphSolver. Dependencies can occur in declared bounds, in
+// nested invocation results and in constraints from the target type.
+priv fn solve_bounds(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath, mut bindings: Bindings,
+    mode: Solve = .Constrained, required: [u32] = [])
+    needs { std.sys.Fs } fails { classpath.Error } {
+    incorporate(mut context, mut symbols, mut path)?
+    bind_equalities(symbols.types, context, mut bindings)
+    let roots: Vec<u64> = []
+    for i in 0..context.variables.len() {
+        let index = context.variables.keys_view()[i]
+        if bindings.values.contains(index) { continue }
+        if mode == .All || required.any({ item => item == index }) || mode == .Constrained && !context.variables.values_view()[i].is_empty() {
+            roots.push(i)
+        }
+    }
+    if roots.is_empty() { return }
+    if context.variables.len() == 1 {
+        solve_component(mut symbols, mut path, context, mut bindings, roots)?
+        return
+    }
+    let edges = variable_graph(symbols.types, context, bindings)
+    for group in components(edges, roots) {
+        solve_component(mut symbols, mut path, context, mut bindings, group)?
+    }
 }
 
-// Only the open side of each reduced constraint contains local
-// variables. Its dependencies come from the declaration, including
-// variables mentioned inside a parameterized bound.
-priv fn dependencies(types: Types, params: Parameters, bindings: Bindings) -> Vec<Vec<u64>> {
+priv fn variable_graph(types: Types, context: InferenceContext, bindings: Bindings) -> Vec<Vec<u64>> {
     let edges: Vec<Vec<u64>> = []
-    for i in params.start..params.end {
+    for i in 0..context.variables.len() {
+        let index = context.variables.keys_view()[i]
         let deps: Vec<u64> = []
-        if !bindings.values.contains(i) {
+        if !bindings.values.contains(index) {
             let free: Vec<u32> = []
-            for bound in types.variables[i.to_u64()].bounds { free_variables(types, params, bound, mut free) }
+            for bound in types.variables[index.to_u64()].bounds { dependencies(types, context, bound, mut free) }
+            for offset in context.variables.values_view()[i] {
+                dependencies(types, context, context.bounds.items_view()[offset].value, mut free)
+            }
             for j in free {
-                if i != j && !bindings.values.contains(j) { deps.push((j - params.start).to_u64()) }
+                if j != index && !bindings.values.contains(j) && context.variables.index_of_opt(j) is .Some(slot) { deps.push(slot) }
             }
         }
         edges.push(move deps)
@@ -289,59 +360,37 @@ priv fn dependencies(types: Types, params: Parameters, bindings: Bindings) -> Ve
     move edges
 }
 
-@derive(Copy, Eq)
-priv enum Solve { All, Constrained, Inputs }
-
-// InferenceStep.EQ and LOWER have proper bounds already. Commit
-// them before taking any upper bounds, including those on variables
-// that precede their dependencies in declaration order.
-priv fn solve_bounds(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath, mut bindings: Bindings,
-    mode: Solve = .Constrained, required: [u32] = [])
-    needs { std.sys.Fs } fails { classpath.Error } {
-    incorporate(mut context, mut symbols, mut path)?
-    bind_equalities(context, mut bindings)
-    let params = context.params
-    let sets: Vec<BoundSet> = []
-    for _ in params.start..params.end { sets.push(BoundSet {}) }
-    for index in required { sets[(index - params.start).to_u64()].required = true }
-    for bound in context.bounds.items_view() {
-        if bindings.values.contains(bound.index) { continue }
-        let i = (bound.index - params.start).to_u64()
-        if bound.kind == .Lower { sets[i].lower.push(bound.value) }
-        else { sets[i].upper.push(bound.value) }
-    }
-    let roots: Vec<u64> = []
-    for i in 0..sets.len() {
-        let index = params.start + i.to_u32()
-        if bindings.values.contains(index) { continue }
-        let bounded = !sets[i].upper.is_empty() || !sets[i].lower.is_empty()
-        if mode == .All || sets[i].required || mode == .Constrained && bounded { roots.push(i) }
-    }
-    if roots.is_empty() { return }
-    if sets.len() == 1 {
-        solve_component(mut symbols, mut path, params, mut bindings, sets, roots)?
-        return
-    }
-    let edges = dependencies(symbols.types, params, bindings)
-    for group in components(edges, roots) {
-        solve_component(mut symbols, mut path, params, mut bindings, sets, group)?
-    }
-}
-
-// Infer.GraphSolver. Solve lower bounds as a group so subsequent
-// upper bounds see all those substitutions, regardless of DFS order.
-priv fn solve_component(mut symbols: Symbols, mut path: classpath.ClassPath, params: Parameters,
-    mut bindings: Bindings, sets: [BoundSet], group: [u64]) needs { std.sys.Fs } fails { classpath.Error } {
+// Instantiate proper equalities and lower bounds before using uppers.
+// Substitutions from earlier components can make a bound proper here.
+priv fn solve_component(mut symbols: Symbols, mut path: classpath.ClassPath, context: InferenceContext,
+    mut bindings: Bindings, group: [u64]) needs { std.sys.Fs } fails { classpath.Error } {
     for i in group {
-        if sets[i].lower.is_empty() { continue }
-        let value = least_upper_bound(mut symbols, mut path, sets[i].lower)?
-        bindings.values.insert(params.start + i.to_u32(), value)
+        let index = context.variables.keys_view()[i]
+        let lower: Vec<Type> = []
+        for offset in context.variables.values_view()[i] {
+            let bound = context.bounds.items_view()[offset]
+            if bound.kind == .Upper { continue }
+            let value = substitute(mut symbols.types, bindings, bound.value)
+            if !proper(symbols.types, context, value) { continue }
+            if bound.kind == .Equal { bindings.values.insert(index, value); break }
+            lower.push(value)
+        }
+        if !bindings.values.contains(index) && !lower.is_empty() {
+            bindings.values.insert(index, least_upper_bound(mut symbols, mut path, lower)?)
+        }
     }
     let fresh: Vec<(u32, u32)> = []
     for i in group {
-        let index = params.start + i.to_u32()
+        let index = context.variables.keys_view()[i]
         if bindings.values.contains(index) { continue }
-        if solve_upper(mut symbols, mut path, params, bindings, index, sets[i].upper)? is .Some(value) {
+        let upper: Vec<Type> = []
+        for offset in context.variables.values_view()[i] {
+            let bound = context.bounds.items_view()[offset]
+            if bound.kind == .Lower { continue }
+            let value = substitute(mut symbols.types, bindings, bound.value)
+            if proper(symbols.types, context, value) { upper.push(value) }
+        }
+        if solve_upper(mut symbols, mut path, context, bindings, index, upper)? is .Some(value) {
             bindings.values.insert(index, value)
         } else {
             let original = symbols.types.variables[index.to_u64()]
@@ -368,7 +417,7 @@ priv fn solve_component(mut symbols: Symbols, mut path: classpath.ClassPath, par
 // InferenceStep.THROWS and UPPER. Only proper bounds can instantiate
 // the variable. A recursive declaration without a target needs a
 // fresh type variable to retain the recursive part of its bound.
-priv fn solve_upper(mut symbols: Symbols, mut path: classpath.ClassPath, params: Parameters,
+priv fn solve_upper(mut symbols: Symbols, mut path: classpath.ClassPath, context: InferenceContext,
     bindings: Bindings, index: u32, inferred: [Type]) -> Option<Type> needs { std.sys.Fs } fails { classpath.Error } {
     let slot = index.to_u64()
     let upper = inferred.to_vec()
@@ -376,9 +425,7 @@ priv fn solve_upper(mut symbols: Symbols, mut path: classpath.ClassPath, params:
     for i in 0..symbols.types.variables[slot].bounds.len() {
         let bound = symbols.types.variables[slot].bounds[i]
         let ty = substitute(mut symbols.types, bindings, bound)
-        let free: Vec<u32> = []
-        free_variables(symbols.types, params, ty, mut free)
-        if free.is_empty() { upper.push(ty) } else { cyclic = true }
+        if proper(symbols.types, context, ty) { upper.push(ty) } else { cyclic = true }
     }
     if symbols.types.variables[slot].throws {
         let runtime = Type { base: .Class(symbols.names.intern("java/lang/RuntimeException")) }
@@ -471,11 +518,12 @@ priv fn check_solution(mut symbols: Symbols, mut path: classpath.ClassPath, cont
     for bound in context.bounds.items_view() {
         let index = bound.index
         let .Some(value) = bindings.values.lookup(index) else { continue }
-        if value == bound.value { continue }
+        let target = substitute(mut symbols.types, bindings, bound.value)
+        if value == target || !proper(symbols.types, context, target) { continue }
         let valid = value != ERROR && match bound.kind {
-            .Lower => convertible(mut symbols, mut path, bound.value, value)?
-            .Upper => convertible(mut symbols, mut path, value, bound.value)?
-            .Equal => same_parameter(symbols.types, value, Parameters {}, bound.value, Parameters {})
+            .Lower => convertible(mut symbols, mut path, target, value)?
+            .Upper => convertible(mut symbols, mut path, value, target)?
+            .Equal => same_parameter(symbols.types, value, Parameters {}, target, Parameters {})
         }
         if valid { continue }
         let equal = context.bounds.contains(Bound { index, kind: .Equal, value })

@@ -305,12 +305,6 @@ priv fn infer_arguments(types: Types, params: Parameters, formal: Type, actual: 
     }
 }
 
-priv fn infer_type(mut names: Names, types: Types, params: Parameters, formal: Type, actual: Type, mut values: Bindings) {
-    if actual == ERROR || formal.form == 0 { return }
-    let ty = if reference(actual) { actual } else { wrapper(mut names, actual) }
-    infer_arguments(types, params, formal, ty, mut values)
-}
-
 // JLS 4.5. Substitute all arguments before testing any bound, so
 // dependent bounds such as B extends A see the chosen value of A.
 priv fn violated_bound(mut symbols: Symbols, mut path: classpath.ClassPath, bindings: Bindings, index: u32, value: Type) -> Option<Type>
@@ -364,6 +358,51 @@ priv fn check_type_bounds(mut symbols: Symbols, mut path: classpath.ClassPath, m
     }
 }
 
+// Resolve.rawInstantiate and Types.newInstances. Every invocation owns
+// its inference variables. Allocate the whole group before substituting
+// recursive bounds. A diamond constructor has one signature with the
+// class parameters followed by the constructor's own parameters.
+priv fn open_method(mut symbols: Symbols, id: MethodId, diamond: bool, mut site: Bindings, implicit: bool = true)
+    -> (Parameters, MethodType) {
+    let owner = symbols.classes.keys_view()[id.class]
+    let class = if diamond { applied_parameters(symbols, owner) } else { Parameters {} }
+    let method = if implicit { method_at(symbols.classes.values_view(), id).type_params } else { Parameters {} }
+    let start = symbols.types.variables.len().to_u32()
+    for group in [class, method] {
+        for index in group.start..group.end {
+            let original = symbols.types.variables[index.to_u64()]
+            let fresh = TypeVariable { name: original.name, pos: original.pos, erasure: original.erasure,
+                interface_bound: original.interface_bound, throws: original.throws }
+            let next = symbols.types.variables.len().to_u32()
+            symbols.types.variables.push(move fresh)
+            site.values.insert(index, variable_type(mut symbols.types, next))
+        }
+    }
+    let next = start
+    for group in [class, method] {
+        for index in group.start..group.end {
+            for j in 0..symbols.types.variables[index.to_u64()].bounds.len() {
+                let bound = symbols.types.variables[index.to_u64()].bounds[j]
+                let value = substitute(mut symbols.types, site, bound)
+                symbols.types.variables[next.to_u64()].bounds.push(value)
+            }
+            next += 1
+        }
+    }
+    let ty = instantiate(mut symbols.types, method_at(symbols.classes.values_view(), id), site)
+    if diamond {
+        let result = self_type(mut symbols, owner)
+        ty.result = substitute(mut symbols.types, site, result)
+    }
+    (Parameters { start, end: next }, move ty)
+}
+
+priv fn apply_solution(mut types: Types, mut ty: MethodType, solution: Bindings) {
+    for param in mut ty.params { param = substitute(mut types, solution, param) }
+    for thrown in mut ty.thrown { thrown = substitute(mut types, solution, thrown) }
+    ty.result = substitute(mut types, solution, ty.result)
+}
+
 priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: MethodId, call: CallSite, actual: [Type], kinds: [ArgumentKind] = [], expanded: bool = false, target: Type = ERROR) -> Candidate
     needs { std.sys.Fs } fails { classpath.Error } {
     let owner = symbols.classes.keys_view()[id.class]
@@ -380,37 +419,40 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
         for name in method.exceptions { thrown.push(Type { base: .Class(name) }) }
         return Candidate { id, raw: true, ty: MethodType { params: move erased, result, thrown: move thrown } }
     }
-    // Diamond leaves the class variables open to constructor arguments.
-    let partial: Option<ArgumentKind> = .None
-    let problem: Option<InferenceError> = .None
     let diamond = is_diamond(symbols, call.receiver)
-    let result = method.result
-    if diamond {
-        let variables = symbols.classes.values_view()[id.class].type_params
-        result = self_type(mut symbols, owner)
-        partial = infer_inputs(mut symbols, mut path, id, variables, actual, kinds, mut bindings, result, target, call, expanded, mut problem)?
-    }
+    let implicit = call.explicit.is_empty()
     let failure = Applicability.Applicable
-    if params.start != params.end {
-        if !call.explicit.is_empty() {
-            if call.explicit.len() != (params.end - params.start).to_u64() { failure = .TypeArity }
-            bind_arguments(mut bindings, params, call.explicit)
-        } else {
-            let open = infer_inputs(mut symbols, mut path, id, params, actual, kinds, mut bindings, result, target, call, expanded, mut problem)?
-            if !diamond { partial = open }
-        }
-        for index in params.start..params.end {
-            let .Some(value) = bindings.values.lookup(index) else { continue }
-            if violated_bound(mut symbols, mut path, bindings, index, value)? is .Some(limit) {
-                failure = .Bound(value, limit)
-                break
-            }
-        }
+    if !implicit && params.start != params.end {
+        if call.explicit.len() != (params.end - params.start).to_u64() { failure = .TypeArity }
+        bind_arguments(mut bindings, params, call.explicit)
     }
-    let ty = instantiate(mut symbols.types, method_at(symbols.classes.values_view(), id), bindings)
-    if diamond { ty.result = substitute(mut symbols.types, bindings, result) }
+    if !diamond && (!implicit || params.start == params.end) {
+        let ty = instantiate(mut symbols.types, method_at(symbols.classes.values_view(), id), bindings)
+        if failure is .Applicable { failure = invocation_bounds(mut symbols, mut path, params, bindings)? }
+        return Candidate { id, ty: move ty, failure }
+    }
+    let (variables, ty) = open_method(mut symbols, id, diamond, mut bindings, implicit)
+    let problem: Option<InferenceError> = .None
+    let solution = Bindings {}
+    let partial = infer_inputs(mut symbols, mut path, ty, variables, actual, kinds, mut solution, target, call, expanded, mut problem)?
+    apply_solution(mut symbols.types, mut ty, solution)
+    // Class arguments are checked at the creation or reference site,
+    // where a diamond failure has its own diagnostic.
+    if implicit && params.start != params.end {
+        let first = variables.end - (params.end - params.start)
+        failure = invocation_bounds(mut symbols, mut path, Parameters { start: first, end: variables.end }, solution)?
+    }
     if problem.is_some() { failure = .Inference }
-    Candidate { id, ty: move ty, failure, diamond, partial, problem: move problem }
+    Candidate { id, ty: move ty, failure, diamond, partial: move partial, problem: move problem }
+}
+
+priv fn invocation_bounds(mut symbols: Symbols, mut path: classpath.ClassPath, params: Parameters, bindings: Bindings)
+    -> Applicability needs { std.sys.Fs } fails { classpath.Error } {
+    for index in params.start..params.end {
+        let .Some(value) = bindings.values.lookup(index) else { continue }
+        if violated_bound(mut symbols, mut path, bindings, index, value)? is .Some(limit) { return .Bound(value, limit) }
+    }
+    .Applicable
 }
 
 priv fn call_site(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, trees: Trees,
