@@ -26,6 +26,43 @@
 
 namespace jolt_compiler
 
+// Flow.AliveAnalyzer distinguishes recovery from normal completion.
+// An unreachable statement may be followed by more code without a
+// second diagnostic, but cannot cause a missing return at method end.
+@derive(Copy, Eq)
+priv enum Liveness { Alive, Dead, Recovery }
+
+priv fn join_liveness(a: Liveness, b: Liveness) -> Liveness {
+    if a == .Alive || b == .Alive { .Alive }
+    else if a == .Recovery || b == .Recovery { .Recovery }
+    else { .Dead }
+}
+
+// Static initializers precede instance initializers, regardless of the
+// source order in which Attr visits the members.
+priv fn check_initializers(mut log: Diagnostics, decl: ClassDecl, stopped: Set<Position>) {
+    let dead = false
+    for shared in [true, false] {
+        for def in decl.definitions {
+            let pos = match def {
+                .Field(index) => {
+                    let field = decl.fields[index].variable
+                    if (field.flags & STATIC != 0) != shared { continue }
+                    field.pos
+                }
+                .Initializer(is_static, body) => {
+                    if is_static != shared { continue }
+                    opening(body)
+                }
+                .Method(_) | .Member(_) => continue
+            }
+            if dead { log.error(pos, "unreachable.stmt", "unreachable statement") }
+            dead = stopped.contains(pos)
+            if dead { log.error(pos, "initializer.must.be.able.to.complete.normally", "initializer must be able to complete normally") }
+        }
+    }
+}
+
 // JLS 16. A read needs definite assignment, a write to a final variable
 // needs definite unassignment. A join can establish neither property.
 @derive(Copy, Eq)

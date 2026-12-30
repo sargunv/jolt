@@ -318,6 +318,7 @@ priv fn Parser.class_body(p: Parser, mut ctx: Context, mut decl: ClassDecl, memb
                 let saved = ctx.static_boundary
                 if t.kind(member) == .StaticInitializer { ctx.static_boundary = ctx.variables.len() }
                 let block = p.block(mut ctx, t.child(member, .Body))
+                block.open = p.position(member).offset
                 ctx.static_boundary = saved
                 decl.definitions.push(.Initializer(t.kind(member) == .StaticInitializer, block))
             }

@@ -37,17 +37,21 @@ priv fn crossed_label(env: Env, labels: Option<u64>) -> bool {
     false
 }
 
+priv fn jump_from_switch(mut log: Diagnostics, pos: Position, step: bool) {
+    if step { log.error(pos, "continue.outside.switch.expression", "attempt to continue out of a switch expression") }
+    else { log.error(pos, "break.outside.switch.expression", "attempt to break out of a switch expression") }
+}
+
 priv fn check_jump(mut env: Env, mut log: Diagnostics, names: Names, pos: Position, name: Name, step: bool) {
     let text = names.text(name)
     for j in 0..env.labels.len() {
         let i = env.labels.len() - 1 - j
         let (label, loop_label) = env.labels[i]
         if label != name { continue }
-        if i < env.label_boundary {
-            if step { log.error(pos, "continue.outside.switch.expression", "attempt to continue out of a switch expression") }
-            else { log.error(pos, "break.outside.switch.expression", "attempt to break out of a switch expression") }
-        } else if step && !loop_label {
+        if step && !loop_label {
             log.error(pos, "not.loop.label", "not a loop label: $text", text.to_owned())
+        } else if i < env.label_boundary {
+            jump_from_switch(mut log, pos, step)
         } else if step { env.has_continue = true }
         else { env.jumps.push(name) }
         return

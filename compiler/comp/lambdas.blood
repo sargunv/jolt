@@ -60,7 +60,7 @@ priv struct CheckedLambda {
     priv thrown: Vec<Thrown>
     priv free: Map<FreeVariable, FreeSlot>
     priv instance: bool
-    priv problem: Option<FunctionFailure>
+    priv problems: Vec<FunctionFailure> = []
 }
 
 priv fn lambda_env(enclosing: Env, result: Type) -> Env {
@@ -84,7 +84,6 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
     mut enclosing: Env, index: u32, pos: Position, inputs: [Type], result: Type, formal: Type = ERROR, variables: Parameters = Parameters {}, provisional: Type = ERROR) -> CheckedLambda
     needs { std.sys.Fs } fails { classpath.Error } {
     let owner = enclosing.owner
-    let problem: Option<FunctionFailure> = .None
     let form = trees.lambdas[index.to_u64()].body
     enter_capture_scope(mut symbols.nests, mut enclosing)
     let env = lambda_env(enclosing, result)
@@ -96,7 +95,7 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
         check_locations(mut symbols, mut path, mut trees, mut log, mut env, param.pos)?
         let ty = inputs[i]
         if !param.inferred && resolve_type(mut symbols, mut path, mut log, owner, env.package, param.ty, param.pos)? != ty {
-            problem = .Some(FunctionFailure { pos, kind: .Parameters })
+            env.rejected.push(FunctionFailure { pos, kind: .Parameters })
         }
         place_variable(mut log, symbols, mut trees.annotations, param, ty, allowed)
         param.ty = ty
@@ -107,8 +106,8 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
     }
     let body = match form {
         .Block(block) => {
-            let returns = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
-            if result != VOID && !returns { problem = .Some(FunctionFailure { pos, kind: .Missing(result) }) }
+            let end = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
+            if result != VOID && end != .Dead { env.rejected.push(FunctionFailure { pos, kind: .Missing(result) }) }
             block
         }
         .Expression(id, at) => {
@@ -116,7 +115,7 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
                 let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, .Discard)?
                 .Exec(id)
             } else {
-                attr_return(mut symbols, mut path, mut trees, mut log, mut env, id, at)?
+                attr_return(mut symbols, mut path, mut trees, mut log, mut env, id)?
                 .Return(.Some(id))
             }
             finish_block(mut trees, [Statement { pos: at, kind }], pos, at)
@@ -125,15 +124,14 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
     if !env.pending_returns.is_empty() {
         complete_returns(mut symbols, mut path, mut trees, mut log, mut env, formal, variables, provisional)?
     }
-    if problem.is_none() { problem = env.rejected }
     let checked = CheckedLambda { params: move params, returns: move env.returns, body, thrown: move env.thrown,
-        free: move env.free, instance: env.uses_this, problem }
+        free: move env.free, instance: env.uses_this, problems: move env.rejected }
     leave_capture_scope(mut symbols.nests, mut enclosing)
     checked
 }
 
 priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut enclosing: Env, index: u32, pos: Position, target: Type, mut problem: Option<FunctionFailure>, recovery: bool = false) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
+    mut enclosing: Env, index: u32, pos: Position, target: Type, mut problems: Vec<FunctionFailure>, recovery: bool = false) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
     let error = Expr { pos, kind: .Error }
     let explicit: Vec<Type> = []
     if wildcard_target(symbols.types, target) {
@@ -144,7 +142,7 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     }
     let descriptor = function_descriptor(mut symbols, mut path, target, explicit)?
     let .Found(sam) = descriptor else {
-        if descriptor is .Failed(kind) { problem = .Some(FunctionFailure { pos, kind }) }
+        if descriptor is .Failed(kind) { problems.push(FunctionFailure { pos, kind }) }
         else if target.base is .Class(site) && symbols.classes.get_view(site) is .Some(class) && class.sealed {
             let text = type_text(symbols, target)
             log.error(pos, "prob.found.req", "$text is not a functional interface", "(compiler.misc.not.a.functional.intf: $text)")
@@ -166,24 +164,24 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let result = method.result
     let lambda = trees.lambdas[index.to_u64()]
     if lambda.params.len() != method.params.len() {
-        problem = .Some(FunctionFailure { pos, kind: .Parameters })
+        problems.push(FunctionFailure { pos, kind: .Parameters })
         return error
     }
     let checked = if trees.checked_lambdas.remove(index) is .Some(saved) { move saved } else {
         check_lambda_body(mut symbols, mut path, mut trees, mut log, mut enclosing, index, pos, method.params, result)?
     }
-    problem = checked.problem
+    problems = std.mem.take(mut checked.problems)
     if result == VOID && trees.lambdas[index.to_u64()].body is .Expression(value, _) {
         trees.statements[checked.body.start.to_u64()].kind = .Exec(value)
         checked.returns.clear()
     }
     for id in checked.returns {
-        if assignment(mut trees, mut log, mut symbols, mut path, id, result)? is .Some(failure) && problem.is_none() {
-            problem = .Some(FunctionFailure { pos: failure.pos, kind: .Result(.Return, failure) })
+        if assignment(mut trees, mut log, mut symbols, mut path, id, result)? is .Some(failure) {
+            problems.push(FunctionFailure { pos: failure.pos, kind: .Result(.Return, failure) })
         }
     }
     if !recovery { check_thrown(mut symbols, mut path, mut trees.exceptions, [], checked.thrown, false, method.thrown)? }
-    if problem.is_some() { return error }
+    if !problems.is_empty() { return error }
     let end = trees.lambdas[index.to_u64()].end
     finish_lambda(mut symbols, mut trees, mut log, mut enclosing, move checked, sam, pos, end, false)
 }
@@ -340,6 +338,7 @@ priv enum FunctionFailureKind {
     NoGround(Type)
     Inconvertible(Type, Type)
     Parameters
+    Unexpected
     Missing(Type)
     Bound(BoundConflict)
     Result(ResultContext, ConversionFailure)
@@ -351,6 +350,17 @@ priv struct FunctionFailure {
     priv kind: FunctionFailureKind
 }
 
+priv fn return_mismatch(mut env: Env, mut log: Diagnostics, symbols: Symbols, pos: Position) {
+    if env.lambda {
+        let kind: FunctionFailureKind = if env.result == VOID { .Unexpected } else { .Missing(env.result) }
+        env.rejected.push(FunctionFailure { pos, kind })
+    } else if env.result == VOID {
+        log.error(pos, "prob.found.req", "unexpected return value", "(compiler.misc.unexpected.ret.val)")
+    } else {
+        log.error(pos, "prob.found.req", "missing return value", "(compiler.misc.missing.ret.val: ${type_text(symbols, env.result)})")
+    }
+}
+
 priv fn assign_result(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols, mut path: classpath.ClassPath,
     mut env: Env, id: ExprId, target: Type, context: ResultContext) needs { std.sys.Fs } fails { classpath.Error } {
     if env.lambda && target == ERROR && context is .Return {
@@ -360,8 +370,8 @@ priv fn assign_result(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbo
     let .Some(problem) = assignment(mut trees, mut log, mut symbols, mut path, id, target)? else { return }
     if !env.lambda || env.result != target {
         report_conversion(mut log, symbols, problem, context)
-    } else if env.rejected.is_none() {
-        env.rejected = .Some(FunctionFailure { pos: problem.pos, kind: .Result(context, problem) })
+    } else {
+        env.rejected.push(FunctionFailure { pos: problem.pos, kind: .Result(context, problem) })
     }
 }
 
@@ -376,6 +386,7 @@ priv fn function_reason(symbols: Symbols, failure: FunctionFailure) -> str {
         .NoGround(target) => return "(compiler.misc.no.suitable.functional.intf.inst: ${type_text(symbols, target)})"
         .Inconvertible(source, target) => return conversion_reason(symbols, ConversionFailure { pos: failure.pos, source, target })
         .Parameters => return "(compiler.misc.incompatible.arg.types.in.lambda)"
+        .Unexpected => "(compiler.misc.unexpected.ret.val)"
         .Missing(ty) => "(compiler.misc.missing.ret.val: ${type_text(symbols, ty)})"
         .Result(context, problem) => result_reason(symbols, context, problem)
     }

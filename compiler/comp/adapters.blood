@@ -126,7 +126,7 @@ priv fn reference_adapter(mut symbols: Symbols, mut path: classpath.ClassPath, m
         .Return(.Some(id))
     }
     let body = finish_block(mut trees, [Statement { pos, kind }], pos, pos)
-    let checked = CheckedLambda { params: move params, returns: [], body, thrown: [], free: move env.free, instance: env.uses_this, problem: .None }
+    let checked = CheckedLambda { params: move params, returns: [], body, thrown: [], free: move env.free, instance: env.uses_this }
     leave_capture_scope(mut symbols.nests, mut enclosing)
     finish_lambda(mut symbols, mut trees, mut log, mut enclosing, move checked, sam, pos, pos.offset, true)
 }

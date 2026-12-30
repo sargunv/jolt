@@ -161,9 +161,9 @@ priv fn function_argument(mut symbols: Symbols, mut path: classpath.ClassPath, m
     // A standalone result can be attributed once in the actual lexical
     // scope. Reuse the checked body for inference and final conversion.
     let checked = check_lambda_body(mut symbols, mut path, mut trees, mut log, mut env, index, expr.pos, info.inputs, ERROR)?
-    if checked.problem is .Some(issue) && issue.kind is .Missing(_) {
+    if checked.problems.any({ issue => issue.kind is .Missing(_) }) {
         info.accepts_value = false
-        if info.accepts_void { checked.problem = .None }
+        if info.accepts_void { checked.problems.retain({ issue => !(issue.kind is .Missing(_)) }) }
     }
     for id in checked.returns {
         if expression(trees, id).ty == VOID { info.accepts_value = false }

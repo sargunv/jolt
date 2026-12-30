@@ -97,17 +97,14 @@ priv fn attr_assert(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let pos = trees.statements[index].pos
     let start = env.patterns.len()
     let slot = env.slot
-    let locals = env.locals.len()
     env.collecting = true
     attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
     let truth = constant_condition(trees, cond)
     let discarded = env.discarded
     env.discarded = discarded || truth == .Some(true)
     if message is .Some(id) {
-        expose_patterns(mut env, trees, cond, false)
         let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)?
         if ty == VOID { log.error(expression(trees, id).pos, "void.not.allowed.here", "void type not allowed here") }
-        leave_locals(mut env, locals)
     }
     env.discarded = discarded
     if discarded || truth == .Some(true) || log.errors != 0 {

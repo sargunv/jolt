@@ -22,7 +22,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Attr.java, comp/Check.java
+// OpenJDK 25.0.3: comp/Attr.java, comp/Check.java, comp/Flow.java, comp/Lower.java, comp/TransTypes.java
 
 namespace jolt_compiler
 
@@ -59,7 +59,7 @@ priv struct Env {
     priv lambda: bool = false
     priv returns: Vec<ExprId> = []
     priv pending_returns: Vec<DeferredReturn> = []
-    priv rejected: Option<FunctionFailure> = .None
+    priv rejected: Vec<FunctionFailure> = []
     priv uses_this: bool = false
     priv free: Map<FreeVariable, FreeSlot> = Map.new()
     priv free_width: u16 = 0
@@ -146,6 +146,12 @@ priv fn attr_chain(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     ty
 }
 
+// A method invocation points at its opening parenthesis. Before
+// attribution the call also retains the method name for resolution.
+priv fn expression_position(expr: Expr) -> Position {
+    if expr.kind is .Call(_, _, _, open) { Position { file: expr.pos.file, offset: open } } else { expr.pos }
+}
+
 priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, id: ExprId, usage: Use = .Value, expected: Type = ERROR, site_type: Option<Type> = .None, move prepared: Vec<Type> = []) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     let write = usage == .Store
@@ -168,7 +174,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     }
     if env.invalid_initializer && expected == ERROR && expr.kind is .Lambda(_) | .MethodReference(_, _) { return ERROR }
     if !trees.annotations.code.is_empty() && expr.kind is .Cast(_, _, _) | .InstanceOf(_, _) | .Array(_, _, _) | .Constructor(_, _) | .Call(_, _, _, _) {
-        let at = if expr.kind is .Call(_, _, _, open) { Position { file: expr.pos.file, offset: open } } else { expr.pos }
+        let at = expression_position(expr)
         check_code_annotations(mut symbols, mut path, mut trees, mut log, mut env, at)?
     }
     match expr.kind {
@@ -194,9 +200,9 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             }
         }
         .Lambda(index) => {
-            let problem: Option<FunctionFailure> = .None
-            expr = attr_lambda(mut symbols, mut path, mut trees, mut log, mut env, index, expr.pos, expected, mut problem)?
-            if problem is .Some(failure) {
+            let problems: Vec<FunctionFailure> = []
+            expr = attr_lambda(mut symbols, mut path, mut trees, mut log, mut env, index, expr.pos, expected, mut problems)?
+            for failure in problems {
                 log.error(failure.pos, "prob.found.req", "incompatible lambda expression", function_reason(symbols, failure))
             }
         }
@@ -357,7 +363,8 @@ priv fn attr_cast(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             else { .CheckCast(erased, name) }
     } else if boxing_conversion(mut symbols, mut path, source, to)? {
         adapt(mut trees, mut symbols.names, operand, to)
-        expr = expression(trees, operand)
+        expr.kind = .Convert(operand)
+        expr.ty = to
     } else if reference(source) && !reference(to) && unboxed(symbols.names, source) == source {
         let ty = wrapper(mut symbols.names, to)
         let .Class(name) = ty.base else { return ERROR }
@@ -370,19 +377,16 @@ priv fn attr_cast(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         let at = expression_start(expression(trees, operand))
         let cast = add_expr(mut trees, Expr { pos: at, ty, kind: .CheckCast(operand, name) })
         let _ = unbox(mut trees, mut symbols.names, cast)
-        expr = expression(trees, cast)
+        expr.kind = .Convert(cast)
+        expr.ty = to
     } else if source == to || (numeric(source) && numeric(to)) {
         convert(mut trees, operand, to)
         let value = expression(trees, operand)
-        // The explicit cast owns the checkcast. The erased
-        // invocation underneath it keeps its own position.
-        if value.kind is .ErasedRead(_) | .Convert(_) {
-            expr.kind = value.kind
-            expr.ty = to
-        } else if trees.annotations.code.contains(expr.pos) && !(value.kind is .Literal(_)) {
-            expr.kind = .Convert(operand)
-            expr.ty = to
-        } else { expr = value }
+        // Keep the cast at its source position and the invocation
+        // underneath it at its own position, including implicit unboxing.
+        expr.ty = to
+        expr.kind = if value.kind is .Literal(_) | .ErasedRead(_) | .Convert(_) { value.kind }
+            else { .Convert(operand) }
     } else {
         let a = type_text(symbols, source)
         let b = type_text(symbols, to)
@@ -1031,6 +1035,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     }
     let constructors: Vec<MethodId> = []
     let initializers: Vec<(bool, Vec<Thrown>)> = []
+    let stopped: Set<Position> = Set.new()
     let methods: Vec<(MethodId, Vec<Thrown>)> = []
     for def in decl.definitions {
         log.suppressed = class_lint
@@ -1058,7 +1063,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             }
             .Initializer(is_static, body) => {
                 let env = Env { declarations, owner: decl.binary, package: decl.package, initializing: .Some(body.open), result: VOID, is_static, slot: if is_static { 0 } else { 1 } }
-                let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
+                if attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)? == .Dead { let _ = stopped.insert(opening(body)) }
                 if !env.thrown.is_empty() { initializers.push((is_static, move env.thrown)) }
                 continue
             }
@@ -1148,12 +1153,13 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         let .Some(body) = method.body else { continue }
         env.slot = slot
-        let returns = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
+        let end = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
         let id = MethodId { site: decl.binary, class: class_index, index: i }
         if env.constructor { constructors.push(id) }
         if !env.thrown.is_empty() { methods.push((id, move env.thrown)) }
-        if !returns && env.result != VOID { trees.liveness.error(body.end, "missing.ret.stmt", "missing return statement") }
+        if end == .Alive && env.result != VOID { trees.liveness.error(body.end, "missing.ret.stmt", "missing return statement") }
     }
+    if !stopped.is_empty() { check_initializers(mut trees.liveness, decl, stopped) }
     for shared in [true, false] {
         for (is_static, thrown) in initializers {
             if is_static != shared { continue }
@@ -1184,16 +1190,16 @@ priv fn attr_condition(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
 }
 
 priv fn attr_if(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut env: Env, first: ExprId, then_body: Block, else_body: Block, nested: bool, labels: Option<u64>) -> bool
+    mut env: Env, first: ExprId, then_body: Block, else_body: Block, nested: bool, labels: Option<u64>) -> Liveness
     needs { std.sys.Fs } fails { classpath.Error } {
     let start = env.patterns.len()
     let saved = env.slot
-    let frames: Vec<(ExprId, u64, bool, bool)> = []
+    let frames: Vec<(ExprId, u64, bool, Liveness)> = []
     let cond = first
     let yes = then_body
     let no = else_body
     env.collecting = true
-    let abrupt = loop {
+    let end = loop {
         let locals = env.locals.len()
         attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
         let discarded = env.discarded
@@ -1216,13 +1222,13 @@ priv fn attr_if(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: 
         leave_locals(mut env, locals)
         env.discarded = discarded
         if constant_condition(trees, condition).is_some() { record_pruned(mut symbols, trees, env, condition) }
-        if exits != abrupt && (condition != first || !crossed_label(env, labels)) {
-            preserve_patterns(mut env, mut trees, condition, abrupt)
+        if (exits == .Dead) != (end == .Dead) && (condition != first || !crossed_label(env, labels)) {
+            preserve_patterns(mut env, mut trees, condition, end == .Dead)
         }
-        abrupt = exits && abrupt
+        end = join_liveness(exits, end)
     }
     if !nested { finish_patterns(mut env, mut trees, start, saved, first, true) }
-    abrupt
+    end
 }
 
 // Attr.visitVarDef enters a local before attributing its initializer.
@@ -1270,8 +1276,7 @@ priv fn attr_local(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
 }
 
 // A lexical block owns the tail of the local scope and its JVM slots.
-// Return true when control cannot fall through the end of the block.
-priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, body: Block, shared: bool = false, labels: Option<u64> = .None) -> bool
+priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, body: Block, shared: bool = false, labels: Option<u64> = .None) -> Liveness
     needs { std.sys.Fs } fails { classpath.Error } {
     let types = symbols.nests.shadowed.len()
     let outer = env.collecting
@@ -1279,12 +1284,17 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     env.collecting = nested
     let base = env.locals.len()
     let slot = env.slot
-    let abrupt = false
+    let live: Liveness = .Alive
     for i in body.start.to_u64()..body.limit.to_u64() {
         let stmt = trees.statements[i]
-        if abrupt { log.error(stmt.pos, "unreachable.stmt", "unreachable statement"); break }
+        if live == .Dead {
+            // Flow.scanStat recovers at the first nonempty statement.
+            // Attribution still visits every statement in the block.
+            trees.liveness.error(stmt.pos, "unreachable.stmt", "unreachable statement")
+            if !(stmt.kind is .Empty) { live = .Recovery }
+        }
         match stmt.kind {
-            .Block(block) | .Initializer(block) => abrupt = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
+            .Block(block) | .Initializer(block) => live = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
             .LocalClass(child) => {
                 attr_local_class(mut symbols, mut path, mut trees, mut log, mut env, child)?
             }
@@ -1309,20 +1319,21 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
             .Assert(cond, message) => {
                 attr_assert(mut symbols, mut path, mut trees, mut log, mut env, i, cond, message)?
             }
-            .If(cond, yes, no) => abrupt = attr_if(mut symbols, mut path, mut trees, mut log, mut env, cond, yes, no, nested, labels)?
-            .Switch(index) => abrupt = attr_switch(mut symbols, mut path, mut trees, mut log, mut env, index, false)?
-            .Try(index) => abrupt = attr_try(mut symbols, mut path, mut trees, mut log, mut env, index, stmt.pos)?
+            .If(cond, yes, no) => live = attr_if(mut symbols, mut path, mut trees, mut log, mut env, cond, yes, no, nested, labels)?
+            .Switch(index) => live = attr_switch(mut symbols, mut path, mut trees, mut log, mut env, index, false)?
+            .Try(index) => live = attr_try(mut symbols, mut path, mut trees, mut log, mut env, index, stmt.pos)?
             .Throw(id) => {
                 let origin: ThrowOrigin = if expression(trees, id).kind is .Ident(name) && env.locals.lookup(name) is .Some(local) {
                     .Variable(local.pos)
                 } else { .Expression }
                 let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)?
-                if ty != ERROR && ty.base != .Null { env.thrown.push(Thrown { pos: stmt.pos, ty, origin }) }
-                let throwable = Type { base: .Class(symbols.names.intern("java/lang/Throwable")) }
-                if ty != ERROR && !convertible(mut symbols, mut path, ty, throwable)? {
-                    assign(mut trees, mut log, mut symbols, mut path, id, throwable)?
+                if ty != ERROR && ty.base != .Null {
+                    let throwable = Type { base: .Class(symbols.names.intern("java/lang/Throwable")) }
+                    if convertible(mut symbols, mut path, ty, throwable)? {
+                        env.thrown.push(Thrown { pos: stmt.pos, ty, origin })
+                    } else { report_conversion(mut log, symbols, ConversionFailure { pos: stmt.pos, source: ty, target: throwable }) }
                 }
-                abrupt = true
+                live = .Dead
             }
             .Label(name, inner, loop_label) => {
                 let at = env.labels.len()
@@ -1342,28 +1353,33 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                     else { env.jumps[kept] = env.jumps[j]; kept += 1 }
                 }
                 env.jumps.truncate(kept)
-                abrupt = stopped && !exits
+                live = if exits { .Alive } else { stopped }
             }
             .Jump(name, step) => {
                 check_jump(mut env, mut log, symbols.names, stmt.pos, name, step)
-                abrupt = true
+                live = .Dead
             }
             .Break => {
-                if !env.breakable { log.error(stmt.pos, "break.outside.switch.loop", "break outside switch or loop") }
-                env.has_break = true
-                abrupt = true
+                if env.breakable { env.has_break = true }
+                else if env.yielding { jump_from_switch(mut log, stmt.pos, false) }
+                else { log.error(stmt.pos, "break.outside.switch.loop", "break outside switch or loop") }
+                live = .Dead
             }
             .Continue => {
-                env.has_continue = true
-                if !env.continuable { log.error(stmt.pos, "cont.outside.loop", "continue outside loop") }
-                abrupt = true
+                if env.continuable { env.has_continue = true }
+                else if env.yielding { jump_from_switch(mut log, stmt.pos, true) }
+                else { log.error(stmt.pos, "cont.outside.loop", "continue outside loop") }
+                live = .Dead
             }
             .Yield(id) => {
-                if !env.yielding { log.error(stmt.pos, "no.switch.expression", "yield outside switch expression") }
+                if !env.yielding {
+                    let key = if trees.parenthesized.contains(id) { "no.switch.expression.qualify" } else { "no.switch.expression" }
+                    log.error(stmt.pos, key, "yield outside switch expression")
+                }
                 let expected = env.yield_target
                 let usage = env.yield_use
                 let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, usage, expected)?
-                abrupt = true
+                live = .Dead
             }
             .ForEach(index) => {
                 let loop_tree = trees.for_loops[index.to_u64()]
@@ -1380,16 +1396,18 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 if kind is .For(init) {
                     let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, init, true)?
                 }
+                let infinite = false
                 let exits = if post {
                     let exits = attr_loop_body(mut symbols, mut path, mut trees, mut log, mut env, block)?
-                    abrupt = attr_loop_test(mut symbols, mut path, mut trees, mut log, mut env, condition, true, stmt.pos)?
+                    infinite = attr_loop_test(mut symbols, mut path, mut trees, mut log, mut env, condition, true, stmt.pos)?
                     exits
                 } else {
-                    abrupt = attr_loop_test(mut symbols, mut path, mut trees, mut log, mut env, condition, false, stmt.pos)?
+                    infinite = attr_loop_test(mut symbols, mut path, mut trees, mut log, mut env, condition, false, opening(block))?
                     if kind is .For(_) { let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, update)? }
                     attr_loop_body(mut symbols, mut path, mut trees, mut log, mut env, block)?
                 }
-                abrupt = !exits.breaks && (abrupt || post && !exits.reaches_test)
+                live = if exits.breaks { .Alive } else if infinite { .Dead }
+                    else if post { exits.condition } else { .Alive }
                 end_scope(mut env, saved, locals)
                 if condition is .Some(cond) {
                     if !exits.breaks && !crossed_label(env, labels) { preserve_patterns(mut env, mut trees, cond, false) }
@@ -1403,22 +1421,31 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
             .Return(value) => {
                 if env.initializing.is_some() && !env.lambda {
                     log.error(stmt.pos, "ret.outside.meth", "return outside method")
-                    continue
-                }
-                if env.yielding { log.error(stmt.pos, "return.outside.switch.expression", "cannot return out of a switch expression") }
-                if env.constructor && env.early {
-                    log.error(stmt.pos, "return.before.superclass.initialized", "cannot return before superclass is initialized")
-                }
-                if env.compact is .Some(pos) {
+                } else if env.yielding {
+                    log.error(stmt.pos, "return.outside.switch.expression", "cannot return out of a switch expression")
+                    if value is .Some(id) {
+                        let target = env.yield_target
+                        attr_init(mut symbols, mut path, mut trees, mut log, mut env, id, target)?
+                    }
+                } else if env.compact is .Some(pos) {
                     log.error(pos, "invalid.canonical.constructor.in.record", "a compact constructor cannot return",
                         "(compiler.misc.compact), <init>, (compiler.misc.canonical.cant.have.return.statement)")
+                } else {
+                    if env.constructor && env.early {
+                        log.error(stmt.pos, "return.before.superclass.initialized", "cannot return before superclass is initialized")
+                    }
+                    if value is .Some(id) {
+                        if env.result == VOID {
+                            let expr = expression(trees, id)
+                            let at = if trees.parenthesized.contains(id) { expression_start(expr) } else { expression_position(expr) }
+                            return_mismatch(mut env, mut log, symbols, at)
+                        }
+                        attr_return(mut symbols, mut path, mut trees, mut log, mut env, id)?
+                    } else if env.result != VOID && env.result != ERROR {
+                        return_mismatch(mut env, mut log, symbols, stmt.pos)
+                    }
                 }
-                if value is .Some(id) {
-                    attr_return(mut symbols, mut path, mut trees, mut log, mut env, id, stmt.pos)?
-                } else if env.result != VOID {
-                    log.error(stmt.pos, "missing.ret.val", "missing return value")
-                }
-                abrupt = true
+                live = .Dead
             }
             .Empty => {}
         }
@@ -1427,7 +1454,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     env.collecting = outer
     if nested { leave_locals(mut env, base) }
     else if !shared { end_scope(mut env, slot, base) }
-    abrupt
+    live
 }
 
 // A for condition introduces bindings in both the update and body.
@@ -1439,14 +1466,14 @@ priv fn attr_loop_test(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
     if !post { expose_patterns(mut env, trees, cond, true) }
     let .Literal(.Integer(n)) = expression(trees, cond).kind else { return false }
-    if n == 0 && !post { log.error(pos, "unreachable.stmt", "unreachable statement") }
+    if n == 0 && !post { trees.liveness.error(pos, "unreachable.stmt", "unreachable statement") }
     n != 0
 }
 
 @derive(Copy)
 priv struct LoopExits {
     priv breaks: bool
-    priv reaches_test: bool
+    priv condition: Liveness
 }
 
 priv fn attr_loop_body(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, block: Block) -> LoopExits
@@ -1456,8 +1483,8 @@ priv fn attr_loop_body(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     env.continuable = true
     env.has_break = false
     env.has_continue = false
-    let stops = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
-    let exits = LoopExits { breaks: env.has_break, reaches_test: !stops || env.has_continue }
+    let end = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
+    let exits = LoopExits { breaks: env.has_break, condition: if env.has_continue { .Alive } else { end } }
     env.has_continue = saved.3
     env.breakable = saved.0
     env.continuable = saved.1

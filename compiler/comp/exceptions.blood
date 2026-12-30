@@ -127,7 +127,7 @@ priv fn check_catch(mut symbols: Symbols, mut path: classpath.ClassPath, mut log
 }
 
 priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut env: Env, index: u32, pos: Position) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    mut env: Env, index: u32, pos: Position) -> Liveness needs { std.sys.Fs } fails { classpath.Error } {
     let i = index.to_u64()
     let body = trees.tries[i].body
     if trees.tries[i].monitor is .Some(monitor) {
@@ -143,11 +143,11 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
                 key: "compiler.warn.attempt.to.synchronize.on.instance.of.value.based.class",
                 message: "attempt to synchronize on an instance of a value-based class" })
         }
-        if env.slot == std.u16.MAX { log.error(body.end, "limit.locals", "too many local variables"); return false }
+        if env.slot == std.u16.MAX { log.error(body.end, "limit.locals", "too many local variables"); return .Alive }
         env.slot += 1
-        let abrupt = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
+        let live = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
         env.slot -= 1
-        return abrupt
+        return live
     }
     let jumps = env.jumps.len()
     let section = env.regions.len()
@@ -159,7 +159,7 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
     let resources = attr_resources(mut symbols, mut path, mut trees, mut log, mut env, i)?
     let enclosing = env.pattern_region
     env.pattern_region = .Some(index)
-    let abrupt = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
+    let live = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
     env.pattern_region = enclosing
     end_scope(mut env, slot, scope)
     if !resources.is_empty() {
@@ -221,7 +221,8 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
         }
         env.slot += 1
         let handler = trees.tries[i].catches[j].body
-        abrupt = attr_block(mut symbols, mut path, mut trees, mut log, mut env, handler)? && abrupt
+        let caught = attr_block(mut symbols, mut path, mut trees, mut log, mut env, handler)?
+        live = join_liveness(live, caught)
         env.slot -= 1
         let assigned = env.locals.get_view(param.name) is .Some(local) && local.assigned
         if !duplicate { let _ = env.locals.remove(param.name) }
@@ -229,12 +230,12 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
     }
     if trees.tries[i].cleanup is .Some(cleanup) {
         let pending = env.jumps.len()
-        if attr_block(mut symbols, mut path, mut trees, mut log, mut env, cleanup)? {
+        if attr_block(mut symbols, mut path, mut trees, mut log, mut env, cleanup)? == .Dead {
             // An abrupt finally replaces transfers from the protected code.
             for j in pending..env.jumps.len() { env.jumps[jumps + j - pending] = env.jumps[j] }
             env.jumps.truncate(jumps + env.jumps.len() - pending)
             env.regions[section].overrides = true
-            abrupt = true
+            live = .Dead
         }
     }
     env.regions[section].end = env.thrown.len()
@@ -245,7 +246,7 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
         env.thrown.append_move(move pending)
         env.regions.clear()
     }
-    abrupt
+    live
 }
 
 // JLS 11.2.2. A later assignment in a handler can change the type of an
