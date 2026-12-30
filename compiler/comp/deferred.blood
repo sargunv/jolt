@@ -464,7 +464,7 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         }
     }
     solve_bounds(mut context, mut symbols, mut path, mut bindings, if argument { .Constrained } else { .All }, outputs.items_view())?
-    chosen.problem = check_inferred(mut symbols, mut path, context, mut bindings, params, declared)?
+    chosen.problem = check_inferred(mut symbols, mut path, context, mut bindings)?
     if chosen.problem.is_some() {
         // Attr.checkMethod recovers the actual argument type for a
         // nested failure before reporting the enclosing application.
@@ -574,16 +574,14 @@ priv fn commit_argument(mut symbols: Symbols, mut path: classpath.ClassPath, mut
     let expr = expression(trees, arg)
     match kind {
         .Poly(inner) => {
-            let result = if trees.deferred_calls.remove(arg) is .Some(call) {
-                let (value, problem) = resume_call(mut symbols, mut path, mut trees, mut log, mut env, move call, formal)?
-                if problem is .Some(error) { return .Some((value, move error)) }
-                value
+            let (result, problem) = if trees.deferred_calls.remove(arg) is .Some(call) {
+                resume_call(mut symbols, mut path, mut trees, mut log, mut env, move call, formal)?
             } else { complete_result(mut symbols, mut path, inner, expr.ty, formal)? }
+            if problem is .Some(error) { return .Some((result, move error)) }
             if result == ERROR { return .None }
             if trees.pending_anonymous.remove(arg) is .Some(body) {
                 let base = enter_arm(mut env, trees, arg)
                 expr.ty = result
-                check_diamond(mut symbols, mut path, mut log, expr.pos, result)?
                 attr_anonymous(mut symbols, mut path, mut trees, mut log, mut env, mut expr, body)?
                 leave_locals(mut env, base)
                 let _ = trees.arm_locals.remove(arg)

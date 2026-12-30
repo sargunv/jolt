@@ -56,6 +56,28 @@ class Diamond<T> {
   }
 }
 
+class DiamondTargets {
+  interface Value<T> {}
+  interface Numeric<T extends Number> extends Value<T> {}
+  interface Many<T> extends Value<java.util.List<T>> {}
+
+  static class Pair<T> {
+    Pair(T left, T right) {}
+    Pair(int size) {}
+  }
+
+  void read(Value<String> value) {}
+
+  void invalid() {
+    Value<String> single = new Many<>() {};
+    Value<String> text = new Numeric<>() {};
+    read(new Numeric<>() {});
+    read(new Many<>() {});
+    new Pair<>();
+    new Runnable<>() { public void run() {} };
+  }
+}
+
 class Creation<T extends Creation<T>> {
   static class Box<V> {}
   abstract static class Base {}

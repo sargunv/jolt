@@ -656,15 +656,14 @@ priv fn check_solution(mut symbols: Symbols, mut path: classpath.ClassPath, cont
 // failed declarations together. Each gets at most one retry with its
 // upper bounds, followed by a check of the complete solution.
 priv fn check_inferred(mut symbols: Symbols, mut path: classpath.ClassPath, context: InferenceContext,
-    mut bindings: Bindings, params: Parameters, declared: Parameters) -> Option<InferenceError> needs { std.sys.Fs } fails { classpath.Error } {
-    // A diamond's class parameters precede the method parameters.
-    // The creation or reference site checks those separately.
-    let start = params.end - (declared.end - declared.start)
+    mut bindings: Bindings) -> Option<InferenceError> needs { std.sys.Fs } fails { classpath.Error } {
+    // For diamond, the class and constructor parameters share one
+    // inference context. Check both before discarding their bounds.
     for retry in [true, false] {
         let problem = check_solution(mut symbols, mut path, context, bindings)?
         if problem.is_some() { return move problem }
         let failed: Set<u32> = Set.new()
-        for index in start..params.end {
+        for index in context.variables.keys_view() {
             let .Some(value) = bindings.values.lookup(index) else { continue }
             for i in 0..symbols.types.variables[index.to_u64()].bounds.len() {
                 let bound = symbols.types.variables[index.to_u64()].bounds[i]

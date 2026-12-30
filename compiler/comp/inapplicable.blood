@@ -46,7 +46,31 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Resolve.java, comp/Infer.java
+// /*
+//  * Copyright (c) 2012, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Resolve.java, comp/Infer.java, comp/Attr.java, comp/DeferredAttr.java
 
 namespace jolt_compiler
 
@@ -121,7 +145,7 @@ priv fn inference_reason(symbols: Symbols, error: InferenceError, mut captures: 
 priv fn applicability_reason(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, pos: Position,
     entry: Candidate, failure: Applicability, infer: bool, mut captures: Map<u32, u64>) -> str needs { std.sys.Fs } fails { classpath.Error } {
     let method = method_at(symbols.classes.values_view(), entry.id)
-    let vars = if infer { type_parameter_list(symbols, method.type_params) } else { "" }
+    let vars = if infer { type_parameter_list(symbols, if entry.diamond { entry.variables } else { method.type_params }) } else { "" }
     match failure {
         .Inference => if entry.problem is .Some(problem) { inference_reason(symbols, problem, mut captures) } else { "" }
         .TypeArity => "(compiler.misc.wrong.number.type.args: ${method.type_params.end - method.type_params.start})"
@@ -142,11 +166,11 @@ priv fn applicability_reason(mut symbols: Symbols, mut path: classpath.ClassPath
             assignment_reason(vars, reason, variable)
         }
         .Function(kind, variable) => assignment_reason(vars, function_reason(symbols, kind), variable)
-        .Mismatch(source, target) | .VarargMismatch(source, target) => {
+        .Mismatch(_, source, target, variable) => {
             let a = display_type(symbols, upper_bound(symbols.types, source), mut captures)
             let b = display_type(symbols, target, mut captures)
             let key = if numeric(source) && numeric(target) { "possible.loss.of.precision" } else { "inconvertible.types" }
-            assignment_reason(vars, "(compiler.misc.$key: $a, $b)", failure is .VarargMismatch(_, _))
+            assignment_reason(vars, "(compiler.misc.$key: $a, $b)", variable)
         }
         .Applicable | .Hidden => ""
     }
@@ -228,9 +252,38 @@ priv fn missing_member(mut log: Diagnostics, symbols: Symbols, trees: Trees, env
     }
 }
 
+// Attr.diamondContext wraps failures from the result conversion. The
+// enclosing assignment or invocation supplies the outer diagnostic.
+priv fn result_failure(symbols: Symbols, result: Type, expected: Type, variables: Parameters, problem: Option<InferenceError>, diamond: bool) -> str {
+    let captures: Map<u32, u64> = Map.new()
+    let reason = if problem is .Some(error) { inference_reason(symbols, error, mut captures) }
+        else {
+            let vars = type_parameter_list(symbols, variables)
+            let from = display_type(symbols, result, mut captures)
+            let to = display_type(symbols, expected, mut captures)
+            "(compiler.misc.infer.no.conforming.instance.exists: $vars, $from, $to)"
+        }
+    if diamond && result.base is .Class(base) {
+        let where = class_text(symbols, base)
+        return "(compiler.misc.cant.apply.diamond.1: (compiler.misc.diamond: $where), $reason)"
+    }
+    reason
+}
+
 priv fn lookup_diagnostic(mut symbols: Symbols, mut path: classpath.ClassPath, pos: Position, owner: Name,
-    name: Name, call: CallSite, actual: [Type], candidates: [Candidate], failures: [Applicability], trees: Trees, arguments: Option<Arguments>, env: Env)
+    name: Name, call: CallSite, actual: [Type], candidates: [Candidate], failures: [Applicability], trees: Trees, arguments: Option<Arguments>, env: Env, kinds: [ArgumentKind] = [])
     -> (str, str, str) needs { std.sys.Fs } fails { classpath.Error } {
+    // Resolve.DiamondError retains the detailed reason when a
+    // single constructor failed the applicability check.
+    if arguments.is_some() && diamond_owner(symbols, call.receiver) is .Some(base) && !candidates.is_empty() && !(failures[0] is .Hidden) {
+        let where = class_text(symbols, base)
+        let what = "(compiler.misc.diamond: $where)"
+        let message = "cannot infer type arguments for $where<>"
+        if candidates.len() > 1 { return ("cant.apply.diamond", move message, "$what, null") }
+        let captures: Map<u32, u64> = Map.new()
+        let reason = applicability_reason(mut symbols, mut path, trees, pos, candidates[0], failures[0], true, mut captures)?
+        return ("cant.apply.diamond.1", move message, "$what, $reason")
+    }
     if candidates.len() == 1 {
         let entry = candidates[0]
         if failures[0] is .Hidden {
@@ -239,6 +292,20 @@ priv fn lookup_diagnostic(mut symbols: Symbols, mut path: classpath.ClassPath, p
             let signature = method_text(symbols, method).replace("<init>", where)
             let access = modifiers_text(method.flags & ACCESS)
             return ("report.access", "$signature has $access access in $where", "$signature, $access, $where")
+        }
+        // RecoveryDeferredTypeMap uses the standalone type in the
+        // argument list but keeps the failed target check in the reason.
+        if failures[0] is .Mismatch(i, source, target, variable) && i < kinds.len() && kinds[i] is .Poly(inner) &&
+            arguments is .Some(args) && expression(trees, trees.arguments[args.start.to_u64() + i]).kind is .Construct(_, _) &&
+            inner.result.base is .Class(base) {
+            let (_, problem) = complete_result(mut symbols, mut path, inner, source, target)?
+            let why = result_failure(symbols, inner.result, target, applied_parameters(symbols, base), problem, true)
+            let (recovered, _) = complete_result(mut symbols, mut path, inner, source, ERROR)?
+            let values = actual.to_vec()
+            values[i] = recovered
+            let vars = if call.explicit.is_empty() { type_parameter_list(symbols, entry.variables) } else { "" }
+            let reason = assignment_reason(vars, why, variable)
+            return call_diagnostic(mut symbols, mut path, trees, pos, call, entry, arguments, values, failures[0], move reason)?
         }
         return call_diagnostic(mut symbols, mut path, trees, pos, call, entry, arguments, actual, failures[0])?
     }

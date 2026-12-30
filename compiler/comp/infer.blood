@@ -336,8 +336,7 @@ priv fn infer_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, mut en
         }
     }
     solve_bounds(mut context, mut symbols, mut path, mut bindings, if argument { .Constrained } else { .All }, required)?
-    let declared = method_at(symbols.classes.values_view(), entry.id).type_params
-    entry.problem = check_inferred(mut symbols, mut path, context, mut bindings, params, declared)?
+    entry.problem = check_inferred(mut symbols, mut path, context, mut bindings)?
     if entry.problem.is_some() { entry.failure = .Inference; return }
     if argument && open.form != 0 {
         // Infer.roots. A nested body may add bounds after the result is
@@ -483,8 +482,7 @@ priv fn constrain_inputs(mut context: InferenceContext, mut symbols: Symbols, mu
         // MethodResultInfo checks structural compatibility against the
         // open formal. Do not recheck earlier arguments with unsolved types.
         if context.incompatible {
-            if expanded && i + 1 >= count { return .VarargMismatch(actual[i], formal) }
-            return .Mismatch(actual[i], formal)
+            return .Mismatch(i, actual[i], formal, expanded && i + 1 >= count)
         }
     }
     .Applicable
@@ -531,19 +529,15 @@ priv fn constrain_value(mut context: InferenceContext, mut symbols: Symbols, mut
 // ArgumentAttr.ResolvedMemberType.overloadCheck. Solve the same B2
 // snapshot independently for each target. The invocation expression
 // itself receives only the type selected by its enclosing call.
-priv fn complete_result(mut symbols: Symbols, mut path: classpath.ClassPath, inner: PartialCall, actual: Type, expected: Type) -> Type
+priv fn complete_result(mut symbols: Symbols, mut path: classpath.ClassPath, inner: PartialCall, actual: Type, expected: Type) -> (Type, Option<InferenceError>)
     needs { std.sys.Fs } fails { classpath.Error } {
-    if !propagate_result(mut symbols, mut path, inner, expected)? { return actual }
+    if !propagate_result(mut symbols, mut path, inner, expected)? { return (actual, .None) }
     let context = InferenceContext {}
     adopt(mut context, inner)
     context.processed = context.bounds.len()
     return_constraints(mut context, mut symbols, mut path, inner.result, expected)?
     let bindings = Bindings {}
     solve_bounds(mut context, mut symbols, mut path, mut bindings, .All)?
-    if check_solution(mut symbols, mut path, context, bindings)?.is_some() { return ERROR }
-    for index in inner.variables {
-        let .Some(value) = bindings.values.lookup(index) else { continue }
-        if violated_bound(mut symbols, mut path, bindings, index, value)?.is_some() { return ERROR }
-    }
-    substitute(mut symbols.types, bindings, inner.result)
+    let problem = check_inferred(mut symbols, mut path, context, mut bindings)?
+    (substitute(mut symbols.types, bindings, inner.result), move problem)
 }

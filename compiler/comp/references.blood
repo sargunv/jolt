@@ -259,6 +259,7 @@ priv fn array_operation(names: Names, site: Type, name: Name) -> bool {
 
 priv enum ReferenceResolution {
     Found(ReferenceTarget)
+    Inference(InferenceError)
     Ambiguous(MethodId, MethodId)
     WrongKind(MethodId)
     Inapplicable(MethodLookup)
@@ -370,6 +371,7 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, mu
         let actual = if unbound { params[1..params.len()] } else { params }
         let target = if selected.unchecked { ERROR } else { call.expected }
         selected = candidate(mut symbols, mut path, selected.id, call, actual, [], expanded, target, selected.merged)?
+        if std.mem.replace(mut selected.problem, .None) is .Some(problem) { return .Inference(move problem) }
         if !(selected.failure is .Applicable) { return .Missing }
     }
     if selected.unchecked { erase_invocation(mut selected) }
@@ -428,6 +430,12 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     }
     let resolution = reference_method(mut symbols, mut path, mut trees, env.owner, mut call, name, function_type.params, bound)?
     let .Found(selected) = resolution else {
+        if resolution is .Inference(failure) {
+            let captures: Map<u32, u64> = Map.new()
+            let reason = inference_reason(symbols, failure, mut captures)
+            problem = .Some(ArgumentFailure { reason: "(compiler.misc.incompatible.ret.type.in.lambda: $reason)", deferred: true })
+            return error
+        }
         let kind = if constructor { "kindname.constructor" } else { "kindname.method" }
         let detail = if resolution is .Inapplicable(lookup) && site.base is .Class(owner) {
             let (key, _, args) = lookup_diagnostic(mut symbols, mut path, pos, owner, name, call, function_type.params,
@@ -460,11 +468,6 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     }
     if selected.unchecked { note_unchecked(mut log, pos) }
     let result = selected.ty.result
-    if constructor && site.form == 0 && selected.id.is_some() &&
-        diamond_conflict(mut symbols, mut path, result)? is .Some(conflict) {
-        problem = .Some(ArgumentFailure { reason: function_reason(symbols, .Bound(conflict)), deferred: true })
-        return error
-    }
     let required = function_type.result
     if required != VOID && !convertible(mut symbols, mut path, result, required)? && !boxing_conversion(mut symbols, mut path, result, required)? {
         problem = .Some(ArgumentFailure { reason: function_reason(symbols, .ReferenceReturn(result, required)), deferred: false })

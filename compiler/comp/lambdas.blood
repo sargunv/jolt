@@ -451,7 +451,6 @@ priv enum FunctionFailureKind {
     VoidReturn
     Unexpected
     Missing(Type)
-    Bound(BoundConflict)
     Result(ResultContext, ConversionFailure)
 }
 
@@ -492,12 +491,6 @@ priv fn assign_result(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbo
 priv fn function_reason(symbols: Symbols, kind: FunctionFailureKind) -> str {
     let reason = match kind {
         .Descriptor(target, problem) => return descriptor_reason(symbols, target, problem)
-        .Bound(conflict) => {
-            let name = symbols.names.text(conflict.variable)
-            let value = type_text(symbols, conflict.value)
-            let upper = type_text(symbols, conflict.limit)
-            "(compiler.misc.incompatible.bounds: $name, (compiler.misc.eq.bounds: $value), (compiler.misc.upper.bounds: $upper))"
-        }
         .NoGround(target) => return "(compiler.misc.no.suitable.functional.intf.inst: ${type_text(symbols, target)})"
         .Inconvertible(source, target) => return conversion_reason(symbols, source, target)
         .Parameters => return "(compiler.misc.incompatible.arg.types.in.lambda)"

@@ -340,8 +340,7 @@ priv enum Applicability {
     Function(FunctionFailureKind, bool)
     ReferenceArguments(MethodId, Type, bool)
     Arity
-    Mismatch(Type, Type)
-    VarargMismatch(Type, Type)
+    Mismatch(u64, Type, Type, bool)
     Hidden
 }
 
@@ -408,7 +407,11 @@ priv fn argument_matches(mut symbols: Symbols, mut path: classpath.ClassPath, ki
             }
             return true
         }
-        .Poly(inner) => complete_result(mut symbols, mut path, inner, actual, formal)?
+        .Poly(inner) => {
+            let (result, problem) = complete_result(mut symbols, mut path, inner, actual, formal)?
+            if problem.is_some() { return false }
+            result
+        }
         _ => invocation_value(symbols.types, kind, actual, formal)
     }
     value != ERROR && (convertible(mut symbols, mut path, value, formal)? ||
@@ -469,8 +472,7 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: T
             if argument_matches(mut symbols, mut path, kinds[i], actual[i], formal, phase)? { continue }
         } else if convertible(mut symbols, mut path, actual[i], formal)? ||
             phase != .Strict && boxing_conversion(mut symbols, mut path, actual[i], formal)? { continue }
-        if expanded && i + 1 >= n { return .VarargMismatch(actual[i], formal) }
-        return .Mismatch(actual[i], formal)
+        return .Mismatch(i, actual[i], formal, expanded && i + 1 >= n)
     }
     if expanded && actual.len() + 1 < n { return .Arity }
     if !method_accessible(mut symbols, mut path, caller, call.receiver, id, call.super_call)? { return .Hidden }
@@ -694,7 +696,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let expanded = lookup.expanded
     let candidates = std.mem.take(mut lookup.candidates)
     let .Some((winner, other)) = lookup.best else {
-        let (key, message, detail) = lookup_diagnostic(mut symbols, mut path, pos, owner, name, call, actual, candidates, lookup.results, trees, .Some(args), env)?
+        let (key, message, detail) = lookup_diagnostic(mut symbols, mut path, pos, owner, name, call, actual, candidates, lookup.results, trees, .Some(args), env, kinds)?
         log.error(pos, key, move message, move detail)
         // ResolveDeferredRecoveryMap also checks an implicit expression
         // body against the only available descriptor after shape failure.
@@ -753,13 +755,10 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             candidates[winner] = candidate(mut symbols, mut path, chosen, call, actual, kinds, expanded, target, candidates[winner].merged)?
         }
         let failure = candidates[winner].failure
-        if candidates[winner].problem is .Some(problem) {
-            let captures: Map<u32, u64> = Map.new()
-            let reason = inference_reason(symbols, problem, mut captures)
-            if candidates[winner].diamond {
-                let where = class_text(symbols, owner)
-                reason = "(compiler.misc.cant.apply.diamond.1: (compiler.misc.diamond: $where), $reason)"
-            }
+        let entry = candidates[winner]
+        if entry.problem.is_some() || entry.diamond && failure is .Applicable && !entry.unchecked &&
+            call.expected != ERROR && call.expected != VOID && !convertible(mut symbols, mut path, entry.ty.result, call.expected)? {
+            let reason = result_failure(symbols, entry.original.result, call.expected, entry.variables, entry.problem, entry.diamond)
             log.error(Position { file: pos.file, offset: open ?? pos.offset }, "prob.found.req", "incompatible inference bounds", move reason)
             return .None
         }

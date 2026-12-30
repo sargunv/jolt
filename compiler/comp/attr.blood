@@ -853,8 +853,10 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         resolve_enclosing(mut symbols, mut path, mut log, env, owner, at, target is .Super(_))?
     } else { .None }
     let invalid_outer = log.errors != before
+    let implements = anonymous.is_some() && symbols.classes.get_view(owner) is .Some(base) && base.flags & INTERFACE != 0
     // Check.checkDiamond runs before constructor resolution, even for
     // anonymous classes and explicit arguments on a non-generic class.
+    let invalid_application = false
     if diamond_open is .Some(offset) {
         let params = applied_parameters(symbols, owner)
         let empty = params.start == params.end
@@ -864,8 +866,21 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             let text = type_text(symbols, ty)
             log.error(Position { file: expr.pos.file, offset }, "cant.apply.diamond.1", "cannot infer type arguments for $text",
                 "$text, (compiler.misc.$reason: $text)")
-            return ERROR
+            invalid_application = true
         }
+    } else if implements && type_arguments(symbols.types, site) is .Some(args) {
+        let params = applied_parameters(symbols, owner)
+        invalid_application = (params.end - params.start).to_u64() != args.len()
+    }
+    // An erroneous applied type recovers as an anonymous superclass.
+    // TypeEnter checks the original declaration in the extends clause.
+    if invalid_application {
+        if implements { log.error(type_pos, "no.intf.expected.here", "no interface expected here") }
+        if anonymous is .Some(child) && child < env.declarations.len() {
+            if diamond_open.is_some() { let _ = symbols.nests.diamonds.insert(env.declarations[child].binary) }
+            attr_local_class(mut symbols, mut path, mut trees, mut log, mut env, child)?
+        }
+        return ERROR
     }
     if target is .New(_, _, _) | .EnumConstant {
         let valid = instantiable(mut log, symbols, expr.pos, owner, anonymous.is_some(), target is .EnumConstant)
@@ -877,7 +892,6 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             if !allowed || !valid { return ERROR }
         } else if !valid { return ERROR }
     }
-    let implements = anonymous.is_some() && symbols.classes.get_view(owner) is .Some(base) && base.flags & INTERFACE != 0
     if implements { owner = symbols.names.intern("java/lang/Object") }
     let name = symbols.names.intern("<init>")
     if target is .Super(.Some(receiver)) {
@@ -943,9 +957,7 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         expr.ty = if target is .EnumConstant { site }
         else if target is .New(_, _, _) {
             if diamond {
-                if argument {
-                    if method.partial is .Some(kind) { trees.partial_calls.insert(id, move kind) }
-                } else { check_diamond(mut symbols, mut path, mut log, pos, method.result)? }
+                if argument && method.partial is .Some(kind) { trees.partial_calls.insert(id, move kind) }
                 method.result
             } else { site }
         } else { VOID }
