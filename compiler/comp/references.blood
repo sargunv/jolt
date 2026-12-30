@@ -275,8 +275,8 @@ priv struct ReferenceSearch {
 }
 
 priv fn reference_search(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, caller: Name,
-    ids: [MethodId], call: CallSite, params: [Type], mut failed: Option<MethodLookup>) -> Option<ReferenceSearch> needs { std.sys.Fs } fails { classpath.Error } {
-    let lookup = lookup_methods(mut symbols, mut path, trees, caller, ids, call, params, [])?
+    ids: [MethodId], call: CallSite, params: [Type], kinds: [ArgumentKind], mut failed: Option<MethodLookup>) -> Option<ReferenceSearch> needs { std.sys.Fs } fails { classpath.Error } {
+    let lookup = lookup_methods(mut symbols, mut path, trees, caller, ids, call, params, kinds)?
     let .Some((index, tie)) = lookup.best else {
         // Resolve.ReferenceLookupResult.canIgnore. Prefer the direct
         // lookup unless only the unbound search matched the arity.
@@ -292,6 +292,20 @@ priv fn reference_search(mut symbols: Symbols, mut path: classpath.ClassPath, tr
     let other: Option<MethodId> = if tie is .Some(i) { .Some(lookup.candidates[i].id) } else { .None }
     let .Some(selected) = (try lookup.candidates.swap_remove(index)).ok() else { return .None }
     .Some(ReferenceSearch { selected: move selected, expanded: lookup.expanded, shared, mixed, other })
+}
+
+// InferenceContext.cachedCapture. The implicit arguments of a method
+// reference share one tree. Keep separate captures for the receiver
+// (slot zero) and each parameter across speculative and final checks.
+priv fn reference_capture(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees,
+    tree: Option<ExprId>, slot: u64, ty: Type) -> Type needs { std.sys.Fs } fails { classpath.Error } {
+    if ty.form == 0 { return ty }
+    if tree is .Some(id) && trees.reference_captures.lookup((id, slot)) is .Some((original, captured)) && original == ty {
+        return captured
+    }
+    let result = capture_type(mut symbols, mut path, ty)?
+    if result != ty && tree is .Some(id) { trees.reference_captures.insert((id, slot), (ty, result)) }
+    result
 }
 
 // A type-qualified reference may be a static call or an unbound
@@ -318,7 +332,20 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, mu
     // kind until both searches have selected their best method.
     if constructor && site.form == 0 { call.receiver.form = intern_form(mut symbols.types, .Applied(ERROR, [])) }
     let failed: Option<MethodLookup> = .None
-    let direct = reference_search(mut symbols, mut path, trees, caller, ids, call, params, mut failed)?
+    // Descriptor parameters are implicit arguments. Unlike ordinary
+    // expressions, they have not yet undergone capture conversion.
+    // Reuse each capture when checking the selected return type.
+    let kinds: Vec<ArgumentKind> = []
+    if params.any({ ty => ty.form != 0 }) {
+        for i in 0..params.len() {
+            let ty = params[i]
+            let upper = if captured_argument(symbols.types, ty) { upper_bound(symbols.types, ty) } else { ty }
+            let value = reference_capture(mut symbols, mut path, mut trees, call.tree, i + 1, upper)?
+            kinds.push(if value == ty { .Standalone } else { .Captured(value) })
+        }
+    }
+    let tail = if kinds.is_empty() { 0 } else { 1 }
+    let direct = reference_search(mut symbols, mut path, trees, caller, ids, call, params, kinds, mut failed)?
     let indirect: Option<ReferenceSearch> = .None
     let unbound = if bound || constructor {
         if direct is .Some(found) && found.shared && found.other.is_none() { return .WrongKind(found.selected.id) }
@@ -329,19 +356,9 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, mu
             let variables = applied_parameters(symbols, owner)
             if site.form == 0 && variables.start != variables.end {
                 let receiver = as_super(mut symbols, mut path, params[0], owner)?
-                // Deferred attribution and final checking visit the same
-                // reference. A second capture would give its result a
-                // different identity, even for the same projected site.
-                if call.tree is .Some(id) && trees.reference_captures.lookup(id) is .Some((original, captured)) && original == receiver {
-                    call.receiver = captured
-                } else {
-                    call.receiver = capture_type(mut symbols, mut path, receiver)?
-                    if call.receiver != receiver && call.tree is .Some(id) {
-                        trees.reference_captures.insert(id, (receiver, call.receiver))
-                    }
-                }
+                call.receiver = reference_capture(mut symbols, mut path, mut trees, call.tree, 0, receiver)?
             }
-            indirect = reference_search(mut symbols, mut path, trees, caller, ids, call, params[1..params.len()], mut failed)?
+            indirect = reference_search(mut symbols, mut path, trees, caller, ids, call, params[1..params.len()], kinds[tail..kinds.len()], mut failed)?
         }
         let static_match = direct is .Some(d) && (d.shared || d.mixed)
         let instance_match = indirect is .Some(u) && (!u.shared || u.mixed)
@@ -370,7 +387,8 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, mu
         (selected.diamond || variables.start != variables.end) {
         let actual = if unbound { params[1..params.len()] } else { params }
         let target = if selected.unchecked { ERROR } else { call.expected }
-        selected = candidate(mut symbols, mut path, selected.id, call, actual, [], expanded, target, selected.merged)?
+        let inputs = if unbound { kinds[tail..kinds.len()] } else { kinds.view_of() }
+        selected = candidate(mut symbols, mut path, selected.id, call, actual, inputs, expanded, target, selected.merged)?
         if std.mem.replace(mut selected.problem, .None) is .Some(problem) { return .Inference(move problem) }
         if !(selected.failure is .Applicable) { return .Missing }
     }

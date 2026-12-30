@@ -469,7 +469,7 @@ priv struct Trees {
     priv exceptions: Vec<ExceptionCheck> = []
     priv liveness: Diagnostics = Diagnostics {}
     priv lambdas: Vec<Lambda> = []
-    priv reference_captures: Map<ExprId, (Type, Type)> = Map.new()
+    priv reference_captures: Map<(ExprId, u64), (Type, Type)> = Map.new()
     priv checked_lambdas: Map<u32, CheckedLambda> = Map.new()
     priv closures: Vec<Closure> = []
     priv logical: Vec<ExprId> = []

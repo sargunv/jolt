@@ -14,10 +14,19 @@ class Refs {
     interface Len { int length(String s); }
     interface Build { Refs make(); }
     static int twice(int value) { return value * 2; }
+    static <T> T sample(Class<T> type) { return type.cast("sample"); }
+    static <T> T identity(T value) { return value; }
+    static <T> java.util.List<java.util.List<? super T>> collect(
+            java.util.stream.Stream<? extends java.util.List<? super T>> values) {
+        return values.map(Refs::identity).collect(java.util.stream.Collectors.toList());
+    }
     static int apply(IntUnaryOperator op, int arg) { return op.applyAsInt(arg); }
     int read() { return 7; }
     IntSupplier supply() { return this::read; }
     static int compute(String value) {
+        java.util.Map<Class<? extends CharSequence>, CharSequence> samples = new java.util.HashMap<>();
+        assert samples.computeIfAbsent(String.class, Refs::sample).equals("sample");
+        assert Refs.<String>collect(java.util.stream.Stream.of(java.util.List.of(value))).getFirst().getFirst().equals(value);
         assert java.util.stream.Stream.of((Object) value).map(String.class::cast)
             .mapToInt(String::length).sum() == value.length();
         Supplier<Entry> supplier = Refs.Entry;
