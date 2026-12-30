@@ -688,6 +688,7 @@ priv fn attr_select(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
                 trees.expressions[id.index.to_u64()] = Expr { pos: expr.pos, kind: .Local(0), ty: site }
                 return site
             }
+            if !resolve_this(mut log, symbols, expr.pos, env.owner, owner, env.is_static) { return ERROR }
             let outer = enclosing_instance(mut symbols, mut trees, mut log, mut env, owner, expr.pos)
             trees.expressions[id.index.to_u64()] = expression(trees, outer)
             return site
@@ -980,7 +981,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
     }
     check_annotation_contracts(mut symbols, mut path, mut log, trees.annotations, decl)?
-    check_bodies(mut log, symbols, decl)
+    warn_strictfp(mut log, decl.pos, decl.flags)
     let overrides = check_overrides(mut symbols, mut path, mut log, trees.annotations, decl)?
     let .Some(class_index) = symbols.classes.index_of_opt(decl.binary) else { return }
     let bases = symbols.classes.values_view()[class_index].bases
@@ -1070,10 +1071,19 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 let param = method.params[j]
                 check_type_use(mut log, symbols, Position { file: param.pos.file, offset: param.type_offset }, decl.binary, signature.params[j])
             }
-            for j in 0..signature.exceptions.len() {
-                check_type_use(mut log, symbols, method.exceptions[j].pos, decl.binary, Type { base: .Class(signature.exceptions[j]) })
+            for exception in method.exceptions {
+                check_type_use(mut log, symbols, exception.pos, decl.binary, exception.ty)
             }
         }
+        for exception in method.exceptions {
+            if exception.ty != ERROR && !subclass_of(mut symbols, mut path, exception.ty, "java/lang/Throwable")? {
+                let text = type_text(symbols, exception.ty)
+                log.error(exception.pos, "prob.found.req", "$text cannot be converted to java.lang.Throwable",
+                    "(compiler.misc.inconvertible.types: $text, java.lang.Throwable)")
+            }
+        }
+        let signature = symbols.classes.values_view()[class_index].methods[i]
+        check_body(mut log, decl, method, signature.flags)
         let is_static = signature.flags & STATIC != 0
         let env = Env {
             declarations

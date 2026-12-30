@@ -99,6 +99,26 @@ priv fn outer_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log
     .None
 }
 
+// Resolve.resolveSelf searches all lexical owners. Passing through a
+// static context rules out the instance, but not the enclosing class.
+priv fn resolve_this(mut log: Diagnostics, symbols: Symbols, pos: Position, owner: Name, target: Name, is_static: bool) -> bool {
+    let current = owner
+    let blocked = is_static
+    while current != target {
+        let .Some(inner) = symbols.nests.inner.lookup(current) else {
+            let name = class_text(symbols, target)
+            log.error(pos, "not.encl.class", "$name is not an enclosing class", move name)
+            return false
+        }
+        blocked = blocked || inner.static_context || inner.flags & STATIC != 0
+        current = inner.owner
+    }
+    if blocked {
+        log.error(pos, "non-static.cant.be.ref", "non-static variable this cannot be referenced from a static context", "kindname.variable, this")
+    }
+    !blocked
+}
+
 priv fn enclosing_instance(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env, target: Name, pos: Position, variable: Option<Name> = .None) -> ExprId {
     let capture = env.outer_parameter && env.lambda && env.owner != target
     if !capture { env.uses_this = true }

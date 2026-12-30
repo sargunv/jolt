@@ -397,6 +397,10 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
             if method.flags & SYNTHETIC != 0 || symbols.names.text(method.name) == "<init>" { continue }
             let id = MethodId { site: class.name, class: index, index: n }
             if j == 0 {
+                if owner.flags & ABSTRACT == 0 && method.flags & (ABSTRACT | PRIVATE) == ABSTRACT {
+                    let member = SuperMethod { id, level: j, params: method.parameter_key }
+                    missing_implementation(mut symbols, mut log, decl, member, substitutions[j])
+                }
                 let _ = emitted.insert((method.name, method.descriptor))
                 declared.insert((method.name, method.parameter_key), id)
             } else if method.flags & PRIVATE != 0 || method.flags & STATIC != 0 && class.flags & INTERFACE != 0 { continue }

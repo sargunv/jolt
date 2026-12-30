@@ -242,34 +242,20 @@ priv fn check_has_main(mut log: Diagnostics, names: Names, class: ClassSymbol, p
     log.error(pos, "implicit.class.does.not.have.main.method", "compact source file does not have a main method")
 }
 
-priv fn check_bodies(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl) {
-    let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
-    let interface = decl.flags & INTERFACE != 0
-    warn_strictfp(mut log, decl.pos, decl.flags)
-    for i in 0..decl.methods.len() {
-        let method = decl.methods[i]
-        if method.role is .ObjectMethod | .EnumValues | .EnumLookup { continue }
-        let flags = class.methods[i].flags
-        if flags & ABSTRACT != 0 && decl.flags & ABSTRACT == 0 {
-            let owner = symbols.names.text(decl.binary).to_owned().replace("/", ".")
-            let signature = method_text(symbols, class.methods[i])
-            log.error(decl.pos, "does.not.override.abstract", "$owner is not abstract and does not override abstract method $signature in $owner",
-                "$owner, $signature, $owner")
-        }
-        if method.body.is_none() {
-            if flags & (NATIVE | ABSTRACT) == 0 {
-                log.error(method.pos, "missing.meth.body.or.decl.abstract", "missing method body, or declare abstract")
+priv fn check_body(mut log: Diagnostics, decl: ClassDecl, method: MethodDecl, flags: u16) {
+    if method.role is .ObjectMethod | .EnumValues | .EnumLookup { return }
+    if method.body is .Some(body) {
+        if flags & ABSTRACT != 0 {
+            if decl.flags & INTERFACE == 0 {
+                log.error(method.pos, "abstract.meth.cant.have.body", "abstract methods cannot have a body")
+            } else if decl.flags & ANNOTATION != 0 || method.flags & (PRIVATE | STATIC | DEFAULT) == 0 {
+                log.error(opening(body), "intf.meth.cant.have.body", "interface abstract methods cannot have body")
             }
-        } else if flags & ABSTRACT != 0 {
-            if interface {
-                if (decl.flags & ANNOTATION != 0 || method.flags & (PRIVATE | STATIC | DEFAULT) == 0) && method.body is .Some(body) {
-                    log.error(opening(body), "intf.meth.cant.have.body", "interface abstract methods cannot have body")
-                }
-            }
-            else { log.error(method.pos, "abstract.meth.cant.have.body", "abstract methods cannot have a body") }
         } else if flags & NATIVE != 0 {
             log.error(method.pos, "native.meth.cant.have.body", "native methods cannot have a body")
         }
+    } else if flags & (NATIVE | ABSTRACT) == 0 {
+        log.error(method.pos, "missing.meth.body.or.decl.abstract", "missing method body, or declare abstract")
     }
 }
 
