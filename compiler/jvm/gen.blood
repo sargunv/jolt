@@ -326,9 +326,9 @@ priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
         }
         .ReadTarget(left) => load_target(mut code, mut pool, names, expression(trees, left))?
         .Update(_, _, _) | .Assign(_, _, _) => emit_assignment(mut code, mut pool, mut names, trees, expr, true)?
-        .CaptureField(value) => emit_expr(mut code, mut pool, mut names, trees, value)?
-        .CaptureParam(offset) => {
-            let slot = code.capture_base + offset
+        .Deferred(value) | .CaptureField(value) => emit_expr(mut code, mut pool, mut names, trees, value)?
+        .CaptureParam(index) => {
+            let slot = code.capture_base + trees.capture_slots[index.to_u64()].offset
             local_access(mut code, expr.ty, slot, false)?
         }
         .Local(index) => {

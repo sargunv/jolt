@@ -174,7 +174,7 @@ priv struct Capture {
     priv name: Name
     priv ty: Type
     priv field: Member
-    priv offset: u16
+    priv slot: u32
 }
 
 priv struct Nests {

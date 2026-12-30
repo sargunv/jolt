@@ -245,8 +245,9 @@ priv enum ExprKind {
     Package(Name)
     Type(Name)
     Local(u16)
+    Deferred(ExprId)
     CaptureField(ExprId)
-    CaptureParam(u16)
+    CaptureParam(u32)
     CapturedTarget(Name, Finality)
     Field(Option<ExprId>, Member)
     Invoke(Option<ExprId>, Member, Arguments)
@@ -420,6 +421,11 @@ priv struct Trees {
     priv witnesses: Map<ExprId, Vec<(Type, TypePosition)>> = Map.new()
     priv enclosing_reads: Map<Name, Vec<(Name, Position)>> = Map.new()
     priv captures: Vec<CaptureUse> = []
+    priv capture_slots: Vec<CaptureSlot> = []
+    priv pending_classes: Map<Name, CaptureState> = Map.new()
+    priv capture_sequence: u64 = 0
+    priv pending_calls: Vec<CaptureCall> = []
+    priv pending_lambdas: Vec<Option<PendingLambda>> = []
     priv exceptions: Diagnostics = Diagnostics {}
     priv liveness: Diagnostics = Diagnostics {}
     priv lambdas: Vec<Lambda> = []

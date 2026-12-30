@@ -62,7 +62,7 @@ priv struct Env {
     priv rejected: Vec<FunctionFailure> = []
     priv uses_this: bool = false
     priv free: Map<FreeVariable, FreeSlot> = Map.new()
-    priv free_width: u16 = 0
+    priv pending_calls: Vec<u64> = []
     priv declarations: [ClassDecl] = []
     priv thrown: Vec<Thrown> = []
     priv regions: Vec<ExceptionRegion> = []
@@ -235,7 +235,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         .Length(_) => return INT
         .Concat(_, _) => return expr.ty
-        .Literal(_) | .QualifiedConstant(_, _, _) | .CheckCast(_, _) | .ErasedRead(_) | .RequireNonNull(_) | .Convert(_) | .Null | .Error | .Package(_) | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) | .CaptureField(_) | .CaptureParam(_) | .CapturedTarget(_, _) => return expr.ty
+        .Literal(_) | .QualifiedConstant(_, _, _) | .CheckCast(_, _) | .ErasedRead(_) | .RequireNonNull(_) | .Convert(_) | .Null | .Error | .Package(_) | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) | .Deferred(_) | .CaptureField(_) | .CaptureParam(_) | .CapturedTarget(_, _) => return expr.ty
         .Match(operand, index) => {
             let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
             let guard = attr_pattern(mut symbols, mut path, mut trees, mut log, mut env, operand, source, index)?
@@ -870,8 +870,7 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         }
         if !(target is .This) && symbols.nests.inner.contains(owner) {
             if anonymous.is_none() { actual = capture_arguments(mut symbols, mut trees, mut log, mut env, owner, expr.pos, actual) }
-            let captures = symbols.classes.values_view()[method.id.class].captures
-            descriptor = constructor_descriptor(mut symbols.names, enclosing_type(symbols.nests, owner), captures, descriptor)
+            descriptor = creation_descriptor(mut symbols, trees, owner, method.id.class, descriptor)
         }
         expr.kind = .Construct(Member { owner, name, descriptor, flags: method.flags }, actual)
         let diamond = is_diamond(symbols, site)
@@ -893,6 +892,12 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         if anonymous is .Some(child) {
             attr_anonymous(mut symbols, mut path, mut trees, mut log, mut env, child, mut expr, method.id, implements, diamond, target is .New(_, .Some(_), _))?
             if target is .EnumConstant { expr.ty = site }
+        } else if !(target is .This) {
+            if expr.ty == VOID {
+                defer_constructor(mut trees, symbols, env, owner, id)
+            } else {
+                defer_creation(mut trees, symbols, mut env, mut expr)
+            }
         }
     }
     finish_expr(mut symbols, mut path, mut trees, id, expr, usage)?
@@ -1220,7 +1225,6 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     if symbols.implicit.contains(decl.binary) {
         check_has_main(mut log, symbols.names, symbols.classes.values_view()[class_index], decl.pos)
     }
-    finish_capture_fields(mut symbols, mut trees, class_index)
     log.suppressed = enclosing_lint
 }
 

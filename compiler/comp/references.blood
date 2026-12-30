@@ -207,10 +207,13 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let error = Expr { pos, kind: .Error }
     check_code_annotations(mut symbols, mut path, mut trees, mut log, mut env, pos)?
     let descriptor = function_descriptor(mut symbols, mut path, target)?
-    let .Found(sam) = descriptor else {
-        if descriptor is .Failed(kind) { problem = .Some(FunctionFailure { pos, kind }) }
-        else { log.error(pos, "unexpected.mref", "method reference requires a functional interface") }
-        return error
+    let sam = match move descriptor {
+        .Found(value) => move value
+        .Failed(kind) => { problem = .Some(FunctionFailure { pos, kind }); return error }
+        _ => {
+            log.error(pos, "unexpected.mref", "method reference requires a functional interface")
+            return error
+        }
     }
     let nonnull = direct_receiver(expression(trees, receiver))
     let site = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
@@ -337,7 +340,7 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         arg = .Some(value)
     }
     if adapter {
-        return reference_adapter(mut symbols, mut path, mut trees, mut log, mut env, pos, sam,
+        return reference_adapter(mut symbols, mut path, mut trees, mut log, mut env, pos, move sam,
             selected, receiver, arg, name, constructor)?
     }
     let .Some(chosen) = selected.id else { return error }

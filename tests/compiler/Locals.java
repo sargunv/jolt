@@ -23,6 +23,31 @@ class Locals {
 }
 
 class Forwarded {
+  static long recursive(int value, long delta) {
+    class Local {
+      Local copy() {
+        return new Local();
+      }
+
+      java.util.function.Supplier<Local> factory() {
+        return Local::new;
+      }
+
+      Local child(int extra) {
+        return new Local() {
+          long sum() {
+            return super.sum() + extra;
+          }
+        };
+      }
+
+      long sum() {
+        return delta + value;
+      }
+    }
+    return new Local().copy().factory().get().child(3).sum();
+  }
+
   static int shadowed(int value) {
     class First {
       int read() { return value; }
@@ -43,6 +68,7 @@ class Forwarded {
 
   static void check(String prefix, double fraction, int count, long id) {
     assert shadowed(41) == 42;
+    assert recursive(4, 35L) == 42;
     class Base {
       String name() {
         return prefix + fraction + count;

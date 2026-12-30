@@ -80,7 +80,7 @@ priv fn adapter_parameter(mut trees: Trees, mut env: Env, mut params: Vec<Parame
 // receiver is evaluated once when creating the closure. An unbound
 // receiver instead takes the first parameter of the function type.
 priv fn reference_adapter(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut enclosing: Env, pos: Position, sam: FunctionDescriptor, selected: ReferenceTarget,
+    mut enclosing: Env, pos: Position, move sam: FunctionDescriptor, selected: ReferenceTarget,
     qualifier: ExprId, captured: Option<ExprId>, name: Name, constructor: bool) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
     enter_capture_scope(mut symbols.nests, mut enclosing)
     let function = sam.ty
@@ -93,7 +93,7 @@ priv fn reference_adapter(mut symbols: Symbols, mut path: classpath.ClassPath, m
             env.uses_this = expression(trees, qualifier).kind is .Super(.None)
             .Some(qualifier)
         } else if captured is .Some(id) {
-            let value = lambda_capture(mut env, .Receiver(id), pos, site)
+            let value = lambda_capture(mut trees, mut env, .Receiver(id), pos, site)
             .Some(add_expr(mut trees, value))
         } else {
             let param = symbols.names.intern("rec\u{24}")
@@ -126,9 +126,9 @@ priv fn reference_adapter(mut symbols: Symbols, mut path: classpath.ClassPath, m
         .Return(.Some(id))
     }
     let body = finish_block(mut trees, [Statement { pos, kind }], pos, pos)
-    let checked = CheckedLambda { params: move params, returns: [], body, thrown: [], free: move env.free, instance: env.uses_this }
+    let checked = CheckedLambda { params: move params, returns: [], body, thrown: [], free: move env.free, pending_calls: move env.pending_calls, instance: env.uses_this }
     leave_capture_scope(mut symbols.nests, mut enclosing)
-    finish_lambda(mut symbols, mut trees, mut log, mut enclosing, move checked, sam, pos, pos.offset, true)
+    finish_lambda(mut symbols, mut trees, mut log, mut enclosing, move checked, move sam, pos, pos.offset, true)
 }
 
 priv fn adapter_expression(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env,
@@ -160,9 +160,11 @@ priv fn adapter_expression(mut symbols: Symbols, mut path: classpath.ClassPath, 
             actual = prepend_argument(mut trees, first, actual)
         }
         actual = capture_arguments(mut symbols, mut trees, mut log, mut env, owner, pos, actual)
-        descriptor = constructor_descriptor(mut symbols.names, outer, symbols.classes.values_view()[id.class].captures, descriptor)
+        descriptor = creation_descriptor(mut symbols, trees, owner, id.class, descriptor)
         let ctor = Member { owner, name, descriptor, flags }
-        return Expr { pos, ty: selected.ty.result, kind: .Construct(ctor, actual) }
+        let value = Expr { pos, ty: selected.ty.result, kind: .Construct(ctor, actual) }
+        defer_creation(mut trees, symbols, mut env, mut value)
+        return value
     }
     if receiver is .Some(value) && !(expression(trees, value).kind is .Super(_)) {
         convert_reference(mut symbols, mut path, mut trees, value, Type { base: .Class(owner) })?

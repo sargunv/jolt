@@ -29,18 +29,18 @@ namespace jolt_compiler
 // A serialized lambda names its implementation across recompilations.
 // Include the generic signature, target method owner, assignment and
 // captured variables in the same order as LambdaToMethod.
-priv fn serialized_name(mut symbols: Symbols, env: Env, index: u64, base: Name, sam: MethodId, free: Map<FreeVariable, FreeSlot>,
+priv fn serialized_name(mut symbols: Symbols, site: LambdaSite, sam: MethodId, free: Map<FreeVariable, FreeSlot>,
     types: [Type], trees: Trees, args: Arguments, instance: bool) -> Name {
     let text = ""
-    if env.initializing.is_none() {
-        let method = symbols.classes.values_view()[index].methods[env.method]
+    if site.method is .Some(i) {
+        let method = symbols.classes.values_view()[site.class].methods[i]
         let sig = method_signature(symbols, method, method.thrown)
         if sig.is_empty() { text.push(symbols.names.text(method.descriptor)) } else { text.push(sig) }
         text.push(":")
     }
     text.push(symbols.names.text(sam.site).to_owned().replace("/", "."))
     text.push(" ")
-    if env.pending_var is .Some(name) { text.push("${symbols.names.text(name)}=") }
+    if site.pending_var is .Some(name) { text.push("${symbols.names.text(name)}=") }
     let captures = arguments(trees, args)
     for i in 0..free.len() {
         type_signature(mut text, symbols.names, symbols.types, types[i])
@@ -58,7 +58,7 @@ priv fn serialized_name(mut symbols: Symbols, env: Env, index: u64, base: Name, 
         text.push(",")
     }
     let prefix = std.text.Builder.new()
-    prefix.push_str(symbols.names.text(base))
+    prefix.push_str(symbols.names.text(site.name))
     prefix.push_byte(36)
     prefix.push_hex(java_hash(text).to_u64(), 1, .Lower)
     symbols.names.intern(std.text.Builder.finish(move prefix))

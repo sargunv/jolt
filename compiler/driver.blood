@@ -221,6 +221,11 @@ priv fn analyze(mut ctx: Context, mut path: classpath.ClassPath, nest: Nest, mut
     let exceptions = std.mem.replace(mut ctx.trees.exceptions, Diagnostics {})
     let first = root + 1
     if ctx.log.errors != 0 { return }
+    for i in start..first {
+        if ctx.symbols.classes.index_of_opt(ctx.classes[i].binary) is .Some(index) {
+            finish_capture_fields(mut ctx.symbols, mut ctx.trees, index)
+        }
+    }
     report_flow(mut ctx.log, move liveness)
     translate_bridges(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.classes, nest)?
     let facts = FlowFacts {}

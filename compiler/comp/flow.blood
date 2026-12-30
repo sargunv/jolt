@@ -358,7 +358,7 @@ priv fn Flow.step(mut f: Flow, mut log: Diagnostics, id: ExprId) {
                 f.facts.casts.push((f.decl.binary, name, e.pos))
             }
         }
-        .RequireNonNull(value) | .Match(value, _) | .InstanceOf(value, _) | .QualifiedConstant(value, _, _) | .CheckCast(value, _) | .Convert(value) | .Unary(_, value) => f.expr(mut log, value)
+        .Deferred(value) | .RequireNonNull(value) | .Match(value, _) | .InstanceOf(value, _) | .QualifiedConstant(value, _, _) | .CheckCast(value, _) | .Convert(value) | .Unary(_, value) => f.expr(mut log, value)
         .Binary(op, _, _) if op is .AndAnd | .OrOr => {
             let other = f.condition(mut log, id)
             join_assignments(mut f.state, other)

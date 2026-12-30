@@ -73,8 +73,20 @@ priv fn attr_local_class(mut symbols: Symbols, mut path: classpath.ClassPath, mu
         bind_local_type(mut symbols.nests, decl.simple, decl.binary)
         .Named
     }
+    let binary = decl.binary
     enter_capture_scope(mut symbols.nests, mut env, context)
+    let outermost = trees.pending_classes.is_empty()
+    let start = trees.pending_calls.len()
+    trees.pending_classes.insert(binary, .Open)
     attribute(mut symbols, mut path, mut trees, mut log, env.declarations, child)?
+    if outermost {
+        if log.errors == 0 { complete_creations(mut symbols, mut trees) }
+        trees.pending_classes.clear()
+        trees.pending_calls.clear()
+        trees.pending_lambdas.clear()
+    }
+    else if trees.pending_calls.len() == start { let _ = trees.pending_classes.remove(binary) }
+    else { trees.pending_classes.insert(binary, .Pending) }
     leave_capture_scope(mut symbols.nests, mut env)
 }
 
@@ -121,8 +133,10 @@ priv fn attr_anonymous(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     }
     // A local superclass can have captures of its own. Forward them
     // through this class, sharing a single slot for each captured local.
+    let before_super = capture_event(mut trees)
     let inherited: Vec<Capture> = []
-    for i in 0..symbols.classes.values_view()[selected.class].captures.len() {
+    let count = known_captures(trees, symbols.classes.values_view()[selected.class])
+    for i in 0..count {
         let capture = symbols.classes.values_view()[selected.class].captures[i]
         inherited.push(capture)
     }
@@ -133,6 +147,7 @@ priv fn attr_anonymous(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         let capture = inherited[j]
         inherited[j] = capture_field(mut symbols, mut trees, index, binary, capture.name, capture.declaration, capture.ty, expr.pos)
     }
+    let pending_parent = trees.pending_classes.contains(parent.owner)
     attr_local_class(mut symbols, mut path, mut trees, mut log, mut env, child)?
     let .Some(body) = env.declarations[child].methods[0].body else { return }
     let .Exec(call) = trees.statements[body.start.to_u64()].kind else { return }
@@ -173,6 +188,10 @@ priv fn attr_anonymous(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let args = Arguments { start, end: trees.arguments.len().to_u32() }
     args = forward_captures(mut trees, pos, inherited, args)
     trees.expressions[call.index.to_u64()] = Expr { pos, kind: .Construct(parent, args), ty: VOID }
+    if pending_parent {
+        let scope = Env { owner: binary, package: env.package, constructor: true, is_static: false, result: VOID }
+        defer_constructor(mut trees, symbols, scope, parent.owner, call, .Some(before_super))
+    }
     if constant { enum_call(mut trees, mut symbols.names, call, .None) }
     let flags = (parent.flags & VARARGS) | (if constant { PRIVATE } else { 0 })
     let ctor = MethodSymbol { name: parent.name, flags, descriptor, parameter_key: descriptor,
@@ -184,10 +203,10 @@ priv fn attr_anonymous(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         actual = prepend_argument(mut trees, receiver, actual)
     }
     actual = capture_arguments(mut symbols, mut trees, mut log, mut env, binary, expr.pos, actual)
-    let captures = symbols.classes.values_view()[index].captures
-    let desc = constructor_descriptor(mut symbols.names, outer, captures, descriptor)
+    let desc = creation_descriptor(mut symbols, trees, binary, index, descriptor)
     expr.kind = .Construct(Member { owner: binary, name: parent.name, flags: 0, descriptor: desc }, actual)
     expr.ty = Type { base: .Class(binary) }
+    defer_creation(mut trees, symbols, mut env, mut expr)
 }
 
 priv fn interface_diamond(mut symbols: Symbols, site: Type, expected: Type) -> Type {

@@ -54,6 +54,7 @@ namespace jolt_compiler
 // body. Keep the result expressions for conversion after inference.
 // Captures and checked exceptions belong to that same visit.
 priv struct CheckedLambda {
+    priv pending_calls: Vec<u64> = []
     priv params: Vec<Parameter>
     priv returns: Vec<ExprId>
     priv body: Block
@@ -125,7 +126,7 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
         complete_returns(mut symbols, mut path, mut trees, mut log, mut env, formal, variables, provisional)?
     }
     let checked = CheckedLambda { params: move params, returns: move env.returns, body, thrown: move env.thrown,
-        free: move env.free, instance: env.uses_this, problems: move env.rejected }
+        free: move env.free, pending_calls: move env.pending_calls, instance: env.uses_this, problems: move env.rejected }
     leave_capture_scope(mut symbols.nests, mut enclosing)
     checked
 }
@@ -141,13 +142,16 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         }
     }
     let descriptor = function_descriptor(mut symbols, mut path, target, explicit)?
-    let .Found(sam) = descriptor else {
-        if descriptor is .Failed(kind) { problems.push(FunctionFailure { pos, kind }) }
-        else if target.base is .Class(site) && symbols.classes.get_view(site) is .Some(class) && class.sealed {
-            let text = type_text(symbols, target)
-            log.error(pos, "prob.found.req", "$text is not a functional interface", "(compiler.misc.not.a.functional.intf: $text)")
-        } else { log.error(pos, "unexpected.lambda", "lambda requires a functional interface") }
-        return error
+    let sam = match move descriptor {
+        .Found(value) => move value
+        .Failed(kind) => { problems.push(FunctionFailure { pos, kind }); return error }
+        _ => {
+            if target.base is .Class(site) && symbols.classes.get_view(site) is .Some(class) && class.sealed {
+                let text = type_text(symbols, target)
+                log.error(pos, "prob.found.req", "$text is not a functional interface", "(compiler.misc.not.a.functional.intf: $text)")
+            } else { log.error(pos, "unexpected.lambda", "lambda requires a functional interface") }
+            return error
+        }
     }
     if target.base is .Class(owner) && type_arguments(symbols.types, target).is_some() {
         let bindings = Bindings {}
@@ -183,7 +187,7 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     if !recovery { check_thrown(mut symbols, mut path, mut trees.exceptions, [], checked.thrown, false, method.thrown)? }
     if !problems.is_empty() { return error }
     let end = trees.lambdas[index.to_u64()].end
-    finish_lambda(mut symbols, mut trees, mut log, mut enclosing, move checked, sam, pos, end, false)
+    finish_lambda(mut symbols, mut trees, mut log, mut enclosing, move checked, move sam, pos, end, false)
 }
 
 priv fn lambda_name(mut symbols: Symbols, enclosing: Env, class_index: u64, adapter: bool) -> Name {
@@ -203,13 +207,82 @@ priv fn lambda_name(mut symbols: Symbols, enclosing: Env, class_index: u64, adap
 // Both source lambdas and reference adapters capture their free
 // variables before the descriptor parameters of the synthetic method.
 priv fn finish_lambda(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut enclosing: Env,
-    move checked: CheckedLambda, sam: FunctionDescriptor, pos: Position, end: u32, adapter: bool) -> Expr {
-    let method = sam.ty
-    let target = sam.primary
+    move checked: CheckedLambda, move sam: FunctionDescriptor, pos: Position, end: u32, adapter: bool) -> Expr {
     let error = Expr { pos, kind: .Error }
     let owner = enclosing.owner
-    let .Some(class_index) = symbols.classes.index_of_opt(owner) else { return error }
-    let name = lambda_name(mut symbols, enclosing, class_index, adapter)
+    let .Some(class) = symbols.classes.index_of_opt(owner) else { return error }
+    let site = LambdaSite { owner, class, name: lambda_name(mut symbols, enclosing, class, adapter), end,
+        method: if enclosing.initializing.is_some() { .None } else { .Some(enclosing.method) }, pending_var: enclosing.pending_var }
+    let instance = checked.instance
+    let creation = capture_event(mut trees)
+    let start = trees.arguments.len().to_u32()
+    if instance {
+        enclosing.uses_this = true
+        let ty = Type { base: .Class(owner) }
+        let id = add_expr(mut trees, Expr { pos, ty, kind: .Local(0) })
+        trees.arguments.push(id)
+    }
+    for i in 0..checked.free.len() {
+        let free = checked.free.keys_view()[i]
+        let at = checked.free.values_view()[i].pos
+        let value = match free {
+            .Receiver(id) => expression(trees, id)
+            .Enclosing(outer) => {
+                let ty = Type { base: .Class(outer) }
+                if enclosing.lambda { lambda_capture(mut trees, mut enclosing, free, pos, ty) }
+                else { Expr { pos, ty, kind: .Local(1) } }
+            }
+            .Local(name, declaration) => {
+                let .Some(value) = load_capture(mut symbols, mut trees, mut log, mut enclosing, name, declaration, at) else { return error }
+                value
+            }
+        }
+        let id = add_expr(mut trees, value)
+        trees.arguments.push(id)
+    }
+    let args = Arguments { start, end: trees.arguments.len().to_u32() }
+    if checked.pending_calls.is_empty() {
+        return emit_lambda(mut symbols, mut trees, site, move checked, sam, pos, args)
+    }
+    // Lower adds the arguments of a recursive constructor before
+    // LambdaToMethod chooses the factory and implementation descriptors.
+    let target = sam.primary
+    let index = trees.pending_lambdas.len()
+    for i in checked.pending_calls { trees.pending_calls[i].scope = .Some(index) }
+    let pending = PendingLambda { checked: move checked, sam: move sam, args, site }
+    trees.pending_lambdas.push(.Some(move pending))
+    let id = add_expr(mut trees, error)
+    if enclosing.lambda { enclosing.pending_calls.push(trees.pending_calls.len()) }
+    trees.pending_calls.push(CaptureCall { id, caller: owner, constructor: enclosing.constructor, at: creation, target: .Lambda(index) })
+    Expr { pos, ty: target, kind: .Deferred(id) }
+}
+
+@derive(Copy)
+priv struct LambdaSite {
+    priv owner: Name
+    priv class: u64
+    priv name: Name
+    priv end: u32
+    priv method: Option<u64>
+    priv pending_var: Option<Name>
+}
+
+priv struct PendingLambda {
+    priv checked: CheckedLambda
+    priv sam: FunctionDescriptor
+    priv args: Arguments
+    priv site: LambdaSite
+    priv extra: Vec<Capture> = []
+}
+
+priv fn emit_lambda(mut symbols: Symbols, mut trees: Trees, site: LambdaSite, move checked: CheckedLambda,
+    sam: FunctionDescriptor, pos: Position, args: Arguments) -> Expr {
+    let method = sam.ty
+    let target = sam.primary
+    let owner = site.owner
+    let class_index = site.class
+    let name = site.name
+    let end = site.end
     let instantiated = method_descriptor(mut symbols.names, method.params, method.result)
     let result = method.result
     let exceptions: Vec<Name> = []
@@ -220,40 +293,22 @@ priv fn finish_lambda(mut symbols: Symbols, mut trees: Trees, mut log: Diagnosti
     let body = checked.body
     let params = move checked.params
     let free_vars = move checked.free
-    let start = trees.arguments.len().to_u32()
+    let offset = 0u16
+    for slot in free_vars.values_view() {
+        let i = slot.index.to_u64()
+        trees.capture_slots[i].offset = offset
+        offset += trees.capture_slots[i].width
+    }
     let types: Vec<Type> = []
     let captured: Vec<Type> = []
-    if instance {
-        enclosing.uses_this = true
-        let ty = Type { base: .Class(owner) }
-        let id = add_expr(mut trees, Expr { pos, ty, kind: .Local(0) })
-        trees.arguments.push(id)
+    for i in args.start..args.end {
+        let ty = expression(trees, trees.arguments[i.to_u64()]).ty
+        if !instance || i != args.start { types.push(ty) }
         captured.push(ty)
     }
-    for i in 0..free_vars.len() {
-        let free = free_vars.keys_view()[i]
-        let at = free_vars.values_view()[i].pos
-        let value = match free {
-            .Receiver(id) => expression(trees, id)
-            .Enclosing(outer) => {
-                let ty = Type { base: .Class(outer) }
-                if enclosing.lambda { lambda_capture(mut enclosing, free, pos, ty) }
-                else { Expr { pos, ty, kind: .Local(1) } }
-            }
-            .Local(name, declaration) => {
-                let .Some(value) = load_capture(mut symbols, mut trees, mut log, mut enclosing, name, declaration, at) else { return error }
-                value
-            }
-        }
-        let id = add_expr(mut trees, value)
-        trees.arguments.push(id)
-        types.push(value.ty)
-        captured.push(value.ty)
-    }
-    let args = Arguments { start, end: trees.arguments.len().to_u32() }
     for param in params { types.push(param.ty) }
     if sam.serializable {
-        name = serialized_name(mut symbols, enclosing, class_index, name, sam.id, free_vars, types, trees, args, instance)
+        name = serialized_name(mut symbols, site, sam.id, free_vars, types, trees, args, instance)
     }
     let descriptor = method_descriptor(mut symbols.names, types, result)
     let factory = method_descriptor(mut symbols.names, captured, target)
