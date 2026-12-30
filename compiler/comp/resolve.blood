@@ -369,6 +369,19 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     if call.explicit.is_empty() && functional && !candidates[winner].raw {
         infer_deferred(mut symbols, mut path, mut trees, mut log, mut env, args, call, actual, kinds, mut candidates[winner], expanded)?
     }
+    // Commit the nested invocation type used for applicability. When
+    // the argument will be unboxed, TransTypes.retype first casts the
+    // erased return value to the inferred wrapper.
+    for i in 0..kinds.len() {
+        let .Partial(params) = kinds[i] else { continue }
+        let formal = parameter_type(candidates[winner].ty, i, expanded)
+        let result = complete_result(mut symbols, mut path, params, actual[i], formal)?
+        if result == ERROR || result == actual[i] { continue }
+        let arg = trees.arguments[args.start.to_u64() + i]
+        let erased = expression(trees, erased_operand(trees, arg))
+        let resolved = specialized_read(mut trees, erased, result)
+        trees.expressions[arg.index.to_u64()] = resolved
+    }
     check_invocation_lint(mut log, mut symbols, mut path, trees, candidates[winner], args, actual, expanded, pos)?
     check_arguments(mut symbols, mut path, mut trees, mut log, mut env, args, actual, candidates[winner],
         pos, open, expanded, call.explicit.is_empty(), false)?

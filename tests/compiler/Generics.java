@@ -39,11 +39,20 @@ class Inferred {
     return items.iterator().next();
   }
 
+  @SuppressWarnings("unchecked")
+  static <N extends Number> N number() {
+    return (N) Integer.valueOf(12);
+  }
+
+  static int twice(int n) {
+    return n * 2;
+  }
+
   static int run() {
     Integer[] ints = {7};
     Number[] one = first(ints);
     Number[] both = first(ints, new Number[]{2});
-    return one[0].intValue() + both[0].intValue() + head(List.of("yes")).length();
+    return twice(number()) + one[0].intValue() + both[0].intValue() + head(List.of("yes")).length();
   }
 }
 
