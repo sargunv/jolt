@@ -666,13 +666,19 @@ priv fn Writer.module_attribute(mut w: Writer, mut names: Names, module: SourceM
     w.constant(names, .Module(module.name))?
     w.body.push_u16_be(if module.open { 0x20 } else { 0 })
     w.body.push_u16_be(0)
-    w.count(module.dependencies.len())?
-    for dep in module.dependencies {
-        w.constant(names, .Module(dep.name))?
-        w.body.push_u16_be(dep.flags)
-        if dep.version is .Some(version) { w.constant(names, .Utf8(version))? }
+    let requires_at = w.body.len()
+    w.body.push_u16_be(0)
+    let required = 0u16
+    for d in module.directives {
+        let .Requires(flags, version) = d.kind else { continue }
+        if required == std.u16.MAX { fail .Members }
+        required += 1
+        w.constant(names, .Module(d.name))?
+        w.body.push_u16_be(flags)
+        if version is .Some(value) { w.constant(names, .Utf8(value))? }
         else { w.body.push_u16_be(0) }
     }
+    w.body.put_u16_be(requires_at, required)
     // Diagnostics follow source order. Only the class file groups
     // directives by kind, preserving order within each group.
     for kind in [DirectiveKind.Exports, .Opens, .Uses, .Provides] {

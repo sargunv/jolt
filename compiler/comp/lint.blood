@@ -56,6 +56,8 @@ priv const LINT_DEPRECATION: u16 = 4
 priv const LINT_REMOVAL: u16 = 8
 priv const LINT_DEP_ANN: u16 = 16
 priv const LINT_MODULE: u16 = 32
+priv const LINT_OPENS: u16 = 64
+priv const LINT_TRANSITIVE_AUTO: u16 = 128
 
 // Suppression applies to the declaration and every declaration inside
 // it. The annotation checker has already normalized single values to arrays.
@@ -76,6 +78,8 @@ priv fn suppressions(names: Names, store: Annotations, list: u32) -> u16 {
                     "removal" => LINT_REMOVAL
                     "dep-ann" => LINT_DEP_ANN
                     "module" => LINT_MODULE
+                    "opens" => LINT_OPENS
+                    "requires-transitive-automatic" => LINT_TRANSITIVE_AUTO
                     _ => 0
                 }
             }

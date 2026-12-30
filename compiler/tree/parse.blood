@@ -1923,18 +1923,31 @@ priv fn Parser.module_name(p: Parser, mut names: Names, item: jolt.Element) -> N
 priv fn Parser.module_decl(p: Parser, mut ctx: Context, item: jolt.Element, source: Name) {
     let t = p.tree
     let pos = p.position(t.child(item, .ModuleKeyword))
-    let name = p.module_name(mut ctx.symbols.names, t.child(item, .Name))
-    if ctx.trees.module.is_some() {
-        ctx.log.error(pos, "too.many.modules", "too many module declarations found")
-        return
-    }
+    let header = t.child(item, .Name)
+    let name = p.module_name(mut ctx.symbols.names, header)
     if ctx.symbols.names.text(source) != "module-info.java" {
         ctx.log.error(pos, "module.decl.sb.in.module-info.java", "module declarations should be in file module-info.java")
     }
-    if ctx.symbols.imports[p.file.to_u64()].package is .Some(pkg) {
-        ctx.log.error(pkg.pos, "no.pkg.in.module-info.java", "package declaration not allowed in module-info.java")
+    if ctx.trees.module is .Some(existing) {
+        if existing.name == name {
+            let text = ctx.symbols.names.text(name)
+            ctx.log.error(pos, "duplicate.module", "duplicate module: $text", text.to_owned())
+        } else {
+            let unit = p.position(t.field(t.root(), .Items))
+            ctx.log.error(unit, "too.many.modules", "too many module declarations found")
+        }
+        return
     }
     let module = SourceModule { name, pos, open: t.child(item, .OpenKeyword) != .Empty }
+    module.name_sites.push(p.position(header))
+    if t.kind(header) == .QualifiedName {
+        module.name_sites.push(p.position(t.child(header, .FirstDot)))
+        let (start, end) = t.bounds(t.child(header, .RemainingSegments))
+        for i in start..end {
+            let part = t.slots[i].child
+            if t.kind(part) == .Dot { module.name_sites.push(p.position(part)) }
+        }
+    }
     let (a, b) = t.bounds(t.child(item, .Directives))
     for i in a..b {
         let node = t.slots[i].child
@@ -1951,10 +1964,9 @@ priv fn Parser.module_decl(p: Parser, mut ctx: Context, item: jolt.Element, sour
                 if flags & bit != 0 { ctx.log.error(p.position(token), "repeated.modifier", "repeated modifier") }
                 flags |= bit
             }
-            if flags & REQUIRES_STATIC != 0 && ctx.symbols.names.text(dependency) == "java.base" {
-                ctx.log.error(keyword, "mod.not.allowed.here", "modifier static not allowed here", "static")
-            }
-            module.dependencies.push(Requires { name: dependency, pos: p.name_position(target), flags })
+            module.directives.push(Directive {
+                kind: .Requires(flags, .None), keyword, name: dependency, pos: p.name_position(target)
+            })
             continue
         }
         let package = kind is .ExportsDirective | .OpensDirective

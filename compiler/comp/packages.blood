@@ -53,6 +53,9 @@ namespace jolt_compiler
 // Enter.visitTopLevel. Prefixes of a declared package also exist.
 // A class in the unnamed package may have the same name as a package.
 priv fn enter_packages(mut ctx: Context, mut path: classpath.ClassPath) needs { std.sys.Fs } fails { classpath.Error } {
+    if ctx.trees.module is .Some(module) && ctx.symbols.imports[module.pos.file.to_u64()].package is .Some(pkg) {
+        ctx.log.error(pkg.pos, "no.pkg.in.module-info.java", "package declaration not allowed in module-info.java")
+    }
     let descriptors: Map<Name, bool> = Map.new()
     for unit in ctx.symbols.imports {
         let .Some(pkg) = unit.package else { continue }

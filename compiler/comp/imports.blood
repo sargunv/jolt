@@ -226,13 +226,11 @@ priv fn module_imports(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
                 target = symbols.names.text(current.name).to_owned()
                 if name == current.name && source is .Some(decl) {
                     for d in decl.directives {
+                        if d.kind is .Requires(flags, _) && flags & REQUIRES_TRANSITIVE != 0 { pending.push(d.name) }
                         if d.kind != .Exports { continue }
                         if d.targets.is_empty() || d.targets.any({ pair => pair.0 == current.name }) {
                             let _ = symbols.imports[file].module_packages.insert(d.name)
                         }
-                    }
-                    for dep in decl.dependencies {
-                        if dep.flags & REQUIRES_TRANSITIVE != 0 { pending.push(dep.name) }
                     }
                     continue
                 }

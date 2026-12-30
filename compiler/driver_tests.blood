@@ -104,7 +104,12 @@ test "module descriptors resolve transitive imports and check service factories"
     provide { std.sys.Host } {
         let dir = "tests/compiler/modules"
         check_diagnostics(["$dir/valid/module-info.java", "$dir/valid/demo/Factory.java"], true)?
-        check_diagnostics(["$dir/invalid/module-info.java"], false)?
+        check_diagnostics(["$dir/services/module-info.java", "$dir/services/demo/Task.java"], true)?
+        check_diagnostics(["$dir/lint/module-info.java"], true)?
+        check_diagnostics(["$dir/providers/module-info.java", "$dir/service/module-info.java"], false)?
+        for name in ["invalid", "directives", "providers"] {
+            check_diagnostics(["$dir/$name/module-info.java"], false)?
+        }
         check_diagnostics(["$dir/service/module-info.java", "$dir/service/demo/Invalid.java"], false)?
     }
 }

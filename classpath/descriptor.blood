@@ -14,6 +14,7 @@ pub struct Descriptor {
     pub exports: Map<str, Vec<str>> = Map.new()
     pub automatic: bool = false
     pub excluded_by_default: bool = false
+    pub incubating: bool = false
 }
 
 pub fn Descriptor.exports_to(module: Descriptor, package: str, target: str) -> bool {
@@ -112,5 +113,6 @@ pub fn Descriptor.read(bytes: [u8]) -> Descriptor fails { Malformed } {
     input.end()?
     let .Some(module) = move descriptor else { fail Malformed { at: 0 } }
     module.excluded_by_default = (resolution ?? 0) & 1 != 0
+    module.incubating = (resolution ?? 0) & 8 != 0
     module
 }
