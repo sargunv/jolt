@@ -161,21 +161,29 @@ priv fn check_class_bounds(mut symbols: Symbols, mut log: Diagnostics, pos: Posi
     move seen
 }
 
-// Check.validateAnnotations runs after all @Target declarations have
-// been attributed. A record component can contribute annotations to
-// its field, accessor and constructor parameter. Check it only once.
-priv fn check_declaration_targets(mut log: Diagnostics, symbols: Symbols, mut store: Annotations, decl: ClassDecl) {
+// A record component can contribute annotations to its field,
+// accessor and constructor parameter. Check it only once.
+priv fn field_targets(decl: ClassDecl, i: u64) -> u16 {
+    let targets = ON_FIELD | ON_TYPE_USE
+    if i < (decl.components ?? 0) { targets |= ON_COMPONENT | ON_PARAMETER | ON_METHOD }
+    targets
+}
+
+priv fn method_targets(names: Names, method: MethodDecl) -> u16 {
+    if names.text(method.name) == "<init>" { ON_CONSTRUCTOR | ON_TYPE_USE }
+    else if method.result == VOID { ON_METHOD } else { ON_METHOD | ON_TYPE_USE }
+}
+
+priv fn place_declaration_annotations(mut log: Diagnostics, symbols: Symbols, mut store: Annotations, decl: ClassDecl) {
     let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
-    check_targets(mut log, symbols, store, decl.annotations, decl.target)
     for def in decl.definitions {
         match def {
             .Field(i) => {
                 let field = decl.fields[i]
                 if i != 0 && decl.fields[i - 1].start == field.start { continue }
-                let targets = ON_FIELD | ON_TYPE_USE
-                if i < (decl.components ?? 0) { targets |= ON_COMPONENT | ON_PARAMETER | ON_METHOD }
+                let targets = field_targets(decl, i)
                 if i < class.fields.len() {
-                    check_variable_type(mut log, symbols, mut store, field.variable, class.fields[i].ty, targets)
+                    place_variable(mut log, symbols, mut store, field.variable, class.fields[i].ty, targets)
                 }
             }
             .Method(i) => {
@@ -183,14 +191,12 @@ priv fn check_declaration_targets(mut log: Diagnostics, symbols: Symbols, mut st
                 if method.role is .Implicit | .Accessor || i >= class.methods.len() { continue }
                 let signature = class.methods[i]
                 let ctor = symbols.names.text(method.name) == "<init>"
-                let targets = if ctor { ON_CONSTRUCTOR | ON_TYPE_USE } else if method.result == VOID { ON_METHOD } else { ON_METHOD | ON_TYPE_USE }
-                check_targets(mut log, symbols, store, method.annotations, targets)
+                let targets = method_targets(symbols.names, method)
                 let result = if ctor { Type { base: .Class(decl.binary) } } else { signature.result }
                 place_locations(symbols, mut store, method.pos, result)
                 let at = Position { file: method.pos.file, offset: method.result_offset }
                 place_modifiers(mut log, symbols, mut store, method.annotations, targets, at, method.result, result)
                 if method.receiver is .Some(receiver) {
-                    check_targets(mut log, symbols, store, receiver.annotations, ON_PARAMETER | ON_TYPE_USE, true)
                     let scope = if ctor { enclosing_type(symbols.nests, decl.binary) ?? decl.binary } else { decl.binary }
                     let ty = Type { base: .Class(scope) }
                     place_locations(symbols, mut store, receiver.pos, ty)
@@ -198,17 +204,27 @@ priv fn check_declaration_targets(mut log: Diagnostics, symbols: Symbols, mut st
                 }
                 if method.role == .Compact { continue }
                 for j in 0..method.params.len() {
-                    check_variable_type(mut log, symbols, mut store, method.params[j], signature.params[j], ON_PARAMETER | ON_TYPE_USE)
+                    place_variable(mut log, symbols, mut store, method.params[j], signature.params[j], ON_PARAMETER | ON_TYPE_USE)
                 }
             }
             .Member(_) | .Initializer(_, _) => {}
         }
     }
-}
-
-priv fn check_variable_type(mut log: Diagnostics, symbols: Symbols, mut store: Annotations, variable: Parameter, ty: Type, targets: u16) {
-    check_targets(mut log, symbols, store, variable.annotations, targets)
-    place_variable(mut log, symbols, mut store, variable, ty, targets)
+    // TypeEnter copies component annotations only to generated accessors.
+    // They never have a varargs parameter, even for a varargs component.
+    if decl.components.is_some() {
+        for method in decl.methods {
+            if method.role != .Accessor || method.annotations == 0 { continue }
+            for id in store.lists[method.annotations.to_u64() - 1] {
+                let ann = store.entries[id.to_u64()]
+                if symbols.names.text(ann.name) == "java/lang/SafeVarargs" {
+                    let text = "${symbols.names.text(method.name)}()"
+                    log.error(ann.pos, "varargs.invalid.trustme.anno", "invalid SafeVarargs annotation on accessor $text",
+                        "java.lang.SafeVarargs, (compiler.misc.varargs.trustme.on.non.varargs.accessor: $text)")
+                }
+            }
+        }
+    }
 }
 
 priv fn place_variable(mut log: Diagnostics, symbols: Symbols, mut store: Annotations, variable: Parameter, ty: Type, targets: u16) {
@@ -219,15 +235,16 @@ priv fn place_variable(mut log: Diagnostics, symbols: Symbols, mut store: Annota
     place_modifiers(mut log, symbols, mut store, variable.annotations, targets, at, variable.ty, ty)
 }
 
-priv fn check_targets(mut log: Diagnostics, symbols: Symbols, store: Annotations, list: u32, allowed: u16, type_only: bool = false) {
+priv fn check_targets(mut log: Diagnostics, symbols: Symbols, store: Annotations, list: u32, allowed: u16, receiver: bool = false) {
     if list == 0 { return }
     for id in store.lists[list.to_u64() - 1] {
         let ann = store.entries[id.to_u64()]
         if ann.name_offset.is_some() || !symbols.classes.contains(ann.name) { continue }
-        if type_only && ann.targets & ON_TYPE_USE == 0 && (allowed == ON_TYPE_USE || ann.targets & allowed != 0) {
+        let applicable = ann.targets & allowed
+        if applicable == 0 && allowed & ON_DECLARATION == 0 || receiver && applicable == ON_PARAMETER {
             let text = class_text(symbols, ann.name)
             log.error(ann.pos, "annotation.type.not.applicable.to.type", "annotation @$text is not applicable in this type context", move text)
-        } else if ann.targets & allowed == 0 {
+        } else if applicable == 0 {
             log.error(ann.pos, "annotation.type.not.applicable", "annotation is not applicable to this kind of declaration")
         }
     }

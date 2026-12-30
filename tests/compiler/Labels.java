@@ -61,3 +61,12 @@ class Echoing implements Echo<String> {
     return value;
   }
 }
+
+@Target(ElementType.TYPE_PARAMETER)
+@interface ParameterLabel {}
+
+class Parameters<@SourceInfo @ParameterLabel T> {
+  <@SourceInfo @ParameterLabel U> U echo(U value) {
+    return value;
+  }
+}

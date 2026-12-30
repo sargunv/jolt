@@ -46,7 +46,31 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Annotate.java, comp/Check.java, comp/MemberEnter.java
+// /*
+//  * Copyright (c) 2009, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Annotate.java, comp/Check.java, comp/MemberEnter.java, comp/Attr.java, code/TypeAnnotations.java
 
 namespace jolt_compiler
 
@@ -71,14 +95,15 @@ priv fn enter_annotations(mut ctx: Context, mut path: classpath.ClassPath) needs
                 }
                 .Method(i) => {
                     let method = decl.methods[i]
-                    check_annotations(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut env, method.annotations)?
+                    if !(method.role is .Implicit | .Compact) {
+                        for param in method.params {
+                            check_annotations(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut env, param.annotations)?
+                        }
+                    }
                     if method.receiver is .Some(receiver) {
                         check_annotations(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut env, receiver.annotations)?
                     }
-                    if method.role is .Implicit | .Compact { continue }
-                    for param in method.params {
-                        check_annotations(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut env, param.annotations)?
-                    }
+                    check_annotations(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut env, method.annotations)?
                     if method.default_value is .Some(value) && ctx.symbols.classes.get_view(decl.binary) is .Some(class) {
                         let ty = class.methods[i].result
                         check_element(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut env, value, ty)?
@@ -123,7 +148,7 @@ priv fn enter_annotations(mut ctx: Context, mut path: classpath.ClassPath) needs
                                     targets |= element_target(ctx.symbols.names.text(name))
                                 }
                             }
-                            classes[index].targets = targets
+                            classes[index].targets = .Some(targets)
                         }
                     }
                     "java/lang/annotation/Repeatable" => {
@@ -139,56 +164,115 @@ priv fn enter_annotations(mut ctx: Context, mut path: classpath.ClassPath) needs
             }
         }
     }
-    for i in 0..ctx.trees.annotations.lists.len() {
-        if ctx.trees.annotations.lists[i].len() > 1 && ctx.trees.annotations.entries[ctx.trees.annotations.lists[i][0].to_u64()].name_offset.is_none() {
-            group_repeated(mut ctx.symbols, mut path, mut ctx.log, mut ctx.trees.annotations, i)?
+    // Annotate.flush runs synthesis and type attribution before
+    // validation. Keep the owner of each use for the container check.
+    if ctx.trees.annotations.entries.is_empty() { return }
+    let pending: Vec<AnnotationSite> = []
+    let ranges: Vec<(u64, u64)> = []
+    for j in 0..ctx.classes.len() {
+        let decl = ctx.classes[j]
+        let .Some(index) = ctx.symbols.classes.index_of_opt(decl.binary) else { continue }
+        let env = Env { declarations: ctx.classes, owner: decl.binary, package: decl.package, is_static: true, result: VOID }
+        let start = pending.len()
+        signature_annotations(ctx.symbols, ctx.trees.annotations, decl, index, mut pending)
+        if start == pending.len() { continue }
+        ranges.push((j, pending.len()))
+        for i in start..pending.len() {
+            let site = pending[i]
+            if site.allowed & ON_DECLARATION == 0 {
+                check_annotations(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut env, site.list)?
+            }
+            prepare_annotations(mut ctx.symbols, mut path, mut ctx.log, mut ctx.trees.annotations, site)?
         }
     }
     finish_validation(mut ctx.log, mut ctx.trees.annotations)
-    for ann in mut ctx.trees.annotations.entries {
-        if ctx.symbols.classes.get_view(ann.name) is .Some(class) {
-            ann.retention = class.retention
-            ann.targets = class.targets
-        }
-    }
-    for decl in ctx.classes {
-        if ctx.trees.annotations.locations.is_empty() { break }
-        let env = Env { declarations: ctx.classes, owner: decl.binary, package: decl.package, is_static: true, result: VOID }
-        let sites: Vec<(Position, u16)> = []
-        for base in decl.bases { sites.push((base.pos, ON_TYPE_USE)) }
-        parameter_sites(ctx.symbols.types, decl.type_params, mut sites)
-        for def in decl.definitions {
-            match def {
-                .Field(i) => {
-                    let field = decl.fields[i].variable
-                    sites.push((field.pos, ON_TYPE_USE))
-                    sites.push((Position { file: field.pos.file, offset: field.type_offset }, ON_TYPE_USE))
-                }
-                .Method(i) => {
-                    let method = decl.methods[i]
-                    sites.push((method.pos, ON_TYPE_USE))
-                    parameter_sites(ctx.symbols.types, method.type_params, mut sites)
-                    for thrown in method.exceptions { sites.push((thrown.pos, ON_TYPE_USE)) }
-                    if method.receiver is .Some(receiver) { sites.push((receiver.pos, ON_TYPE_USE)) }
-                    for param in method.params { sites.push((param.pos, ON_TYPE_USE)) }
-                }
-                .Initializer(_, _) | .Member(_) => {}
+    // TypeAnnotations.validateTypeAnnotationsSignatures is queued
+    // after MemberEnter has queued the class's declaration checks.
+    let start = 0u64
+    for (j, end) in ranges {
+        for declarations in [true, false] {
+            for i in start..end {
+                let site = pending[i]
+                if (site.allowed & ON_DECLARATION != 0) != declarations { continue }
+                check_targets(mut ctx.log, ctx.symbols, ctx.trees.annotations, site.list, site.allowed, site.owner is .Receiver)
             }
+            if declarations { place_declaration_annotations(mut ctx.log, ctx.symbols, mut ctx.trees.annotations, ctx.classes[j]) }
         }
-        for (pos, target) in sites {
-            check_locations(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut env, pos, target)?
-        }
-    }
-    for decl in ctx.classes {
-        check_declaration_targets(mut ctx.log, ctx.symbols, mut ctx.trees.annotations, decl)
+        start = end
     }
 }
 
-priv fn parameter_sites(types: Types, params: Parameters, mut sites: Vec<(Position, u16)>) {
+@derive(Copy)
+priv enum AnnotationOwner { Class(Name), Method(MethodId), Variable(Name), Receiver, TypeUse }
+
+@derive(Copy)
+priv struct AnnotationSite {
+    priv list: u32
+    priv allowed: u16
+    priv owner: AnnotationOwner
+}
+
+priv fn type_sites(store: Annotations, mut sites: Vec<AnnotationSite>, pos: Position, owner: AnnotationOwner = .TypeUse) {
+    let .Some(loc) = store.locations.get_view(pos) else { return }
+    let allowed = if owner is .TypeUse { ON_TYPE_USE } else { ON_TYPE_USE | ON_TYPE_PARAMETER }
+    for item in loc.uses { sites.push(AnnotationSite { list: item.list, allowed, owner }) }
+}
+
+priv fn parameter_sites(types: Types, store: Annotations, mut sites: Vec<AnnotationSite>, params: Parameters, owner: AnnotationOwner) {
     for index in params.start..params.end {
         let variable = types.variables[index.to_u64()]
-        sites.push((variable.pos, ON_TYPE_PARAMETER | ON_TYPE_USE))
-        for offset in variable.bound_offsets { sites.push((Position { file: variable.pos.file, offset }, ON_TYPE_USE)) }
+        type_sites(store, mut sites, variable.pos, owner)
+        for offset in variable.bound_offsets { type_sites(store, mut sites, Position { file: variable.pos.file, offset }) }
+    }
+}
+
+priv fn signature_annotations(symbols: Symbols, store: Annotations, decl: ClassDecl, index: u64, mut sites: Vec<AnnotationSite>) {
+    if decl.annotations != 0 {
+        sites.push(AnnotationSite { list: decl.annotations, allowed: decl.target, owner: .Class(decl.binary) })
+    }
+    if !store.locations.is_empty() {
+        parameter_sites(symbols.types, store, mut sites, decl.type_params, .Class(decl.binary))
+        for base in decl.bases { type_sites(store, mut sites, base.pos) }
+    }
+    for def in decl.definitions {
+        match def {
+            .Field(i) => {
+                let field = decl.fields[i].variable
+                if field.annotations != 0 && (i == 0 || decl.fields[i - 1].start != decl.fields[i].start) {
+                    sites.push(AnnotationSite { list: field.annotations, allowed: field_targets(decl, i), owner: .Variable(field.name) })
+                }
+                if store.locations.is_empty() { continue }
+                type_sites(store, mut sites, field.pos)
+                type_sites(store, mut sites, Position { file: field.pos.file, offset: field.type_offset })
+            }
+            .Method(i) => {
+                let method = decl.methods[i]
+                if method.role is .Implicit | .Accessor { continue }
+                let owner = AnnotationOwner.Method(MethodId { site: decl.binary, class: index, index: i })
+                if method.role != .Compact {
+                    for param in method.params {
+                        if param.annotations != 0 {
+                            sites.push(AnnotationSite { list: param.annotations, allowed: ON_PARAMETER | ON_TYPE_USE, owner: .Variable(param.name) })
+                        }
+                    }
+                }
+                if method.receiver is .Some(receiver) && receiver.annotations != 0 {
+                    sites.push(AnnotationSite { list: receiver.annotations, allowed: ON_PARAMETER | ON_TYPE_USE, owner: .Receiver })
+                }
+                if method.annotations != 0 {
+                    sites.push(AnnotationSite { list: method.annotations, allowed: method_targets(symbols.names, method), owner })
+                }
+                if store.locations.is_empty() { continue }
+                type_sites(store, mut sites, method.pos)
+                parameter_sites(symbols.types, store, mut sites, method.type_params, owner)
+                if method.receiver is .Some(receiver) { type_sites(store, mut sites, receiver.pos) }
+                if method.role != .Compact {
+                    for param in method.params { type_sites(store, mut sites, param.pos) }
+                }
+                for thrown in method.exceptions { type_sites(store, mut sites, thrown.pos) }
+            }
+            .Initializer(_, _) | .Member(_) => {}
+        }
     }
 }
 
@@ -208,18 +292,18 @@ priv fn resolve_annotation(mut symbols: Symbols, mut path: classpath.ClassPath, 
 priv fn check_local_annotations(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, variable: Parameter)
     needs { std.sys.Fs } fails { classpath.Error } {
     let allowed = if variable.inferred { ON_LOCAL } else { ON_LOCAL | ON_TYPE_USE }
-    attribute_annotations(mut symbols, mut path, mut trees, mut log, mut env, variable.annotations, allowed)?
+    attribute_annotations(mut symbols, mut path, mut trees, mut log, mut env, variable.annotations, allowed, .Variable(variable.name))?
     if trees.annotations.locations.is_empty() { return }
     check_locations(mut symbols, mut path, mut trees, mut log, mut env, variable.pos)?
     check_locations(mut symbols, mut path, mut trees, mut log, mut env, Position { file: variable.pos.file, offset: variable.type_offset })?
 }
 
 priv fn check_locations(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env,
-    pos: Position, allowed: u16 = ON_TYPE_USE) needs { std.sys.Fs } fails { classpath.Error } {
+    pos: Position) needs { std.sys.Fs } fails { classpath.Error } {
     let .Some(index) = trees.annotations.locations.index_of_opt(pos) else { return }
     for i in 0..trees.annotations.locations.values_view()[index].uses.len() {
         let list = trees.annotations.locations.values_view()[index].uses[i].list
-        attribute_annotations(mut symbols, mut path, mut trees, mut log, mut env, list, allowed)?
+        attribute_annotations(mut symbols, mut path, mut trees, mut log, mut env, list, ON_TYPE_USE)?
     }
 }
 
@@ -254,21 +338,29 @@ priv fn check_code_annotations(mut symbols: Symbols, mut path: classpath.ClassPa
 }
 
 priv fn attribute_annotations(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env,
-    list: u32, allowed: u16) needs { std.sys.Fs } fails { classpath.Error } {
+    list: u32, allowed: u16, owner: AnnotationOwner = .TypeUse) needs { std.sys.Fs } fails { classpath.Error } {
     if list == 0 || trees.annotations.lists[list.to_u64() - 1].is_empty() { return }
     let index = list.to_u64() - 1
     if trees.annotations.entries[trees.annotations.lists[index][0].to_u64()].name_offset.is_none() { return }
     check_annotations(mut symbols, mut path, mut trees, mut log, mut env, list)?
-    if trees.annotations.lists[index].len() > 1 { group_repeated(mut symbols, mut path, mut log, mut trees.annotations, index)? }
+    prepare_annotations(mut symbols, mut path, mut log, mut trees.annotations, AnnotationSite { list, allowed, owner })?
     finish_validation(mut log, mut trees.annotations)
-    for id in trees.annotations.lists[index] {
-        let entry = trees.annotations.entries[id.to_u64()].name
+    check_targets(mut log, symbols, trees.annotations, list, allowed)
+}
+
+priv fn prepare_annotations(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, mut store: Annotations,
+    site: AnnotationSite) needs { std.sys.Fs } fails { classpath.Error } {
+    let index = site.list.to_u64() - 1
+    if store.lists[index].len() > 1 { group_repeated(mut symbols, mut path, mut log, mut store, site)? }
+    for id in store.lists[index] {
+        let entry = store.entries[id.to_u64()].name
         if symbols.classes.get_view(entry) is .Some(class) {
-            trees.annotations.entries[id.to_u64()].retention = class.retention
-            trees.annotations.entries[id.to_u64()].targets = class.targets
+            store.entries[id.to_u64()].retention = class.retention
+            // Check.isTypeAnnotation permits an annotation without
+            // @Target on a type parameter, but not on other type uses.
+            store.entries[id.to_u64()].targets = class.targets ?? (ON_DECLARATION | ON_TYPE_PARAMETER)
         }
     }
-    check_targets(mut log, symbols, trees.annotations, list, allowed, allowed == ON_TYPE_USE)
 }
 
 priv fn check_annotations(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
@@ -595,8 +687,9 @@ priv fn check_annotation_cycle(mut symbols: Symbols, mut log: Diagnostics, decl:
 
 // Repeated annotations occupy the first occurrence's position in the
 // declaration attributes. The container's value array preserves source order.
-priv fn group_repeated(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, mut store: Annotations, list: u64)
+priv fn group_repeated(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, mut store: Annotations, site: AnnotationSite)
     needs { std.sys.Fs } fails { classpath.Error } {
+    let list = site.list.to_u64() - 1
     let groups: Map<Name, Vec<u32>> = Map.new()
     for id in store.lists[list] {
         let key = store.entries[id.to_u64()].name
@@ -639,6 +732,25 @@ priv fn group_repeated(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
                 for id in ids { report_container(symbols, mut log, store.entries[id.to_u64()].pos, name, container, problem) }
             }
             continue
+        }
+        if symbols.classes.get_view(container) is .Some(wrapper) &&
+            (wrapper.targets ?? (ON_DECLARATION | ON_TYPE_PARAMETER)) & site.allowed == 0 {
+            let text = class_text(symbols, container)
+            let on = match site.owner {
+                .Class(binary) => class_text(symbols, binary)
+                .Method(id) => {
+                    let method = method_at(symbols.classes.values_view(), id)
+                    method_text(symbols, method).replace("<init>", class_text(symbols, id.site))
+                }
+                .Variable(key) => symbols.names.text(key).to_owned()
+                .Receiver => "this"
+                .TypeUse => ""
+            }
+            if site.owner is .TypeUse {
+                log.error(pos, "invalid.repeatable.annotation.not.applicable.in.context", "container $text cannot annotate a type use", move text)
+            } else {
+                log.error(pos, "invalid.repeatable.annotation.not.applicable", "container $text cannot annotate $on", "$text, $on")
+            }
         }
         if name != container && groups.get_view(container) is .Some(explicit) {
             let at = store.entries[explicit[0].to_u64()].pos
@@ -693,13 +805,13 @@ priv fn check_repeatable(mut log: Diagnostics, symbols: Symbols, store: Annotati
         report_container(symbols, mut log, pos, decl.binary, name, issue)
         return
     }
-    let allowed = element.targets
+    let allowed = element.targets ?? ON_DECLARATION
     if allowed & ON_TYPE_USE != 0 { allowed |= ON_TYPE | ON_TYPE_PARAMETER }
     if allowed & ON_TYPE != 0 { allowed |= ON_ANNOTATION }
     let reason = if container.retention < element.retention { "retention" }
         else if element.documented && !container.documented { "not.documented" }
         else if element.inherited && !container.inherited { "not.inherited" }
-        else if container.targets & ~allowed != 0 { "incompatible.target" }
+        else if (container.targets ?? ON_DECLARATION) & ~allowed != 0 { "incompatible.target" }
         else {
             if problem is .Some(issue) { report_container(symbols, mut log, pos, decl.binary, name, issue) }
             return

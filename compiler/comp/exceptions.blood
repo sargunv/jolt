@@ -162,7 +162,7 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
     for j in 0..trees.tries[i].catches.len() {
         let pos = trees.tries[i].catches[j].pos
         let param = trees.tries[i].catches[j].parameter
-        attribute_annotations(mut symbols, mut path, mut trees, mut log, mut env, param.annotations, ON_PARAMETER | ON_TYPE_USE)?
+        attribute_annotations(mut symbols, mut path, mut trees, mut log, mut env, param.annotations, ON_PARAMETER | ON_TYPE_USE, .Variable(param.name))?
         let alternatives: Vec<Type> = []
         for k in 0..trees.tries[i].catches[j].alternatives.len() {
             let item = trees.tries[i].catches[j].alternatives[k]

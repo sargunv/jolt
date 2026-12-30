@@ -19,3 +19,15 @@ class Receivers<T> {
 class Duplicates {
   int @Dimension @Dimension [] values;
 }
+
+@Target({})
+@interface Nowhere {}
+
+class InvalidParameters<@Nowhere T, @Argument U> {
+  <@Argument V> V echo(V value) { return value; }
+}
+
+record Generated(@SafeVarargs int... values) {}
+record Explicit(@SafeVarargs int... values) {
+  public int[] values() { return values; }
+}

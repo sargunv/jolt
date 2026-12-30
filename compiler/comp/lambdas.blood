@@ -92,7 +92,7 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
     for i in 0..trees.lambdas[index.to_u64()].params.len() {
         let param = trees.lambdas[index.to_u64()].params[i]
         let allowed = if param.inferred { ON_PARAMETER } else { ON_PARAMETER | ON_TYPE_USE }
-        attribute_annotations(mut symbols, mut path, mut trees, mut log, mut env, param.annotations, allowed)?
+        attribute_annotations(mut symbols, mut path, mut trees, mut log, mut env, param.annotations, allowed, .Variable(param.name))?
         check_locations(mut symbols, mut path, mut trees, mut log, mut env, param.pos)?
         let ty = inputs[i]
         if !param.inferred && resolve_type(mut symbols, mut path, mut log, owner, env.package, param.ty, param.pos)? != ty {

@@ -179,12 +179,13 @@ priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.Clas
                         symbol.retention = retention_policy(file.text(data.u2()?)?)
                     } else if entry == "Ljava/lang/annotation/Target;" && key == "value" {
                         if data.u1()? != '[' { fail Malformed { at: 0 } }
-                        symbol.targets = 0
+                        let targets = 0u16
                         for _ in 0..data.u2()?.to_u64() {
                             if data.u1()? != 'e' { fail Malformed { at: 0 } }
                             let _ = data.u2()?
-                            symbol.targets |= element_target(file.text(data.u2()?)?)
+                            targets |= element_target(file.text(data.u2()?)?)
                         }
+                        symbol.targets = .Some(targets)
                     } else if entry == "Ljava/lang/annotation/Repeatable;" && key == "value" {
                         if data.u1()? != 'c' { fail Malformed { at: 0 } }
                         let at = 0u64
