@@ -150,7 +150,7 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     id: ExprId, receiver: ExprId, name: Name, pos: Position, target: Type, mut problem: Option<FunctionFailure>) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
     let error = Expr { pos, kind: .Error }
     check_code_annotations(mut symbols, mut path, mut trees, mut log, mut env, pos)?
-    let .Some(sam) = function_descriptor(mut symbols, mut path, target)? else {
+    let .Found(sam) = function_descriptor(mut symbols, mut path, target)? else {
         log.error(pos, "unexpected.mref", "method reference requires a functional interface")
         return error
     }

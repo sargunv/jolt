@@ -85,7 +85,7 @@ priv fn deferred_constraints(mut symbols: Symbols, mut path: classpath.ClassPath
     arg: ExprId, formal: Type, mut context: InferenceContext, mut bindings: Bindings) -> Option<Deferred>
     needs { std.sys.Fs } fails { classpath.Error } {
     let params = context.params
-    let .Some(sam) = function_descriptor(mut symbols, mut path, formal)? else { return .None }
+    let .Found(sam) = function_descriptor(mut symbols, mut path, formal)? else { return .None }
     let function = sam.ty
     let item = Deferred { arg, formal: function.result, variables: params }
     free_variables(symbols.types, params, function.result, mut item.outputs)

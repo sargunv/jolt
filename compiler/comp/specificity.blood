@@ -219,7 +219,7 @@ priv fn function_applicable(mut symbols: Symbols, mut path: classpath.ClassPath,
     }
     for returned in info.nested {
         if !returned.exact { continue }
-        let .Some(target) = function_descriptor(mut symbols, mut path, result)? else { return false }
+        let .Found(target) = function_descriptor(mut symbols, mut path, result)? else { return false }
         if !function_applicable(mut symbols, mut path, trees, returned, target, variables)? { return false }
     }
     if info.method {
@@ -246,8 +246,8 @@ priv fn function_more_specific(mut symbols: Symbols, mut path: classpath.ClassPa
     }
     if !info.exact || left.base == right.base { return false }
     if convertible(mut symbols, mut path, right, left)? { return false }
-    let .Some(a) = function_descriptor(mut symbols, mut path, left)? else { return false }
-    let .Some(b) = function_descriptor(mut symbols, mut path, right)? else { return false }
+    let .Found(a) = function_descriptor(mut symbols, mut path, left)? else { return false }
+    let .Found(b) = function_descriptor(mut symbols, mut path, right)? else { return false }
     if wildcard_target(symbols.types, left) {
         let captured = capture_type(mut symbols, left)
         let signature = function_type(mut symbols, mut path, captured, a.id)?

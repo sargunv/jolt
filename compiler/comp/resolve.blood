@@ -331,7 +331,7 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: T
             // Provisional solutions (notably the RuntimeException default
             // for a throws variable) must not constrain a deferred result.
             let target = if call.explicit.is_empty() && !entry.raw && !functions.is_empty() { comparison_type(symbols, entry, i, expanded) } else { formal }
-            let .Some(sam) = function_descriptor(mut symbols, mut path, target, explicit)? else { return .Mismatch(ERROR, formal) }
+            let .Found(sam) = function_descriptor(mut symbols, mut path, target, explicit)? else { return .Mismatch(ERROR, formal) }
             if !kinds.is_empty() && kinds[i] is .Lambda(count) &&
                 sam.ty.params.len() != count { return .LambdaArity }
             if !functions.is_empty() {

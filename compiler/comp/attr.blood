@@ -836,7 +836,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             log.error(decl.pos, "enum.types.not.extensible", "enum types cannot be extended")
         }
     }
-    check_annotation_contracts(mut symbols, mut log, trees.annotations, decl)
+    check_annotation_contracts(mut symbols, mut path, mut log, trees.annotations, decl)?
     check_bodies(mut log, symbols, decl)
     let overrides = check_overrides(mut symbols, mut path, mut log, trees.annotations, decl)?
     let .Some(class_index) = symbols.classes.index_of_opt(decl.binary) else { return }

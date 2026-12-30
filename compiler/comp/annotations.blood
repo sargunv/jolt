@@ -22,7 +22,31 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Annotate.java
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Annotate.java, comp/Check.java
 
 namespace jolt_compiler
 
@@ -33,6 +57,9 @@ priv fn enter_annotations(mut ctx: Context, mut path: classpath.ClassPath) needs
         let scope = header_scope(ctx.symbols.nests, decl)
         let env = Env { declarations: ctx.classes, owner: scope, package: decl.package, is_static: true, result: VOID }
         check_annotations(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut env, decl.annotations)?
+        if decl.flags & (INTERFACE | ANNOTATION) != INTERFACE {
+            check_functional_annotation(mut ctx.symbols, mut path, mut ctx.log, ctx.trees.annotations, decl)?
+        }
         env.owner = decl.binary
         for def in decl.definitions {
             match def {
@@ -370,21 +397,51 @@ priv fn check_element(mut symbols: Symbols, mut path: classpath.ClassPath, mut t
     }
 }
 
+// Check.validateAnnotation rejects a non-interface at entry. For an
+// interface, Check.checkFunctionalInterface needs the complete inherited
+// method set and runs during attribution.
+priv fn check_functional_annotation(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    store: Annotations, decl: ClassDecl) needs { std.sys.Fs } fails { classpath.Error } {
+    if decl.annotations == 0 { return }
+    for id in store.lists[decl.annotations.to_u64() - 1] {
+        let ann = store.entries[id.to_u64()]
+        if symbols.names.text(ann.name) != "java/lang/FunctionalInterface" { continue }
+        let ty = self_type(mut symbols, decl.binary)
+        let reason = match function_descriptor(mut symbols, mut path, ty)? {
+            .Found(_) => continue
+            .Invalid => ""
+            .Empty => "no.abstracts"
+            .Incompatible => "incompatible.abstracts"
+        }
+        let text = class_text(symbols, decl.binary)
+        let detail = if reason.is_empty() { "(compiler.misc.not.a.functional.intf: $text)" }
+            else { "(compiler.misc.not.a.functional.intf.1: $text, (compiler.misc.$reason: kindname.interface, $text))" }
+        log.error(ann.pos, "bad.functional.intf.anno.1", "$text is not a functional interface", move detail)
+    }
+}
+
 // These checks run with attribution so an error does not suppress the
 // output of an earlier, independent root in the same source file.
-priv fn check_annotation_contracts(mut symbols: Symbols, mut log: Diagnostics, store: Annotations, decl: ClassDecl) {
-    if decl.sealing == .Sealed && decl.annotations != 0 {
-        for id in store.lists[decl.annotations.to_u64() - 1] {
-            let ann = store.entries[id.to_u64()]
-            if symbols.names.text(ann.name) == "java/lang/FunctionalInterface" {
-                let text = class_text(symbols, decl.binary)
-                log.error(ann.pos, "bad.functional.intf.anno.1", "$text is not a functional interface", "(compiler.misc.not.a.functional.intf: $text)")
-            }
-        }
+priv fn check_annotation_contracts(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    store: Annotations, decl: ClassDecl) needs { std.sys.Fs } fails { classpath.Error } {
+    if decl.flags & (INTERFACE | ANNOTATION) == INTERFACE {
+        check_functional_annotation(mut symbols, mut path, mut log, store, decl)?
     }
     if decl.flags & ANNOTATION != 0 { check_annotation_cycle(mut symbols, mut log, decl) }
     let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
     for i in 0..decl.methods.len() {
+        if decl.flags & ANNOTATION != 0 {
+            // JLS 9.6.1 forbids elements matching a public or protected
+            // member of Annotation or Object, regardless of return type.
+            for owner in ["java/lang/annotation/Annotation", "java/lang/Object"] {
+                let name = symbols.names.intern(owner)
+                let .Some(base) = matching_method(symbols, name, class.methods[i]) else { continue }
+                let method = method_text(symbols, method_at(symbols.classes.values_view(), base))
+                let where = class_text(symbols, name)
+                log.error(decl.methods[i].pos, "intf.annotation.member.clash", "annotation element clashes with $method in $where", "$method, $where")
+                break
+            }
+        }
         let list = decl.methods[i].annotations
         if list == 0 { continue }
         for id in store.lists[list.to_u64() - 1] {
