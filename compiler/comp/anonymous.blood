@@ -46,7 +46,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Attr.java, comp/TypeEnter.java, comp/Lower.java, comp/Check.java, comp/Flow.java
+// OpenJDK 25.0.3: comp/Attr.java, comp/TypeEnter.java, comp/Lower.java, comp/Check.java, comp/Flow.java, comp/Enter.java
 
 namespace jolt_compiler
 
@@ -70,6 +70,8 @@ priv fn attr_local_class(mut symbols: Symbols, mut path: classpath.ClassPath, mu
         }
         bind_local_type(mut symbols.nests, decl.simple, decl.binary)
     }
+    check_enclosing_name(mut log, symbols, env.declarations, decl)
+    check_class_flags(mut log, symbols.nests, decl)
     let binary = decl.binary
     enter_capture_scope(mut symbols.nests, mut env, .Class)
     let outermost = trees.pending_classes.is_empty()

@@ -437,7 +437,6 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
     let fields: Vec<FieldSymbol> = []
     let methods: Vec<MethodSymbol> = []
     let interface = decl.flags & INTERFACE != 0
-    check_class_flags(mut log, symbols.nests, decl)
     let field_mask = if interface { PUBLIC | STATIC | FINAL } else { ACCESS | STATIC | FINAL | TRANSIENT | VOLATILE | ENUM }
     let variables: Map<Name, Position> = Map.new()
     let signatures: Map<(Name, Name), u64> = Map.new()
