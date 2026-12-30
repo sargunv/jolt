@@ -132,7 +132,7 @@ priv fn display_type(symbols: Symbols, ty: Type, mut captures: Map<u32, u64>) ->
                 }
                 result
             }
-            .Capture(id, wildcard, _) => {
+            .Capture(id, wildcard) => {
                 let number = captures.lookup(id) ?? (captures.len() + 1)
                 captures.insert(id, number)
                 "compiler.misc.type.captureof: $number, ${display_type(symbols, wildcard, mut captures)}"

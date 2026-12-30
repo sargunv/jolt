@@ -165,3 +165,13 @@ class TargetBounds {
     return first(new Pack<Number>(new Cell<>(2.5), List.of(3)));
   }
 }
+
+class RecursiveBound<T extends Number & Comparable<T>> {
+  T number;
+
+  static Comparable<?> read(RecursiveBound<? super Integer> input) {
+    var n = input.number;
+    n = 3.5;
+    return n;
+  }
+}

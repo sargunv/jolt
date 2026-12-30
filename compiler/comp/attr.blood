@@ -543,7 +543,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                         site = with_enclosing(mut symbols.types, site, enclosing)
                     }
                     if trees.anonymous.contains(id) && type_arguments(symbols.types, qualifier) is .Some(types) &&
-                        types.any({ arg => arg.form != 0 && generic(symbols.types, arg) is .Wildcard(_, _) | .Capture(_, _, _) }) {
+                        types.any({ arg => arg.form != 0 && generic(symbols.types, arg) is .Wildcard(_, _) | .Capture(_, _) }) {
                         let captured = capture_type(mut symbols, qualifier)
                         let text = type_text(symbols, captured)
                         log.error(expr.pos, "enclosing.class.type.non.denotable", "enclosing class type is not denotable", move text)

@@ -37,6 +37,9 @@ priv fn capture_type(mut symbols: Symbols, ty: Type) -> Type {
     if parent == outer && !args.any({ t => t.form != 0 && generic(symbols.types, t) is .Wildcard(_, _) }) { return ty }
     let values = args.to_vec()
     let params = applied_parameters(symbols, name)
+    let start = symbols.types.capture_bounds.len()
+    // Create all fresh variables before substituting any bound.
+    // In T extends Comparable<T>, T must denote the capture itself.
     for i in 0..values.len() {
         let arg = values[i]
         if arg.form == 0 { continue }
@@ -46,15 +49,29 @@ priv fn capture_type(mut symbols: Symbols, ty: Type) -> Type {
                 Type { base: .Class(symbols.types.variables[params.start.to_u64() + i].erasure) }
             } else { Type { base: arg.base } }
         if variance == .Super && upper == bound { values[i] = upper; continue }
-        let id = symbols.types.forms.len().to_u32()
-        let form = intern_form(mut symbols.types, .Capture(id, arg, upper))
+        let id = symbols.types.capture_bounds.len().to_u32()
+        symbols.types.capture_bounds.push(upper)
+        let form = intern_form(mut symbols.types, .Capture(id, arg))
         values[i] = Type { base: upper.base, form, rank: upper.rank }
+    }
+    if symbols.types.capture_bounds.len() != start && values.len() == (params.end - params.start).to_u64() {
+        let bindings = Bindings {}
+        bind_arguments(mut bindings, params, values)
+        for i in 0..values.len() {
+            if values[i].form == 0 { continue }
+            let .Capture(id, wildcard) = generic(symbols.types, values[i]) else { continue }
+            if id.to_u64() < start || generic(symbols.types, wildcard) is .Wildcard(.Extends, _) { continue }
+            let bound = declared_bound(mut symbols.types, params.start + i.to_u32())
+            let upper = substitute(mut symbols.types, bindings, bound)
+            symbols.types.capture_bounds[id.to_u64()] = upper
+        }
     }
     Type { base: ty.base, form: intern_form(mut symbols.types, .Applied(parent, move values)) }
 }
 
 priv fn upper_bound(types: Types, ty: Type) -> Type {
-    if ty.form != 0 && generic(types, ty) is .Capture(_, _, upper) {
+    if ty.form != 0 && generic(types, ty) is .Capture(id, _) {
+        let upper = types.capture_bounds[id.to_u64()]
         return Type { base: upper.base, form: upper.form, rank: ty.rank }
     }
     ty
@@ -64,19 +81,47 @@ priv fn upper_bound(types: Types, ty: Type) -> Type {
 // expression. Project it to a denotable type (JLS 4.10.5).
 priv fn project_type(mut symbols: Symbols, ty: Type) -> Type {
     if ty.form == 0 { return ty }
-    let .Applied(outer, args) = generic(symbols.types, ty) else { return upper_bound(symbols.types, ty) }
-    let values = args.clone()
-    let parent = project_type(mut symbols, outer)
-    for i in 0..values.len() {
-        let arg = values[i]
-        let upper = upper_bound(symbols.types, arg)
-        if upper == arg { continue }
-        let object = symbols.names.intern("java/lang/Object")
-        let variance: Variance = if upper.base == .Class(object) && upper.rank == 0 { .Any } else { .Extends }
-        let form = intern_form(mut symbols.types, .Wildcard(variance, upper))
-        values[i] = Type { base: .Class(object), form }
+    let seen: Set<u32> = Set.new()
+    upward(mut symbols, ty, mut seen)
+}
+
+priv fn upward(mut symbols: Symbols, ty: Type, mut seen: Set<u32>) -> Type {
+    if ty.form == 0 { return ty }
+    match generic(symbols.types, ty) {
+        .Capture(id, _) => {
+            if !seen.insert(id) { return Type { base: .Class(symbols.names.intern("java/lang/Object")) } }
+            let upper = upper_bound(symbols.types, ty)
+            let projected = upward(mut symbols, upper, mut seen)
+            let _ = seen.remove(id)
+            projected
+        }
+        .Intersection(bounds) => {
+            let parts = bounds.clone()
+            for i in 0..parts.len() { parts[i] = upward(mut symbols, parts[i], mut seen) }
+            Type { base: ty.base, rank: ty.rank, form: intern_form(mut symbols.types, .Intersection(move parts)) }
+        }
+        .Applied(outer, args) => {
+            let values = args.clone()
+            let parent = upward(mut symbols, outer, mut seen)
+            for i in 0..values.len() {
+                let arg = values[i]
+                let upper = upward(mut symbols, arg, mut seen)
+                if upper == arg { continue }
+                let object = symbols.names.intern("java/lang/Object")
+                let variance: Variance = if upper.base == .Class(object) && upper.rank == 0 { .Any } else { .Extends }
+                let bound = upper
+                if variance == .Any && generic(symbols.types, arg) is .Capture(id, wildcard) && !seen.contains(id) &&
+                    generic(symbols.types, wildcard) is .Wildcard(.Super, lower) {
+                    variance = .Super
+                    bound = lower
+                }
+                let form = intern_form(mut symbols.types, .Wildcard(variance, bound))
+                values[i] = Type { base: .Class(object), form }
+            }
+            Type { base: ty.base, rank: ty.rank, form: intern_form(mut symbols.types, .Applied(parent, move values)) }
+        }
+        .Variable(_) | .Wildcard(_, _) => ty
     }
-    Type { base: ty.base, rank: ty.rank, form: intern_form(mut symbols.types, .Applied(parent, move values)) }
 }
 
 priv fn contains_argument(types: Types, target: Type, source: Type, mut pending: Vec<ConversionStep>) -> bool {
@@ -87,7 +132,7 @@ priv fn contains_argument(types: Types, target: Type, source: Type, mut pending:
     if target.form == 0 { return false }
     let .Wildcard(variance, bound) = generic(types, target) else { return false }
     if variance == .Any { return true }
-    let arg = if source.form != 0 && generic(types, source) is .Capture(_, wildcard, _) { wildcard } else { source }
+    let arg = if source.form != 0 && generic(types, source) is .Capture(_, wildcard) { wildcard } else { source }
     let value = arg
     if arg.form != 0 && generic(types, arg) is .Wildcard(other, ty) {
         if variance != other { return false }

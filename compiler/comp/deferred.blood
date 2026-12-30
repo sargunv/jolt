@@ -77,7 +77,7 @@ priv fn free_variables(types: Types, params: Parameters, ty: Type, mut found: Ve
         }
         .Wildcard(_, bound) => free_variables(types, params, bound, mut found)
         .Intersection(bounds) => { for bound in bounds { free_variables(types, params, bound, mut found) } }
-        .Capture(_, _, _) => {}
+        .Capture(_, _) => {}
     }
 }
 

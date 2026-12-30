@@ -62,7 +62,7 @@ priv enum Generic {
     // enclosing instance type. Static and top-level classes have no outer.
     Applied(Type, Vec<Type>)
     Wildcard(Variance, Type)
-    Capture(u32, Type, Type)
+    Capture(u32, Type)
     Intersection(Vec<Type>)
 }
 
@@ -90,6 +90,9 @@ priv struct ArgumentSite {
 }
 
 priv struct Types {
+    // Recursive bounds can mention their capture. Keep bounds outside
+    // the interned forms so completing a capture never changes a key.
+    priv capture_bounds: Vec<Type> = []
     priv sites: Map<(Position, u32), ArgumentSite> = Map.new()
     priv forms: Map<Generic, ()> = Map.new()
     priv variables: Vec<TypeVariable> = []
@@ -195,7 +198,7 @@ priv fn same_parameter(types: Types, a: Type, left: Parameters, b: Type, right: 
     if a == b { return true }
     if a.rank != b.rank || a.form == 0 || b.form == 0 { return false }
     match generic(types, a) {
-        .Capture(_, _, _) | .Intersection(_) => false
+        .Capture(_, _) | .Intersection(_) => false
         .Variable(x) => {
             let .Variable(y) = generic(types, b) else { return false }
             x >= left.start && x < left.end && y >= right.start && y < right.end && x - left.start == y - right.start

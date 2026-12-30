@@ -57,7 +57,7 @@ priv fn type_signature(mut text: str, names: Names, types: Types, ty: Type) {
     for _ in 0..ty.rank { text.push("[") }
     match generic(types, ty) {
         .Intersection(bounds) => type_signature(mut text, names, types, bounds[0])
-        .Capture(_, wildcard, _) => type_signature(mut text, names, types, wildcard)
+        .Capture(_, wildcard) => type_signature(mut text, names, types, wildcard)
         .Variable(index) => text.push("T${names.text(types.variables[index.to_u64()].name)};")
         .Applied(_, _) => {
             text.push("L")
@@ -149,7 +149,7 @@ priv fn signature_classes(mut entries: Vec<Name>, types: Types, ty: Type) {
                 return
             }
             .Wildcard(_, bound) => { signature_classes(mut entries, types, bound); return }
-            .Capture(_, wildcard, _) => { signature_classes(mut entries, types, wildcard); return }
+            .Capture(_, wildcard) => { signature_classes(mut entries, types, wildcard); return }
             .Intersection(_) | .Variable(_) => {}
         }
     }

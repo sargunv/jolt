@@ -71,7 +71,12 @@ priv fn substitute(mut types: Types, bindings: Bindings, ty: Type) -> Type {
     if ty.form == 0 || bindings.values.is_empty() { return ty }
     let result = ty
     match generic(types, ty) {
-        .Capture(_, _, _) | .Intersection(_) => return ty
+        .Capture(_, _) => return ty
+        .Intersection(bounds) => {
+            let parts = bounds.clone()
+            for i in 0..parts.len() { parts[i] = substitute(mut types, bindings, parts[i]) }
+            result.form = intern_form(mut types, .Intersection(move parts))
+        }
         .Variable(index) => {
             let .Some(bound) = bindings.values.lookup(index) else { return ty }
             if ty.rank > 255 - bound.rank { return ERROR }
@@ -266,7 +271,7 @@ priv struct Candidate {
 priv fn infer_arguments(types: Types, params: Parameters, formal: Type, actual: Type, mut values: Bindings) {
     if actual == ERROR || actual.base == .Null || formal.form == 0 || actual.rank < formal.rank { return }
     match generic(types, formal) {
-        .Capture(_, _, _) | .Intersection(_) => {}
+        .Capture(_, _) | .Intersection(_) => {}
         .Variable(index) => {
             if index < params.start || index >= params.end || values.values.contains(index) { return }
             let item = actual
@@ -274,7 +279,7 @@ priv fn infer_arguments(types: Types, params: Parameters, formal: Type, actual: 
             values.values.insert(index, item)
         }
         .Wildcard(variance, bound) => {
-            let arg = if actual.form != 0 && generic(types, actual) is .Capture(_, wildcard, _) { wildcard } else { actual }
+            let arg = if actual.form != 0 && generic(types, actual) is .Capture(_, wildcard) { wildcard } else { actual }
             let value = if arg.form != 0 && generic(types, arg) is .Wildcard(other, ty) && variance == other { ty } else { arg }
             infer_arguments(types, params, bound, value, mut values)
         }
