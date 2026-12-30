@@ -27,4 +27,23 @@ class OverrideRules {
   interface Identity {
     default int hashCode() { return 0; }
   }
+
+  interface Source {
+    <T> T get();
+  }
+
+  abstract static class Numbers implements Source {
+    public abstract <N extends Number> N get();
+  }
+
+  static class Box<T> {}
+  static class Lists<T> extends Box<java.util.List<T>> {}
+
+  interface Boxes {
+    Box<java.util.List<?>> box();
+  }
+
+  abstract static class Unknown implements Boxes {
+    public abstract Lists<?> box();
+  }
 }

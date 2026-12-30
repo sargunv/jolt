@@ -147,6 +147,47 @@ priv fn cannot_override(symbols: Symbols, id: MethodId, base: MethodId, hiding: 
     "(compiler.misc.$kind: $method, ${class_text(symbols, id.site)}, $original, ${class_text(symbols, base.site)})"
 }
 
+// JLS 8.4.2. A subsignature is the same signature after renaming, or
+// exactly the erasure of the other. This second case lets a raw method
+// override one whose library declaration was later made generic.
+priv fn subsignature(mut types: Types, method: MethodSymbol, site: Bindings, other: MethodSymbol, parent: Bindings,
+    mut rename: Bindings) -> bool {
+    if method.params.len() != other.params.len() { return false }
+    let a = method.type_params
+    let b = other.type_params
+    if a.start == a.end && method.params.all({ ty => ty.form == 0 }) { return true }
+    if a.end - a.start != b.end - b.start { return false }
+    for i in 0..a.end - a.start {
+        let ty = variable_type(mut types, a.start + i)
+        rename.values.insert(a.start + i, ty)
+        rename.values.insert(b.start + i, ty)
+    }
+    for i in 0..a.end - a.start {
+        let x = descriptor_bounds(mut types, a.start + i, site, rename, Bindings {})
+        let y = descriptor_bounds(mut types, b.start + i, parent, rename, Bindings {})
+        if x.len() != y.len() || !x.items_view().all({ ty => y.contains(ty) }) { return false }
+    }
+    for i in 0..method.params.len() {
+        let x = substitute(mut types, site, method.params[i])
+        let y = substitute(mut types, parent, other.params[i])
+        if !same_parameter(types, x, a, y, b) { return false }
+    }
+    true
+}
+
+priv fn signature_clash(mut symbols: Symbols, mut log: Diagnostics, pos: Position,
+    id: MethodId, site: Bindings, base: MethodId, parent: Bindings) {
+    let classes = symbols.classes.values_view()
+    let a = method_at(classes, id)
+    let b = method_at(classes, base)
+    let x = instantiate(mut symbols.types, a, site)
+    let y = instantiate(mut symbols.types, b, parent)
+    let first = clash_arguments(symbols, a, x.params, id.site)
+    let second = clash_arguments(symbols, b, y.params, base.site)
+    log.error(pos, "name.clash.same.erasure.no.override", "methods have the same erasure but neither overrides the other",
+        "$first, $second")
+}
+
 // JLS 8.4.8.3. Compare return and throws types after adapting the
 // overridden method's type variables to the overriding declaration.
 priv fn check_override(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, pos: Position,
@@ -176,11 +217,9 @@ priv fn check_override(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let a = method.type_params
     let b = other.type_params
     let rename = Bindings {}
-    if b.end - b.start == a.end - a.start {
-        for i in 0..a.end - a.start {
-            let ty = variable_type(mut symbols.types, a.start + i)
-            rename.values.insert(b.start + i, ty)
-        }
+    if !subsignature(mut symbols.types, method, site, other, parent, mut rename) {
+        signature_clash(mut symbols, mut log, pos, id, site, base, parent)
+        return
     }
     let actual = substitute(mut symbols.types, site, method.result)
     let result = substitute(mut symbols.types, parent, other.result)
@@ -189,7 +228,8 @@ priv fn check_override(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let required = if erased { Type { base: expected.base, rank: expected.rank } } else { expected }
     let thrown = if method.exceptions.is_empty() { [] } else { instantiate(mut symbols.types, method, site).thrown }
     let allowed = if thrown.is_empty() { [] } else { instantiate(mut symbols.types, other, parent).thrown }
-    if actual != required && !(reference(actual) && reference(required) && convertible(mut symbols, mut path, actual, required)?) {
+    let captured = if actual == required { actual } else { capture_type(mut symbols, actual) }
+    if actual != required && !(reference(actual) && reference(required) && convertible(mut symbols, mut path, captured, required)?) {
         let got = type_text(symbols, actual)
         let want = type_text(symbols, expected)
         let detail = cannot_override(symbols, id, base, flags & inherited & STATIC != 0)
@@ -418,19 +458,6 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
             } else {
                 checks.push((id, member))
             }
-            // Erasing a generic signature is a subsignature. Adding
-            // type arguments to an inherited raw parameter is not.
-            for k in 0..method.params.len() {
-                if method.params[k].form != 0 || type_arguments(symbols.types, target.params[k]).is_none() { continue }
-                let text = class_text(symbols, owner.name)
-                let parent = class_text(symbols, class.name)
-                let name = symbols.names.text(method.name)
-                let actual = type_list(symbols, target.params)
-                let inherited = type_list(symbols, method.params)
-                log.error(decl.methods[id.index].pos, "name.clash.same.erasure.no.override", "name clash in $text",
-                    "$name, $actual, $text, $name, $inherited, $parent")
-                break
-            }
         }
         // Reflection needs a public declaring class to invoke a method
         // inherited unchanged from a package-private superclass.
@@ -471,7 +498,11 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
     for (id, member) in checks {
         if id.class != order[0] {
             let .Some(level) = levels.lookup(id.class) else { continue }
-            check_override(mut symbols, mut path, mut log, decl.pos, id, substitutions[level], member.id, substitutions[member.level])?
+            if raw.get_view(id.site) is .Some(derived) && raw.get_view(member.id.site) is .Some(parent) {
+                check_override(mut symbols, mut path, mut log, decl.pos, id, derived, member.id, parent)?
+            } else {
+                check_override(mut symbols, mut path, mut log, decl.pos, id, substitutions[level], member.id, substitutions[member.level])?
+            }
         } else if deferred.contracts.index_of_opt(id.index) is .Some(slot) {
             let lists = deferred.contracts.values_view_mut()
             lists[slot].push(member)
