@@ -158,7 +158,6 @@ priv enum Applicability {
     Arity
     Mismatch(Type, Type)
     VarargMismatch(Type, Type)
-    InaccessibleElement(Type, Name)
     Hidden
 }
 
@@ -225,14 +224,7 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, caller: 
         if expanded && i + 1 >= n { return .VarargMismatch(actual[i], formal) }
         return .Mismatch(actual[i], formal)
     }
-    if expanded {
-        if actual.len() + 1 < n { return .Arity }
-        let element = parameter_type(entry.ty, n - 1, true)
-        if element.base is .Class(name) && complete(mut symbols, mut path, name)? &&
-            symbols.classes.get_view(name) is .Some(class) && !accessible(symbols, caller, name, class.flags) {
-            return .InaccessibleElement(element, caller)
-        }
-    }
+    if expanded && actual.len() + 1 < n { return .Arity }
     let owner = symbols.classes.keys_view()[id.class]
     let flags = method_at(symbols.classes.values_view(), id).flags
     // JLS 6.6.2.2 permits super(...) even across package boundaries.
@@ -359,9 +351,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         if best.is_some() { break }
     }
     let .Some(winner) = best else {
-        let at = pos
-        if failures.len() == 1 && failures[0] is .InaccessibleElement(_, _) && open is .Some(offset) { at.offset = offset }
-        report_no_method(mut log, symbols, at, owner, name, actual, candidates, failures, trees, args)
+        report_no_method(mut log, mut symbols, mut path, pos, owner, name, call, actual, candidates, failures, trees, args)?
         return .None
     }
     let chosen = candidates[winner].id
@@ -378,11 +368,28 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         // Attribute the recovery candidate so errors in a lambda body
         // remain visible even when the invocation is ambiguous.
         check_arguments(mut symbols, mut path, mut trees, mut log, mut env, args, actual, candidates[left],
-            pos, open, expanded, call.explicit.is_empty(), true)?
+            pos, open, expanded, call, true)?
         return .None
     }
     if call.explicit.is_empty() && functional && !candidates[winner].raw {
         infer_deferred(mut symbols, mut path, mut trees, mut log, mut env, pos, args, call, actual, kinds, mut candidates[winner], expanded)?
+    }
+    // Resolve checks accessibility of the varargs element after selecting
+    // the most specific overload and solving inference variables.
+    if expanded {
+        let entry = candidates[winner]
+        let element = parameter_type(entry.ty, entry.ty.params.len() - 1, true)
+        if element.base is .Class(binary) && complete(mut symbols, mut path, binary)? &&
+            symbols.classes.get_view(binary) is .Some(class) && !accessible(symbols, caller, binary, class.flags) {
+            let reason = "(compiler.misc.inaccessible.varargs.type: ${type_text(symbols, element)}, kindname.class, ${class_text(symbols, caller)})"
+            let at = Position { file: pos.file, offset: open ?? pos.offset }
+            let params = method_at(symbols.classes.values_view(), chosen).type_params
+            if params.start != params.end && call.explicit.is_empty() && !entry.raw {
+                log.error(at, "prob.found.req", "inaccessible varargs element type", move reason)
+            } else {
+                report_call_failure(mut log, mut symbols, mut path, trees, at, call, entry, args, actual, .Applicable, move reason)?
+            }
+        }
     }
     // Commit the nested invocation type used for applicability. When
     // the argument will be unboxed, TransTypes.retype first casts the
@@ -399,7 +406,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     }
     check_invocation_lint(mut log, mut symbols, mut path, trees, candidates[winner], args, actual, expanded, pos)?
     check_arguments(mut symbols, mut path, mut trees, mut log, mut env, args, actual, candidates[winner],
-        pos, open, expanded, call.explicit.is_empty(), false)?
+        pos, open, expanded, call, false)?
     check_method_use(mut log, symbols, pos, caller, chosen)
     let method = method_at(symbols.classes.values_view(), chosen)
     let .Some(site) = symbols.classes.get_view(chosen.site) else { return .None }
@@ -424,81 +431,6 @@ priv fn display_types(symbols: Symbols, types: [Type], mut captures: Map<u32, u6
         text.push(display_type(symbols, ty, mut captures))
     }
     text
-}
-
-priv fn report_no_method(mut log: Diagnostics, symbols: Symbols, pos: Position, owner: Name, name: Name,
-    actual: [Type], candidates: [Candidate], failures: [Applicability], trees: Trees, arguments: Arguments) {
-    let names = symbols.names
-    let ctor = names.text(name) == "<init>"
-    let kind = if ctor { "kindname.constructor" } else { "kindname.method" }
-    let where = class_text(symbols, owner)
-    let what = if ctor && symbols.nests.inner.lookup(owner) is .Some(inner) { names.text(inner.simple).to_owned() }
-        else if ctor { where.clone() } else { names.text(name).to_owned() }
-    let captures: Map<u32, u64> = Map.new()
-    let formal = ""
-    if candidates.len() == 1 {
-        let method = method_at(symbols.classes.values_view(), candidates[0].id)
-        formal = if method.type_params.start != method.type_params.end { display_types(symbols, method.params, mut captures) }
-            else { display_types(symbols, candidates[0].ty.params, mut captures) }
-    }
-    let args = if actual.any({ t => t == ERROR }) { invocation_arguments(symbols, trees, arguments, actual, pos) }
-        else { display_types(symbols, actual, mut captures) }
-    if candidates.is_empty() {
-        let list = if actual.is_empty() { "" } else { args.clone() }
-        log.error(pos, "cant.resolve.location.args", "cannot find method $what($list)",
-            "$kind, $what, , $list, (compiler.misc.location: kindname.class, $where, null)")
-        return
-    }
-    let reasons = ""
-    for i in 0..candidates.len() {
-        let method = method_at(symbols.classes.values_view(), candidates[i].id)
-        let signature = if method.type_params.start == method.type_params.end && !(failures[i] is .Hidden) {
-            display_method(symbols, method, candidates[i].ty.params, mut captures)
-        } else { method_text(symbols, method) }
-        signature = signature.replace("<init>", where)
-        let reason = match failures[i] {
-            .Applicable => continue
-            .TypeArity => "(compiler.misc.wrong.number.type.args)"
-            .Bound(value, limit) => "(compiler.misc.explicit.param.do.not.conform.to.bounds: ${type_text(symbols, value)}, ${type_text(symbols, limit)})"
-            .Arity | .LambdaArity => {
-                let vars = type_parameter_list(symbols, method.type_params)
-                let prefix = if vars.is_empty() { "" } else { "infer." }
-                let list = if vars.is_empty() { "" } else { ": $vars" }
-                if failures[i] is .Arity { "(compiler.misc.${prefix}arg.length.mismatch$list)" }
-                else {
-                    let before = if vars.is_empty() { "" } else { "$vars, " }
-                    "(compiler.misc.${prefix}no.conforming.assignment.exists: $before(compiler.misc.incompatible.arg.types.in.lambda))"
-                }
-            }
-            .InaccessibleElement(ty, caller) => {
-                let element = type_text(symbols, ty)
-                let site = class_text(symbols, caller)
-                "(compiler.misc.inaccessible.varargs.type: $element, kindname.class, $site)"
-            }
-            .Mismatch(source, target) | .VarargMismatch(source, target) => {
-                let a = display_type(symbols, upper_bound(symbols.types, source), mut captures)
-                let b = display_type(symbols, target, mut captures)
-                let key = if numeric(source) && numeric(target) { "possible.loss.of.precision" } else { "inconvertible.types" }
-                let why = if failures[i] is .VarargMismatch(_, _) { "varargs.argument.mismatch" } else { "no.conforming.assignment.exists" }
-                "(compiler.misc.$why: (compiler.misc.$key: $a, $b))"
-            }
-            .Hidden => {
-                let access = modifiers_text(method.flags & ACCESS)
-                if candidates.len() == 1 {
-                    log.error(pos, "report.access", "$signature has $access access in $where", "$signature, $access, $where")
-                    return
-                }
-                "(compiler.misc.report.access: $signature, $access, $where)"
-            }
-        }
-        if candidates.len() == 1 {
-            report_call_failure(mut log, symbols, pos, candidates[i].id, kind, what, signature, formal, args, reason)
-            return
-        }
-        if i != 0 { reasons.push(",") }
-        reasons.push("(compiler.misc.inapplicable.method: $kind, $where, $signature, $reason)")
-    }
-    log.error(pos, "cant.apply.symbols", "no suitable method found for $what($args)", "$kind, $what, $args,{${reasons}}")
 }
 
 // javac searches each declaring scope in reverse declaration order.
@@ -554,14 +486,4 @@ priv fn pack_arguments(mut names: Names, mut trees: Trees, pos: Position, method
     for i in args.start..values.start { trees.arguments.push(trees.arguments[i.to_u64()]) }
     trees.arguments.push(array)
     Arguments { start, end: trees.arguments.len().to_u32() }
-}
-
-priv fn report_call_failure(mut log: Diagnostics, symbols: Symbols, pos: Position, id: MethodId,
-    kind: str, what: str, signature: str, formal: str, args: str, reason: str) {
-    let owner = symbols.classes.values_view()[id.class]
-    let site = class_text(symbols, owner.name)
-    let tag = if owner.flags & ENUM != 0 { "enum" } else if owner.parent is .Some(parent) && symbols.names.text(parent) == "java/lang/Record" { "record" }
-        else if owner.flags & (INTERFACE | ANNOTATION) == INTERFACE { "interface" } else { "class" }
-    if owner.type_params.start != owner.type_params.end { site.push("<${type_parameter_list(symbols, owner.type_params)}>") }
-    log.error(pos, "cant.apply.symbol", "cannot apply $signature to $args", "$kind, $what, $formal, $args, kindname.$tag, $site, $reason")
 }

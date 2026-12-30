@@ -1,0 +1,171 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Resolve.java
+
+namespace jolt_compiler
+
+// Resolve reports the member type at the invocation site. Only the class
+// variables are substituted here, even for an explicit method type witness.
+priv fn diagnostic_parameters(mut symbols: Symbols, mut path: classpath.ClassPath, receiver: Type, entry: Candidate) -> Vec<Type>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let owner = symbols.classes.keys_view()[entry.id.class]
+    let params: Vec<Type> = []
+    if entry.raw {
+        for ty in entry.ty.params { params.push(ty) }
+    } else {
+        let bindings = member_bindings(mut symbols, mut path, receiver, owner)?
+        for ty in method_at(symbols.classes.values_view(), entry.id).params {
+            params.push(substitute(mut symbols.types, bindings, ty))
+        }
+    }
+    params
+}
+
+priv fn invocation_arguments(symbols: Symbols, trees: Trees, args: Arguments, actual: [Type], pos: Position, mut captures: Map<u32, u64>) -> str {
+    if actual.is_empty() { return "compiler.misc.no.args" }
+    let lines = trees.lines[pos.file.to_u64()]
+    let line = lines.number(pos.offset)
+    let text = ""
+    for i in 0..actual.len() {
+        if i != 0 { text.push(",") }
+        if actual[i] != ERROR { text.push(display_type(symbols, actual[i], mut captures)); continue }
+        let arg = trees.arguments[args.start.to_u64() + i]
+        let start = expression_start(expression(trees, arg))
+        let row = lines.number(start.offset)
+        let column = start.offset - lines.starts[row - 1] + 1
+        if row == line { text.push("@$column") } else { text.push("@$row:$column") }
+    }
+    text
+}
+
+priv fn call_name(symbols: Symbols, owner: Name, name: Name) -> str {
+    if symbols.names.text(name) != "<init>" { return symbols.names.text(name).to_owned() }
+    if symbols.nests.inner.lookup(owner) is .Some(inner) { return symbols.names.text(inner.simple).to_owned() }
+    let binary = symbols.names.text(owner)
+    let start = if (try binary.rfind("/")).ok() is .Some(at) { at + 1 } else { 0 }
+    binary[start..binary.len()]
+}
+
+priv fn assignment_reason(vars: str, detail: str, variable: bool) -> str {
+    let key = if variable { "varargs.argument.mismatch" } else { "no.conforming.assignment.exists" }
+    if vars.is_empty() { "(compiler.misc.$key: $detail)" }
+    else { "(compiler.misc.infer.$key: $vars, $detail)" }
+}
+
+priv fn applicability_reason(symbols: Symbols, method: MethodSymbol, failure: Applicability, infer: bool, mut captures: Map<u32, u64>) -> str {
+    let vars = if infer { type_parameter_list(symbols, method.type_params) } else { "" }
+    match failure {
+        .TypeArity => "(compiler.misc.wrong.number.type.args: ${method.type_params.end - method.type_params.start})"
+        .Bound(value, limit) => "(compiler.misc.explicit.param.do.not.conform.to.bounds: ${type_text(symbols, value)}, ${type_text(symbols, limit)})"
+        .Arity => if vars.is_empty() { "(compiler.misc.arg.length.mismatch)" } else { "(compiler.misc.infer.arg.length.mismatch: $vars)" }
+        .LambdaArity => assignment_reason(vars, "(compiler.misc.incompatible.arg.types.in.lambda)", false)
+        .Mismatch(source, target) | .VarargMismatch(source, target) => {
+            let a = display_type(symbols, upper_bound(symbols.types, source), mut captures)
+            let b = display_type(symbols, target, mut captures)
+            let key = if numeric(source) && numeric(target) { "possible.loss.of.precision" } else { "inconvertible.types" }
+            assignment_reason(vars, "(compiler.misc.$key: $a, $b)", failure is .VarargMismatch(_, _))
+        }
+        .Applicable | .Hidden => ""
+    }
+}
+
+priv fn report_call_failure(mut log: Diagnostics, mut symbols: Symbols, mut path: classpath.ClassPath,
+    trees: Trees, pos: Position, call: CallSite, entry: Candidate, arguments: Arguments, actual: [Type],
+    failure: Applicability, move reason: str = "") needs { std.sys.Fs } fails { classpath.Error } {
+    let id = entry.id
+    let binary = symbols.classes.keys_view()[id.class]
+    let declared = self_type(mut symbols, binary)
+    let params = diagnostic_parameters(mut symbols, mut path, call.receiver, entry)?
+    let owner = symbols.classes.values_view()[id.class]
+    let method = method_at(symbols.classes.values_view(), id)
+    let what = call_name(symbols, binary, method.name)
+    let kind = if symbols.names.text(method.name) == "<init>" { "kindname.constructor" } else { "kindname.method" }
+    let tag = if owner.flags & ENUM != 0 { "enum" } else if owner.parent is .Some(parent) && symbols.names.text(parent) == "java/lang/Record" { "record" }
+        else if owner.flags & (INTERFACE | ANNOTATION) == INTERFACE { "interface" } else { "class" }
+    let site = type_text(symbols, declared)
+    let captures: Map<u32, u64> = Map.new()
+    let formal = display_types(symbols, params, mut captures)
+    let args = invocation_arguments(symbols, trees, arguments, actual, pos, mut captures)
+    if reason.is_empty() { reason = applicability_reason(symbols, method, failure, call.explicit.is_empty() && !entry.raw, mut captures) }
+    if failure is .TypeArity | .Bound(_, _) {
+        log.error(pos, "cant.apply.symbol.noargs", "invalid type arguments for $what in $site", "$kind, $what, kindname.$tag, $site, $reason")
+    } else {
+        log.error(pos, "cant.apply.symbol", "cannot apply $what($formal) to $args", "$kind, $what, $formal, $args, kindname.$tag, $site, $reason")
+    }
+}
+
+priv fn report_no_method(mut log: Diagnostics, mut symbols: Symbols, mut path: classpath.ClassPath, pos: Position, owner: Name,
+    name: Name, call: CallSite, actual: [Type], candidates: [Candidate], failures: [Applicability], trees: Trees, arguments: Arguments)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if candidates.len() == 1 {
+        let entry = candidates[0]
+        if failures[0] is .Hidden {
+            let method = method_at(symbols.classes.values_view(), entry.id)
+            let where = class_text(symbols, symbols.classes.keys_view()[entry.id.class])
+            let signature = method_text(symbols, method).replace("<init>", where)
+            let access = modifiers_text(method.flags & ACCESS)
+            log.error(pos, "report.access", "$signature has $access access in $where", "$signature, $access, $where")
+        } else {
+            report_call_failure(mut log, mut symbols, mut path, trees, pos, call, entry, arguments, actual, failures[0])?
+        }
+        return
+    }
+    let kind = if symbols.names.text(name) == "<init>" { "kindname.constructor" } else { "kindname.method" }
+    let captures: Map<u32, u64> = Map.new()
+    let args = invocation_arguments(symbols, trees, arguments, actual, pos, mut captures)
+    if candidates.is_empty() {
+        let what = call_name(symbols, owner, name)
+        let list = if actual.is_empty() { "" } else { args.clone() }
+        let where = class_text(symbols, owner)
+        log.error(pos, "cant.resolve.location.args", "cannot find method $what($list)",
+            "$kind, $what, , $list, (compiler.misc.location: kindname.class, $where, null)")
+        return
+    }
+    // javac reverses its lookup order. Our scopes already store methods
+    // in declaration order, so reverse only the declaring scopes.
+    let reasons = ""
+    let end = candidates.len()
+    while end > 0 {
+        let start = end - 1
+        let class = candidates[start].id.class
+        while start > 0 && candidates[start - 1].id.class == class { start -= 1 }
+        for i in start..end {
+            let entry = candidates[i]
+            let params = diagnostic_parameters(mut symbols, mut path, call.receiver, entry)?
+            let where = class_text(symbols, symbols.classes.keys_view()[class])
+            let method = method_at(symbols.classes.values_view(), entry.id)
+            let signature = display_method(symbols, method, params, mut captures).replace("<init>", where)
+            let reason = if failures[i] is .Hidden {
+                let access = modifiers_text(method.flags & ACCESS)
+                "(compiler.misc.report.access: $signature, $access, $where)"
+            } else { applicability_reason(symbols, method, failures[i], call.explicit.is_empty() && !entry.raw, mut captures) }
+            if !reasons.is_empty() { reasons.push(",") }
+            reasons.push("(compiler.misc.inapplicable.method: $kind, $where, $signature, $reason)")
+        }
+        end = start
+    }
+    let what = call_name(symbols, owner, name)
+    log.error(pos, "cant.apply.symbols", "no suitable method found for $what($args)", "$kind, $what, $args,{${reasons}}")
+}

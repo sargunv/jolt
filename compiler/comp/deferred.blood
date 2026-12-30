@@ -353,22 +353,6 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     if chosen.diamond { chosen.ty.result = substitute(mut symbols.types, bindings, open.result) }
 }
 
-priv fn invocation_arguments(symbols: Symbols, trees: Trees, args: Arguments, actual: [Type], pos: Position) -> str {
-    let lines = trees.lines[pos.file.to_u64()]
-    let line = lines.number(pos.offset)
-    let text = ""
-    for i in 0..actual.len() {
-        if i != 0 { text.push(",") }
-        if actual[i] != ERROR { text.push(type_text(symbols, actual[i])); continue }
-        let arg = trees.arguments[args.start.to_u64() + i]
-        let start = expression_start(expression(trees, arg))
-        let row = lines.number(start.offset)
-        let column = start.offset - lines.starts[row - 1] + 1
-        if row == line { text.push("@$column") } else { text.push("@$row:$column") }
-    }
-    text
-}
-
 priv fn type_parameter_list(symbols: Symbols, params: Parameters) -> str {
     let names = ""
     for i in params.start..params.end {
@@ -380,7 +364,7 @@ priv fn type_parameter_list(symbols: Symbols, params: Parameters) -> str {
 
 priv fn check_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
     mut env: Env, args: Arguments, actual: [Type], candidate: Candidate, pos: Position, open: Option<u32>,
-    expanded: bool, implicit: bool, recovery: bool) needs { std.sys.Fs } fails { classpath.Error } {
+    expanded: bool, call: CallSite, recovery: bool) needs { std.sys.Fs } fails { classpath.Error } {
     for i in 0..actual.len() {
         let arg = trees.arguments[args.start.to_u64() + i]
         let formal = parameter_type(candidate.ty, i, expanded)
@@ -404,22 +388,18 @@ priv fn check_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut
         let method = method_at(symbols.classes.values_view(), candidate.id)
         let params = method.type_params
         let generic_method = params.start != params.end
-        let infer = generic_method && implicit
+        let infer = generic_method && call.explicit.is_empty() && !candidate.raw
         let lambda = trees.lambdas[index.to_u64()]
         let deferred = !(failure.kind is .Parameters | .Missing(_)) && !lambda.params.is_empty() && lambda.params[0].inferred
         let at = if deferred { Position { file: pos.file, offset: open ?? pos.offset } } else { pos }
         let why = lambda_reason(symbols, failure)
-        let reason = if infer { "(compiler.misc.infer.no.conforming.assignment.exists: ${type_parameter_list(symbols, params)}, $why)" }
-            else if expanded { "(compiler.misc.varargs.argument.mismatch: $why)" }
-            else { "(compiler.misc.no.conforming.assignment.exists: $why)" }
+        let vars = if infer { type_parameter_list(symbols, params) } else { "" }
+        let reason = assignment_reason(vars, why, expanded)
         if infer && deferred {
             log.error(at, "prob.found.req", "cannot infer method type arguments for lambda", move reason)
             return
         }
-        let list = if generic_method { type_list(symbols, method.params) } else { type_list(symbols, candidate.ty.params) }
-        let text = invocation_arguments(symbols, trees, args, actual, at)
-        let name = symbols.names.text(method.name)
-        report_call_failure(mut log, symbols, at, candidate.id, "kindname.method", name, method_text(symbols, method), list, text, reason)
+        report_call_failure(mut log, mut symbols, mut path, trees, at, call, candidate, args, actual, .Applicable, move reason)?
         return
     }
 }

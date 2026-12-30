@@ -122,6 +122,10 @@ priv fn display_type(symbols: Symbols, ty: Type, mut captures: Map<u32, u64>) ->
         match generic(symbols.types, ty) {
             .Intersection(bounds) => {
                 let result = ""
+                if !bounds.is_empty() && bounds[0].base is .Class(first) &&
+                    symbols.classes.get_view(first) is .Some(class) && class.flags & INTERFACE != 0 {
+                    result.push("java.lang.Object")
+                }
                 for bound in bounds {
                     if !result.is_empty() { result.push("&") }
                     result.push(display_type(symbols, bound, mut captures))
@@ -161,8 +165,14 @@ priv fn erased_text(symbols: Symbols, base: Base) -> str {
         .Double => "double"
         .Boolean => "boolean"
         .Void => "void"
-        .Null => "<nulltype>"
-        .Class(name) => class_text(symbols, name)
+        .Null => "compiler.misc.type.null"
+        .Class(name) => {
+            if symbols.nests.inner.lookup(name) is .Some(inner) && symbols.names.text(inner.simple).is_empty() &&
+                symbols.classes.get_view(name) is .Some(class) && !class.bases.is_empty() {
+                return "compiler.misc.anonymous.class: ${type_text(symbols, class.bases[0])}"
+            }
+            class_text(symbols, name)
+        }
         .Error | .Uninitialized(_) | .UninitializedThis(_) => "<any>"
     }
 }
