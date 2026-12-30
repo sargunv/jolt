@@ -5,6 +5,17 @@ class Anonymous {
 
   interface Label<T> extends Source<T> {}
 
+  interface Factory<T> {
+    record Key(int id) {}
+    T get(Key key);
+  }
+
+  static Factory<Integer> factory() {
+    return new Factory<>() {
+      public Integer get(Key key) { return key.id(); }
+    };
+  }
+
   static Source<? extends CharSequence> label() {
     return new Label<>() {
       public CharSequence read() { return "label"; }
@@ -44,6 +55,7 @@ class Anonymous {
   }
 
   static int run(int n) {
+    assert factory().get(new Factory.Key(n)) == n;
     assert label().read().length() == 5;
     assert inferred("ok").equals("ok");
     class Pair<T> {

@@ -654,9 +654,32 @@ priv fn enter_hierarchy(mut ctx: Context, mut path: classpath.ClassPath) -> Vec<
     for i in order {
         if !(headers[i] is .Done) { continue }
         reset_bases(mut ctx.symbols, ctx.classes[i].binary, object)
+        let decl = ctx.classes[i]
+        if decl.creation is .Some(id) {
+            enter_anonymous_base(mut ctx.symbols, mut path, decl, expression(ctx.trees, id))?
+        }
         enter_bases(mut ctx.symbols, mut path, mut ctx.log, mut ctx.trees.annotations, ctx.classes[i])?
     }
     move named
+}
+
+// Attr.visitAnonymousClassDefinition gives an anonymous class its base
+// before entering the body. Member signatures need the inherited names
+// here, even when the actual type arguments await diamond inference.
+// A qualified creation needs its receiver's type from attribution.
+priv fn enter_anonymous_base(mut symbols: Symbols, mut path: classpath.ClassPath, decl: ClassDecl, creation: Expr)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let .Constructor(.New(ty, .None, offset), _) = creation.kind else { return }
+    let pos = Position { file: creation.pos.file, offset }
+    let qualifiers: Vec<u64> = []
+    let base = Supertype { pos, ty, interface: false }
+    let .Some(name) = hierarchy_target(mut symbols, mut path, decl, base, mut qualifiers)? else { return }
+    let .Some(parent) = symbols.classes.get_view(name) else { return }
+    let interface = parent.flags & INTERFACE != 0
+    let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
+    let classes = symbols.classes.values_view_mut()
+    if interface { classes[index].interfaces.push(name) }
+    else { classes[index].parent = .Some(name) }
 }
 
 priv fn reset_bases(mut symbols: Symbols, name: Name, object: Name) {

@@ -361,10 +361,12 @@ priv fn Parser.anonymous_class(p: Parser, mut ctx: Context, body: jolt.Element, 
     nested.static_context = false
     nested.class_body(mut ctx, mut decl, p.tree.child(body, .Members), true)
     let at = expression(ctx.trees, id).pos
-    if constant.is_none() && ctx.trees.annotations.code.index_of_opt(at) is .Some(site) {
-        let entries = ctx.trees.annotations.code.values_view_mut()
-        entries[site].anonymous = true
-        decl.creation = .Some(at)
+    if constant.is_none() {
+        decl.creation = .Some(id)
+        if ctx.trees.annotations.code.index_of_opt(at) is .Some(site) {
+            let entries = ctx.trees.annotations.code.values_view_mut()
+            entries[site].anonymous = true
+        }
     }
     ctx.trees.anonymous.insert(id, ctx.classes.len())
     ctx.order[index] = ctx.classes.len()

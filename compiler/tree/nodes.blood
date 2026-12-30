@@ -57,7 +57,7 @@ priv struct ClassDecl {
     priv modifiers: u16 = 0
     priv outer: Option<Name> = .None
     priv target: u16 = ON_TYPE
-    priv creation: Option<Position> = .None
+    priv creation: Option<ExprId> = .None
     priv sealing: Sealing = .Open
     priv permits: Vec<(Name, Position)> = []
     // Components occupy the first fields, in header order.

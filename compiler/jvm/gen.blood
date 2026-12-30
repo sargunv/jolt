@@ -849,7 +849,7 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
         }
         parameter_locations(mut info.type_annotations, trees.annotations, types, decl.type_params, false)
     }
-    if decl.creation is .Some(pos) && trees.annotations.code.get_view(pos) is .Some(loc) {
+    if decl.creation is .Some(id) && trees.annotations.code.get_view(expression(trees, id).pos) is .Some(loc) {
         let base = TypeSite.Supertype(if class.interfaces.is_empty() { std.u16.MAX } else { 0 })
         for entry in loc.sites {
             if !(entry.target is .New) { continue }

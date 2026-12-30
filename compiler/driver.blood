@@ -122,6 +122,12 @@ pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation 
         }
         finish_imports(mut ctx.log, ctx.symbols, ctx.classes, named)
         if !ctx.trees.annotations.lists.is_empty() || !ctx.trees.annotations.values.is_empty() { enter_annotations(mut ctx, mut path)? }
+        // End the temporary hierarchy used for member entry. Attr installs
+        // the inferred base only when creation succeeds (including diamond).
+        for child in ctx.trees.anonymous.values_view() {
+            let decl = ctx.classes[child]
+            if decl.creation.is_some() { reset_bases(mut ctx.symbols, decl.binary, object) }
+        }
         if ctx.symbols.module.is_some() { check_source_module(mut ctx, mut path)? }
         compile_queue(mut ctx, mut path, mut files)?
     }
