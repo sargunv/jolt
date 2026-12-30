@@ -611,6 +611,11 @@ priv fn commit_argument(mut symbols: Symbols, mut path: classpath.ClassPath, mut
     .None
 }
 
+priv struct ArgumentFailure {
+    priv reason: str
+    priv deferred: bool
+}
+
 priv fn check_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
     mut env: Env, args: Arguments, actual: [Type], kinds: [ArgumentKind], candidate: Candidate, pos: Position, open: Option<u32>,
     expanded: bool, call: CallSite, recovery: bool, polymorphic: bool) needs { std.sys.Fs } fails { classpath.Error } {
@@ -641,13 +646,18 @@ priv fn check_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut
             continue
         }
         let expr = expression(trees, arg)
-        let problem: Option<FunctionFailure> = .None
+        let problem: Option<ArgumentFailure> = .None
         let value = match expr.kind {
             .Lambda(index) => {
                 // An inapplicable invocation reports one nested reason.
                 let problems: Vec<FunctionFailure> = []
                 let value = attr_lambda(mut symbols, mut path, mut trees, mut log, mut env, index, expr.pos, formal, mut problems, recovery)?
-                if !problems.is_empty() { problem = .Some(problems[0]) }
+                if !problems.is_empty() {
+                    let kind = problems[0].kind
+                    let deferred = kind is .Inconvertible(_, _) || kind is .Result(_, _) &&
+                        trees.lambdas[index.to_u64()].params.get_view(0) is .Some(param) && param.inferred
+                    problem = .Some(ArgumentFailure { reason: function_reason(symbols, kind), deferred })
+                }
                 value
             }
             .MethodReference(receiver, name) => attr_reference(mut symbols, mut path, mut trees, mut log, mut env, arg, receiver, name, expr.pos, formal, mut problem)?
@@ -664,13 +674,11 @@ priv fn check_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut
         let params = method.type_params
         let generic_method = params.start != params.end
         let infer = generic_method && call.explicit.is_empty() && !candidate.raw
-        let deferred = inference_target(symbols.types, signature_parameter(candidate, i, expanded), candidate.variables) ||
-            failure.kind is .Bound(_) | .Inconvertible(_, _) || failure.kind is .Result(_, _) && expr.kind is .Lambda(index) &&
-            trees.lambdas[index.to_u64()].params.get_view(0) is .Some(param) && param.inferred
+        let deferred = failure.deferred || expr.kind is .MethodReference(_, _) && !call.functions[i].method ||
+            call.explicit.is_empty() && inference_target(symbols.types, signature_parameter(candidate, i, expanded), candidate.variables)
         let at = if deferred { Position { file: pos.file, offset: open ?? pos.offset } } else { pos }
-        let why = function_reason(symbols, failure.kind)
         let vars = if infer { type_parameter_list(symbols, params) } else { "" }
-        let reason = assignment_reason(vars, why, expanded && i + 1 >= candidate.ty.params.len())
+        let reason = assignment_reason(vars, failure.reason, expanded && i + 1 >= candidate.ty.params.len())
         if infer && deferred {
             log.error(at, "prob.found.req", "cannot infer method type arguments for lambda", move reason)
             return

@@ -146,7 +146,7 @@ priv fn diagnostic_position(trees: Trees, id: ExprId) -> Position {
 }
 
 priv fn standalone_qualifier(kind: ExprKind) -> bool {
-    kind is .Ident(_) | .Select(_, _) | .QualifiedThis(_) | .QualifiedSuper(_) | .Constructor(_, _) | .Call(_, _, _, _)
+    kind is .Ident(_) | .Select(_, _) | .This | .Super(_) | .QualifiedThis(_) | .QualifiedSuper(_) | .Constructor(_, _) | .Call(_, _, _, _)
 }
 
 priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, id: ExprId, usage: Use = .Value, expected: Type = ERROR, site_type: Option<Type> = .None, move prepared: Vec<Type> = []) -> Type
@@ -189,10 +189,10 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             }
         }
         .MethodReference(receiver, name) => {
-            let problem: Option<FunctionFailure> = .None
+            let problem: Option<ArgumentFailure> = .None
             expr = attr_reference(mut symbols, mut path, mut trees, mut log, mut env, id, receiver, name, expr.pos, expected, mut problem)?
             if problem is .Some(failure) {
-                log.error(failure.pos, "prob.found.req", "incompatible method reference", function_reason(symbols, failure.kind))
+                log.error(expr.pos, "prob.found.req", "incompatible method reference", move failure.reason)
             }
         }
         .Lambda(index) => {

@@ -691,7 +691,8 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let expanded = lookup.expanded
     let candidates = std.mem.take(mut lookup.candidates)
     let .Some((winner, other)) = lookup.best else {
-        report_no_method(mut log, mut symbols, mut path, pos, owner, name, call, actual, candidates, lookup.results, trees, args, env)?
+        let (key, message, detail) = lookup_diagnostic(mut symbols, mut path, pos, owner, name, call, actual, candidates, lookup.results, trees, .Some(args), env)?
+        log.error(pos, key, move message, move detail)
         return .None
     }
     // Finalize the first reported candidate so diagnostics in deferred

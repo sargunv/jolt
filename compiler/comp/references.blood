@@ -46,7 +46,31 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Resolve.java, comp/LambdaToMethod.java
+// /*
+//  * Copyright (c) 2015, 2022, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Resolve.java, comp/LambdaToMethod.java, comp/Attr.java, comp/ArgumentAttr.java
 
 namespace jolt_compiler
 
@@ -103,6 +127,7 @@ priv enum ReferenceResolution {
     Found(ReferenceTarget)
     Ambiguous(MethodId, MethodId)
     WrongKind(MethodId)
+    Inapplicable(MethodLookup)
     Missing
 }
 
@@ -115,9 +140,15 @@ priv struct ReferenceSearch {
 }
 
 priv fn reference_search(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, caller: Name,
-    ids: [MethodId], call: CallSite, params: [Type]) -> Option<ReferenceSearch> needs { std.sys.Fs } fails { classpath.Error } {
+    ids: [MethodId], call: CallSite, params: [Type], mut failed: Option<MethodLookup>) -> Option<ReferenceSearch> needs { std.sys.Fs } fails { classpath.Error } {
     let lookup = lookup_methods(mut symbols, mut path, trees, caller, ids, call, params, [])?
-    let .Some((index, tie)) = lookup.best else { return .None }
+    let .Some((index, tie)) = lookup.best else {
+        // Resolve.ReferenceLookupResult.canIgnore. Prefer the direct
+        // lookup unless only the unbound search matched the arity.
+        if failed.is_none() || failed is .Some(first) && first.results.all({ r => r is .Arity }) &&
+            lookup.results.any({ r => !(r is .Arity) }) { failed = .Some(move lookup) }
+        return .None
+    }
     let classes = symbols.classes.values_view()
     let shared = method_at(classes, lookup.candidates[index].id).flags & STATIC != 0
     let mixed = for i in 0..lookup.results.len() {
@@ -151,7 +182,8 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, tr
     // have independent applicability phases. Do not filter by static
     // kind until both searches have selected their best method.
     if constructor && site.form == 0 { call.receiver.form = intern_form(mut symbols.types, .Applied(ERROR, [])) }
-    let direct = reference_search(mut symbols, mut path, trees, caller, ids, call, params)?
+    let failed: Option<MethodLookup> = .None
+    let direct = reference_search(mut symbols, mut path, trees, caller, ids, call, params, mut failed)?
     let indirect: Option<ReferenceSearch> = .None
     let unbound = if bound || constructor {
         if direct is .Some(found) && found.shared && found.other.is_none() { return .WrongKind(found.selected.id) }
@@ -164,7 +196,7 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, tr
                 let receiver = as_super(mut symbols, mut path, params[0], owner)?
                 call.receiver = capture_type(mut symbols, mut path, receiver)?
             }
-            indirect = reference_search(mut symbols, mut path, trees, caller, ids, call, params[1..params.len()])?
+            indirect = reference_search(mut symbols, mut path, trees, caller, ids, call, params[1..params.len()], mut failed)?
         }
         let static_match = direct is .Some(d) && (d.shared || d.mixed)
         let instance_match = indirect is .Some(u) && (!u.shared || u.mixed)
@@ -177,10 +209,13 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, tr
             return .Ambiguous(d.selected.id, u.selected.id)
         } else if direct is .Some(d) { return .WrongKind(d.selected.id) }
         else if indirect is .Some(u) { return .WrongKind(u.selected.id) }
-        else { return .Missing }
+        else { false }
     }
     let chosen = if unbound { move indirect } else { move direct }
-    let .Some(search) = chosen else { return .Missing }
+    let .Some(search) = chosen else {
+        if failed is .Some(lookup) { return .Inapplicable(move lookup) }
+        return .Missing
+    }
     if search.other is .Some(other) { return .Ambiguous(search.selected.id, other) }
     let expanded = search.expanded
     let selected = move search.selected
@@ -203,7 +238,7 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, tr
 }
 
 priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env,
-    id: ExprId, receiver: ExprId, name: Name, pos: Position, target: Type, mut problem: Option<FunctionFailure>) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
+    id: ExprId, receiver: ExprId, name: Name, pos: Position, target: Type, mut problem: Option<ArgumentFailure>) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
     let error = Expr { pos, kind: .Error }
     check_code_annotations(mut symbols, mut path, mut trees, mut log, mut env, pos)?
     let descriptor = function_descriptor(mut symbols, mut path, target)?
@@ -211,7 +246,7 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         .Found(value) => move value
         .Failed(kind) => {
             if target == ERROR { log.error(pos, "unexpected.mref", "method reference requires a functional interface") }
-            else { problem = .Some(FunctionFailure { pos, kind }) }
+            else { problem = .Some(ArgumentFailure { reason: function_reason(symbols, kind), deferred: kind is .Inconvertible(_, _) }) }
             return error
         }
     }
@@ -253,18 +288,25 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let resolution = reference_method(mut symbols, mut path, trees, env.owner, mut call, name, function_type.params, bound)?
     let .Found(selected) = resolution else {
         let kind = if constructor { "kindname.constructor" } else { "kindname.method" }
-        if resolution is .Ambiguous(left, right) {
-            let (what, details) = ambiguity(symbols, name, left, right)
-            log.error(pos, "prob.found.req", "ambiguous method reference to $what",
-                "(compiler.misc.invalid.mref: $kind, (compiler.misc.ref.ambiguous: $details))")
+        let detail = if resolution is .Inapplicable(lookup) && site.base is .Class(owner) {
+            let (key, _, args) = lookup_diagnostic(mut symbols, mut path, pos, owner, name, call, function_type.params,
+                lookup.candidates, lookup.results, trees, .None, env)?
+            let detail = "(compiler.misc.$key: $args)"
+            if lookup.candidates.is_empty() {
+                log.error(pos, "invalid.mref", "missing method in reference", "$kind, $detail")
+                return error
+            }
+            move detail
+        } else if resolution is .Ambiguous(left, right) {
+            let (_, details) = ambiguity(symbols, name, left, right)
+            "(compiler.misc.ref.ambiguous: $details)"
         } else if resolution is .WrongKind(id) {
             let method = method_at(symbols.classes.values_view(), id)
             let reason = if bound { "bad.static.method.in.bound.lookup" }
                 else if method.flags & STATIC != 0 { "bad.static.method.in.unbound.lookup" }
                 else { "bad.instance.method.in.unbound.lookup" }
             let signature = method_text(symbols, method)
-            log.error(pos, "prob.found.req", "invalid method reference to $signature",
-                "(compiler.misc.invalid.mref: $kind, (compiler.misc.$reason: $kind, $signature))")
+            "(compiler.misc.$reason: $kind, $signature)"
         } else if constructor && site.rank != 0 {
             let params = function_type.params
             let reason = if params.len() == 1 {
@@ -272,16 +314,19 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
                 "(compiler.misc.no.conforming.assignment.exists: $why)"
             } else { "(compiler.misc.arg.length.mismatch)" }
             let args = type_list(symbols, params)
-            log.error(pos, "prob.found.req", "array constructor requires one int argument",
-                "(compiler.misc.invalid.mref: kindname.constructor, (compiler.misc.cant.apply.array.ctor: int, $args, $reason))")
-        } else { log.error(pos, "prob.found.req", "invalid method reference") }
+            "(compiler.misc.cant.apply.array.ctor: int, $args, $reason)"
+        } else {
+            log.error(pos, "prob.found.req", "invalid method reference")
+            return error
+        }
+        problem = .Some(ArgumentFailure { reason: "(compiler.misc.invalid.mref: $kind, $detail)", deferred: false })
         return error
     }
     if selected.unchecked { note_unchecked(mut log, pos) }
     let result = selected.ty.result
     if constructor && site.form == 0 && selected.id is .Some(chosen) &&
         diamond_conflict(mut symbols, mut path, chosen, result)? is .Some(conflict) {
-        problem = .Some(FunctionFailure { pos, kind: .Bound(conflict) })
+        problem = .Some(ArgumentFailure { reason: function_reason(symbols, .Bound(conflict)), deferred: true })
         return error
     }
     let required = function_type.result

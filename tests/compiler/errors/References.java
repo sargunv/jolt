@@ -23,4 +23,14 @@ class References {
     Runnable unbound = References::start;
     static void run() {}
     void start() {}
+
+    static void store(String text) {}
+    static void store(Integer number) {}
+    static <T> T identity(T value) { return value; }
+    static <T> void route(Consumer<T> sink, Function<Integer, T> make) {}
+    void reject() {
+        route(identity(References::store), n -> 1.5);
+        Consumer<Double> wrong = References::store;
+        Consumer<Double> absent = References::missingMethod;
+    }
 }

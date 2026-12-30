@@ -66,7 +66,8 @@ priv fn diagnostic_parameters(mut symbols: Symbols, mut path: classpath.ClassPat
     params
 }
 
-priv fn invocation_arguments(symbols: Symbols, trees: Trees, args: Arguments, actual: [Type], pos: Position, mut captures: Map<u32, u64>) -> str {
+priv fn invocation_arguments(symbols: Symbols, trees: Trees, arguments: Option<Arguments>, actual: [Type], pos: Position, mut captures: Map<u32, u64>) -> str {
+    let .Some(args) = arguments else { return display_types(symbols, actual, mut captures) }
     if actual.is_empty() { return "compiler.misc.no.args" }
     let lines = trees.lines[pos.file.to_u64()]
     let line = lines.number(pos.offset)
@@ -139,6 +140,15 @@ priv fn applicability_reason(symbols: Symbols, entry: Candidate, failure: Applic
 priv fn report_call_failure(mut log: Diagnostics, mut symbols: Symbols, mut path: classpath.ClassPath,
     trees: Trees, pos: Position, call: CallSite, entry: Candidate, arguments: Arguments, actual: [Type],
     failure: Applicability, move reason: str = "") needs { std.sys.Fs } fails { classpath.Error } {
+    let (key, message, detail) = call_diagnostic(mut symbols, mut path, trees, pos, call, entry, .Some(arguments), actual, failure, move reason)?
+    log.error(pos, key, move message, move detail)
+}
+
+// A method reference uses the same resolution diagnostic as an
+// invocation, nested inside its target compatibility check.
+priv fn call_diagnostic(mut symbols: Symbols, mut path: classpath.ClassPath,
+    trees: Trees, pos: Position, call: CallSite, entry: Candidate, arguments: Option<Arguments>, actual: [Type],
+    failure: Applicability, move reason: str = "") -> (str, str, str) needs { std.sys.Fs } fails { classpath.Error } {
     let id = entry.id
     let binary = symbols.classes.keys_view()[id.class]
     let declared = self_type(mut symbols, binary)
@@ -155,9 +165,9 @@ priv fn report_call_failure(mut log: Diagnostics, mut symbols: Symbols, mut path
     let args = invocation_arguments(symbols, trees, arguments, actual, pos, mut captures)
     if reason.is_empty() { reason = applicability_reason(symbols, entry, failure, call.explicit.is_empty() && !entry.raw, mut captures) }
     if failure is .TypeArity | .Bound(_, _) {
-        log.error(pos, "cant.apply.symbol.noargs", "invalid type arguments for $what in $site", "$kind, $what, kindname.$tag, $site, $reason")
+        ("cant.apply.symbol.noargs", "invalid type arguments for $what in $site", "$kind, $what, kindname.$tag, $site, $reason")
     } else {
-        log.error(pos, "cant.apply.symbol", "cannot apply $what($formal) to $args", "$kind, $what, $formal, $args, kindname.$tag, $site, $reason")
+        ("cant.apply.symbol", "cannot apply $what($formal) to $args", "$kind, $what, $formal, $args, kindname.$tag, $site, $reason")
     }
 }
 
@@ -203,9 +213,9 @@ priv fn missing_member(mut log: Diagnostics, symbols: Symbols, trees: Trees, env
     }
 }
 
-priv fn report_no_method(mut log: Diagnostics, mut symbols: Symbols, mut path: classpath.ClassPath, pos: Position, owner: Name,
-    name: Name, call: CallSite, actual: [Type], candidates: [Candidate], failures: [Applicability], trees: Trees, arguments: Arguments, env: Env)
-    needs { std.sys.Fs } fails { classpath.Error } {
+priv fn lookup_diagnostic(mut symbols: Symbols, mut path: classpath.ClassPath, pos: Position, owner: Name,
+    name: Name, call: CallSite, actual: [Type], candidates: [Candidate], failures: [Applicability], trees: Trees, arguments: Option<Arguments>, env: Env)
+    -> (str, str, str) needs { std.sys.Fs } fails { classpath.Error } {
     if candidates.len() == 1 {
         let entry = candidates[0]
         if failures[0] is .Hidden {
@@ -213,11 +223,9 @@ priv fn report_no_method(mut log: Diagnostics, mut symbols: Symbols, mut path: c
             let where = class_text(symbols, symbols.classes.keys_view()[entry.id.class])
             let signature = method_text(symbols, method).replace("<init>", where)
             let access = modifiers_text(method.flags & ACCESS)
-            log.error(pos, "report.access", "$signature has $access access in $where", "$signature, $access, $where")
-        } else {
-            report_call_failure(mut log, mut symbols, mut path, trees, pos, call, entry, arguments, actual, failures[0])?
+            return ("report.access", "$signature has $access access in $where", "$signature, $access, $where")
         }
-        return
+        return call_diagnostic(mut symbols, mut path, trees, pos, call, entry, arguments, actual, failures[0])?
     }
     let kind = if symbols.names.text(name) == "<init>" { "kindname.constructor" } else { "kindname.method" }
     let captures: Map<u32, u64> = Map.new()
@@ -234,8 +242,7 @@ priv fn report_no_method(mut log: Diagnostics, mut symbols: Symbols, mut path: c
         }
         let detail = "$kind, $what, $types, $list"
         if !where.is_empty() { detail.push(", $where") }
-        log.error(pos, key, "cannot find method $what($list)", move detail)
-        return
+        return (move key, "cannot find method $what($list)", move detail)
     }
     // javac reverses its lookup order. Our scopes already store methods
     // in declaration order, so reverse only the declaring scopes.
@@ -261,5 +268,5 @@ priv fn report_no_method(mut log: Diagnostics, mut symbols: Symbols, mut path: c
         end = start
     }
     let what = call_name(symbols, owner, name)
-    log.error(pos, "cant.apply.symbols", "no suitable method found for $what($args)", "$kind, $what, $args,{${reasons}}")
+    ("cant.apply.symbols", "no suitable method found for $what($args)", "$kind, $what, $args,{${reasons}}")
 }
