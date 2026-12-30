@@ -235,7 +235,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         .Length(_) => return INT
         .Concat(_, _) => return expr.ty
-        .Literal(_) | .QualifiedConstant(_, _, _) | .CheckCast(_, _) | .ErasedRead(_) | .RequireNonNull(_) | .Convert(_) | .Null | .Error | .Package(_) | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) | .CaptureParam(_) | .CapturedTarget(_, _) => return expr.ty
+        .Literal(_) | .QualifiedConstant(_, _, _) | .CheckCast(_, _) | .ErasedRead(_) | .RequireNonNull(_) | .Convert(_) | .Null | .Error | .Package(_) | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) | .CaptureField(_) | .CaptureParam(_) | .CapturedTarget(_, _) => return expr.ty
         .Match(operand, index) => {
             let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
             let guard = attr_pattern(mut symbols, mut path, mut trees, mut log, mut env, operand, source, index)?
@@ -1220,6 +1220,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     if symbols.implicit.contains(decl.binary) {
         check_has_main(mut log, symbols.names, symbols.classes.values_view()[class_index], decl.pos)
     }
+    finish_capture_fields(mut symbols, mut trees, class_index)
     log.suppressed = enclosing_lint
 }
 

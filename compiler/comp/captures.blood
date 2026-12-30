@@ -173,22 +173,22 @@ priv fn captured_local(mut symbols: Symbols, mut trees: Trees, mut log: Diagnost
             return .Some(lambda_capture(mut env, .Local(name, local.pos), pos, ty))
         }
         let .Some(index) = symbols.classes.index_of_opt(env.owner) else { return .None }
-        let entry = capture_field(mut symbols, index, env.owner, name, local.pos, ty, pos)
+        let entry = capture_field(mut symbols, mut trees, index, env.owner, name, local.pos, ty, pos)
         // CaptureScanner also visits declarations of nested classes,
         // even if the enclosing class never constructs them.
         let parent = env.owner
         while symbols.nests.inner.lookup(parent) is .Some(inner) && inner.owner != owner {
             parent = inner.owner
             let .Some(outer) = symbols.classes.index_of_opt(parent) else { break }
-            let _ = capture_field(mut symbols, outer, parent, name, local.pos, ty, pos)
+            let _ = capture_field(mut symbols, mut trees, outer, parent, name, local.pos, ty, pos)
         }
-        let kind: ExprKind = if env.constructor { .CaptureParam(entry.offset) } else { .Field(.None, entry.field) }
+        let kind: ExprKind = if env.constructor { .CaptureParam(entry.offset) } else { .CaptureField(entry.read) }
         return .Some(Expr { pos, ty, kind })
     }
     .None
 }
 
-priv fn capture_field(mut symbols: Symbols, index: u64, owner: Name, name: Name, declaration: Position, ty: Type, pos: Position) -> Capture {
+priv fn capture_field(mut symbols: Symbols, mut trees: Trees, index: u64, owner: Name, name: Name, declaration: Position, ty: Type, pos: Position) -> Capture {
     let offset = 0u16
     let captures = symbols.classes.values_view()[index].captures
     for entry in captures {
@@ -196,17 +196,40 @@ priv fn capture_field(mut symbols: Symbols, index: u64, owner: Name, name: Name,
         offset += slots(entry.ty)
     }
     let base = "val\u{24}${symbols.names.text(name)}"
-    let spelling = base.clone()
-    let suffix = 0u64
-    while captures.any({ item => symbols.names.text(item.field.name) == spelling }) {
-        suffix += 1
-        spelling = "$base\u{24}$suffix"
-    }
-    let field = Member { owner, name: symbols.names.intern(spelling), descriptor: field_descriptor(mut symbols.names, ty), flags: FINAL | SYNTHETIC }
-    let entry = Capture { declaration, pos, name, ty, field, offset }
+    let field = Member { owner, name: symbols.names.intern(base), descriptor: field_descriptor(mut symbols.names, ty), flags: FINAL | SYNTHETIC }
+    let read = add_expr(mut trees, Expr { pos, ty, kind: .Field(.None, field) })
+    let entry = Capture { declaration, pos, name, ty, field, offset, read }
     let classes = symbols.classes.values_view_mut()
     classes[index].captures.push(entry)
     entry
+}
+
+// Lower.freevarDefs names proxies in reverse order of first use, then
+// prepends the parameters. Reads share a handle so that wrapping a use
+// in a conversion never detaches it from the completed declaration.
+priv fn finish_capture_fields(mut symbols: Symbols, mut trees: Trees, index: u64) {
+    let classes = symbols.classes.values_view_mut()
+    let captures = classes[index].captures.view_of_mut()
+    if captures.len() < 2 { return }
+    let used: Set<Name> = Set.new()
+    let suffixes: Map<Name, u64> = Map.new()
+    for i in 0..captures.len() {
+        let j = captures.len() - 1 - i
+        let base = captures[j].field.name
+        if used.insert(base) { continue }
+        let suffix = suffixes.lookup(base) ?? 0u64
+        loop {
+            suffix += 1
+            let stem = symbols.names.text(base)
+            let spelling = "$stem\u{24}$suffix"
+            let name = symbols.names.intern(spelling)
+            if !used.insert(name) { continue }
+            suffixes.insert(base, suffix)
+            captures[j].field.name = name
+            trees.expressions[captures[j].read.index.to_u64()].kind = .Field(.None, captures[j].field)
+            break
+        }
+    }
 }
 
 // A new expression can occur under a parameter that shadows a free

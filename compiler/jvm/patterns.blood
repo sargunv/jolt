@@ -101,8 +101,7 @@ priv fn branch_match(mut code: Code, mut pool: Pool, mut names: Names, trees: Tr
     let target = pattern.variable.ty
     let line = line_number(trees, pattern.variable.pos)
     let slot = physical_slot(code, pattern.slot)
-    let local = value.kind is .Local(_) | .CaptureParam(_) ||
-        value.kind is .Field(.None, field) && field.flags & (FINAL | SYNTHETIC) == (FINAL | SYNTHETIC)
+    let local = value.kind is .Local(_) | .CaptureParam(_) | .CaptureField(_)
     if !local { mark_line(mut code, line) }
     if !local || !pattern.allow_null { emit_expr(mut code, mut pool, mut names, trees, operand)? }
     let temp: Option<u16> = if local { .None } else { .Some(store_temp(mut code, value.ty)?) }

@@ -245,6 +245,7 @@ priv enum ExprKind {
     Package(Name)
     Type(Name)
     Local(u16)
+    CaptureField(ExprId)
     CaptureParam(u16)
     CapturedTarget(Name, Finality)
     Field(Option<ExprId>, Member)

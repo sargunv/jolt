@@ -29,7 +29,12 @@ class Forwarded {
     }
     class Second {
       int read(long value) {
-        java.util.function.IntSupplier sum = () -> new First().read() + (int) value;
+        class Both {
+          int sum() {
+            return new First().read() + (int) value;
+          }
+        }
+        java.util.function.IntSupplier sum = () -> new Both().sum();
         return sum.getAsInt();
       }
     }

@@ -131,7 +131,7 @@ priv fn attr_anonymous(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     for i in 0..inherited.len() {
         let j = inherited.len() - i - 1
         let capture = inherited[j]
-        inherited[j] = capture_field(mut symbols, index, binary, capture.name, capture.declaration, capture.ty, expr.pos)
+        inherited[j] = capture_field(mut symbols, mut trees, index, binary, capture.name, capture.declaration, capture.ty, expr.pos)
     }
     attr_local_class(mut symbols, mut path, mut trees, mut log, mut env, child)?
     let .Some(body) = env.declarations[child].methods[0].body else { return }
