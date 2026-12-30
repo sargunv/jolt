@@ -66,7 +66,17 @@ priv fn check_initializers(mut log: Diagnostics, decl: ClassDecl, stopped: Set<P
 // JLS 16. A read needs definite assignment, a write to a final variable
 // needs definite unassignment. A join can establish neither property.
 @derive(Copy, Eq)
-priv enum Assignment { Unassigned, Assigned, Maybe, Dead }
+priv enum Assignment { Unassigned, Assigned, Maybe, Dead, Recovered }
+
+// Both impossible edges and recovery after an unassigned read carry
+// DA and DU. Only the latter can contain a reachable loop assignment.
+priv fn Assignment.assigned(state: Assignment) -> bool {
+    state is .Assigned | .Dead | .Recovered
+}
+
+priv fn Assignment.unassigned(state: Assignment) -> bool {
+    state is .Unassigned | .Dead | .Recovered
+}
 
 @derive(Copy)
 priv struct Tracked {
@@ -74,7 +84,6 @@ priv struct Tracked {
     priv pos: Position
     priv name: Name
     priv finality: Finality
-    priv reported: bool = false
     priv last_write: u64 = 0
 }
 
@@ -116,7 +125,8 @@ priv struct Flow {
     priv variables: Vec<Tracked> = []
     priv state: Vec<Assignment> = []
     priv loop_base: u64 = 0
-    priv loop_writes: Vec<(u64, Position)> = []
+    priv loop_depth: u64 = 0
+    priv loop_writes: Vec<(u64, Position, u64)> = []
 }
 
 priv fn Flow.track(mut f: Flow, v: Parameter, assigned: bool, kind: Finality = .Blank) -> u64 {
@@ -146,21 +156,22 @@ priv fn Flow.leave(mut f: Flow, base: u64) {
 }
 
 priv fn Flow.read(mut f: Flow, mut log: Diagnostics, pos: Position, i: u64) {
-    if f.state[i] is .Assigned | .Dead || f.variables[i].reported { return }
+    if f.state[i].assigned() { return }
     let name = f.names.text(f.variables[i].name)
     log.error(pos, "var.might.not.have.been.initialized", "variable $name might not have been initialized", name.to_owned())
-    f.variables[i].reported = true
+    // AssignAnalyzer.checkInit adds DA only on the path of this read.
+    f.state[i] = if f.state[i] == .Unassigned { .Recovered } else { .Assigned }
 }
 
 priv fn Flow.write(mut f: Flow, mut log: Diagnostics, pos: Position, i: u64) {
     let v = f.variables[i]
-    if i < f.loop_base && f.state[i] == .Unassigned {
-        f.loop_writes.push((i, pos))
-    }
     if f.state[i] == .Dead { f.state[i] = .Assigned; return }
+    if i < f.loop_base && f.state[i].unassigned() && (!(v.finality is .Mutable) || !f.trees.captures.is_empty()) {
+        f.loop_writes.push((i, pos, f.loop_depth))
+    }
     if v.finality is .Mutable {
-        if !f.trees.captures.is_empty() && f.state[i] != .Unassigned { let _ = f.facts.reassigned.insert(v.pos) }
-    } else if f.state[i] != .Unassigned || v.finality is .Parameter | .MultiCatch {
+        if !f.trees.captures.is_empty() && !f.state[i].unassigned() { let _ = f.facts.reassigned.insert(v.pos) }
+    } else if !f.state[i].unassigned() || v.finality is .Parameter | .MultiCatch {
         final_assignment(mut log, pos, f.names.text(v.name), v.finality)
     }
     f.writes += 1
@@ -170,7 +181,7 @@ priv fn Flow.write(mut f: Flow, mut log: Diagnostics, pos: Position, i: u64) {
 
 priv fn Flow.check_exit(mut f: Flow, mut log: Diagnostics, at: Option<Position>, generated: bool) {
     for i in 0..f.fields.len() {
-        if f.state[i] == .Assigned { continue }
+        if f.state[i].assigned() { continue }
         let v = f.variables[i]
         let name = f.names.text(v.name)
         if generated {
@@ -184,7 +195,9 @@ priv fn Flow.check_exit(mut f: Flow, mut log: Diagnostics, at: Option<Position>,
 }
 
 priv fn joined(a: Assignment, b: Assignment) -> Assignment {
-    if a == .Dead { b } else if b == .Dead || a == b { a } else { .Maybe }
+    if a == .Dead { return b }
+    if b == .Dead { return a }
+    if a == .Recovered { b } else if b == .Recovered || a == b { a } else { .Maybe }
 }
 
 priv fn join_assignments(mut state: Vec<Assignment>, other: [Assignment]) {
@@ -275,7 +288,7 @@ priv fn Flow.enclosing_locals(f: Flow) -> Map<Position, Name> {
         outer.insert(f.unassigned.keys_view()[i], f.unassigned.values_view()[i])
     }
     for i in f.fields.len()..f.variables.len() {
-        if f.state[i] is .Assigned | .Dead || f.variables[i].reported { continue }
+        if f.state[i].assigned() { continue }
         let v = f.variables[i]
         outer.insert(v.pos, v.name)
     }
@@ -303,7 +316,9 @@ priv fn Flow.lambda_body(mut f: Flow, mut log: Diagnostics, index: u64) {
         inner.variables = f.variables.slice(0, count)
         inner.state = f.state.slice(0, count)
         for i in 0..count {
-            if inner.state[i] == .Unassigned { inner.state[i] = .Maybe }
+            if inner.state[i].unassigned() {
+                inner.state[i] = if inner.state[i].assigned() { .Assigned } else { .Maybe }
+            }
         }
     }
     let slot = 1u16
@@ -319,15 +334,15 @@ priv fn Flow.lambda_body(mut f: Flow, mut log: Diagnostics, index: u64) {
 priv fn Flow.class_reads(mut f: Flow, mut log: Diagnostics, child: Name) {
     let .Some(at) = f.trees.enclosing_reads.index_of_opt(child) else { return }
     // Each anonymous body has its own error recovery state.
-    let reported: Vec<u64> = []
+    let saved: Vec<(u64, Assignment)> = []
     for i in 0..f.trees.enclosing_reads.values_view()[at].len() {
         let (name, pos) = f.trees.enclosing_reads.values_view()[at][i]
         let .Some(index) = f.fields.lookup(name) else { continue }
-        if f.variables[index].reported { continue }
+        if f.state[index].assigned() { continue }
+        saved.push((index, f.state[index]))
         f.read(mut log, pos, index)
-        if f.variables[index].reported { reported.push(index) }
     }
-    for index in reported { f.variables[index].reported = false }
+    for (index, state) in saved { f.state[index] = state }
 }
 
 priv fn Flow.read_variable(mut f: Flow, mut log: Diagnostics, expr: Expr) {
@@ -477,6 +492,26 @@ priv fn Flow.if_chain(mut f: Flow, mut log: Diagnostics, first: ExprId, then_bod
     abrupt
 }
 
+// AssignAnalyzer's speculative iteration can only change writes to a
+// variable that lost DU on the back edge. Visit those writes in source
+// order, once per enclosing loop (bounded by the parser nesting limit).
+// A nested loop starts in normal mode, even on a speculative iteration.
+priv fn Flow.check_back_edge(mut f: Flow, mut log: Diagnostics, start: u64) {
+    for j in start..f.loop_writes.len() {
+        let (index, pos, depth) = f.loop_writes[j]
+        if index >= f.loop_base || f.state[index].unassigned() { continue }
+        let v = f.variables[index]
+        if v.finality is .Mutable {
+            let _ = f.facts.reassigned.insert(v.pos)
+        } else if depth != f.loop_depth {
+            final_assignment(mut log, pos, f.names.text(v.name), v.finality)
+        } else {
+            let name = f.names.text(v.name)
+            log.error(pos, "var.might.be.assigned.in.loop", "variable $name might be assigned in loop", name.to_owned())
+        }
+    }
+}
+
 priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool = false) -> bool {
     let base = f.variables.len()
     let abrupt = false
@@ -538,9 +573,11 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
                 let exits = f.exits.breaks.len()
                 let steps = f.exits.continues.len()
                 let outer = f.loop_base
-                let writes = f.loop_writes.len()
+                f.loop_depth += 1
                 let keep = if cond is .Some(id) { f.bind_patterns(id) } else { f.variables.len() }
                 if kind is .For(init) { let _ = f.block(mut log, init, true) }
+                let writes = f.loop_writes.len()
+                let errors = log.errors
                 f.loop_base = f.variables.len()
                 let entry = if !post && cond is .Some(id) { f.condition(mut log, id) } else { f.state.clone() }
                 let falls = !f.block(mut log, inner)
@@ -549,20 +586,9 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
                 if reaches {
                     let _ = f.block(mut log, update)
                     if post && cond is .Some(id) { entry = f.condition(mut log, id) }
-                    // A final assignment followed by a break is legal.
-                    // Only assignments reaching the back edge can repeat.
-                    for j in writes..f.loop_writes.len() {
-                        let (index, pos) = f.loop_writes[j]
-                        if index >= f.loop_base || f.state[index] is .Dead | .Unassigned || f.variables[index].reported { continue }
-                        if f.variables[index].finality is .Mutable {
-                            let _ = f.facts.reassigned.insert(f.variables[index].pos)
-                            continue
-                        }
-                        let name = f.names.text(f.variables[index].name)
-                        log.error(pos, "var.might.be.assigned.in.loop", "variable $name might be assigned in loop", name.to_owned())
-                        f.variables[index].reported = true
-                    }
+                    if log.errors == errors { f.check_back_edge(mut log, writes) }
                 }
+                f.loop_depth -= 1
                 if outer == 0 { f.loop_writes.truncate(writes) }
                 f.state = move entry
                 f.leave(keep)
@@ -574,7 +600,7 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
             .Return(value) => {
                 if value is .Some(id) { f.expr(mut log, id) }
                 for j in 0..f.fields.len() {
-                    if f.state[j] != .Assigned {
+                    if !f.state[j].assigned() {
                         f.exits.returns.push((s.pos, f.state.slice(0, f.fields.len())))
                         break
                     }
@@ -639,7 +665,7 @@ priv fn flow(mut log: Diagnostics, mut facts: FlowFacts, symbols: Symbols, trees
         facts = move f.facts
         for (pos, state) in f.exits.returns {
             for j in 0..state.len() {
-                if state[j] == .Assigned { continue }
+                if state[j].assigned() { continue }
                 let name = names.text(f.variables[j].name)
                 log.error(pos, "var.might.not.have.been.initialized", "variable $name might not have been initialized", name.to_owned())
                 break
