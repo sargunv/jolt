@@ -123,7 +123,7 @@ priv fn Writer.code(mut w: Writer, mut names: Names, code: Code, annotations: An
         w.finish(at)
     }
     if !code.frames.is_empty() { w.stack_maps(mut names, code)? }
-    attributes += w.type_annotations(mut names, annotations, code.type_annotations)?
+    attributes += w.type_annotations(mut names, annotations, code.type_annotations, code.local_ranges)?
     w.body.put_u16_be(count_at, attributes)
     w.finish(start)
 }
@@ -589,7 +589,7 @@ priv fn Writer.element(mut w: Writer, mut names: Names, store: Annotations, id: 
     }
 }
 
-priv fn Writer.type_annotations(mut w: Writer, mut names: Names, store: Annotations, uses: [TypeAnnotation]) -> u16 fails { Limit } {
+priv fn Writer.type_annotations(mut w: Writer, mut names: Names, store: Annotations, uses: [TypeAnnotation], locals: [LocalRanges] = []) -> u16 fails { Limit } {
     let count = 0u16
     for retention in [Retention.Runtime, .Binary] {
         if !uses.any({ item => store.entries[item.id.to_u64()].retention == retention }) { continue }
@@ -632,13 +632,17 @@ priv fn Writer.type_annotations(mut w: Writer, mut names: Names, store: Annotati
                         _ => {}
                     }
                 }
-                .Local(pc, length, slot) => {
-                    w.body.push_byte(0x40)
-                    w.body.push_u16_be(1)
-                    w.body.push_u16_be(pc)
-                    w.body.push_u16_be(length)
-                    w.body.push_u16_be(slot)
+                .Local(index) => {
+                    let local = locals[index]
+                    w.body.push_byte(if local.resource { 0x41 } else { 0x40 })
+                    w.count(local.spans.len())?
+                    for (pc, length) in local.spans {
+                        w.body.push_u16_be(pc)
+                        w.body.push_u16_be(length)
+                        w.body.push_u16_be(local.slot)
+                    }
                 }
+                .Exception(index) => { w.body.push_byte(0x42); w.body.push_u16_be(index) }
                 .Parameter(index) => { w.body.push_byte(0x16); w.body.push_byte(index) }
                 .Throws(index) => { w.body.push_byte(0x17); w.body.push_u16_be(index) }
             }

@@ -174,7 +174,7 @@ priv fn pattern_handler(mut code: Code, mut pool: Pool, mut names: Names, entry:
     let ty = Type { base: .Class(name) }
     let exception = pool.put(names, .Class(name))?
     for (start, end) in calls.ranges {
-        code.handlers.push(Handler { start, end, target: target.to_u16(), exception })
+        register_catch(mut code.handlers, start.to_u64(), end.to_u64(), target, [exception])?
     }
     let stack = std.mem.take(mut code.stack)
     let depth = code.depth

@@ -47,6 +47,7 @@ priv fn attr_resources(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         let .Some(init) = var.init else { continue }
         let v = var.variable
         let named = v.flags & SYNTHETIC == 0
+        if named { check_local_annotations(mut symbols, mut path, mut trees, mut log, mut env, v)? }
         if named && duplicate_local(symbols.nests, env, v.name) {
             duplicate_variable(mut log, symbols, env, v)
             continue
@@ -69,6 +70,7 @@ priv fn attr_resources(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             t
         }
         if ty == ERROR { continue }
+        place_variable(mut log, symbols, mut trees.annotations, v, ty, ON_LOCAL | ON_TYPE_USE)
         if !subclass_of(mut symbols, mut path, ty, "java/lang/AutoCloseable")? {
             let text = type_text(symbols, ty)
             log.error(v.pos, "prob.found.req", "$text cannot be used as a resource",

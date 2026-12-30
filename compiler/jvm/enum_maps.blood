@@ -62,7 +62,7 @@ priv fn enum_table(mut code: Code, mut pool: Pool, mut names: Names, owner: Name
         let end = code.instructions.len()
         let next = jump(mut code, 0xa7, 0)?
         let exception = pool.put(names, .Class(missing))?
-        protect(mut code, start, end, code.instructions.len(), exception, 0)?
+        register_catch(mut code.handlers, start, end, code.instructions.len(), [exception])?
         handler_entry(mut code, [], Type { base: .Class(missing) })?
         local_access(mut code, Type { base: .Class(missing) }, 0, true)?
         code.max_locals = 1

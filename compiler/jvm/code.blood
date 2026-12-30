@@ -110,6 +110,23 @@ priv struct YieldTargets {
     priv taken: Branches = Branches {}
 }
 
+// All type annotations of a local share its ranges. A blank local
+// can be initialized separately on distinct paths (Code.setDefined).
+priv struct LocalRanges {
+    priv slot: u16
+    priv resource: bool
+    priv start: Option<u16> = .None
+    priv spans: Vec<(u16, u16)> = []
+}
+
+priv fn update_range(mut local: LocalRanges, pc: u16, defined: bool) {
+    if local.start is .Some(start) {
+        if defined { return }
+        if start < pc { local.spans.push((start, pc - start)) }
+        local.start = .None
+    } else if defined { local.start = .Some(pc) }
+}
+
 priv struct Code {
     priv accessors: AccessorCalls = AccessorCalls {}
     priv pattern_entry: Vec<Type> = []
@@ -128,7 +145,8 @@ priv struct Code {
     priv lines: Vec<Line> = []
     priv type_annotations: Vec<TypeAnnotation> = []
     priv annotation_offsets: Map<Position, u16> = Map.new()
-    priv annotated_locals: Vec<u64> = []
+    priv local_ranges: Vec<LocalRanges> = []
+    priv annotated_locals: Map<u16, u64> = Map.new()
     priv locals: Vec<Type> = []
     priv stack: Vec<Type> = []
     priv depth: u16 = 0
@@ -191,6 +209,10 @@ priv fn emit(mut code: Code, opcode: u8, consumed: u16, produced: Type) fails { 
     }
     // Consecutive labels share the state at the next actual instruction.
     if code.pending_frame {
+        for i in code.annotated_locals.values_view() {
+            let slot = code.local_ranges[i].slot.to_u64()
+            update_range(mut code.local_ranges[i], pc.to_u16(), slot < code.locals.len() && code.locals[slot] != ERROR)
+        }
         code.frames.push(Frame { pc: pc.to_u16(), locals: frame_locals(code), stack: code.stack.clone() })
         code.pending_frame = false
     }

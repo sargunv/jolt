@@ -145,22 +145,24 @@ priv fn finish_transfer(mut code: Code, mut pool: Pool, mut names: Names, trees:
     }
 }
 
-priv fn protect_segments(mut code: Code, start: u64, end: u64, target: u64, exception: u16, level: u64) -> u64 fails { Limit } {
-    if end > 65535 || target >= 65535 { fail .Code }
-    let at = start
-    if level < code.regions.len() {
-        for (a, b) in code.regions[level].gaps {
-            if a >= end { break }
-            if at < a { code.handlers.push(Handler { start: at.to_u16(), end: a.to_u16(), target: target.to_u16(), exception }) }
-            at = b
-        }
+// Gen.genCatch registers every alternative for a segment before
+// moving past an inlined finalizer to the next protected segment.
+priv fn register_catch(mut handlers: Vec<Handler>, start: u64, end: u64, target: u64, exceptions: [u16]) fails { Limit } {
+    if start >= end { return }
+    if end > 65535 || target >= 65535 || handlers.len() + exceptions.len() > 65535 { fail .Code }
+    for exception in exceptions {
+        handlers.push(Handler { start: start.to_u16(), end: end.to_u16(), target: target.to_u16(), exception })
     }
-    at
 }
 
-priv fn protect(mut code: Code, start: u64, end: u64, target: u64, exception: u16, level: u64) fails { Limit } {
-    let at = protect_segments(mut code, start, end, target, exception, level)?
-    if at < end { code.handlers.push(Handler { start: at.to_u16(), end: end.to_u16(), target: target.to_u16(), exception }) }
+priv fn protect_segments(mut code: Code, start: u64, end: u64, target: u64, exceptions: [u16], level: u64) -> u64 fails { Limit } {
+    let at = start
+    for (a, b) in code.regions[level].gaps {
+        if a >= end { break }
+        register_catch(mut code.handlers, at, a, target, exceptions)?
+        at = b
+    }
+    at
 }
 
 priv fn handler_entry(mut code: Code, entry: [Type], ty: Type) fails { Limit } {
@@ -235,10 +237,23 @@ priv fn emit_try(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees,
         if !handlers { break }
         let arm = tree.catches[i]
         let target = code.instructions.len()
+        let exceptions: Vec<u16> = []
         for caught in arm.alternatives {
             let .Class(name) = caught.ty.base else { fail .Code }
-            let exception = pool.put(names, .Class(name))?
-            protect(mut code, start, end, target, exception, level)?
+            exceptions.push(pool.put(names, .Class(name))?)
+        }
+        let first = code.handlers.len()
+        let tail = protect_segments(mut code, start, end, target, exceptions, level)?
+        register_catch(mut code.handlers, tail, end, target, exceptions)?
+        // Gen.setCatchInfo leaves the last protected segment on each
+        // alternative. Modifier annotations belong to the first one.
+        if first < code.handlers.len() {
+            let last = code.handlers.len() - exceptions.len()
+            for k in 0..arm.alternatives.len() {
+                let site = TypeSite.Exception((last + k).to_u16())
+                if k == 0 { collect_type_annotations(mut code.type_annotations, trees.annotations, arm.parameter.annotations, site, 0) }
+                collect_locations(mut code.type_annotations, trees.annotations, arm.alternatives[k].pos, site)
+            }
         }
         handler_entry(mut code, entry, arm.parameter.ty)?
         mark_line(mut code, line_number(trees, arm.pos))
@@ -264,7 +279,7 @@ priv fn emit_try(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees,
             handler_entry(mut code, entry, ty)?
             // Complete the protected segments before emitting nested
             // handlers in the finalizer. Its prologue ends the last range.
-            let tail = protect_segments(mut code, start, target, target, 0, level)?
+            let tail = protect_segments(mut code, start, target, target, [0u16], level)?
             let first = if tree.cleanup is .Some(block) && block.start < block.limit {
                 trees.statements[block.start.to_u64()].pos
             } else { last }
@@ -273,7 +288,7 @@ priv fn emit_try(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees,
             let slot = store_temp(mut code, ty)?
             let scope = code.regions.pop() catch { NotFound {} => fail .Code }
             let (gap, stops) = run_cleanup(mut code, mut pool, mut names, trees, scope.cleanup, result)?
-            protect(mut code, tail, gap, target, 0, level)?
+            register_catch(mut code.handlers, tail, gap, target, [0u16])?
             if !stops {
                 mark_line(mut code, line_number(trees, last))
                 local_access(mut code, ty, slot, false)?

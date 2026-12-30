@@ -201,16 +201,19 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
 
 // Gen.setTypeAnnotationPositions. A synthetic cast can reuse an
 // invocation position. Its offset wins without changing the order.
-priv fn annotation_offset(mut code: Code, store: Annotations, pos: Position) {
-    if !store.code.is_empty() && store.code.contains(pos) {
-        code.annotation_offsets.insert(pos, code.instructions.len().to_u16())
-    }
+priv fn annotation_offset(mut code: Code, store: Annotations, expr: Expr) {
+    if store.code.is_empty() { return }
+    let .Some(loc) = store.code.get_view(expr.pos) else { return }
+    // A reference adapter shares the position of its invokedynamic.
+    // Only the closure creation belongs to the source reference.
+    if !(expr.kind is .Closure(_, _)) && loc.sites.any({ entry => entry.target is .Reference(_) | .ReferenceArgument(_, _) }) { return }
+    code.annotation_offsets.insert(expr.pos, code.instructions.len().to_u16())
 }
 
 priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId) fails { Limit, Abrupt } {
     let expr = expression(trees, id)
     if expr.kind is .Invoke(_, _, _) | .Construct(_, _) | .Array(_, _, _) | .Closure(_, _) {
-        annotation_offset(mut code, trees.annotations, expr.pos)
+        annotation_offset(mut code, trees.annotations, expr)
     }
     match expr.kind {
         .Switch(index) => {
@@ -268,7 +271,7 @@ priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
         }
         .InstanceOf(operand, target) => {
             emit_expr(mut code, mut pool, mut names, trees, operand)?
-            annotation_offset(mut code, trees.annotations, expr.pos)
+            annotation_offset(mut code, trees.annotations, expr)
             let _ = emit_test(mut code, mut pool, mut names, target)?
         }
         .ErasedRead(operand) => {
@@ -278,14 +281,14 @@ priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
             let name = if expr.ty.rank > 0 { field_descriptor(mut names, expr.ty) }
                 else if expr.ty.base is .Class(binary) { binary } else { fail .Code }
             if names.text(name) == "java/lang/Object" { return }
-            annotation_offset(mut code, trees.annotations, expr.pos)
+            annotation_offset(mut code, trees.annotations, expr)
             let index = pool.put(names, .Class(name))?
             emit(mut code, 0xc0, 1, expr.ty)?
             code.instructions.push_u16_be(index)
         }
         .CheckCast(operand, name) => {
             emit_expr(mut code, mut pool, mut names, trees, operand)?
-            annotation_offset(mut code, trees.annotations, expr.pos)
+            annotation_offset(mut code, trees.annotations, expr)
             let index = pool.put(names, .Class(name))?
             emit(mut code, 0xc0, 1, expr.ty)?
             code.instructions.push_u16_be(index)
@@ -303,7 +306,7 @@ priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
         .Convert(operand) => {
             emit_expr(mut code, mut pool, mut names, trees, operand)?
             coerce(mut code, expression(trees, operand).ty, expr.ty)?
-            if expression(trees, operand).pos != expr.pos { annotation_offset(mut code, trees.annotations, expr.pos) }
+            if expression(trees, operand).pos != expr.pos { annotation_offset(mut code, trees.annotations, expr) }
         }
         .Conditional(cond, yes, no, _, join) => {
             if expression(trees, cond).kind is .Literal(.Integer(n)) {
@@ -522,29 +525,50 @@ priv fn method_code(mut pool: Pool, mut names: Names, trees: Trees, owner: Name,
         emit(mut code, 0xb1, 0, VOID)?
     }
     close_locals(mut code, 0)?
-    code.type_annotations.retain { use_site => !(use_site.site is .Local(_, 0, _)) }
-    if !code.handlers.is_empty() {
-        // A one-byte handler prologue consists solely of astore_n. It
-        // cannot throw and needs no separate exception table entry.
-        let targets: Set<u16> = Set.new()
-        for h in code.handlers { let _ = targets.insert(h.target) }
-        code.handlers.retain { h => h.end - h.start != 1 || !targets.contains(h.start) }
-    }
+    finish_ranges(mut code)
     code
 }
 
-// A local variable type annotation covers the bytecode after the
-// initializing store through the end of this lexical scope (JVMS 4.7.20.1).
+// Code.compressCatchTable and fillExceptionParameterPositions.
+// A handler prologue consisting solely of astore_n cannot throw.
+priv fn finish_ranges(mut code: Code) {
+    let indices: Vec<u16> = []
+    if !code.handlers.is_empty() {
+        let targets: Set<u16> = Set.new()
+        for h in code.handlers { let _ = targets.insert(h.target) }
+        let n = 0u64
+        for i in 0..code.handlers.len() {
+            let h = code.handlers[i]
+            let remove = h.end - h.start == 1 && targets.contains(h.start)
+            if !code.type_annotations.is_empty() { indices.push(if remove { std.u16.MAX } else { n.to_u16() }) }
+            if remove { continue }
+            code.handlers[n] = h
+            n += 1
+        }
+        code.handlers.truncate(n)
+    }
+    if code.type_annotations.is_empty() { return }
+    for item in mut code.type_annotations {
+        if item.site is .Exception(i) { item.site = .Exception(indices[i.to_u64()]) }
+    }
+    let ranges = code.local_ranges.view_of()
+    code.type_annotations.retain { item => match item.site {
+        .Local(i) => !ranges[i].spans.is_empty()
+        .Exception(i) => i != std.u16.MAX
+        _ => true
+    } }
+}
+
+// JVMS 4.7.20.1. A slot can be reused after this lexical scope.
 priv fn close_locals(mut code: Code, base: u64) fails { Limit } {
     let end = code.instructions.len()
     if end > 65535 { fail .Code }
     while !code.annotated_locals.is_empty() {
         let last = code.annotated_locals.len() - 1
-        let i = code.annotated_locals[last]
-        let .Local(start, _, index) = code.type_annotations[i].site else { fail .Code }
-        if index.to_u64() < base { break }
-        code.type_annotations[i].site = .Local(start, end.to_u16() - start, index)
-        code.annotated_locals.truncate(last)
+        let slot = code.annotated_locals.keys_view()[last]
+        if slot.to_u64() < base { break }
+        let .Some(i) = code.annotated_locals.remove(slot) else { fail .Code }
+        update_range(mut code.local_ranges[i], end.to_u16(), false)
     }
 }
 
@@ -606,17 +630,23 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
             if var.init is .Some(init) {
                 emit_expr(mut code, mut pool, mut names, trees, init)?
                 local_access(mut code, ty, slot, true)?
-                if !var.variable.inferred && (var.variable.annotations != 0 || !trees.annotations.locations.is_empty()) {
-                    if code.instructions.len() > 65535 { fail .Code }
-                    let first = code.type_annotations.len()
-                    let site = TypeSite.Local(code.instructions.len().to_u16(), 0, slot)
-                    collect_type_annotations(mut code.type_annotations, trees.annotations, var.variable.annotations, site, ty.rank)
-                    variable_locations(mut code.type_annotations, trees.annotations, var.variable, site)
-                    for i in first..code.type_annotations.len() { code.annotated_locals.push(i) }
-                }
                 code.locals[slot.to_u64()] = ty
                 if slots(ty) == 2 { code.locals[slot.to_u64() + 1] = VOID }
             } else { code.has_blank = true }
+            if !var.variable.inferred && (var.variable.annotations != 0 || !trees.annotations.locations.is_empty()) {
+                if code.instructions.len() > 65535 { fail .Code }
+                let first = code.type_annotations.len()
+                let range = code.local_ranges.len()
+                let site = TypeSite.Local(range)
+                collect_type_annotations(mut code.type_annotations, trees.annotations, var.variable.annotations, site, ty.rank)
+                variable_locations(mut code.type_annotations, trees.annotations, var.variable, site)
+                if first < code.type_annotations.len() {
+                    let local = LocalRanges { slot, resource: var.resource }
+                    update_range(mut local, code.instructions.len().to_u16(), var.init.is_some())
+                    code.local_ranges.push(move local)
+                    code.annotated_locals.insert(slot, range)
+                }
+            }
             map_slot(mut code, index, slot)
         }
         .If(cond, yes, no) => {

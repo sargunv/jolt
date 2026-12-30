@@ -1393,15 +1393,17 @@ priv fn Parser.try_tree(p: Parser, mut ctx: Context, item: jolt.Element) -> u32 
         let init = if declared { t.child(t.child(node, .Initializer), .Value) } else { t.child(node, .Expression) }
         let id = p.expr(mut ctx, init)
         let pos = if declared { p.position(token) } else { expression(ctx.trees, id).pos }
+        if !inferred { type_locations(p, mut ctx, pos, type_node) }
         let variable = Parameter {
             pos
-            type_offset: if declared { p.position(type_node).offset } else { pos.offset }
+            annotations: if declared { p.annotations(mut ctx, node) } else { 0 }
+            type_offset: if declared { p.type_position(type_node).offset } else { pos.offset }
             inferred
             name: if declared { p.identifier(token, mut ctx.symbols.names) } else { ctx.symbols.names.intern("<resource>") }
             flags: if declared { FINAL } else { FINAL | SYNTHETIC }
             ty: if inferred { ERROR } else { p.ty(mut ctx, type_node) }
         }
-        tree.resources.push(VarDecl { start: p.position(node), variable, init: .Some(id) })
+        tree.resources.push(VarDecl { resource: true, start: p.position(node), variable, init: .Some(id) })
     }
     let (a, b) = t.bounds(t.child(item, .Catches))
     for i in a..b {
@@ -1420,12 +1422,18 @@ priv fn Parser.try_tree(p: Parser, mut ctx: Context, item: jolt.Element) -> u32 
             ty: p.ty(mut ctx, first)
         }
         let arm = Catch { pos: p.position(clause), parameter, body: p.block(mut ctx, t.child(clause, .Body)) }
-        arm.alternatives.push(Thrown { pos: if multi { p.type_position(first) } else { arm.pos }, ty: parameter.ty })
+        let at = if multi { p.type_position(first) } else { arm.pos }
+        type_locations(p, mut ctx, at, first)
+        arm.alternatives.push(Thrown { pos: at, ty: parameter.ty })
         if multi {
             let (start, end) = t.bounds(t.child(types, .RemainingTypes))
             for j in start..end {
                 let other = t.slots[j].child
-                if other is .Node(_) { arm.alternatives.push(Thrown { pos: p.type_position(other), ty: p.ty(mut ctx, other) }) }
+                if other is .Node(_) {
+                    let at = p.type_position(other)
+                    type_locations(p, mut ctx, at, other)
+                    arm.alternatives.push(Thrown { pos: at, ty: p.ty(mut ctx, other) })
+                }
             }
         }
         tree.catches.push(move arm)

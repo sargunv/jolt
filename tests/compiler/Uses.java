@@ -80,3 +80,21 @@ class Enclosing<T> {
   Enclosing<String>.@At(33) Middle.@At(34) Inner<@At(35) Integer> item;
   Enclosing<String>.@At(36) Member<@At(37) Integer> member;
 }
+
+class LocalTypeUses {
+  long delayed(boolean flag) {
+    @At(38) long value;
+    if (flag) value = 10L;
+    else value = 11L;
+    return value;
+  }
+
+  int caught(int index) throws java.io.IOException {
+    try (java.io.@At(39) ByteArrayInputStream in = new java.io.ByteArrayInputStream(new byte[1])) {
+      return in.read() / index;
+    } catch (@At(40) ArithmeticException | @At(41) NullPointerException ex) {
+      @At(42) int value = index;
+      return value;
+    }
+  }
+}

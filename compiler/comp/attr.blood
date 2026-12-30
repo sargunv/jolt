@@ -157,6 +157,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 log.error(expr.pos, "illegal.initializer.for.type", "array initializer requires an array type")
                 return ERROR
             }
+            place_code_type(symbols, mut trees.annotations, expr.pos, expr.ty)
             if !reifiable(symbols, expr.ty) { log.error(expr.pos, "generic.array.creation", "generic array creation") }
             let component = component_type(expr.ty)
             let target = if form == .Dimensions { INT } else { component }
@@ -199,12 +200,14 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
             let ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, target, expr.pos)?
             let value = expression(trees, operand)
+            place_code_type(symbols, mut trees.annotations, expr.pos, ty)
             check_instanceof(mut symbols, mut path, mut log, value.pos, source, ty)?
             expr.ty = BOOLEAN
             expr.kind = .InstanceOf(erased_operand(trees, operand), ty)
         }
         .Cast(target, operand, offset) => {
             let to = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, target, expr.pos, .None, .Some(offset))?
+            place_code_type(symbols, mut trees.annotations, expr.pos, to)
             let target_type = if deferred(expression(trees, operand).kind) { to } else { ERROR }
             let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand, .Cast(to), target_type)?
             if source == ERROR || to == ERROR { return ERROR }
@@ -1013,6 +1016,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 let ty = if v.inferred { ERROR } else {
                     resolve_type(mut symbols, mut path, mut log, env.owner, env.package, v.ty, Position { file: v.pos.file, offset: v.type_offset })?
                 }
+                place_variable(mut log, symbols, mut trees.annotations, v, ty, ON_LOCAL | ON_TYPE_USE)
                 let local = Local {
                     pos: v.pos
                     ty

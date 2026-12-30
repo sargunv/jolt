@@ -192,8 +192,13 @@ priv fn check_declaration_targets(mut log: Diagnostics, symbols: Symbols, mut st
 }
 
 priv fn check_variable_type(mut log: Diagnostics, symbols: Symbols, mut store: Annotations, variable: Parameter, ty: Type, targets: u16) {
-    let at = Position { file: variable.pos.file, offset: variable.type_offset }
     check_targets(mut log, symbols, store, variable.annotations, targets)
+    place_variable(mut log, symbols, mut store, variable, ty, targets)
+}
+
+priv fn place_variable(mut log: Diagnostics, symbols: Symbols, mut store: Annotations, variable: Parameter, ty: Type, targets: u16) {
+    if variable.inferred || (variable.annotations == 0 && store.locations.is_empty()) { return }
+    let at = Position { file: variable.pos.file, offset: variable.type_offset }
     place_locations(symbols, mut store, variable.pos, ty)
     place_locations(symbols, mut store, at, ty)
     place_modifiers(mut log, symbols, mut store, variable.annotations, targets, at, variable.ty, ty)

@@ -286,7 +286,10 @@ priv fn place_code_type(symbols: Symbols, mut store: Annotations, pos: Position,
     let entries = store.code.values_view_mut()
     for site in mut entries[i].sites {
         if site.target is .New | .Reference(_) | .Cast(_) | .InstanceOf {
-            locate_classes(symbols, mut site.uses, ty)
+            let target = if site.target is .Cast(i) && ty.form != 0 && generic(symbols.types, ty) is .Intersection(bounds) && i.to_u64() < bounds.len() {
+                bounds[i.to_u64()]
+            } else { ty }
+            locate_classes(symbols, mut site.uses, target)
         }
     }
 }

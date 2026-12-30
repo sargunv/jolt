@@ -80,6 +80,7 @@ priv struct Parameter {
 
 @derive(Copy)
 priv struct VarDecl {
+    priv resource: bool = false
     priv start: Position
     priv variable: Parameter
     priv init: Option<ExprId>

@@ -144,7 +144,8 @@ priv enum TypeSite {
     Receiver
     Parameter(u8)
     Throws(u16)
-    Local(u16, u16, u16)
+    Local(u64)
+    Exception(u16)
     Code(CodeTarget, u16)
 }
 

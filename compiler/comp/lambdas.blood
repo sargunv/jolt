@@ -98,6 +98,7 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
         if !param.inferred && resolve_type(mut symbols, mut path, mut log, owner, env.package, param.ty, param.pos)? != ty {
             problem = .Some(FunctionFailure { pos, kind: .Parameters })
         }
+        place_variable(mut log, symbols, mut trees.annotations, param, ty, allowed)
         param.ty = ty
         if duplicate_local(symbols.nests, env, param.name) { duplicate_variable(mut log, symbols, env, param) }
         params.push(param)

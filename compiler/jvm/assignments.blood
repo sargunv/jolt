@@ -135,6 +135,10 @@ priv fn store_target(mut code: Code, mut pool: Pool, names: Names, target: Expr)
             let slot = physical_slot(code, index)
             local_access(mut code, ty, slot, true)?
             if code.has_blank {
+                if code.locals[slot.to_u64()] == ERROR && code.annotated_locals.lookup(slot) is .Some(i) {
+                    if code.instructions.len() > 65535 { fail .Code }
+                    update_range(mut code.local_ranges[i], code.instructions.len().to_u16(), true)
+                }
                 code.locals[slot.to_u64()] = ty
                 if width == 2 { code.locals[slot.to_u64() + 1] = VOID }
             }

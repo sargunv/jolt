@@ -58,6 +58,7 @@ priv fn attr_foreach(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
     let target = if v.inferred { ERROR } else {
         resolve_type(mut symbols, mut path, mut log, env.owner, env.package, v.ty, Position { file: pos.file, offset: v.type_offset })?
     }
+    place_variable(mut log, symbols, mut trees.annotations, v, target, ON_LOCAL | ON_TYPE_USE)
     let slot = env.slot
     let width: u16 = if source.rank == 0 { 1 } else { 3 }
     if slot > std.u16.MAX - width {
