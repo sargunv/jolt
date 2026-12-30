@@ -868,7 +868,8 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         log.suppressed |= suppressions(symbols.names, trees.annotations, method.annotations)
         warn_strictfp(mut log, method.pos, method.flags)
         check_deprecated_annotation(mut log, method.pos, signature.deprecation)
-        if overrides.get_view(i) is .Some(inherited) {
+        if !overrides.methods.contains(i) { check_override_annotation(mut log, symbols, decl, trees.annotations, method) }
+        if overrides.deprecated.get_view(i) is .Some(inherited) {
             for id in inherited { check_method_use(mut log, symbols, method.pos, decl.binary, id) }
         }
         check_varargs(mut log, symbols, trees.annotations, method, signature)
