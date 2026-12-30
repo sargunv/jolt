@@ -88,6 +88,14 @@ class Anonymous {
       public Integer read() { return n; }
     }) {};
     assert pair.first.read() == n;
+    Pair<Source<Integer>> inferred = new Pair<>(new Source<>() {
+      public Integer read() { return n; }
+    }) {};
+    assert inferred.first.read() == n;
+    Pair<Source<Integer>> explicit = new Pair<Source<Integer>>(new Source<>() {
+      public Integer read() { return n; }
+    }) {};
+    assert explicit.first.read() == n;
     Pair<? super Integer> value = new Pair<>(n) {};
     return nested((int) value.first);
   }

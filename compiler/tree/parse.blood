@@ -22,7 +22,31 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: parser/JavacParser.java, comp/Enter.java, comp/Attr.java, comp/Lower.java
+// /*
+//  * Copyright (c) 2015, 2022, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: parser/JavacParser.java, comp/Enter.java, comp/Attr.java, comp/Lower.java, comp/ArgumentAttr.java
 
 namespace jolt_compiler
 
@@ -287,14 +311,36 @@ priv fn Parser.class_body(p: Parser, mut ctx: Context, mut decl: ClassDecl, memb
     }
 }
 
-priv fn Parser.anonymous_class(p: Parser, mut ctx: Context, body: jolt.Element, id: ExprId, constant: Option<Position> = .None) {
-    let .Some((owner, package, source)) = p.enclosing else { p.unsupported(mut ctx.log, body); return }
+// Attr.visitNewClass resolves diamond before entering an anonymous
+// body. Other constructors check deferred arguments after naming it.
+// Lower visits all arguments before the body for NestMembers.
+priv fn Parser.creation_args(p: Parser, mut ctx: Context, item: jolt.Element, id: ExprId, constant: Option<Position> = .None) -> Arguments {
+    let t = p.tree
+    let body = t.child(item, .Body)
+    if body == .Empty { return p.args(mut ctx, item) }
+    let .Some((owner, package, source)) = p.enclosing else {
+        p.unsupported(mut ctx.log, body)
+        return p.args(mut ctx, item)
+    }
+    let diamond = deferred_argument(t, item)
+    let (start, end) = t.bounds(t.child(t.child(item, .Arguments), .Arguments))
+    let ids: Vec<ExprId> = []
+    let pending: Vec<(u64, jolt.Element)> = []
+    for i in start..end {
+        let arg = t.slots[i].child
+        if !(arg is .Node(_)) { continue }
+        if !diamond && deferred_argument(t, arg) {
+            pending.push((ids.len(), arg))
+            ids.push(id)
+        } else { ids.push(p.expr(mut ctx, arg)) }
+    }
+    let simple = ctx.symbols.names.intern("")
+    let binary = numbered_class(mut ctx.symbols, owner, simple)
+    for (index, arg) in pending { ids[index] = p.expr(mut ctx, arg) }
     let index = ctx.order.len()
     ctx.order.push(0)
-    let simple = ctx.symbols.names.intern("")
     let pos = constant ?? p.position(body)
     let flags: u16 = if constant.is_some() { ENUM | FINAL } else { 0 }
-    let binary = numbered_class(mut ctx.symbols, owner, simple)
     let host = nest_host(ctx.symbols.nests, owner)
     register_inner(mut ctx.symbols.nests, binary, Inner { owner, host, simple, flags, local: true, static_context: constant.is_some() || p.static_context })
     let decl = ClassDecl { outer: .Some(owner), start: pos, pos, simple, binary, package, flags, source }
@@ -316,6 +362,7 @@ priv fn Parser.anonymous_class(p: Parser, mut ctx: Context, body: jolt.Element, 
     ctx.trees.anonymous.insert(id, ctx.classes.len())
     ctx.order[index] = ctx.classes.len()
     ctx.classes.push(move decl)
+    add_arguments(mut ctx.trees, move ids)
 }
 
 priv fn member_name(mut names: Names, owner: Name, simple: Name) -> Name {
@@ -948,12 +995,8 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
                 ctx.trees.lambda_argument_end.insert(at, close.offset)
             }
             p.witnesses(mut ctx, id, t.child(item, .ConstructorTypeArguments), at, true)
-            let body = t.child(item, .Body)
             code_location(p, mut ctx, at, .New, t.child(item, .Type))
-            // Attr.visitNewClass enters anonymous classes in constructor
-            // arguments before assigning a binary name to this body.
-            let args = p.args(mut ctx, item)
-            if body != .Empty { p.anonymous_class(mut ctx, body, id) }
+            let args = p.creation_args(mut ctx, item, id)
             ctx.trees.expressions[id.index.to_u64()].kind = .Constructor(.New(ty, outer, p.type_position(t.child(item, .Type)).offset), args)
             return id
         }
@@ -1425,6 +1468,23 @@ priv fn Parser.variables(parser: Parser, mut ctx: Context, item: jolt.Element, m
 priv fn Parser.args(p: Parser, mut ctx: Context, item: jolt.Element) -> Arguments {
     let t = p.tree
     p.expr_list(mut ctx, t.child(t.child(item, .Arguments), .Arguments))
+}
+
+// ArgumentAttr visits these trees speculatively. Classes in them
+// acquire binary names only when the argument gets its target type.
+priv fn deferred_argument(t: jolt.Tree, item: jolt.Element) -> bool {
+    match t.kind(item) {
+        .LambdaExpression | .MethodReferenceExpression | .ParenthesizedExpression |
+        .ConditionalExpression | .SwitchExpression => true
+        .MethodInvocationExpression => t.child(item, .TypeArguments) == .Empty
+        .ObjectCreationExpression => {
+            let (a, b) = t.bounds(t.child(t.child(item, .Type), .Segments))
+            if a == b { return false }
+            let args = t.child(t.slots[b - 1].child, .TypeArguments)
+            args != .Empty && t.first(t.child(args, .Arguments)).is_none()
+        }
+        _ => false
+    }
 }
 
 priv fn Parser.expr_list(p: Parser, mut ctx: Context, args: jolt.Element) -> Arguments {
@@ -1955,12 +2015,10 @@ priv fn Parser.enum_header(p: Parser, mut ctx: Context, mut decl: ClassDecl, bod
         let at = p.position(id)
         let name = p.identifier(id, mut ctx.symbols.names)
         let init = add_expr(mut ctx.trees, Expr { pos: at, kind: .Error })
-        let implementation = t.child(item, .Body)
-        let args = p.args(mut ctx, item)
-        if implementation != .Empty {
+        let args = p.creation_args(mut ctx, item, init, .Some(at))
+        if t.child(item, .Body) != .Empty {
             decl.flags &= ~FINAL
             decl.sealing = .Sealed
-            p.anonymous_class(mut ctx, implementation, init, .Some(at))
         }
         ctx.trees.expressions[init.index.to_u64()].kind = .Constructor(.EnumConstant, args)
         let variable = Parameter { name, pos: at, type_offset: at.offset, ty, flags: PUBLIC | STATIC | FINAL | ENUM, annotations: p.annotations(mut ctx, item) }
