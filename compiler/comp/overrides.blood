@@ -523,6 +523,18 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
     for (id, member) in checks {
         if id.class != order[0] {
             let .Some(level) = levels.lookup(id.class) else { continue }
+            // A raw superclass erases an inherited implementation's
+            // result. A non-generic interface keeps its parameterized
+            // return type, so implementing it can require an unchecked
+            // conversion even without a declaration in this class.
+            if substitutions[level].raw && !substitutions[member.level].raw {
+                let required = method_at(symbols.classes.values_view(), member.id).result
+                if required.base is .Class(name) && type_arguments(symbols.types, required).is_some() && !reifiable(symbols, required) {
+                    let result = method_at(symbols.classes.values_view(), id).result
+                    let projected = as_super(mut symbols, mut path, Type { base: result.base }, name)?
+                    if projected != ERROR && projected.form == 0 { note_unchecked(mut log, decl.pos) }
+                }
+            }
             if raw.get_view(id.site) is .Some(derived) && raw.get_view(member.id.site) is .Some(parent) {
                 check_override(mut symbols, mut path, mut log, decl.pos, id, derived, member.id, parent)?
             } else {

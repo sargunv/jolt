@@ -661,8 +661,8 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     }
                 }
             }
-            let args = if target is .Super(_) && symbols.classes.get_view(env.owner) is .Some(class) && class.flags & ENUM != 0 {
-                if expr.start != std.u32.MAX {
+            let args = if target is .Super(_) && symbols.names.text(owner) == "java/lang/Enum" {
+                if expr.start != std.u32.MAX && symbols.classes.get_view(env.owner) is .Some(class) && class.flags & ENUM != 0 {
                     log.error(expression_start(expr), "call.to.super.not.allowed.in.enum.ctor", "call to super not allowed in enum constructor")
                 }
                 enum_arguments(mut trees, mut symbols.names, expr.pos, args, .None)
@@ -829,6 +829,13 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         check_parameter_names(mut log, symbols, decl, decl.type_params)
     }
     check_sealing(symbols, mut log, decl)
+    if decl.flags & ENUM == 0 && symbols.classes.get_view(decl.binary) is .Some(class) && class.parent is .Some(parent) {
+        if symbols.names.text(parent) == "java/lang/Enum" {
+            log.error(decl.pos, "enum.no.subclassing", "classes cannot directly extend java.lang.Enum")
+        } else if symbols.classes.get_view(parent) is .Some(base) && base.flags & ENUM != 0 {
+            log.error(decl.pos, "enum.types.not.extensible", "enum types cannot be extended")
+        }
+    }
     check_annotation_contracts(mut symbols, mut log, trees.annotations, decl)
     check_bodies(mut log, symbols, decl)
     let overrides = check_overrides(mut symbols, mut path, mut log, trees.annotations, decl)?

@@ -485,6 +485,9 @@ priv fn enter_bases(mut symbols: Symbols, mut path: classpath.ClassPath, mut log
             else { log.error(base.pos, "no.intf.expected.here", "no interface expected here") }
             continue
         }
+        if decl.components.is_none() && symbols.names.text(name) == "java/lang/Record" {
+            log.error(decl.pos, "invalid.supertype.record", "classes cannot directly extend java.lang.Record", "java.lang.Record")
+        }
         if symbol.flags & FINAL != 0 {
             let text = type_text(symbols, ty)
             log.error(base.pos, "cant.inherit.from.final", "cannot inherit from final $text", move text)
