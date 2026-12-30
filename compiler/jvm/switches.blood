@@ -180,6 +180,10 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
         offsets.push((code.instructions.len() - table.pc).to_u32())
         if shared.skipped.contains(i) { continue }
         for j in 0..entry.len() { code.locals[j] = entry[j] }
+        // A colon group can keep declarations in scope across labels,
+        // but a jump from the selector bypasses their initializers.
+        // Track subsequent stores just as for a blank local.
+        if scope < code.locals.len() { code.has_blank = true }
         for j in scope..code.locals.len() { code.locals[j] = ERROR }
         code.pending_frame = true
         if tree.dispatch == .Dynamic {

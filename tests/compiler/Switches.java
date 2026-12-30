@@ -1,4 +1,16 @@
 class Switches {
+  static long sharedLocal(int n) {
+    switch (n) {
+      case 0:
+        long result = n;
+        return result;
+      default:
+        result = 1;
+        while (n > 0) result *= n--;
+        return result;
+    }
+  }
+
   static int choose(int value) {
     final var base = 17;
     byte b = base + 15;
