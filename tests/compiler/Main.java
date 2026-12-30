@@ -68,6 +68,7 @@ public class Main {
     assert Constants.captured(Constants.SIZE) == 4;
     System.out.println(ProtectedYield.choose(2));
     System.out.println(Cleanup.divide(args, 0) + Cleanup.divide(args, 7) + Cleanup.count(8L));
+    assert Switches.assignedInInitializer(7) == 7;
     assert Switches.sharedLocal(5) == 120;
     System.out.println(Switches.choose(32) + Switches.dense(2) + Switches.scan(7));
     System.out.println(Numeric.bits(true, false, Long.MAX_VALUE));

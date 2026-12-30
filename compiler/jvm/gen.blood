@@ -617,12 +617,12 @@ priv fn code_annotations(mut code: Code, mut method: MethodInfo, store: Annotati
     code.type_annotations.append_move(move locals)
 }
 
-priv fn method_code(mut pool: Pool, mut names: Names, trees: Trees, owner: Name, method: MethodSymbol, body: Block, outer: Option<Name>, captures: [Capture], enum_ctor: bool) -> Code fails { Limit } {
+priv fn method_code(mut pool: Pool, mut names: Names, trees: Trees, owner: Name, method: MethodSymbol, body: Block, outer: Option<Name>, captures: [Capture], enum_ctor: bool, jumps: JumpWidth = .Short) -> Code fails { Limit } {
     let locals: u16 = if method.flags & STATIC == 0 { 1 } else { 0 }
     if outer.is_some() { locals += 1 }
     if enum_ctor { locals += 2 }
     for param in method.params { locals += slots(param) }
-    let code = Code { max_locals: locals, capture_base: locals }
+    let code = Code { max_locals: locals, capture_base: locals, jumps }
     for capture in captures { code.max_locals += slots(capture.ty) }
     if code.max_locals > 255 { fail .Members }
     if method.flags & STATIC == 0 {
@@ -653,6 +653,11 @@ priv fn method_code(mut pool: Pool, mut names: Names, trees: Trees, owner: Name,
     if !abrupt {
         mark_line(mut code, line_number(trees, body.end))
         emit(mut code, 0xb1, 0, VOID)?
+    }
+    // Regenerate at most once so switch padding, handlers, frames and
+    // source locations all use the final instruction offsets.
+    if code.jumps == .Retry {
+        return method_code(mut pool, mut names, trees, owner, method, body, outer, captures, enum_ctor, .Wide)?
     }
     close_locals(mut code, 0)?
     finish_ranges(mut code)
@@ -815,6 +820,7 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
         .Declare(var, index) => {
             let ty = var.variable.ty
             let slot = allocate_local(mut code, ty)?
+            map_slot(mut code, index, slot)
             if var.init is .Some(init) {
                 emit_expr(mut code, mut pool, mut names, trees, init)?
                 local_access(mut code, ty, slot, true)?
@@ -835,7 +841,6 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
                     code.annotated_locals.insert(slot, range)
                 }
             }
-            map_slot(mut code, index, slot)
         }
         .If(cond, yes, no) => abrupt = emit_if(mut code, mut pool, mut names, trees, result, cond, yes, no)?
         .Throw(id) => {

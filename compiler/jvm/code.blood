@@ -127,7 +127,11 @@ priv fn update_range(mut local: LocalRanges, pc: u16, defined: bool) {
     } else if defined { local.start = .Some(pc) }
 }
 
+@derive(Copy, Eq)
+priv enum JumpWidth { Short, Retry, Wide }
+
 priv struct Code {
+    priv jumps: JumpWidth = .Short
     priv accessors: AccessorCalls = AccessorCalls {}
     priv pattern_entry: Vec<Type> = []
     priv labels: Vec<LabelTarget> = []
@@ -219,20 +223,43 @@ priv fn emit(mut code: Code, opcode: u8, consumed: u16, produced: Type) fails { 
     pop(mut code, consumed)?
     push_type(mut code, produced)?
     code.instructions.push_byte(opcode)
-    code.falls = !(opcode is 0xa7 | 0xaa | 0xab | 0xac | 0xad | 0xae | 0xaf | 0xb0 | 0xb1 | 0xbf)
+    code.falls = !(opcode is 0xa7 | 0xc8 | 0xaa | 0xab | 0xac | 0xad | 0xae | 0xaf | 0xb0 | 0xb1 | 0xbf)
 }
 
 priv fn jump(mut code: Code, opcode: u8, consumed: u16) -> u64 fails { Limit } {
+    if code.jumps != .Wide {
+        let pc = code.instructions.len()
+        emit(mut code, opcode, consumed, VOID)?
+        code.instructions.push_u16_be(0)
+        return pc
+    }
+    // The JVM has no wide conditional branch. Invert the predicate
+    // and skip the five-byte goto_w on the fall-through path.
+    if opcode != 0xa7 {
+        let inverse = if opcode >= 0xc6 { opcode ^ 1 } else { ((opcode - 0x99) ^ 1) + 0x99 }
+        emit(mut code, inverse, consumed, VOID)?
+        code.instructions.push_u16_be(8)
+    }
     let pc = code.instructions.len()
-    emit(mut code, opcode, consumed, VOID)?
-    code.instructions.push_u16_be(0)
+    emit(mut code, 0xc8, 0, VOID)?
+    code.instructions.push_u32_be(0)
+    if opcode != 0xa7 {
+        code.falls = true
+        code.pending_frame = true
+    }
     pc
 }
 
 priv fn patch(mut code: Code, pc: u64, target: u64) fails { Limit } {
+    if target > 65535 { fail .Code }
     let delta = target.to_i64() - pc.to_i64()
-    if delta < -32768 || delta > 32767 { fail .Code }
-    code.instructions.put_u16_be(pc + 1, (delta & 65535).to_u16())
+    if code.jumps == .Wide {
+        code.instructions.put_u32_be(pc + 1, (delta & 0xffffffff).to_u32())
+    } else if delta < -32768 || delta > 32767 {
+        code.jumps = .Retry
+    } else {
+        code.instructions.put_u16_be(pc + 1, (delta & 65535).to_u16())
+    }
 }
 
 // A label immediately followed by a back edge can branch directly to

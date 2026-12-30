@@ -1,4 +1,15 @@
 class Switches {
+  static int assignedInInitializer(Integer value) {
+    int result = switch (value) {
+      case Integer i when i > 0:
+        result = i;
+        yield result;
+      default:
+        yield 0;
+    };
+    return result;
+  }
+
   static boolean assignedOnTrue(int n, boolean ready) {
     int x;
     return switch (n) {

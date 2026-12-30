@@ -1398,7 +1398,11 @@ priv fn attr_local(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
         local.inferring = false
         local.ty = ty
     } else if var.init is .Some(init) {
+        // The declared variable is already in scope. Bindings inside the
+        // initializer need distinct slots even before the first store.
+        if env.slot <= std.u16.MAX - slots(ty) { env.slot += slots(ty) }
         attr_init(mut symbols, mut path, mut trees, mut log, mut env, init, ty)?
+        env.slot = local.index
     }
     env.pending_var = pending
     env.scope_offset = scope
