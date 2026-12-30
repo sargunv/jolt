@@ -63,7 +63,7 @@ test "generated classes preserve reflection metadata and switch fallthrough" {
         let path = classpath.ClassPath.open(std.os.env("JAVA_HOME")?, [], [])?
         defer classpath.ClassPath.close(move path)
         let sources: Vec<Source> = []
-        let classes = ["RecordMetadata", "LocalMetadata", "ConstructorMetadata", "BridgeMetadata", "GuardFallthrough"]
+        let classes = ["RecordMetadata", "LocalMetadata", "ConstructorMetadata", "BridgeMetadata", "GuardFallthrough", "AbruptSwitch"]
         for name in classes {
             let source = "tests/compiler/runtime/$name.java"
             sources.push(Source { path: source, text: std.sys.Fs.read_text(source)? })

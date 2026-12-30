@@ -266,13 +266,13 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
     restore_slots(mut code, mapping)
     code.locals.truncate(scope)
     if value {
+        // Even a switch with no live yields must restore the enclosing
+        // stack model for a branch that bypasses the expression.
+        for i in 0..code.spill.stack.len() {
+            push_type(mut code, code.spill.stack[code.spill.stack.len() - 1 - i].0)?
+        }
         if live {
             mark_line(mut code, line_number(trees, if tree.dispatch == .String || tree.enumeration { tree.pos } else { tree.end }))
-            for i in 0..code.spill.stack.len() {
-                let ty = code.spill.stack[code.spill.stack.len() - 1 - i].0
-                code.stack.push(ty)
-                code.depth += slots(ty)
-            }
             if on_true.is_none() {
                 code.stack.push(tree.result)
                 code.depth += slots(tree.result)
