@@ -25,6 +25,10 @@ class Specialized implements Label {
   }
 }
 
+class NestedChoice {
+  static class Numbers extends LastNumber {}
+}
+
 class BoxedValue<T> {
   public final T get() {
     return null;

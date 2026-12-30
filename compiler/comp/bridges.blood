@@ -78,24 +78,30 @@ priv fn bridge_value(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
 // TransTypes.translateClass translates the superclass first, then
 // nested declarations and finally the enclosing class's own bridges.
 // A nested class can itself extend a class still being translated.
-priv fn translate_bridges(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut declarations: Vec<ClassDecl>, nest: Nest)
+priv fn translate_bridges(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut declarations: Vec<ClassDecl>, nest: Nest, mut visited: Set<Name>)
     needs { std.sys.Fs } fails { classpath.Error } {
     let pending: Vec<(Name, bool)> = [(declarations[nest.root].binary, false)]
-    let visited: Set<Name> = Set.new()
+    let waiting: Set<Name> = Set.new()
     while (try pending.pop()).ok() is .Some((name, ready)) {
         let .Some(class) = symbols.classes.get_view(name) else { continue }
         let .Some(source) = class.source_decl else { continue }
-        if source < nest.start || source > nest.root { continue }
         if ready {
             add_bridges(mut symbols, mut path, mut trees, mut declarations, source)?
             continue
         }
-        if !visited.insert(name) { continue }
+        if visited.contains(name) { continue }
+        // A superclass may enclose another subclass that needs this
+        // class. Mark it translated only after visiting its superclass.
+        if class.parent is .Some(parent) && !visited.contains(parent) && waiting.insert(name) {
+            pending.push((name, false))
+            pending.push((parent, false))
+            continue
+        }
+        let _ = visited.insert(name)
         pending.push((name, true))
         if symbols.nests.children.get_view(name) is .Some(children) {
             for i in 0..children.len() { pending.push((children[children.len() - 1 - i], false)) }
         }
-        if class.parent is .Some(parent) { pending.push((parent, false)) }
     }
 }
 
@@ -108,6 +114,7 @@ priv fn add_bridges(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     if bridges.is_empty() { return }
     let classes = symbols.classes.values_view()
     let owner = classes[index]
+    let start = owner.bridge_start
     // TransTypes.addBridgeIfNeeded. An inherited bridge covers an
     // implementation only if its owner is at least as derived. Check at
     // translation time, when superclass bridges are in the member scope.
@@ -143,6 +150,13 @@ priv fn add_bridges(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         // and parameter flags, even for inherited visibility bridges.
         if classes[id.class].source_decl is .Some(origin) {
             let original = declarations[origin].methods[id.index]
+            // Gen collects type annotations from the implementation's
+            // source positions. Keep those even for an erased bridge.
+            bridge.pos = original.pos
+            bridge.result = original.result
+            bridge.type_params = original.type_params
+            bridge.receiver = original.receiver
+            bridge.exceptions = original.exceptions.clone()
             bridge.annotations = original.annotations
             bridge.params = original.params.clone()
         }
@@ -157,7 +171,21 @@ priv fn add_bridges(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             result: method.result
         })
     }
-    declarations[source].methods.append_move(move methods)
+    insert_bridges(mut declarations[source].methods, start, move methods)
     let entries = symbols.classes.values_view_mut()
-    for method in move extra { entries[index].methods.push(move method) }
+    insert_bridges(mut entries[index].methods, start, move extra)
+}
+
+// TransTypes appends bridges before Lower adds accessors and lambda
+// bodies. Keep that order even when a superclass in another source
+// file determines which bridges are needed after flow.
+priv fn insert_bridges<T>(mut members: Vec<T>, start: u64, move bridges: Vec<T>) {
+    if bridges.is_empty() { return }
+    let tail: Vec<T> = []
+    while members.len() > start {
+        let .Some(method) = (try members.pop()).ok() else { break }
+        tail.push(move method)
+    }
+    members.append_move(move bridges)
+    while (try tail.pop()).ok() is .Some(method) { members.push(move method) }
 }

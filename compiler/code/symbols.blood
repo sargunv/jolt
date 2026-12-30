@@ -90,6 +90,7 @@ priv struct ClassSymbol {
     priv sealed: bool = false
     priv permitted: Set<Name> = Set.new()
     priv bridges: Vec<(MethodId, MethodId)> = []
+    priv bridge_start: u64 = 0
     priv retention: Retention = .Binary
     // No @Target and an explicit @Target({}) have different meanings.
     priv targets: Option<u16> = .None

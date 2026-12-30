@@ -89,7 +89,7 @@ priv fn compatible_contracts(mut symbols: Symbols, mut path: classpath.ClassPath
     false
 }
 
-// Types.prune keeps the most specific declaring interfaces. The
+// Types.prune keeps the most specific declaring types. The
 // hierarchy is complete here. Search it only for duplicate signatures,
 // caching each pair of declaring types across their methods.
 priv fn more_derived(symbols: Symbols, mut cache: Map<(Name, Name), bool>, sub: Name, sup: Name) -> bool {
@@ -102,6 +102,7 @@ priv fn more_derived(symbols: Symbols, mut cache: Map<(Name, Name), bool>, sub: 
         if name == sup { result = true; break }
         if !seen.insert(name) { continue }
         let .Some(class) = symbols.classes.get_view(name) else { continue }
+        if class.parent is .Some(parent) { pending.push(parent) }
         for parent in class.interfaces { pending.push(parent) }
     }
     cache.insert((sub, sup), result)

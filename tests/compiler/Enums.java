@@ -1,4 +1,8 @@
 interface Palette {
+  enum Tone implements java.util.function.IntSupplier {
+    DARK { public int getAsInt() { return 1; } }
+  }
+
   static int ordinal(Color color) {
     return switch (color) {
       case BLUE -> 0;

@@ -146,6 +146,11 @@ pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation 
         }
         finish_imports(mut ctx.log, ctx.symbols, ctx.classes, named)
         if !ctx.trees.annotations.lists.is_empty() || !ctx.trees.annotations.values.is_empty() { enter_annotations(mut ctx, mut path)? }
+        for decl in ctx.classes {
+            if decl.flags & ENUM != 0 && decl.sealing == .Sealed {
+                enter_enum_flags(mut ctx.symbols, mut path, ctx.trees.annotations, decl)?
+            }
+        }
         // End the temporary hierarchy used for member entry. Attr installs
         // the inferred base only when creation succeeds (including diamond).
         for child in ctx.trees.anonymous.values_view() {
@@ -223,6 +228,7 @@ priv fn compile_queue(mut ctx: Context, mut path: classpath.ClassPath, mut files
     let queue = compilation_order(ctx.symbols, ctx.classes, roots)
     check_imports(mut ctx.log, ctx.symbols, ctx.classes, queue)
     let visited: Set<u64> = Set.new()
+    let translated: Set<Name> = Set.new()
     let helpers: Map<u64, EnumMaps> = Map.new()
     let pending: Vec<(Nest, bool)> = []
     for next in queue {
@@ -230,6 +236,14 @@ priv fn compile_queue(mut ctx: Context, mut path: classpath.ClassPath, mut files
         while (try pending.pop()).ok() is .Some((nest, ready)) {
             if ready {
                 analyze(mut ctx, mut path, nest, mut helpers)?
+                // JavaCompiler.ScanNested. Attribution determines the
+                // actual superclass of each anonymous or local class.
+                for i in nest.start..nest.root {
+                    let .Some(child) = ctx.symbols.classes.get_view(ctx.classes[i].binary) else { continue }
+                    let .Some(base) = child.parent else { continue }
+                    let host = nest_host(ctx.symbols.nests, base)
+                    if roots.lookup(host) is .Some(parent) && parent.root != nest.root { pending.push((parent, false)) }
+                }
                 continue
             }
             if !visited.insert(nest.root) { continue }
@@ -241,7 +255,10 @@ priv fn compile_queue(mut ctx: Context, mut path: classpath.ClassPath, mut files
                 if roots.lookup(host) is .Some(parent) { pending.push((parent, false)) }
             }
         }
-        if ctx.log.errors == 0 { write_nest(mut ctx, mut path, next, helpers.remove(next.root), mut files)? }
+        if ctx.log.errors == 0 {
+            translate_bridges(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.classes, next, mut translated)?
+            write_nest(mut ctx, mut path, next, helpers.remove(next.root), mut files)?
+        }
     }
 }
 
@@ -273,7 +290,6 @@ priv fn analyze(mut ctx: Context, mut path: classpath.ClassPath, nest: Nest, mut
         }
     }
     report_flow(mut ctx.log, move liveness)
-    translate_bridges(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.classes, nest)?
     let facts = FlowFacts {}
     for i in start..first {
         if ctx.classes[i].flags & ENUM != 0 { lower_enum(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i]) }

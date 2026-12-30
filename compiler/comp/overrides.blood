@@ -480,6 +480,7 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
     let classes = symbols.classes.values_view()
     let owner = classes[order[0]]
     let bridges: Vec<(MethodId, MethodId)> = []
+    let derived: Map<(Name, Name), bool> = Map.new()
     let inherited: Set<(Name, Name)> = Set.new()
     let concrete = decl.flags & (ABSTRACT | INTERFACE) == 0
     let obligations: Vec<(SuperMethod, Option<MethodId>)> = []
@@ -538,10 +539,10 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
             if method.flags & ABSTRACT != 0 { abstract_methods.push((id, check)) }
             else { deferred.defer_override(id.index, check) }
         }
-        // MethodSymbol.overrides requires a concrete implementation
-        // for an inherited method. A redeclaration here can itself
-        // be abstract and still need a covariant bridge.
-        if id.class != order[0] && target.flags & ABSTRACT != 0 { continue }
+        // MethodSymbol.overrides accepts an abstract method if it
+        // directly overrides the contract in its declaring class.
+        if id.class != order[0] && target.flags & ABSTRACT != 0 && target.descriptor != method.descriptor &&
+            !more_derived(symbols, mut derived, id.site, class.name) { continue }
         // Reflection needs a public declaring class to invoke a method
         // inherited unchanged from a package-private superclass.
         let same = id.class == index && id.index == n
@@ -623,6 +624,7 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
     if !deferred.contracts.is_empty() || !deferred.clashes.is_empty() { deferred.sites = move substitutions }
     let entries = symbols.classes.values_view_mut()
     entries[order[0]].bridges = move bridges
+    entries[order[0]].bridge_start = decl.methods.len()
     if enumeration && missing.is_some() { entries[order[0]].flags |= ABSTRACT }
     deferred
 }

@@ -46,7 +46,31 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Lower.java, comp/TypeEnter.java
+// /*
+//  * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Lower.java, comp/TypeEnter.java, code/Symbol.java, jvm/ClassWriter.java
 
 namespace jolt_compiler
 
@@ -92,6 +116,24 @@ priv fn return_body(mut trees: Trees, pos: Position, expr: ExprId) -> Block {
     finish_block(mut trees, [Statement { pos, kind: .Return(.Some(expr)) }], pos, pos)
 }
 
+// ClassWriter.writeInnerClasses calls ClassSymbol.markAbstractIfNeeded.
+// Every client needs the same flags, even if it precedes the enum in
+// the compilation queue. Only an enum with constant bodies and inherited
+// contracts can need an abstract flag absent from its own declarations.
+priv fn enter_enum_flags(mut symbols: Symbols, mut path: classpath.ClassPath, store: Annotations, decl: ClassDecl)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let .Some(slot) = symbols.nests.inner.index_of_opt(decl.binary) else { return }
+    let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
+    if decl.flags & ABSTRACT == 0 && !symbols.classes.values_view()[index].interfaces.is_empty() {
+        // Reuse the implementation search, including defaults and generic
+        // substitutions. Attr owns diagnostics in source order.
+        let probe = Diagnostics {}
+        let _ = check_overrides(mut symbols, mut path, mut probe, store, decl)?
+    }
+    let inners = symbols.nests.inner.values_view_mut()
+    inners[slot].flags = symbols.classes.values_view()[index].flags
+}
+
 priv fn lower_enum(mut symbols: Symbols, mut trees: Trees, mut decl: ClassDecl) {
     let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
     // A constant-specific subclass has the hidden constructor arguments,
@@ -99,11 +141,6 @@ priv fn lower_enum(mut symbols: Symbols, mut trees: Trees, mut decl: ClassDecl) 
     if symbols.names.text(decl.simple).is_empty() { return }
     let owner = decl.binary
     decl.flags = symbols.classes.values_view()[index].flags
-    if symbols.nests.inner.lookup(owner) is .Some(original) {
-        let inner = original
-        inner.flags = decl.flags
-        symbols.nests.inner.insert(owner, inner)
-    }
     let pos = decl.start
     let used: Set<Name> = Set.new()
     let constants: Vec<ExprId> = []

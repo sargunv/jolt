@@ -96,7 +96,7 @@ class Inferred {
     assert mapped.equals("b");
     Rows<Number> rows = Rows.of(List.of(1), List.of(2.5));
     assert rows.values().get(1).get(0).doubleValue() == 2.5;
-    Choice<Number> choice = new LastNumber();
+    Choice<Number> choice = new NestedChoice.Numbers();
     assert choice.pick(1, 2) == 2;
     assert reversed(entry -> entry.getValue().length() == entry.getKey(), 3, "abc");
     assert keys(String.CASE_INSENSITIVE_ORDER).add("value");
@@ -424,7 +424,7 @@ abstract class Choice<T> {
 
 class LastNumber extends Choice<Number> {
   @Override
-  <E extends Number> E pick(E first, E last) { return last; }
+  <E extends @At(34) Number> E pick(E first, E last) { return last; }
 }
 
 class ForwardBounds<X extends Y, Y extends Comparable<X>> extends IdentityBase<X> {
