@@ -40,6 +40,10 @@ jolt fmt --check .     # list files that need formatting
 jolt config init       # write a jolt.toml with the defaults
 ```
 
+The native CLI also includes an experimental Java 25 compiler. With `JAVA_HOME`
+pointing to JDK 25, run `jolt compile -d out Main.java`. See
+[Compiling Java](docs/guides/compiling.md) for dependencies and limitations.
+
 ## Documentation
 
 ### Using Jolt

@@ -24,6 +24,39 @@ failure are separate findings. For example, the extended suite's
 `pattern-constant-local` case exercises a pattern variable read in code that
 javac 25.0.3 emits with an uninitialized local.
 
+## Libraries and OpenJDK tests
+
+Use the same binary throughout a sweep. Start with a small job count for
+libraries because each job can load a complete project and its dependencies.
+
+```sh
+mise exec -- python tools/compiler/oracle.py --suite library --jobs 3 --jolt target/release/jolt
+mise exec -- python tools/compiler/langtools.py --suite compile --jobs 4 --jolt target/release/jolt
+mise exec -- python tools/compiler/langtools.py --suite main --jobs 4 --jolt target/release/jolt
+mise exec -- python tools/compiler/langtools.py --suite multi --jobs 4 --jolt target/release/jolt
+mise exec -- python tools/compiler/langtools_runtime.py --jobs 3 --jolt target/release/jolt
+```
+
+The library suite builds each batch together and compares the resulting classes
+and APIs with javac. It compiles the sources again in reverse and shuffled order
+to check that the output stays stable. Use `--case junit-jupiter-api` to select
+one batch. Failures retain the inputs and outputs under
+`target/compiler-oracle/`.
+
+The langtools sweeps select isolated tests from the pinned OpenJDK source
+archive. The report under `target/langtools/` distinguishes exclusions from
+compiler differences. The `compile` and `multi` suites check single-source and
+multi-source compile actions. For a negative test, the first diagnostic must
+match the file and line, have a positive column and leave the expected set of
+class files. For a positive test, the generated classes must verify and their
+APIs must match. Pass `--reference` the directory of a previous report to reuse
+a compatible javac run.
+
+The `main` suite compiles programs without running their entry points.
+`langtools_runtime.py` executes only the programs reviewed and pinned by source
+hash in `langtools-runtime.txt`. It checks both compilers' output with JVM
+verification and assertions enabled.
+
 ## Timing clean builds
 
 Build both entry points from the same revision with the same optimization

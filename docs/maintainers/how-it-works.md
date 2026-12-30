@@ -13,6 +13,33 @@ named fields and ordered lists. The front ends supply resolved options and a
 callback that receives each chunk of output. To inspect signatures, run
 `mise exec -- blood map --sig src/format/formatter.blood`.
 
+## Java compiler
+
+Only the native CLI depends on `jolt_compiler`. The compiler reads the same
+syntax tree as the formatter. Its `tree/` layer translates named fields into
+compiler nodes and keeps source locations for diagnostics and line numbers. The
+formatter and the WebAssembly plugin have no dependency on compilation or class
+path lookup.
+
+`compiler/driver.blood` enters source declarations and resolves the type
+hierarchy before checking method bodies. The `classpath` package reads binary
+declarations on demand. The driver queues top-level classes with their nested
+classes. Completing an import or resolving a superclass can require an earlier
+visit to a different source file.
+
+In `compiler/comp/`, attribution resolves names, selects overloads and assigns
+types to expressions. A nested invocation can keep inference variables open
+until its enclosing call supplies a target type. Flow analysis checks
+assignment, checked exceptions and captured variables. Lowering turns language
+constructs into operations the JVM supports, such as synthetic methods for
+lambda bodies and bridges for generic overrides.
+
+`compiler/jvm/` generates instructions, stack map frames and exception tables,
+then writes the class file and its constant pool. The CLI writes the resulting
+files and reports diagnostics. See
+[compiler verification](/maintainers/testing#java-compiler) for the different
+levels of comparison with javac.
+
 ## Pipeline
 
 Formatting a file runs in five linear or explicitly bounded stages:
