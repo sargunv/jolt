@@ -538,8 +538,12 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: T
             // An array of that variable still requires an array argument.
             if inference_target(symbols.types, target, entry.variables) { continue }
             let variable = expanded && i + 1 >= n
-            let descriptor = if !explicit.is_empty() && wildcard_target(symbols.types, target) { formal } else { target }
-            let sam = match function_descriptor(mut symbols, mut path, descriptor, explicit)? {
+            // constrain_function already propagated the ground target's
+            // compatibility constraints. Keep its result open here. A
+            // provisional solution for a recursive bound such as
+            // U extends Comparable<? super U> cannot accept body results.
+            let infer = !explicit.is_empty() && target != formal && wildcard_target(symbols.types, target)
+            let sam = match function_descriptor(mut symbols, mut path, target, explicit, infer)? {
                 .Found(value) => move value
                 .Failed(kind) => return .Function(kind, variable)
             }

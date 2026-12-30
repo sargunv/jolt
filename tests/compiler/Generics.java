@@ -129,6 +129,10 @@ class Producers {
     java.util.function.Supplier<List<String>> empty = factory("empty", () -> new java.util.ArrayList<>(2));
     java.util.function.Supplier<List<Integer>> list = factory(1, () -> { return java.util.Collections.emptyList(); });
     assert empty.get().add("ok") && list.get().isEmpty();
+    java.util.Comparator<String> byScore = java.util.Comparator.comparing((String s) -> {
+      return Float.parseFloat(s);
+    }).thenComparingInt(String::length);
+    assert byScore.compare("2", "10") < 0 && byScore.compare("2.0", "2") > 0;
     java.util.function.Supplier<List<Number>> numbers = factory("numbers", () -> java.util.Arrays.asList(2));
     assert numbers.get().set(0, 3.5).intValue() == 2;
     Object text = choose(String::new, 1);
