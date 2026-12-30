@@ -101,7 +101,7 @@ priv fn missing_member(mut log: Diagnostics, names: Names, pos: Position, kind: 
 }
 
 @derive(Copy, Eq)
-priv enum Use { Value, Resource, Argument, Store, Update, Receiver, Discard }
+priv enum Use { Value, Cast(Type), Resource, Argument, Store, Update, Receiver, Discard }
 
 priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, id: ExprId, usage: Use = .Value, expected: Type = ERROR) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
@@ -208,7 +208,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         .Cast(target, operand, offset) => {
             let to = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, target, expr.pos, .None, .Some(offset))?
             let target_type = if deferred(expression(trees, operand).kind) { to } else { ERROR }
-            let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand, .Value, target_type)?
+            let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand, .Cast(to), target_type)?
             if source == ERROR || to == ERROR { return ERROR }
             if to.form != 0 && generic(symbols.types, to) is .Intersection(_) {
                 expr = intersection_cast(mut symbols, mut path, mut trees, mut log, operand, to, expected, expr.pos)?
@@ -761,11 +761,13 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 }
                 record_throws(mut env, method.thrown, Position { file: expr.pos.file, offset: open })
                 expr.pos.offset = open
-                let invocation = method_invocation(mut symbols, mut path, mut trees, mut log, mut env, expr.pos, receiver, method.id, method.args)?
+                let invocation = if method.polymorphic {
+                    polymorphic_call(mut symbols.names, expr.pos, receiver, name, method, params, usage)
+                } else { method_invocation(mut symbols, mut path, mut trees, mut log, mut env, expr.pos, receiver, method.id, method.args)? }
                 expr.kind = invocation.kind
                 expr.ty = invocation.ty
                 let declaring = symbols.classes.values_view()[method.id.class]
-                if usage != .Discard {
+                if usage != .Discard && !method.polymorphic {
                     let result = method.result
                     if args.start == args.end && symbols.names.text(name) == "getClass" && symbols.names.text(declaring.name) == "java/lang/Object" {
                         result = get_class_result(mut symbols.types, site, declaring.name, result)

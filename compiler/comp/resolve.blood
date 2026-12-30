@@ -132,6 +132,7 @@ priv fn find_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
 }
 
 priv struct Selected {
+    priv polymorphic: bool
     priv partial: Option<ArgumentKind>
     priv thrown: Vec<Type>
     priv args: Arguments
@@ -514,18 +515,24 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         let resolved = specialized_read(mut trees, erased, result)
         trees.expressions[arg.index.to_u64()] = resolved
     }
-    check_invocation_lint(mut log, mut symbols, mut path, trees, candidates[winner], args, actual, expanded, pos)?
-    check_arguments(mut symbols, mut path, mut trees, mut log, mut env, args, actual, candidates[winner],
-        pos, open, expanded, call, recovery)?
+    // A signature-polymorphic declaration participates in normal
+    // overload resolution, but the call uses its own argument types
+    // without boxing or packing them into the declared Object[].
+    let polymorphic = !functional && signature_polymorphic(symbols, chosen)
+    if !polymorphic {
+        check_invocation_lint(mut log, mut symbols, mut path, trees, candidates[winner], args, actual, expanded, pos)?
+        check_arguments(mut symbols, mut path, mut trees, mut log, mut env, args, actual, candidates[winner],
+            pos, open, expanded, call, recovery)?
+    }
     check_method_use(mut log, symbols, pos, caller, chosen)
     let method = method_at(symbols.classes.values_view(), chosen)
     let .Some(site) = symbols.classes.get_view(chosen.site) else { return .None }
     if !accessible(symbols, caller, chosen.site, site.flags) {
         check_site(mut log, symbols, caller, chosen.site, symbols.classes.keys_view()[chosen.class], pos, method_text(symbols, method))
     }
-    let packed = if expanded { pack_arguments(mut symbols.names, mut trees, pos, candidates[winner].ty, args) } else { args }
+    let packed = if expanded && !polymorphic { pack_arguments(mut symbols.names, mut trees, pos, candidates[winner].ty, args) } else { args }
     let thrown = std.mem.take(mut candidates[winner].ty.thrown)
-    .Some(Selected { partial: candidates[winner].partial, thrown: move thrown, args: packed, id: chosen, owner: chosen.site, descriptor: method.descriptor, flags: method.flags, result: candidates[winner].ty.result, interface: site.flags & INTERFACE != 0 })
+    .Some(Selected { polymorphic, partial: candidates[winner].partial, thrown: move thrown, args: packed, id: chosen, owner: chosen.site, descriptor: method.descriptor, flags: method.flags, result: candidates[winner].ty.result, interface: site.flags & INTERFACE != 0 })
 }
 
 priv fn type_list(symbols: Symbols, types: [Type]) -> str {

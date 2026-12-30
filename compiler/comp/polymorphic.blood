@@ -1,0 +1,107 @@
+// /*
+//  * Copyright (c) 2003, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: code/Types.java, comp/Infer.java, comp/Resolve.java
+
+namespace jolt_compiler
+
+// JVMS 2.9.3. Recognition depends on the declaration, including the
+// declaring class. The name of a VarHandle access mode is immaterial.
+priv fn signature_polymorphic(symbols: Symbols, id: MethodId) -> bool {
+    let method = method_at(symbols.classes.values_view(), id)
+    if method.flags & NATIVE == 0 || method.params.len() != 1 { return false }
+    let owner = symbols.names.text(symbols.classes.keys_view()[id.class])
+    if owner != "java/lang/invoke/MethodHandle" && owner != "java/lang/invoke/VarHandle" { return false }
+    let param = method.params[0]
+    param.rank == 1 && param.base is .Class(element) && symbols.names.text(element) == "java/lang/Object"
+}
+
+// Infer.instantiatePolymorphicSignatureInstance (JLS 15.12.3).
+// Only an immediate cast or expression statement changes an Object
+// result. An assignment target has no effect on the descriptor.
+priv fn polymorphic_call(mut names: Names, pos: Position, receiver: Option<ExprId>, name: Name, method: Selected,
+    actual: [Type], usage: Use) -> Expr {
+    let result = method.result
+    if result.rank == 0 && result.base is .Class(type) && names.text(type) == "java/lang/Object" {
+        if usage is .Cast(target) { result = Type { base: target.base, rank: target.rank } }
+        else if usage == .Discard { result = VOID }
+    }
+    let text = "("
+    for ty in actual {
+        if ty.base == .Null { text.push("Ljava/lang/Void;") }
+        else { descriptor(mut text, names, ty) }
+    }
+    text.push(")")
+    descriptor(mut text, names, result)
+    let target = Member { owner: method.owner, name, descriptor: names.intern(text), flags: method.flags }
+    Expr { pos, ty: result, kind: .Invoke(receiver, target, method.args) }
+}
