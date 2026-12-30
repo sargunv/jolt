@@ -40,6 +40,7 @@ priv fn unescape(units: [u16]) -> Vec<u16> fails { Malformed } {
         if i == units.len() { fail Malformed { at: i } }
         let c = units[i]
         i += 1
+        if c == '\n' { continue }
         let value: u16 = match c {
             'b' => 8
             't' => 9
@@ -64,6 +65,107 @@ priv fn unescape(units: [u16]) -> Vec<u16> fails { Malformed } {
     result
 }
 
+// JLS 3.10.6. Normalize line endings and remove incidental whitespace
+// before translating escapes. In particular, a final blank line counts
+// toward the margin and a line continuation consumes the normalized LF.
+priv fn text_block(move units: Vec<u16>) -> Vec<u16> fails { Malformed } {
+    if units.len() < 7 { fail Malformed { at: 0 } }
+    let end = units.len() - 3
+    let i = 3u64
+    while i < end && units[i] is ' ' | '\t' | 12 { i += 1 }
+    if i == end || !(units[i] is '\r' | '\n') { fail Malformed { at: i } }
+    let margin = end
+    let cursor = 0u64
+    loop {
+        if units[i] == '\r' && i + 1 < end && units[i + 1] == '\n' { i += 1 }
+        i += 1
+        let start = i
+        while i < end && jolt.java_whitespace(units[i].to_u32()) && !(units[i] is '\r' | '\n') { i += 1 }
+        if i == end || !(units[i] is '\r' | '\n') { margin = std.num.min(margin, i - start) }
+        while i < end && !(units[i] is '\r' | '\n') { i += 1 }
+        let last = i
+        while last > start && jolt.java_whitespace(units[last - 1].to_u32()) { last -= 1 }
+        for j in start..last { units[cursor] = units[j]; cursor += 1 }
+        if i == end { break }
+        units[cursor] = '\n'
+        cursor += 1
+    }
+    let out = 0u64
+    let skip = margin
+    for j in 0..cursor {
+        if units[j] == '\n' { skip = margin }
+        else if skip != 0 { skip -= 1; continue }
+        units[out] = units[j]
+        out += 1
+    }
+    unescape(units.view_of()[0..out])?
+}
+
+// JLS 3.10.2. Keep at least 61 leading bits and a sticky bit for
+// everything below them. Round directly to the target precision so
+// a float halfway case cannot be rounded twice via double.
+priv fn hex_bits(text: str, single: bool) -> u64 fails { Malformed } {
+    let significand = 0u64
+    let scale = 0i64
+    let fraction = false
+    let sticky = false
+    let i = 2u64
+    while i < text.len() && !(text.byte(i) is 'p' | 'P') {
+        let c = text.byte(i)
+        i += 1
+        if c == '.' { fraction = true; continue }
+        let digit = std.num.digit_value(c).to_u64()
+        if digit >= 16 { fail Malformed { at: i - 1 } }
+        if significand < (1u64 << 60) {
+            significand = (significand << 4) | digit
+            if fraction { scale -= 4 }
+        } else {
+            sticky = sticky || digit != 0
+            if !fraction { scale += 4 }
+        }
+    }
+    if i == text.len() { fail Malformed { at: i } }
+    if significand == 0 { return 0 }
+    i += 1
+    let negative = i < text.len() && text.byte(i) == '-'
+    if i < text.len() && text.byte(i) is '+' | '-' { i += 1 }
+    let exponent = 0i64
+    while i < text.len() {
+        let digit = std.num.digit_value(text.byte(i))
+        if digit > 9 { fail Malformed { at: i } }
+        // Larger magnitudes dominate even a u32-sized source file.
+        if exponent < (1i64 << 35) { exponent = exponent * 10 + digit.to_i64() }
+        i += 1
+    }
+    exponent = scale + 63 + if negative { -exponent } else { exponent }
+    while significand < (1u64 << 63) {
+        significand <<= 1
+        exponent -= 1
+    }
+    let bias: i64 = if single { 127 } else { 1023 }
+    let width: u64 = if single { 23 } else { 52 }
+    if exponent > bias { return (2 * bias + 1).to_u64() << width }
+    // Subnormals share the smallest normal's exponent. Include the
+    // hidden bit in the sum so a round-up can carry into the exponent.
+    let normalized = std.num.max(exponent, 1 - bias)
+    let shift = 63 - width + (normalized - exponent).to_u64()
+    if shift > 64 { return 0 }
+    let half = 1u64 << (shift - 1)
+    let kept = if shift == 64 { 0u64 } else { significand >> shift }
+    if significand & half != 0 && (sticky || significand & (half - 1) != 0 || kept & 1 != 0) { kept += 1 }
+    ((normalized + bias - 1).to_u64() << width) + kept
+}
+
+priv fn nonzero_significand(text: str, hex: bool) -> bool {
+    let start: u64 = if hex { 2 } else { 0 }
+    for i in start..text.len() {
+        let c = text.byte(i)
+        if c is 'p' | 'P' || !hex && c is 'e' | 'E' { break }
+        if c != '0' && c != '.' { return true }
+    }
+    false
+}
+
 priv fn integer_value(text: str, negated: bool) -> Option<Constant> {
     let clean = text.replace("_", "")
     let long = clean.ends_with("l") || clean.ends_with("L")
@@ -83,17 +185,22 @@ priv fn integer_value(text: str, negated: bool) -> Option<Constant> {
     .Some(.Integer(value.to_u32()))
 }
 
-priv fn literal(mut names: Names, kind: jolt.Kind, raw: str, pos: Position, negated: bool) -> Expr fails { Malformed } {
+priv fn literal(mut names: Names, mut log: Diagnostics, kind: jolt.Kind, raw: str, pos: Position, negated: bool) -> Expr fails { Malformed } {
     if raw.contains("\\") && kind is .IntegerLiteral | .FloatingPointLiteral | .BooleanLiteral {
         let text = std.utf16.utf16_to_utf8_strict(jolt.literal_units(raw))?
-        return decoded_literal(mut names, kind, text, pos, negated)?
+        return decoded_literal(mut names, mut log, kind, text, pos, negated)?
     }
-    decoded_literal(mut names, kind, raw, pos, negated)?
+    decoded_literal(mut names, mut log, kind, raw, pos, negated)?
 }
 
-priv fn decoded_literal(mut names: Names, kind: jolt.Kind, raw: str, pos: Position, negated: bool) -> Expr fails { Malformed } {
+priv fn decoded_literal(mut names: Names, mut log: Diagnostics, kind: jolt.Kind, raw: str, pos: Position, negated: bool) -> Expr fails { Malformed } {
     let expr = Expr { pos, kind: .Error }
     match kind {
+        .TextBlockLiteral => {
+            let units = text_block(jolt.literal_units(raw))?
+            expr.kind = .Literal(string_constant(mut names, move units))
+            expr.ty = Type { base: .Class(names.intern("java/lang/String")) }
+        }
         .StringLiteral | .CharacterLiteral => {
             let spelling = jolt.literal_units(raw)
             if spelling.len() < 2 { fail Malformed { at: 0 } }
@@ -116,12 +223,20 @@ priv fn decoded_literal(mut names: Names, kind: jolt.Kind, raw: str, pos: Positi
             let text = raw.replace("_", "")
             let suffix = text.byte(text.len() - 1)
             let end = if suffix is 'f' | 'F' | 'd' | 'D' { text.len() - 1 } else { text.len() }
-            if suffix is 'f' | 'F' {
-                expr.kind = .Literal(.Float(std.num.parse_f32(text[0..end])?.to_bits()))
-                expr.ty = FLOAT
+            let body = text[0..end]
+            let single = suffix is 'f' | 'F'
+            let hex = body.starts_with("0x") || body.starts_with("0X")
+            let bits = if hex { hex_bits(body, single)? }
+                else if single { std.num.parse_f32(body)?.to_bits().to_u64() }
+                else { std.num.parse_f64(body)?.to_bits() }
+            let infinity: u64 = if single { 0x7f800000 } else { 0x7ff0000000000000 }
+            if bits == 0 && nonzero_significand(body, hex) {
+                log.error(pos, "fp.number.too.small", "floating-point number too small")
+            } else if bits == infinity {
+                log.error(pos, "fp.number.too.large", "floating-point number too large")
             } else {
-                expr.kind = .Literal(.Double(std.num.parse_f64(text[0..end])?.to_bits()))
-                expr.ty = DOUBLE
+                expr.kind = .Literal(if single { Constant.Float(bits.to_u32()) } else { Constant.Double(bits) })
+                expr.ty = if single { FLOAT } else { DOUBLE }
             }
         }
         .BooleanLiteral => {

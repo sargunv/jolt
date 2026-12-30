@@ -616,7 +616,7 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             let token = t.child(item, .Literal)
             let .Token(index) = token else { return add_expr(mut ctx.trees, Expr { pos, kind: .Error }) }
             let raw = t.token(index).span.text(t.source)
-            let expr = literal(mut ctx.symbols.names, t.kind(token), raw, pos, negated) catch {
+            let expr = literal(mut ctx.symbols.names, mut ctx.log, t.kind(token), raw, pos, negated) catch {
                 Malformed { .. } => {
                     if t.kind(token) == .IntegerLiteral {
                         ctx.log.error(pos, "int.number.too.large", "integer number too large")
