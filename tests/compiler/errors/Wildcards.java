@@ -11,3 +11,17 @@ class Wildcards {
     into.addAll(values);
   }
 }
+
+class CapturedArray {
+  interface Source<T> {
+    T[] read();
+  }
+
+  static <T> T[] identity(T[] values) {
+    return values;
+  }
+
+  void write(Source<? extends Number> source) {
+    identity(source.read())[0] = Integer.valueOf(1);
+  }
+}

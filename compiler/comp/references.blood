@@ -99,6 +99,7 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, tr
     let expanded = false
     // A raw constructor reference infers class arguments from the SAM.
     if constructor && site.form == 0 { call.receiver.form = intern_form(mut symbols.types, .Applied(ERROR, [])) }
+    let unbound_site = site
     let candidates: Vec<Candidate> = []
     let contracts: Map<(Name, Name), u64> = Map.new()
     for id in ids {
@@ -111,7 +112,8 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, tr
         let start = if unbound { 1u64 } else { 0u64 }
         let actual = params[start..params.len()]
         if unbound && site.form == 0 && params[0].form != 0 {
-            call.receiver = as_super(mut symbols, mut path, params[0], owner)?
+            unbound_site = as_super(mut symbols, mut path, params[0], owner)?
+            call.receiver = unbound_site
         } else if !constructor { call.receiver = site }
         let entry = candidate(mut symbols, mut path, id, call, actual)?
         add_candidate(mut symbols, mut path, mut candidates, mut contracts, move entry)?
@@ -120,13 +122,15 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, tr
     for phase in [Phase.Strict, .Loose, .Variable] {
         expanded = phase == .Variable
         for i in 0..candidates.len() {
-            let entry = candidates[i]
-            let id = entry.id
+            let id = candidates[i].id
             let method = method_at(symbols.classes.values_view(), id)
             if expanded && !variable_arity(method) { continue }
             let shared = method.flags & STATIC != 0
-            let actual = if !bound && !shared && !constructor { params[1..params.len()] } else { params }
-            if !(applicable(mut symbols, mut path, trees, [], caller, entry, actual, phase, [], call)? is .Applicable) { continue }
+            let unbound = !bound && !shared && !constructor
+            if !constructor { call.receiver = if unbound { unbound_site } else { site } }
+            let actual = if unbound { params[1..params.len()] } else { params }
+            if !(applicable(mut symbols, mut path, trees, [], caller, mut candidates[i], actual, phase, [], call)? is .Applicable) { continue }
+            let entry = candidates[i]
             if winner is .Some(previous) {
                 if (method_at(symbols.classes.values_view(), candidates[previous].id).flags & STATIC != 0) != shared { return .None }
                 if more_specific(mut symbols, mut path, trees, [], candidates[previous], entry, expanded)? { continue }
@@ -138,6 +142,16 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, tr
     }
     let .Some(i) = winner else { return .None }
     let .Some(selected) = (try candidates.swap_remove(i)).ok() else { return .None }
+    let method = method_at(symbols.classes.values_view(), selected.id)
+    let variables = method.type_params
+    if call.expected != ERROR && call.expected != VOID && call.explicit.is_empty() && !selected.raw &&
+        (selected.diamond || variables.start != variables.end) {
+        let unbound = !bound && method.flags & STATIC == 0 && !constructor
+        if !constructor { call.receiver = if unbound { unbound_site } else { site } }
+        let actual = if unbound { params[1..params.len()] } else { params }
+        selected = candidate(mut symbols, mut path, selected.id, call, actual, [], expanded, call.expected)?
+        if !(selected.failure is .Applicable) { return .None }
+    }
     let declaring = symbols.classes.keys_view()[selected.id.class]
     if constructor && !selected.diamond { selected.ty.result = site }
     if symbols.names.text(name) == "getClass" && symbols.names.text(declaring) == "java/lang/Object" {

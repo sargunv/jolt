@@ -38,6 +38,7 @@ public class Main {
     System.out.println(new CounterOwner().new Worker().update());
     System.out.println(Boxing.compute() + Boxing.recover(2));
     System.out.println(Varargs.run());
+    assert ArrayArguments.run() == 32;
     System.out.println(Uses.run());
     System.out.println(Inferred.run());
     System.out.println(Producers.run());

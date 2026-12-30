@@ -162,7 +162,17 @@ priv fn member_bindings(mut symbols: Symbols, mut path: classpath.ClassPath, sit
     let bindings = Bindings {}
     let params = applied_parameters(symbols, owner)
     if params.start != params.end || enclosing_type(symbols.nests, owner).is_some() {
-        let ty = as_super(mut symbols, mut path, site, owner)?
+        // Attr.visitSelect applies capture after following the receiver's
+        // type-variable bounds. A member of a wildcard-parameterized
+        // bound has fresh arguments even on the left of an assignment.
+        let receiver = site
+        for _ in 0..symbols.types.variables.len() + 1 {
+            receiver = upper_bound(symbols.types, receiver)
+            let .Some(index) = type_variable(symbols.types, receiver) else { break }
+            receiver = declared_bound(mut symbols.types, index)
+        }
+        if receiver != site { receiver = capture_type(mut symbols, receiver) }
+        let ty = as_super(mut symbols, mut path, receiver, owner)?
         bind_site(symbols, mut bindings, ty)
     }
     bindings
@@ -352,7 +362,7 @@ priv fn check_type_bounds(mut symbols: Symbols, mut path: classpath.ClassPath, m
     }
 }
 
-priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: MethodId, call: CallSite, actual: [Type], kinds: [ArgumentKind] = []) -> Candidate
+priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: MethodId, call: CallSite, actual: [Type], kinds: [ArgumentKind] = [], expanded: bool = false, target: Type = ERROR) -> Candidate
     needs { std.sys.Fs } fails { classpath.Error } {
     let owner = symbols.classes.keys_view()[id.class]
     let bindings = member_bindings(mut symbols, mut path, call.receiver, owner)?
@@ -375,10 +385,9 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
     if diamond {
         let variables = symbols.classes.values_view()[id.class].type_params
         result = self_type(mut symbols, owner)
-        constrain_result(mut symbols, mut path, variables, result, call.expected, mut bindings)?
-        partial = infer_inputs(mut symbols, mut path, id, variables, actual, kinds, mut bindings, if call.argument { result } else { ERROR })?
+        partial = infer_inputs(mut symbols, mut path, id, variables, actual, kinds, mut bindings, result, target, call.argument, expanded)?
         if !call.argument {
-            for index in variables.start..variables.end { default_inference(mut symbols, mut path, mut bindings, index)? }
+            for index in variables.start..variables.end { default_inference(mut symbols, mut path, variables, mut bindings, index)? }
         }
     }
     let failure = Applicability.Applicable
@@ -387,17 +396,20 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
             if call.explicit.len() != (params.end - params.start).to_u64() { failure = .TypeArity }
             bind_arguments(mut bindings, params, call.explicit)
         } else {
-            let open = infer_inputs(mut symbols, mut path, id, params, actual, kinds, mut bindings, if call.argument && !diamond { result } else { ERROR })?
+            let open = infer_inputs(mut symbols, mut path, id, params, actual, kinds, mut bindings, result, target, call.argument && !diamond, expanded)?
             if !diamond { partial = open }
-            infer_type(mut symbols.names, symbols.types, params, result, call.expected, mut bindings)
             for index in params.start..params.end {
                 if symbols.types.variables[index.to_u64()].throws {
-                    default_inference(mut symbols, mut path, mut bindings, index)?
+                    default_inference(mut symbols, mut path, params, mut bindings, index)?
                 }
             }
         }
         for index in params.start..params.end {
             let .Some(value) = bindings.values.lookup(index) else { continue }
+            if value == ERROR {
+                failure = .UpperBounds(index, if reference(target) { target } else { wrapper(mut symbols.names, target) })
+                break
+            }
             if violated_bound(mut symbols, mut path, bindings, index, value)? is .Some(limit) {
                 failure = .Bound(value, limit)
                 break

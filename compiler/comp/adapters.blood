@@ -103,7 +103,7 @@ priv fn reference_adapter(mut symbols: Symbols, mut path: classpath.ClassPath, m
     let start = trees.arguments.len().to_u32()
     for i in offset..function.params.len() {
         let index = i - offset
-        let formal = parameter_type(selected.ty, index, selected.expanded)
+        let formal = invocation_parameter(selected.ty.params, index, selected.expanded)
         let variable = selected.expanded && index + 1 >= selected.ty.params.len()
         let ty = if variable { formal } else { function.params[i] }
         let param = symbols.names.intern("x\u{24}$index")

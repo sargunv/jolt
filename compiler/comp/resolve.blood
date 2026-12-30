@@ -273,6 +273,7 @@ priv enum Applicability {
     Applicable
     Bound(Type, Type)
     IncompatibleBounds(u32, Type, Type)
+    UpperBounds(u32, Type)
     TypeArity
     LambdaArity
     Arity
@@ -309,23 +310,43 @@ priv fn variable_arity(method: MethodSymbol) -> bool {
     method.flags & VARARGS != 0 && !method.params.is_empty() && method.params[method.params.len() - 1].rank != 0
 }
 
-priv fn parameter_type(method: MethodType, i: u64, expanded: bool) -> Type {
-    let n = method.params.len()
-    if expanded && i + 1 >= n { component_type(method.params[n - 1]) } else { method.params[i] }
+priv fn invocation_parameter(params: [Type], i: u64, expanded: bool) -> Type {
+    let n = params.len()
+    if expanded && i + 1 >= n { component_type(params[n - 1]) } else { params[i] }
 }
 
 @derive(Copy)
-priv enum ArgumentKind { Standalone, Conditional(ExprId), Lambda(u64), Partial(Parameters), Poly(Parameters, Type) }
+priv enum ArgumentKind { Standalone, Captured(Type), Conditional(ExprId), Lambda(u64), Partial(Parameters), Poly(Parameters, Type) }
 
-priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, functions: [FunctionArgument], caller: Name, entry: Candidate, actual: [Type], phase: Phase, kinds: [ArgumentKind], call: CallSite) -> Applicability
+// Resolve.MethodResultInfo.check uses the same captured upper bound
+// for inference and applicability. Identity conversions keep the
+// original capture, including the lower bound of a capture target.
+priv fn invocation_value(types: Types, kinds: [ArgumentKind], i: u64, actual: Type, formal: Type) -> Type {
+    if kinds.is_empty() || actual == formal { return actual }
+    let .Captured(value) = kinds[i] else { return actual }
+    if captured_argument(types, formal) && generic(types, formal) is .Capture(_, wildcard) &&
+        generic(types, wildcard) is .Wildcard(.Super, lower) && lower == actual { return actual }
+    value
+}
+
+priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, functions: [FunctionArgument], caller: Name, mut entry: Candidate, actual: [Type], phase: Phase, kinds: [ArgumentKind], call: CallSite) -> Applicability
     needs { std.sys.Fs } fails { classpath.Error } {
     let id = entry.id
+    let expanded = phase == .Variable
+    // Resolve.rawInstantiate. Strict and loose invocation share the
+    // same formals. Variable arity infers a fresh solution against the
+    // element type, even when the last argument is itself an array.
+    if expanded && !entry.raw {
+        let params = method_at(symbols.classes.values_view(), id).type_params
+        if entry.diamond || params.start != params.end && call.explicit.is_empty() {
+            entry = candidate(mut symbols, mut path, id, call, actual, kinds, true)?
+        }
+    }
     if !(entry.failure is .Applicable) { return entry.failure }
     let n = entry.ty.params.len()
-    let expanded = phase == .Variable
     if !expanded && n != actual.len() { return .Arity }
     for i in 0..actual.len() {
-        let formal = parameter_type(entry.ty, i, expanded)
+        let formal = invocation_parameter(entry.ty.params, i, expanded)
         if actual[i] == ERROR {
             let explicit: [Type] = if !functions.is_empty() && !functions[i].method { functions[i].inputs.view_of() } else { [] }
             // Provisional solutions (notably the RuntimeException default
@@ -354,7 +375,7 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: T
             match kinds[i] {
                 .Partial(params) => complete_result(mut symbols, mut path, params, actual[i], formal)?
                 .Poly(params, open) => complete_poly(mut symbols, mut path, params, open, actual[i], formal)?
-                _ => actual[i]
+                _ => invocation_value(symbols.types, kinds, i, actual[i], formal)
             }
         }
         if convertible(mut symbols, mut path, value, formal)? { continue }
@@ -378,9 +399,8 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: T
 // the declarations, substituting only the receiver type (JLS 15.12.2.5).
 priv fn comparison_type(symbols: Symbols, entry: Candidate, i: u64, expanded: bool) -> Type {
     let method = method_at(symbols.classes.values_view(), entry.id)
-    if !entry.diamond && method.type_params.start == method.type_params.end { return parameter_type(entry.ty, i, expanded) }
-    let n = method.params.len()
-    let declared = if expanded && i + 1 >= n { component_type(method.params[n - 1]) } else { method.params[i] }
+    if !entry.diamond && method.type_params.start == method.type_params.end { return invocation_parameter(entry.ty.params, i, expanded) }
+    let declared = invocation_parameter(method.params, i, expanded)
     if type_variable(symbols.types, declared) is .Some(index) &&
         (entry.diamond || (index >= method.type_params.start && index < method.type_params.end)) {
         return Type { base: declared.base, rank: declared.rank }
@@ -455,7 +475,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let caller = env.owner
     let kinds: Vec<ArgumentKind> = []
     let functional = actual.any({ ty => ty == ERROR })
-    if functional || !trees.partial_calls.is_empty() {
+    if functional || !trees.partial_calls.is_empty() || actual.any({ ty => captured_argument(symbols.types, ty) }) {
         for i in 0..actual.len() {
             let id = trees.arguments[args.start.to_u64() + i]
             let arg = expression(trees, id)
@@ -465,7 +485,10 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
                     .Lambda(if expression(trees, receiver).kind is .Type(_) { 1 } else { 0 })
                 }
                 else if trees.partial_calls.remove(id) is .Some(kind) { kind }
-                else { .Standalone })
+                else if captured_argument(symbols.types, actual[i]) {
+                    let upper = upper_bound(symbols.types, actual[i])
+                    .Captured(capture_type(mut symbols, upper))
+                } else { .Standalone })
         }
     }
     let ids = site_methods(mut symbols, mut path, owner, name, if unqualified { ERROR } else { call.receiver })?
@@ -505,7 +528,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         for i in 0..candidates.len() {
             let id = candidates[i].id
             if expanded && !variable_arity(method_at(symbols.classes.values_view(), id)) { continue }
-            let result = applicable(mut symbols, mut path, trees, functions, caller, candidates[i], actual, phase, kinds, call)?
+            let result = applicable(mut symbols, mut path, trees, functions, caller, mut candidates[i], actual, phase, kinds, call)?
             if phase == .Strict { failures.push(result) } else { failures[i] = result }
             if !(result is .Applicable) { continue }
             if best is .Some(previous) {
@@ -540,9 +563,23 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         break
     }
     let chosen = candidates[winner].id
-    if call.explicit.is_empty() && functional && !candidates[winner].raw {
-        infer_deferred(mut symbols, mut path, mut trees, mut log, mut env, pos, args, call, actual, kinds, mut candidates[winner], expanded)?
+    if call.explicit.is_empty() && !candidates[winner].raw {
+        let params = method_at(symbols.classes.values_view(), chosen).type_params
+        // Resolve.selectBest tests applicability with no result target.
+        // Only Resolve.checkMethod brings in the assignment context,
+        // after the overload and the invocation phase are known.
+        if functional {
+            infer_deferred(mut symbols, mut path, mut trees, mut log, mut env, pos, args, call, actual, kinds, mut candidates[winner], expanded)?
+        } else if call.expected != ERROR && call.expected != VOID && (candidates[winner].diamond || params.start != params.end) {
+            candidates[winner] = candidate(mut symbols, mut path, chosen, call, actual, kinds, expanded, call.expected)?
+        }
         let failure = candidates[winner].failure
+        if failure is .UpperBounds(_, _) {
+            let captures: Map<u32, u64> = Map.new()
+            let reason = applicability_reason(symbols, method_at(symbols.classes.values_view(), chosen), failure, true, mut captures)
+            log.error(Position { file: pos.file, offset: open ?? pos.offset }, "prob.found.req", "incompatible upper bounds", move reason)
+            return .None
+        }
         if !(failure is .Applicable) {
             report_call_failure(mut log, mut symbols, mut path, trees, pos, call, candidates[winner], args, actual, failure)?
             return .None
@@ -552,7 +589,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     // the most specific overload and solving inference variables.
     if expanded {
         let entry = candidates[winner]
-        let element = parameter_type(entry.ty, entry.ty.params.len() - 1, true)
+        let element = invocation_parameter(entry.ty.params, entry.ty.params.len() - 1, true)
         if element.base is .Class(binary) && complete(mut symbols, mut path, binary)? &&
             symbols.classes.get_view(binary) is .Some(class) && !accessible(symbols, caller, binary, class.flags) {
             let reason = "(compiler.misc.inaccessible.varargs.type: ${type_text(symbols, element)}, kindname.class, ${class_text(symbols, caller)})"
@@ -570,7 +607,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     // erased return value to the inferred wrapper.
     for i in 0..kinds.len() {
         let .Partial(params) = kinds[i] else { continue }
-        let formal = parameter_type(candidates[winner].ty, i, expanded)
+        let formal = invocation_parameter(candidates[winner].ty.params, i, expanded)
         let result = complete_result(mut symbols, mut path, params, actual[i], formal)?
         if result == ERROR || result == actual[i] { continue }
         let arg = trees.arguments[args.start.to_u64() + i]

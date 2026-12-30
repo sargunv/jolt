@@ -130,23 +130,8 @@ priv fn related_cast(mut symbols: Symbols, mut path: classpath.ClassPath, child:
 // each side, preserving its arguments as seen from the original type.
 priv fn side_cast(mut symbols: Symbols, mut path: classpath.ClassPath, left: Type, right: Type, mut pending: Vec<(Type, Type)>) -> bool
     needs { std.sys.Fs } fails { classpath.Error } {
-    let first: Map<Name, Type> = Map.new()
-    let rest: Vec<Type> = []
-    for root in [left, right] {
-        let seen: Set<Name> = Set.new()
-        rest.push(root)
-        while (try rest.pop()).ok() is .Some(site) {
-            let .Class(name) = site.base else { continue }
-            if !seen.insert(name) || !complete(mut symbols, mut path, name)? { continue }
-            let params = applied_parameters(symbols, name)
-            if site.form == 0 && params.start != params.end { continue }
-            if root == left { first.insert(name, site) }
-            else if first.lookup(name) is .Some(other) {
-                if !overlap(mut symbols, mut path, other, site, mut pending)? { return false }
-                continue
-            }
-            push_supertypes(mut symbols, mut rest, name, site)
-        }
+    for (a, b) in common_parameterizations(mut symbols, mut path, left, right)? {
+        if !overlap(mut symbols, mut path, a, b, mut pending)? { return false }
     }
     true
 }

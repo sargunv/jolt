@@ -74,67 +74,6 @@
 
 namespace jolt_compiler
 
-// JLS 18.4. Equality bounds fix an inference variable. Each argument
-// passed to a parameter of type T supplies a lower bound instead, and
-// those bounds survive until all producers have contributed.
-priv struct InferenceContext {
-    priv params: Parameters
-    priv lower: Set<(u32, Type)> = Set.new()
-    priv upper: Map<u32, Type> = Map.new()
-}
-
-priv fn constrain_argument(mut context: InferenceContext, mut names: Names, types: Types, formal: Type, actual: Type, mut bindings: Bindings) {
-    if formal.form == 0 || actual == ERROR || actual.base == .Null { return }
-    let .Some(index) = type_variable(types, formal) else {
-        infer_type(mut names, types, context.params, formal, actual, mut bindings)
-        return
-    }
-    if index < context.params.start || index >= context.params.end || actual.rank < formal.rank { return }
-    let value = actual
-    value.rank -= formal.rank
-    if !reference(value) {
-        if formal.rank != 0 { return }
-        value = wrapper(mut names, actual)
-    }
-    if value != ERROR { let _ = context.lower.insert((index, value)) }
-}
-
-// Incorporate S <: T by forwarding the lower bounds of S to T. The
-// queue contains each (variable, bound) at most once, even for cycles.
-priv fn solve_bounds(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath, mut bindings: Bindings)
-    needs { std.sys.Fs } fails { classpath.Error } {
-    let params = context.params
-    for i in 0..bindings.values.len() {
-        let index = bindings.values.keys_view()[i]
-        if index >= params.start && index < params.end {
-            let _ = context.lower.insert((index, bindings.values.values_view()[i]))
-        }
-    }
-    let i = 0u64
-    while i < context.lower.len() {
-        let (index, value) = context.lower.items_view()[i]
-        i += 1
-        for bound in symbols.types.variables[index.to_u64()].bounds {
-            if type_variable(symbols.types, bound) is .Some(other) && other >= params.start && other < params.end {
-                let _ = context.lower.insert((other, value))
-            }
-        }
-    }
-    let lower: Map<u32, Vec<Type>> = Map.new()
-    for (index, value) in context.lower.items_view() {
-        if bindings.values.contains(index) { continue }
-        if lower.index_of_opt(index) is .Some(slot) {
-            let entries = lower.values_view_mut()
-            entries[slot].push(value)
-        } else { lower.insert(index, [value]) }
-    }
-    for j in 0..lower.len() {
-        let ty = least_upper_bound(mut symbols, mut path, lower.values_view()[j])?
-        bindings.values.insert(lower.keys_view()[j], ty)
-    }
-    incorporate(mut symbols, mut path, params, mut bindings)?
-}
-
 priv fn least_upper_bound(mut symbols: Symbols, mut path: classpath.ClassPath, values: [Type]) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     let active: Set<(Type, Type)> = Set.new()
@@ -253,15 +192,17 @@ priv fn merge_parameterized(mut symbols: Symbols, mut path: classpath.ClassPath,
 
 // JLS 18.5.1. In variable arity calls each trailing argument
 // constrains the element, including arguments beyond the formal list.
-priv fn infer_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, id: MethodId, params: Parameters, actual: [Type], kinds: [ArgumentKind], mut bindings: Bindings, result: Type) -> Option<ArgumentKind>
+priv fn infer_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, id: MethodId, params: Parameters, actual: [Type], kinds: [ArgumentKind], mut bindings: Bindings, result: Type, target: Type, argument: bool, expanded: bool) -> Option<ArgumentKind>
     needs { std.sys.Fs } fails { classpath.Error } {
     let context = InferenceContext { params }
-    constrain_inputs(mut context, mut symbols, mut path, id, actual, kinds, mut bindings)?
+    constrain_inputs(mut context, mut symbols, mut path, id, actual, kinds, bindings, expanded)?
+    return_constraints(mut context, mut symbols, mut path, result, target)?
     // ArgumentAttr.ResolvedMemberType keeps the constraints before
     // resolution. Equalities are fixed. Lower bounds can still widen
     // when the enclosing invocation supplies a target.
     let partial: Option<ArgumentKind> = .None
-    if type_arguments(symbols.types, result).is_some() {
+    if argument && type_arguments(symbols.types, result).is_some() {
+        bind_equalities(context, mut bindings)
         let open = substitute(mut symbols.types, bindings, result)
         let variables: Vec<u32> = []
         free_variables(symbols.types, params, open, mut variables)
@@ -271,31 +212,42 @@ priv fn infer_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, id: Me
     partial
 }
 
+// Infer.generateReturnConstraints (JLS 18.5.2.1). Record the
+// result conversion after incorporating the argument bounds, before
+// solving the variables. An existing wrapper can unbox and widen.
+priv fn return_constraints(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath,
+    result: Type, target: Type) needs { std.sys.Fs } fails { classpath.Error } {
+    incorporate(mut context, mut symbols, mut path)?
+    if result.form == 0 || target == ERROR || target == VOID { return }
+    if !reference(target) && type_variable(symbols.types, result) is .Some(index) {
+        for bound in context.bounds.items_view() {
+            if bound.index == index && unboxed(symbols.names, bound.value) != bound.value { return }
+        }
+    }
+    constrain_argument(mut context, mut symbols, mut path, result, target, .Upper)?
+}
+
 priv fn constrain_inputs(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath,
-    id: MethodId, actual: [Type], kinds: [ArgumentKind], mut bindings: Bindings) needs { std.sys.Fs } fails { classpath.Error } {
-    let method = method_at(symbols.classes.values_view(), id)
-    let count = method.params.len()
-    let spread = variable_arity(method) && actual.len() >= count &&
-        (actual.len() != count || actual[count - 1].rank < method.params[count - 1].rank)
-    let fixed = if spread { count - 1 } else { std.num.min(count, actual.len()) }
+    id: MethodId, actual: [Type], kinds: [ArgumentKind], bindings: Bindings, expanded: bool) needs { std.sys.Fs } fails { classpath.Error } {
+    let count = method_at(symbols.classes.values_view(), id).params.len()
+    if !expanded && actual.len() != count || expanded && actual.len() + 1 < count { return }
     for i in 0..actual.len() {
         let params = method_at(symbols.classes.values_view(), id).params
-        let formal = if i < fixed { params[i] } else if spread { component_type(params[fixed]) } else { break }
+        let declared = invocation_parameter(params, i, expanded)
+        let formal = substitute(mut symbols.types, bindings, declared)
         if formal.form == 0 || actual[i] == ERROR { continue }
-        let value = actual[i]
+        let value = invocation_value(symbols.types, kinds, i, actual[i], formal)
         if !kinds.is_empty() && kinds[i] is .Partial(variables) {
-            let target = substitute(mut symbols.types, bindings, formal)
-            value = complete_result(mut symbols, mut path, variables, value, target)?
+            value = complete_result(mut symbols, mut path, variables, value, formal)?
         }
-        if type_arguments(symbols.types, formal).is_some() && formal.base is .Class(owner) && formal.rank == value.rank {
-            if value.base != formal.base { value = as_super(mut symbols, mut path, value, owner)? }
-            if !kinds.is_empty() && kinds[i] is .Poly(variables, open) {
-                let projection = as_super(mut symbols, mut path, open, owner)?
-                constrain_poly(mut context, mut symbols.names, symbols.types, variables, projection, formal, value, mut bindings)
-                continue
-            }
+        if !kinds.is_empty() && kinds[i] is .Poly(variables, open) && formal.base is .Class(owner) &&
+            formal.rank == value.rank && type_arguments(symbols.types, formal).is_some() {
+            let projection = as_super(mut symbols, mut path, open, owner)?
+            let actual_type = as_super(mut symbols, mut path, value, owner)?
+            constrain_poly(mut context, mut symbols, mut path, variables, projection, formal, actual_type)?
+            continue
         }
-        constrain_argument(mut context, mut symbols.names, symbols.types, formal, value, mut bindings)
+        constrain_argument(mut context, mut symbols, mut path, formal, value)?
     }
 }
 
@@ -303,16 +255,31 @@ priv fn constrain_inputs(mut context: InferenceContext, mut symbols: Symbols, mu
 // supertype is Box<U> equates U and T. The constructor's lower
 // bound x <: U therefore joins the sibling's lower bound on T.
 // A fixed supertype argument instead supplies an equality.
-priv fn constrain_poly(mut context: InferenceContext, mut names: Names, types: Types, variables: Parameters,
-    projection: Type, formal: Type, actual: Type, mut bindings: Bindings) {
-    if type_variable(types, projection) is .Some(index) && index >= variables.start && index < variables.end {
-        if actual != projection { constrain_argument(mut context, mut names, types, formal, actual, mut bindings) }
+priv fn constrain_poly(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath, variables: Parameters,
+    projection: Type, formal: Type, actual: Type) needs { std.sys.Fs } fails { classpath.Error } {
+    if type_variable(symbols.types, projection) is .Some(index) && index >= variables.start && index < variables.end {
+        if actual == projection { return }
+        // A nested result constrained by a wildcard projects its bound
+        // through containment. Equality with a sibling variable instead
+        // propagates the nested lower bound to that variable.
+        if formal.form != 0 && generic(symbols.types, formal) is .Wildcard(_, _) {
+            reduce_argument(mut context, mut symbols, mut path, formal, actual, .Lower)?
+        } else { constrain_argument(mut context, mut symbols, mut path, formal, actual)? }
         return
     }
-    if type_arguments(types, projection) is .Some(open) && type_arguments(types, formal) is .Some(params) &&
-        type_arguments(types, actual) is .Some(values) && params.len() == values.len() && params.len() == open.len() {
-        for i in 0..open.len() { constrain_poly(mut context, mut names, types, variables, open[i], params[i], values[i], mut bindings) }
-    } else { infer_arguments(types, context.params, formal, actual, mut bindings) }
+    if type_arguments(symbols.types, projection) is .Some(open) && type_arguments(symbols.types, formal) is .Some(params) &&
+        type_arguments(symbols.types, actual) is .Some(values) && params.len() == values.len() && params.len() == open.len() {
+        let count = open.len()
+        for i in 0..count {
+            let .Some(xs) = type_arguments(symbols.types, projection) else { return }
+            let .Some(ys) = type_arguments(symbols.types, formal) else { return }
+            let .Some(zs) = type_arguments(symbols.types, actual) else { return }
+            let x = xs[i]
+            let y = ys[i]
+            let z = zs[i]
+            constrain_poly(mut context, mut symbols, mut path, variables, x, y, z)?
+        }
+    } else { reduce_argument(mut context, mut symbols, mut path, formal, actual, .Lower)? }
 }
 
 // Infer.generateReturnConstraints. Match the open result against
@@ -346,29 +313,6 @@ priv fn complete_poly(mut symbols: Symbols, mut path: classpath.ClassPath, param
     }
     substitute(mut symbols.types, bindings, open)
 }
-
-// A bound of C can constrain another variable directly (C extends B)
-// or via a supertype (C extends List<D>). Enqueue each new binding once.
-priv fn incorporate(mut symbols: Symbols, mut path: classpath.ClassPath, params: Parameters, mut bindings: Bindings)
-    needs { std.sys.Fs } fails { classpath.Error } {
-    let next = 0u64
-    while next < bindings.values.len() {
-        let index = bindings.values.keys_view()[next]
-        let value = bindings.values.values_view()[next]
-        next += 1
-        if index < params.start || index >= params.end { continue }
-        for i in 0..symbols.types.variables[index.to_u64()].bounds.len() {
-            let bound = symbols.types.variables[index.to_u64()].bounds[i]
-            if bound.form == 0 { continue }
-            let arg = value
-            if generic(symbols.types, bound) is .Applied(_, _) && bound.base is .Class(owner) {
-                arg = as_super(mut symbols, mut path, value, owner)?
-            }
-            infer_arguments(symbols.types, params, bound, arg, mut bindings)
-        }
-    }
-}
-
 
 // ArgumentAttr.ResolvedMethodType. A nested call may still have
 // inference variables in its result. Each overload supplies a target,

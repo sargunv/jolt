@@ -77,6 +77,12 @@ priv fn assignment_reason(vars: str, detail: str, variable: bool) -> str {
 priv fn applicability_reason(symbols: Symbols, method: MethodSymbol, failure: Applicability, infer: bool, mut captures: Map<u32, u64>) -> str {
     let vars = if infer { type_parameter_list(symbols, method.type_params) } else { "" }
     match failure {
+        .UpperBounds(index, target) => {
+            let variable = symbols.types.variables[index.to_u64()]
+            let name = symbols.names.text(variable.name)
+            let bounds = type_list(symbols, variable.bounds)
+            "(compiler.misc.incompatible.upper.bounds: $name, ${type_text(symbols, target)},$bounds)"
+        }
         .IncompatibleBounds(index, upper, lower) => {
             let variable = symbols.types.variables[index.to_u64()]
             let name = symbols.names.text(variable.name)

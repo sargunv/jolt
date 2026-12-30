@@ -214,3 +214,32 @@ class CheckedCasts {
         && other instanceof List<? extends Object>[];
   }
 }
+
+class ArgumentBounds {
+  static <T> List<T> combine(List<? extends T> a, List<? extends T> b) {
+    List<T> result = new java.util.ArrayList<>();
+    result.addAll(a);
+    result.addAll(b);
+    return result;
+  }
+
+  static <T> void transfer(List<? super T> out, T value) {
+    out.add(value);
+  }
+
+  static <T> T transform(java.util.function.Supplier<T> f) {
+    return f.get();
+  }
+
+  static <T> Class<? extends T> narrow(Class<T> type) {
+    return type;
+  }
+
+  static <T> void check(List<Integer> xs, List<Double> ys, List<? super Number> sink, Class<? extends T> token) {
+    List<Number> left = combine(xs, ys);
+    List<Number> right = combine(ys, xs);
+    transfer(sink, 42);
+    long wide = transform(() -> 1);
+    Class<? extends T> result = narrow(token);
+  }
+}
