@@ -261,27 +261,6 @@ priv fn merge_abstracts(mut symbols: Symbols, mut path: classpath.ClassPath, sit
     .None
 }
 
-// Types.intersect: keep the broadest exceptions covered by both lists.
-priv fn intersect_thrown(mut symbols: Symbols, mut path: classpath.ClassPath, left: [Type], right: [Type]) -> Vec<Type>
-    needs { std.sys.Fs } fails { classpath.Error } {
-    let result: Vec<Type> = []
-    for i in 0..left.len() + right.len() {
-        let ty = if i < left.len() { left[i] } else { right[i - left.len()] }
-        let other = if i < left.len() { right } else { left }
-        if !covered(mut symbols, mut path, ty, other)? || covered(mut symbols, mut path, ty, result)? { continue }
-        let keep = 0u64
-        for j in 0..result.len() {
-            if !convertible(mut symbols, mut path, result[j], ty)? {
-                result[keep] = result[j]
-                keep += 1
-            }
-        }
-        result.truncate(keep)
-        result.push(ty)
-    }
-    result
-}
-
 // Attr.setFunctionalInfo checks that a class implementing the ground
 // function descriptor could override every inherited throws clause.
 priv fn check_function(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, env: Env,

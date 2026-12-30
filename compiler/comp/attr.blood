@@ -39,7 +39,6 @@ priv struct Local {
     priv ty: Type
     priv index: u16
     priv finality: Finality = .Mutable
-    priv assigned: bool = false
     priv value: Option<Constant> = .None
     priv inferring: bool = false
 }
@@ -65,7 +64,6 @@ priv struct Env {
     priv pending_calls: Vec<u64> = []
     priv declarations: [ClassDecl] = []
     priv thrown: Vec<Thrown> = []
-    priv regions: Vec<ExceptionRegion> = []
     priv breakable: bool = false
     priv continuable: bool = false
     priv has_break: bool = false
@@ -490,10 +488,6 @@ priv fn attr_assign(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let expr = expression(trees, id)
     let original = expression(trees, left)
     check_writable(mut trees, mut log, symbols.names, env, original)
-    if expression(trees, left).kind is .Ident(name) && env.locals.index_of_opt(name) is .Some(index) {
-        let locals = env.locals.values_view_mut()
-        locals[index].assigned = true
-    }
     let stable = if op == .Assign { StableAddress {} } else { stable_address(trees, env, left) }
     let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, left, if op == .Assign { .Store } else { .Update })?
     let destination = expression(trees, left).kind
@@ -1212,14 +1206,15 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     }
     if !stopped.is_empty() { check_initializers(mut trees.liveness, decl, stopped) }
     for shared in [true, false] {
-        for (is_static, thrown) in initializers {
-            if is_static != shared { continue }
-            if shared { check_thrown(mut symbols, mut path, mut trees.exceptions, [], thrown)? }
-            else { check_thrown(mut symbols, mut path, mut trees.exceptions, constructors, thrown)? }
+        for i in 0..initializers.len() {
+            if initializers[i].0 != shared { continue }
+            let sites = std.mem.take(mut initializers[i].1)
+            let declared = if shared { [] } else { constructors.clone() }
+            trees.exceptions.push(ExceptionCheck { sites: move sites, methods: move declared })
         }
     }
-    for (id, thrown) in methods {
-        check_thrown(mut symbols, mut path, mut trees.exceptions, [id], thrown, decl.methods[id.index].pos == decl.pos)?
+    for (id, thrown) in move methods {
+        trees.exceptions.push(ExceptionCheck { sites: move thrown, methods: [id], implicit: decl.methods[id.index].pos == decl.pos })
     }
     check_constructors(mut log, symbols, trees, decl)
     if decl.flags & ANNOTATION != 0 { check_annotation_cycle(mut symbols, mut log, decl) }
@@ -1375,10 +1370,12 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
             .Switch(index) => live = attr_switch(mut symbols, mut path, mut trees, mut log, mut env, index, false)?
             .Try(index) => live = attr_try(mut symbols, mut path, mut trees, mut log, mut env, index, stmt.pos)?
             .Throw(id) => {
-                let origin: ThrowOrigin = if expression(trees, id).kind is .Ident(name) && env.locals.lookup(name) is .Some(local) {
-                    .Variable(local.pos)
-                } else { .Expression }
+                let source = expression(trees, id)
                 let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)?
+                let origin: ThrowOrigin = if source.kind is .Ident(name) && env.locals.lookup(name) is .Some(local) {
+                    .Variable(local.pos)
+                } else if trees.flow_reads.lookup(source.pos) is .Some(pos) { .Variable(pos) }
+                else { .Expression }
                 if ty != ERROR && ty.base != .Null {
                     let throwable = Type { base: .Class(symbols.names.intern("java/lang/Throwable")) }
                     if convertible(mut symbols, mut path, ty, throwable)? {

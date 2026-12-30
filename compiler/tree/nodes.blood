@@ -432,7 +432,8 @@ priv struct Trees {
     priv capture_sequence: u64 = 0
     priv pending_calls: Vec<CaptureCall> = []
     priv pending_lambdas: Vec<Option<PendingLambda>> = []
-    priv exceptions: Diagnostics = Diagnostics {}
+    priv exception_regions: Vec<ExceptionRegion> = []
+    priv exceptions: Vec<ExceptionCheck> = []
     priv liveness: Diagnostics = Diagnostics {}
     priv lambdas: Vec<Lambda> = []
     priv checked_lambdas: Map<u32, CheckedLambda> = Map.new()

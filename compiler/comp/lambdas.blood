@@ -185,7 +185,9 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             problems.push(FunctionFailure { pos: failure.pos, kind: .Result(.Return, failure) })
         }
     }
-    if !recovery { check_thrown(mut symbols, mut path, mut trees.exceptions, [], checked.thrown, false, method.thrown)? }
+    if !recovery && !checked.thrown.is_empty() {
+        trees.exceptions.push(ExceptionCheck { sites: std.mem.take(mut checked.thrown), allowed: method.thrown.clone() })
+    }
     if !problems.is_empty() { return error }
     // Flow sees the checked source body even when Lower discards the
     // enclosing branch before LambdaToMethod creates its factory.

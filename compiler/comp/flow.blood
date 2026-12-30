@@ -174,7 +174,9 @@ priv fn Flow.write(mut f: Flow, mut log: Diagnostics, pos: Position, i: u64) {
         f.loop_writes.push((i, pos, f.loop_depth))
     }
     if v.finality is .Mutable {
-        if !f.trees.captures.is_empty() && !f.state[i].unassigned() { let _ = f.facts.reassigned.insert(v.pos) }
+        if !f.state[i].unassigned() && (!f.trees.captures.is_empty() || !f.trees.exception_regions.is_empty()) {
+            let _ = f.facts.reassigned.insert(v.pos)
+        }
     } else if !f.state[i].unassigned() || v.finality is .Parameter | .MultiCatch {
         final_assignment(mut log, pos, f.names.text(v.name), v.finality)
     }
