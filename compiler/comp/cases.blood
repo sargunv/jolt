@@ -107,7 +107,7 @@ priv fn attr_case(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     log.error(pos, "pattern.dominated", "case label is dominated by a preceding case")
                 }
             } else if duplicate_local(symbols.nests, env, v.name) { duplicate_variable(mut log, symbols, env, v) }
-            else { env.locals.insert(v.name, Local { pos: v.pos, ty, index: p.slot, readonly: v.flags & FINAL != 0 }) }
+            else { env.locals.insert(v.name, Local { pos: v.pos, ty, index: p.slot, finality: finality(v) }) }
         }
         trees.switches[i].cases[j].patterns[k] = p
     }

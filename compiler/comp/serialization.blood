@@ -29,7 +29,7 @@ namespace jolt_compiler
 // A serialized lambda names its implementation across recompilations.
 // Include the generic signature, target method owner, assignment and
 // captured variables in the same order as LambdaToMethod.
-priv fn serialized_name(mut symbols: Symbols, env: Env, index: u64, base: Name, sam: MethodId, free: Map<FreeVariable, u16>,
+priv fn serialized_name(mut symbols: Symbols, env: Env, index: u64, base: Name, sam: MethodId, free: Map<FreeVariable, FreeSlot>,
     types: [Type], trees: Trees, args: Arguments, instance: bool) -> Name {
     let text = ""
     if env.initializing.is_none() {

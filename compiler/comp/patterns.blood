@@ -141,7 +141,7 @@ priv fn expose_patterns(mut env: Env, trees: Trees, id: ExprId, truth: bool) {
         let p = trees.patterns[index.to_u64()]
         let v = p.variable
         if !env.locals.contains(v.name) {
-            env.locals.insert(v.name, Local { pos: v.pos, ty: v.ty, index: p.slot, readonly: v.flags & FINAL != 0 })
+            env.locals.insert(v.name, Local { pos: v.pos, ty: v.ty, index: p.slot, finality: finality(v) })
         }
     }
 }

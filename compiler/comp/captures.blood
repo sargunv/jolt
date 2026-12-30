@@ -29,12 +29,18 @@ namespace jolt_compiler
 @derive(Copy, Eq, Hash)
 priv enum FreeVariable { Local(Name), Enclosing(Name), Receiver(ExprId) }
 
+@derive(Copy)
+priv struct FreeSlot {
+    priv offset: u16
+    priv pos: Position
+}
+
 // Capture the enclosing parameter just like a local, in order of first
 // use. It can be forwarded through any number of nested lambdas.
 priv fn lambda_capture(mut env: Env, source: FreeVariable, pos: Position, ty: Type) -> Expr {
-    let offset = env.free.lookup(source) ?? env.free_width
+    let offset = if env.free.lookup(source) is .Some(slot) { slot.offset } else { env.free_width }
     if offset == env.free_width {
-        env.free.insert(source, offset)
+        env.free.insert(source, FreeSlot { offset, pos })
         env.free_width += slots(ty)
     }
     Expr { pos, ty, kind: .CaptureParam(offset) }
@@ -70,7 +76,7 @@ priv fn duplicate_local(nests: Nests, env: Env, name: Name) -> bool {
 
 // Free variables are recorded in first-use order. A nested class that
 // allocates another local class may itself need to carry its captures.
-priv fn captured_local(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env, name: Name, pos: Position, direct: bool = false) -> Option<Expr> {
+priv fn captured_local(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env, name: Name, pos: Position, direct: Option<Use> = .None) -> Option<Expr> {
     let scopes = symbols.nests.scopes
     let blocked = env.is_static && !env.lambda
     for i in 0..scopes.len() {
@@ -85,8 +91,22 @@ priv fn captured_local(mut symbols: Symbols, mut trees: Trees, mut log: Diagnost
             log.error(pos, "non-static.cant.be.ref", "non-static variable $text referenced from a static context", "kindname.variable, $text")
             return .Some(Expr { pos, kind: .Error })
         }
-        if direct { record_capture(mut trees, local.pos, pos, if env.lambda { .Lambda } else { .Class }) }
         let ty = local.ty
+        if direct is .Some(usage) {
+            let write = usage is .Store | .Update
+            let site: CaptureSite = if usage == .Resource { .Resource } else if env.lambda { .Lambda } else { .Class }
+            let access: CaptureAccess = if write { .Write } else { .Read(local.pos) }
+            trees.captures.push(CaptureUse { pos, name, site, access })
+            // A captured store is always illegal. It creates no read of the
+            // enclosing variable and must never become a synthetic field store.
+            if write {
+                if local.finality is .Initialized {
+                    let text = symbols.names.text(name)
+                    log.error(pos, "cant.assign.val.to.var", "cannot assign a value to final variable $text", "final, $text")
+                }
+                return .Some(Expr { pos, ty, kind: .CapturedTarget(name, local.finality) })
+            }
+        }
         if local.value is .Some(value) { return .Some(Expr { pos, ty, kind: .Literal(value) }) }
         if env.lambda {
             return .Some(lambda_capture(mut env, .Local(name), pos, ty))
@@ -146,19 +166,4 @@ priv fn forward_captures(mut trees: Trees, pos: Position, captures: [Capture], a
         trees.arguments.push(arg)
     }
     Arguments { start, end: trees.arguments.len().to_u32() }
-}
-
-// Flow can find an assignment after the capture, or on another branch.
-// Retain the source use, excluding synthesized arguments that relay it.
-priv fn record_capture(mut trees: Trees, declaration: Position, pos: Position, site: CaptureSite) {
-    if trees.captured.index_of_opt(declaration) is .Some(index) {
-        let uses = trees.captured.values_view_mut()
-        uses[index].push((pos, site))
-    } else { trees.captured.insert(declaration, [(pos, site)]) }
-}
-
-priv fn capture_error(mut log: Diagnostics, names: Names, pos: Position, name: Name, site: CaptureSite) {
-    let text = names.text(name)
-    let kind = match site { .Lambda => "lambda", .Class => "inner.cls", .Guard => "guard" }
-    log.error(pos, "cant.ref.non.effectively.final.var", "captured variable $text must be final or effectively final", "$text, (compiler.misc.$kind)")
 }

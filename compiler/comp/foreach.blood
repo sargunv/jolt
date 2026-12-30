@@ -133,7 +133,7 @@ priv fn attr_foreach(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
     v.ty = target
     let base = env.locals.len()
     env.slot = index + slots(target)
-    env.locals.insert(v.name, Local { pos: v.pos, index, ty: target, readonly: v.flags & FINAL != 0 })
+    env.locals.insert(v.name, Local { pos: v.pos, index, ty: target, finality: finality(v) })
     let update = finish_block(mut trees, move steps, pos, pos)
     let _ = attr_loop_body(mut symbols, mut path, mut trees, mut log, mut env, loop_tree.body, update)?
     end_scope(mut env, slot, base)

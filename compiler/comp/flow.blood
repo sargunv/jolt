@@ -36,8 +36,7 @@ priv struct Tracked {
     priv binding: Option<(u16, Option<u64>)> = .None
     priv pos: Position
     priv name: Name
-    priv is_final: bool
-    priv parameter: bool = false
+    priv finality: Finality
     priv reported: bool = false
     priv last_write: u64 = 0
 }
@@ -60,10 +59,11 @@ priv struct Exits {
 priv struct Flow {
     priv conditional_yield: bool = false
     priv writes: u64 = 0
+    priv reassigned: Set<Position> = Set.new()
     priv exits: Exits = Exits {}
     priv trees: view Trees
     priv names: view Names
-    priv owner: Name
+    priv decl: view ClassDecl
     priv fields: Map<Name, u64> = Map.new()
     priv locals: Map<u16, u64> = Map.new()
     priv variables: Vec<Tracked> = []
@@ -72,17 +72,17 @@ priv struct Flow {
     priv loop_writes: Vec<(u64, Position)> = []
 }
 
-priv fn Flow.track(mut f: Flow, v: Parameter, assigned: bool, parameter: bool = false) -> u64 {
+priv fn Flow.track(mut f: Flow, v: Parameter, assigned: bool, kind: Finality = .Blank) -> u64 {
     let index = f.variables.len()
-    f.variables.push(Tracked { pos: v.pos, name: v.name, is_final: v.flags & FINAL != 0, parameter })
+    f.variables.push(Tracked { pos: v.pos, name: v.name, finality: finality(v, kind) })
     f.state.push(if assigned { .Assigned } else { .Unassigned })
     index
 }
 
 // A declaration is in scope in its own initializer. Temporaries such as
 // a catch parameter inside a switch expression can reuse its lexical slot.
-priv fn Flow.bind_local(mut f: Flow, slot: u16, v: Parameter, assigned: bool, parameter: bool = false) {
-    let index = f.track(v, assigned, parameter)
+priv fn Flow.bind_local(mut f: Flow, slot: u16, v: Parameter, assigned: bool, kind: Finality = .Blank) {
+    let index = f.track(v, assigned, kind)
     let previous = f.locals.lookup(slot)
     f.variables[index].binding = .Some((slot, previous))
     f.locals.insert(slot, index)
@@ -107,22 +107,14 @@ priv fn Flow.read(mut f: Flow, mut log: Diagnostics, pos: Position, i: u64) {
 
 priv fn Flow.write(mut f: Flow, mut log: Diagnostics, pos: Position, i: u64) {
     let v = f.variables[i]
-    if i < f.loop_base && v.is_final && f.state[i] == .Unassigned {
+    if i < f.loop_base && f.state[i] == .Unassigned {
         f.loop_writes.push((i, pos))
     }
     if f.state[i] == .Dead { f.state[i] = .Assigned; return }
-    if v.is_final {
-        let name = f.names.text(v.name)
-        if v.parameter {
-            log.error(pos, "final.parameter.may.not.be.assigned", "final parameter $name may not be assigned", name.to_owned())
-        } else if f.state[i] != .Unassigned {
-            log.error(pos, "var.might.already.be.assigned", "variable $name might already have been assigned", name.to_owned())
-        }
-    }
-    if !v.is_final && !v.reported && (f.state[i] != .Unassigned || i < f.loop_base) &&
-        f.trees.captured.get_view(v.pos) is .Some(uses) {
-        for (at, site) in uses { capture_error(mut log, f.names, at, v.name, site) }
-        f.variables[i].reported = true
+    if v.finality is .Mutable {
+        if !f.trees.captures.is_empty() && f.state[i] != .Unassigned { let _ = f.reassigned.insert(v.pos) }
+    } else if f.state[i] != .Unassigned || v.finality is .Parameter | .MultiCatch {
+        final_assignment(mut log, pos, f.names.text(v.name), v.finality)
     }
     f.writes += 1
     f.variables[i].last_write = f.writes
@@ -155,7 +147,7 @@ priv fn join_assignments(mut state: Vec<Assignment>, other: [Assignment]) {
 priv fn Flow.variable(f: Flow, expr: Expr) -> Option<u64> {
     match expr.kind {
         .Local(index) => f.locals.lookup(index)
-        .Field(target, member) if member.owner == f.owner => {
+        .Field(target, member) if member.owner == f.decl.binary => {
             if target is .Some(id) && !(expression(f.trees, id).kind is .Local(0) | .Type(_)) { return .None }
             f.fields.lookup(member.name)
         }
@@ -220,6 +212,33 @@ priv fn Flow.expr(mut f: Flow, mut log: Diagnostics, id: ExprId) {
     f.leave(base)
 }
 
+// Analyze lambda bodies at the source expression. Their synthetic
+// methods have a separate local namespace and no enclosing jump targets.
+priv fn Flow.lambda_body(mut f: Flow, mut log: Diagnostics, index: u64) {
+    let reassigned = std.mem.replace(mut f.reassigned, Set.new())
+    let method = f.decl.methods[index]
+    let .Some(body) = method.body else { f.reassigned = move reassigned; return }
+    let inner = Flow { names: f.names, trees: f.trees, decl: f.decl, reassigned: move reassigned }
+    let slot = 1u16
+    for param in method.params {
+        inner.bind_local(slot, param, true, .Parameter)
+        slot += slots(param.ty)
+    }
+    let _ = inner.block(mut log, body)
+    f.reassigned = move inner.reassigned
+}
+
+priv fn Flow.store(mut f: Flow, mut log: Diagnostics, dest: Expr) {
+    if f.variable(dest) is .Some(i) {
+        f.write(mut log, dest.pos, i)
+    } else if dest.kind is .CapturedTarget(name, kind) && !(kind is .Mutable) {
+        final_assignment(mut log, dest.pos, f.names.text(name), kind)
+    } else if dest.kind is .Field(_, field) && field.flags & FINAL != 0 {
+        let name = f.names.text(field.name)
+        log.error(dest.pos, "cant.assign.val.to.var", "cannot assign a value to final variable $name", "final, $name")
+    }
+}
+
 priv fn Flow.value(mut f: Flow, mut log: Diagnostics, id: ExprId) {
     let e = expression(f.trees, id)
     match e.kind {
@@ -235,6 +254,9 @@ priv fn Flow.value(mut f: Flow, mut log: Diagnostics, id: ExprId) {
             for i in args.start..args.end {
                 let arg = f.trees.arguments[i.to_u64()]
                 f.expr(mut log, arg)
+            }
+            if e.kind is .Closure(index, _) && f.trees.closures[index.to_u64()].method is .Some(method) {
+                f.lambda_body(mut log, method)
             }
         }
         .Index(array, index) | .Concat(array, index) => {
@@ -272,17 +294,12 @@ priv fn Flow.value(mut f: Flow, mut log: Diagnostics, id: ExprId) {
             if dest.kind is .Field(.Some(target), _) { f.expr(mut log, target) }
             if dest.kind is .Index(_, _) { f.expr(mut log, left) }
             f.expr(mut log, right)
-            if f.variable(dest) is .Some(i) {
-                f.write(mut log, dest.pos, i)
-            } else if dest.kind is .Field(_, field) && field.flags & FINAL != 0 {
-                let name = f.names.text(field.name)
-                log.error(dest.pos, "cant.assign.val.to.var", "cannot assign a value to final variable $name", "final, $name")
-            }
+            f.store(mut log, dest)
         }
         .Update(value, _, _) => {
             f.expr(mut log, value)
             let dest = expression(f.trees, value)
-            if f.variable(dest) is .Some(i) { f.write(mut log, dest.pos, i) }
+            f.store(mut log, dest)
         }
         .Invoke(target, _, args) => {
             if target is .Some(receiver) { f.expr(mut log, receiver) }
@@ -296,7 +313,7 @@ priv fn Flow.value(mut f: Flow, mut log: Diagnostics, id: ExprId) {
                 let arg = f.trees.arguments[i.to_u64()]
                 f.expr(mut log, arg)
             }
-            if e.ty == VOID && ctor.owner == f.owner {
+            if e.ty == VOID && ctor.owner == f.decl.binary {
                 for i in 0..f.fields.len() { f.write(mut log, e.pos, i) }
             }
         }
@@ -391,6 +408,10 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
                     for j in writes..f.loop_writes.len() {
                         let (index, pos) = f.loop_writes[j]
                         if index >= f.loop_base || f.state[index] is .Dead | .Unassigned || f.variables[index].reported { continue }
+                        if f.variables[index].finality is .Mutable {
+                            let _ = f.reassigned.insert(f.variables[index].pos)
+                            continue
+                        }
                         let name = f.names.text(f.variables[index].name)
                         log.error(pos, "var.might.be.assigned.in.loop", "variable $name might be assigned in loop", name.to_owned())
                         f.variables[index].reported = true
@@ -425,7 +446,7 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
     abrupt
 }
 
-priv fn flow(mut log: Diagnostics, symbols: Symbols, trees: Trees, decl: ClassDecl, class: ClassSymbol) {
+priv fn flow(mut log: Diagnostics, mut reassigned: Set<Position>, symbols: Symbols, trees: Trees, decl: ClassDecl, class: ClassSymbol) {
     let names = symbols.names
     let has_static_init = !decl.methods.is_empty() && names.text(decl.methods[decl.methods.len() - 1].name) == "<clinit>"
     if !has_static_init {
@@ -442,7 +463,8 @@ priv fn flow(mut log: Diagnostics, symbols: Symbols, trees: Trees, decl: ClassDe
         let i = if !has_static_init { step } else if step == 0 { decl.methods.len() - 1 } else { step - 1 }
         let method = decl.methods[i]
         let .Some(body) = method.body else { continue }
-        let f = Flow { names, trees, owner: decl.binary }
+        if class.methods[i].lambda_captures.is_some() { continue }
+        let f = Flow { names, trees, decl, reassigned: std.mem.replace(mut reassigned, Set.new()) }
         let ctor = names.text(method.name) == "<init>"
         let shared = names.text(method.name) == "<clinit>"
         if ctor || shared {
@@ -454,14 +476,15 @@ priv fn flow(mut log: Diagnostics, symbols: Symbols, trees: Trees, decl: ClassDe
                 f.fields.insert(v.name, index)
             }
         }
-        let slot: u16 = if class.methods[i].lambda_captures.is_some() { 1 } else if method.flags & STATIC != 0 { 0 } else if ctor && decl.flags & ENUM != 0 { 3 } else if ctor && enclosing_type(symbols.nests, decl.binary).is_some() { 2 } else { 1 }
+        let slot: u16 = if method.flags & STATIC != 0 { 0 } else if ctor && decl.flags & ENUM != 0 { 3 } else if ctor && enclosing_type(symbols.nests, decl.binary).is_some() { 2 } else { 1 }
         for p in method.params {
-            f.bind_local(slot, p, true, true)
+            f.bind_local(slot, p, true, .Parameter)
             slot += slots(p.ty)
         }
         if !f.block(mut log, body) {
             f.check_exit(mut log, if shared { .None } else { .Some(body.end) }, ctor && method.pos == decl.pos)
         }
+        reassigned = move f.reassigned
         for (pos, state) in f.exits.returns {
             for j in 0..state.len() {
                 if state[j] == .Assigned { continue }
@@ -568,7 +591,7 @@ priv fn Flow.try_flow(mut f: Flow, mut log: Diagnostics, i: u64) -> bool {
         let slot = f.trees.tries[i].catches[j].slot
         if j != 0 { f.state = catch_entry.clone() }
         let var = f.variables.len()
-        f.bind_local(slot, param, true)
+        f.bind_local(slot, param, true, if f.trees.tries[i].catches[j].alternatives.len() > 1 { .MultiCatch } else { .Parameter })
         let stops = f.block(mut log, handler)
         f.leave(var)
         if !stops { exits.push(f.state.clone()) }
@@ -616,4 +639,37 @@ priv fn Flow.join_label(mut f: Flow, name: Name, step: bool, falls: bool) -> boo
         live = true
     }
     live
+}
+
+priv fn final_assignment(mut log: Diagnostics, pos: Position, name: view str, kind: Finality) {
+    match kind {
+        .Parameter => log.error(pos, "final.parameter.may.not.be.assigned", "final parameter $name may not be assigned", name.to_owned())
+        .MultiCatch => log.error(pos, "multicatch.parameter.may.not.be.assigned", "multi-catch parameter $name may not be assigned", name.to_owned())
+        _ => log.error(pos, "var.might.already.be.assigned", "variable $name might already have been assigned", name.to_owned())
+    }
+}
+
+// Visit source uses in attribution order. Lowering combines repeated
+// references into a single argument and can reverse the order of lambdas.
+// Assignment checks precede the effectively-final pass (JLS 4.12.4).
+priv fn check_captures(mut log: Diagnostics, names: Names, uses: [CaptureUse], reassigned: Set<Position>) {
+    for item in uses {
+        if item.access is .Read(declaration) && !reassigned.contains(declaration) { continue }
+        let pos = item.pos
+        let text = names.text(item.name)
+        let kind = match item.site {
+            .Resource => {
+                log.error(pos, "try.with.resources.expr.effectively.final.var", "resource $text must be final or effectively final", text.to_owned())
+                continue
+            }
+            .Guard if item.access is .Write => {
+                log.error(pos, "cannot.assign.not.declared.guard", "cannot assign to $text in a guard", text.to_owned())
+                continue
+            }
+            .Guard => "guard"
+            .Class => "inner.cls"
+            .Lambda => "lambda"
+        }
+        log.error(pos, "cant.ref.non.effectively.final.var", "captured variable $text must be final or effectively final", "$text, (compiler.misc.$kind)")
+    }
 }

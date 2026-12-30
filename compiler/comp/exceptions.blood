@@ -127,14 +127,14 @@ priv fn check_catch(mut symbols: Symbols, mut path: classpath.ClassPath, mut log
 }
 
 priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut env: Env, index: u32) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    mut env: Env, index: u32, pos: Position) -> bool needs { std.sys.Fs } fails { classpath.Error } {
     let i = index.to_u64()
     let body = trees.tries[i].body
     if trees.tries[i].monitor is .Some(monitor) {
         let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, monitor)?
         if ty != ERROR && !reference(ty) {
-            let object = Type { base: .Class(symbols.names.intern("java/lang/Object")) }
-            assign(mut trees, mut log, mut symbols, mut path, monitor, object)?
+            let text = type_text(symbols, ty)
+            log.error(pos, "type.found.req", "synchronized expression must have reference type", "$text, (compiler.misc.type.req.ref)")
         }
         if env.slot == std.u16.MAX { log.error(body.end, "limit.locals", "too many local variables"); return false }
         env.slot += 1
@@ -191,7 +191,7 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
         }
         if env.slot == std.u16.MAX { log.error(pos, "limit.locals", "too many local variables"); break }
         trees.tries[i].catches[j].slot = env.slot
-        env.locals.insert(param.name, Local { pos: param.pos, ty: common, index: env.slot, readonly: param.flags & FINAL != 0 })
+        env.locals.insert(param.name, Local { pos: param.pos, ty: common, index: env.slot, finality: finality(param, if alternatives_count > 1 { .MultiCatch } else { .Parameter }) })
         env.slot += 1
         let handler = trees.tries[i].catches[j].body
         abrupt = attr_block(mut symbols, mut path, mut trees, mut log, mut env, handler)? && abrupt

@@ -58,7 +58,7 @@ priv struct CheckedLambda {
     priv returns: Vec<ExprId>
     priv body: Block
     priv thrown: Vec<Thrown>
-    priv free: Map<FreeVariable, u16>
+    priv free: Map<FreeVariable, FreeSlot>
     priv instance: bool
     priv problem: Option<FunctionFailure>
 }
@@ -98,7 +98,7 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
         param.ty = ty
         if duplicate_local(symbols.nests, env, param.name) { duplicate_variable(mut log, symbols, env, param) }
         params.push(param)
-        env.locals.insert(param.name, Local { pos: param.pos, ty, index: env.slot })
+        env.locals.insert(param.name, Local { pos: param.pos, ty, index: env.slot, finality: finality(param, .Parameter) })
         env.slot += slots(ty)
     }
     let form = lambda.body
@@ -227,7 +227,9 @@ priv fn finish_lambda(mut symbols: Symbols, mut trees: Trees, mut log: Diagnosti
         trees.arguments.push(id)
         captured.push(ty)
     }
-    for free in free_vars.keys_view() {
+    for i in 0..free_vars.len() {
+        let free = free_vars.keys_view()[i]
+        let at = free_vars.values_view()[i].pos
         let value = match free {
             .Receiver(id) => expression(trees, id)
             .Enclosing(outer) => {
@@ -236,8 +238,8 @@ priv fn finish_lambda(mut symbols: Symbols, mut trees: Trees, mut log: Diagnosti
                 else { Expr { pos, ty, kind: .Local(1) } }
             }
             .Local(name) => {
-                if enclosing.locals.lookup(name) is .Some(local) { Expr { pos, ty: local.ty, kind: .Local(local.index) } }
-                else if captured_local(mut symbols, mut trees, mut log, mut enclosing, name, pos) is .Some(value) { value }
+                if enclosing.locals.lookup(name) is .Some(local) { Expr { pos: at, ty: local.ty, kind: .Local(local.index) } }
+                else if captured_local(mut symbols, mut trees, mut log, mut enclosing, name, at) is .Some(value) { value }
                 else { return error }
             }
         }
@@ -316,6 +318,7 @@ priv fn lower_lambdas(mut symbols: Symbols, mut trees: Trees, mut decl: ClassDec
     }
     pending.sort_by_key { method => (method.end, method.closure) }
     while (try pending.pop()).ok() is .Some(method) {
+        trees.closures[method.closure.to_u64()].method = .Some(decl.methods.len())
         decl.methods.push(move method.declaration)
         classes[index].methods.push(move method.symbol)
     }

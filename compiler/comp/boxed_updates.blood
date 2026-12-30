@@ -38,7 +38,7 @@ priv fn stable_rval(trees: Trees, env: Env, names: Names, id: ExprId) -> bool {
     match expression(trees, id).kind {
         .Literal(_) | .Null | .This | .Super(_) => true
         .Select(_, name) => names.text(name) == "this"
-        .Ident(name) => env.locals.get_view(name) is .Some(local) && local.readonly
+        .Ident(name) => env.locals.get_view(name) is .Some(local) && local.finality is .Initialized
         _ => false
     }
 }

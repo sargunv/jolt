@@ -47,8 +47,15 @@ priv fn attr_resources(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         let .Some(init) = var.init else { continue }
         let v = var.variable
         let named = v.flags & SYNTHETIC == 0
-        let nonnull = expression(trees, init).kind is .Constructor(.New(_, _, _), _)
-        let ty = if v.inferred { infer_local(mut symbols, mut path, mut trees, mut log, mut env, var)? } else {
+        let resource = expression(trees, init)
+        let nonnull = resource.kind is .Constructor(.New(_, _, _), _)
+        let ty = if !named {
+            let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, init, .Resource)?
+            if expression(trees, init).kind is .Field(_, field) && field.flags & FINAL == 0 {
+                trees.captures.push(CaptureUse { pos: resource.pos, name: field.name, site: .Resource, access: .NonFinalField })
+            }
+            project_type(mut symbols, ty)
+        } else if v.inferred { infer_local(mut symbols, mut path, mut trees, mut log, mut env, var)? } else {
             let t = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, v.ty, Position { file: v.pos.file, offset: v.type_offset })?
             attr_init(mut symbols, mut path, mut trees, mut log, mut env, init, t)?
             t
@@ -68,7 +75,7 @@ priv fn attr_resources(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         env.slot += 1
         if named {
             if env.locals.contains(v.name) { duplicate_variable(mut log, symbols, env, v); continue }
-            env.locals.insert(v.name, Local { pos: v.pos, ty, index: slot, readonly: true })
+            env.locals.insert(v.name, Local { pos: v.pos, ty, index: slot, finality: .Initialized })
         }
         for exception in method.thrown {
             exceptions.push(Thrown { ty: exception, pos: v.pos, resource: if named { .Some(v.name) } else { .None } })

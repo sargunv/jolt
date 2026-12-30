@@ -219,6 +219,7 @@ priv enum ExprKind {
     Type(Name)
     Local(u16)
     CaptureParam(u16)
+    CapturedTarget(Name, Finality)
     Field(Option<ExprId>, Member)
     Invoke(Option<ExprId>, Member, Arguments)
     Error
@@ -311,6 +312,7 @@ priv struct Implementation {
 }
 
 priv struct Closure {
+    priv method: Option<u64> = .None
     priv bridges: Vec<Name> = []
     priv markers: Vec<Name> = []
     priv serializable: bool = false
@@ -350,7 +352,18 @@ priv struct PatternScope {
 }
 
 @derive(Copy)
-priv enum CaptureSite { Lambda, Class, Guard }
+priv enum CaptureSite { Lambda, Class, Guard, Resource }
+
+@derive(Copy)
+priv enum CaptureAccess { Read(Position), Write, NonFinalField }
+
+@derive(Copy)
+priv struct CaptureUse {
+    priv pos: Position
+    priv name: Name
+    priv site: CaptureSite
+    priv access: CaptureAccess
+}
 
 priv struct Trees {
     priv records: Vec<RecordPattern> = []
@@ -367,7 +380,8 @@ priv struct Trees {
     priv annotations: Annotations = Annotations {}
     priv partial_calls: Map<ExprId, ArgumentKind> = Map.new()
     priv witnesses: Map<ExprId, Vec<Type>> = Map.new()
-    priv captured: Map<Position, Vec<(Position, CaptureSite)>> = Map.new()
+    priv captures: Vec<CaptureUse> = []
+    priv missing_returns: Vec<Position> = []
     priv lambdas: Vec<Lambda> = []
     priv checked_lambdas: Map<u32, CheckedLambda> = Map.new()
     priv closures: Vec<Closure> = []
