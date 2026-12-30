@@ -932,7 +932,10 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
             let ctor = names.text(method.name) == "<init>"
             let outer: Option<Name> = if ctor { enclosing_type(nests, decl.binary) } else { .None }
             let captures: [Capture] = class.captures[0..if ctor { class.captures.len() } else { 0 }]
-            let code = method_code(mut pool, mut names, trees, decl.binary, method, body, outer, captures, ctor && decl.flags & ENUM != 0)?
+            let code = method_code(mut pool, mut names, trees, decl.binary, method, body, outer, captures, ctor && decl.flags & ENUM != 0) catch {
+                Limit.Code | Limit.Stack => fail .MethodCode(declaration.pos)
+                error => fail error
+            }
             code_annotations(mut code, mut info.methods[i], trees.annotations)
             info.methods[i].code = .Some(move code)
         }

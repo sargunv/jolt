@@ -429,11 +429,19 @@ priv fn parse_unit(mut ctx: Context, file: u32, source: Source) {
     }
 }
 
-priv fn Parser.dimensions(p: Parser, mut log: Diagnostics, ty: Type, item: jolt.Element) -> Type {
+// Gen.checkDimension reports an oversized declaration at its symbol.
+// A JVM array rank fits in one byte, so check it before narrowing.
+priv fn Parser.declared_type(p: Parser, mut ctx: Context, item: jolt.Element, pos: Position) -> Type {
+    if p.tree.kind(item) != .ArrayType { return p.ty(mut ctx, item) }
+    let base = p.ty(mut ctx, p.tree.child(item, .ElementType))
+    p.dimensions(mut ctx.log, base, item, pos)
+}
+
+priv fn Parser.dimensions(p: Parser, mut log: Diagnostics, ty: Type, item: jolt.Element, pos: Position) -> Type {
     let (start, end) = p.tree.bounds(p.tree.child(item, .Dimensions))
     let rank = end - start + ty.rank.to_u64()
     if rank > 255 {
-        log.error(p.position(item), "limit.dimensions", "array type has too many dimensions")
+        log.error(pos, "limit.dimensions", "array type has too many dimensions")
         return ERROR
     }
     Type { base: ty.base, rank: rank.to_u8(), form: ty.form }
@@ -551,7 +559,7 @@ priv fn Parser.ty(p: Parser, mut ctx: Context, item: jolt.Element, at: Option<Po
         }
         .ArrayType => {
             let element = p.ty(mut ctx, t.child(item, .ElementType), at, annotated)
-            return p.dimensions(mut ctx.log, element, item)
+            return p.dimensions(mut ctx.log, element, item, p.position(item))
         }
         _ => {
             p.unsupported(mut ctx.log, item)
@@ -609,7 +617,7 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
                     let text = p.type_name(target, mut ctx.symbols.names)
                     p.named_type(mut ctx, target, text, 0)
                 }
-            let kind = ExprKind.ClassLiteral(p.dimensions(mut ctx.log, ty, item))
+            let kind = ExprKind.ClassLiteral(p.dimensions(mut ctx.log, ty, item, pos))
             return add_expr(mut ctx.trees, Expr { pos: p.position(t.child(item, .Dot)), kind })
         }
         .MethodReferenceExpression => {
@@ -785,8 +793,12 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
         .ArrayInitializer => .Array(.Elements, p.expr_list(mut ctx, t.child(item, .Values)), .None)
         .ArrayCreationExpression => {
             code_location(p, mut ctx, pos, .New, t.child(item, .Type), .Empty, item)
-            let element = p.ty(mut ctx, t.child(item, .Type))
-            let ty = p.dimensions(mut ctx.log, element, item)
+            let node = t.child(item, .Type)
+            let element = p.ty(mut ctx, node, .Some(pos))
+            if element.form != 0 && ctx.symbols.types.sites.get_view((pos, element.form)) is .Some(site) && site.diamond {
+                ctx.log.error(site.open, "cannot.create.array.with.diamond", "cannot create array with '<>'")
+            }
+            let ty = p.dimensions(mut ctx.log, element, item, pos)
             let init = t.child(item, .Initializer)
             let dimensions = t.child(item, .DimensionExpressions)
             let (a, b) = t.bounds(dimensions)
@@ -942,12 +954,12 @@ priv fn Parser.statement(p: Parser, mut ctx: Context, mut items: Vec<Statement>,
                 let ty = t.child(param, .Type)
                 let id = t.child(param, .Name)
                 let inferred = t.kind(ty) == .Identifier
-                let base = if inferred { ERROR } else { p.ty(mut ctx, ty) }
+                let base = if inferred { ERROR } else { p.declared_type(mut ctx, ty, p.position(id)) }
                 let variable = Parameter {
                     annotations: p.annotations(mut ctx, param),
                     pos: p.position(id), type_offset: p.type_position(ty).offset,
                     name: p.identifier(id, mut ctx.symbols.names), flags: p.modifiers(mut ctx.log, param),
-                    inferred, ty: p.dimensions(mut ctx.log, base, param)
+                    inferred, ty: p.dimensions(mut ctx.log, base, param, p.position(id))
                 }
                 let iterable = p.expr(mut ctx, t.child(form, .Iterable))
                 let body = p.block(mut ctx, t.child(form, .Body))
@@ -1034,7 +1046,7 @@ priv fn Parser.parameter(p: Parser, mut ctx: Context, param: jolt.Element, last:
             ctx.log.error(p.position(dims), "record.component.and.old.array.syntax", "a record component cannot have trailing brackets")
         }
     }
-    let ty = if inferred { ERROR } else { p.ty(mut ctx, node) }
+    let ty = if inferred { ERROR } else { p.declared_type(mut ctx, node, pos) }
     if !inferred { type_locations(p, mut ctx, pos, node, param) }
     if t.child(param, .Ellipsis) != .Empty {
         if !last { ctx.log.error(p.position(id), "varargs.must.be.last", "varargs parameter must be last") }
@@ -1048,7 +1060,7 @@ priv fn Parser.parameter(p: Parser, mut ctx: Context, param: jolt.Element, last:
         inferred
         name: p.identifier(id, mut ctx.symbols.names)
         flags: p.modifiers(mut ctx.log, param)
-        ty: p.dimensions(mut ctx.log, ty, param)
+        ty: p.dimensions(mut ctx.log, ty, param, pos)
     }
 }
 
@@ -1073,6 +1085,11 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
         name
         flags
         result: VOID
+    }
+    if !constructor {
+        let result = p.declared_type(mut ctx, result_node, method.pos)
+        type_locations(p, mut ctx, method.pos, result_node, item)
+        method.result = p.dimensions(mut ctx.log, result, item, method.pos)
     }
     let (start, end) = t.bounds(t.child(item, .Parameters))
     for i in start..end {
@@ -1100,11 +1117,6 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
         }
         method.params.push(p.parameter(mut ctx, param, i + 1 == end))
         method.varargs = t.child(param, .Ellipsis) != .Empty
-    }
-    if !constructor {
-        let result = p.ty(mut ctx, result_node)
-        type_locations(p, mut ctx, method.pos, result_node, item)
-        method.result = p.dimensions(mut ctx.log, result, item)
     }
     if element && t.child(item, .Default) != .Empty {
         method.default_value = .Some(p.annotation_value(mut ctx, t.child(t.child(item, .Default), .Value)))
@@ -1136,9 +1148,12 @@ priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut va
     let annotations = p.annotations(mut ctx, item)
     let type_node = t.child(item, .Type)
     let inferred = t.kind(type_node) == .Identifier
-    let ty = if inferred { ERROR } else { p.ty(mut ctx, type_node) }
-    if !inferred { type_locations(p, mut ctx, p.type_position(type_node), type_node) }
     let (start, end) = t.bounds(t.child(item, .Declarators))
+    let ty = if inferred || start == end { ERROR } else {
+        let pos = p.position(t.child(t.slots[start].child, .Name))
+        p.declared_type(mut ctx, type_node, pos)
+    }
+    if !inferred { type_locations(p, mut ctx, p.type_position(type_node), type_node) }
     if inferred && end > start + 1 {
         ctx.log.error(p.position(type_node), "restricted.type.not.allowed.compound", "var is not allowed in a compound declaration", "var")
     }
@@ -1165,7 +1180,7 @@ priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut va
             pos: p.position(token)
             name: p.identifier(token, mut ctx.symbols.names)
             flags
-            ty: p.dimensions(mut ctx.log, ty, var)
+            ty: p.dimensions(mut ctx.log, ty, var, p.position(token))
         }
         let value = t.child(t.child(var, .Initializer), .Value)
         let init: Option<ExprId> = if value == .Empty { .None } else { .Some(p.expr(mut ctx, value)) }
@@ -1418,7 +1433,7 @@ priv fn Parser.try_tree(p: Parser, mut ctx: Context, item: jolt.Element) -> u32 
             name: p.identifier(token, mut ctx.symbols.names)
             pos: p.position(token)
             flags: p.modifiers(mut ctx.log, param) | if multi { FINAL } else { 0 }
-            type_offset: p.position(first).offset
+            type_offset: p.type_position(first).offset
             ty: p.ty(mut ctx, first)
         }
         let arm = Catch { pos: p.position(clause), parameter, body: p.block(mut ctx, t.child(clause, .Body)) }

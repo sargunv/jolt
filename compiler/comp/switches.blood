@@ -81,8 +81,13 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let covered: Set<Type> = Set.new()
     let records = RecordCoverage {}
     let abrupt = true
+    let mixed = false
     for j in 0..trees.switches[i].cases.len() {
         let at = trees.switches[i].cases[j].pos
+        if !mixed && trees.switches[i].cases[j].rule != trees.switches[i].cases[0].rule {
+            log.error(at, "switch.mixing.case.types", "different case kinds used in the switch")
+            mixed = true
+        }
         if trees.switches[i].cases[j].fallback {
             if total { log.error(at, "unconditional.pattern.and.default", "unconditional pattern and default label") }
             if fallback { log.error(at, "duplicate.default.label", "duplicate default label") }

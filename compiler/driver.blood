@@ -90,6 +90,7 @@ priv fn report_limit(mut log: Diagnostics, pos: Position, limit: Limit) {
         Limit.Pool => log.error(pos, "limit.pool", "too many constants")
         Limit.Utf8 => log.error(pos, "limit.string", "constant string too long")
         Limit.Members => log.error(pos, "limit.members", "too many members")
+        Limit.MethodCode(at) => log.error(at, "limit.code", "code too large")
         Limit.Code | Limit.Stack => log.error(pos, "limit.code", "code too large")
     }
 }

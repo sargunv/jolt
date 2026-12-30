@@ -707,6 +707,7 @@ priv fn parse_array_initializer(mut p: Parser) {
 
 priv fn parse_array_values(mut p: Parser) {
     let values = p.pending
+    if p.mode == .Compiler && p.at(.Comma) && p.nth(1) == .RBrace { p.bump() }
     let guard = std.u64.MAX
     while !at_expression_list_close(p, .RBrace) && p.advance_loop(mut guard) {
         if p.at(.LBrace) {

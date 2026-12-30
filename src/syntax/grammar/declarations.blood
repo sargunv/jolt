@@ -823,14 +823,13 @@ priv fn parse_constructor_invocation_primary_qualifier(mut p: Parser) {
 priv fn parse_enum_body_contents(mut p: Parser, type_name: Option<u64>) {
     if !p.at(.Semicolon) && !p.at(.RBrace) {
         let list = p.pending
-        // Unguarded: every further iteration first eats a `,`.
-        loop {
-            parse_enum_constant(mut p)
-            if !p.eat(.Comma)
-                || p.at(.Semicolon)
-                || p.at(.RBrace)
-            {
-                break
+        // JLS 8.9 permits a comma even when there are no constants.
+        if p.mode == .Compiler && p.at(.Comma) && p.nth(1) is .RBrace | .Semicolon {
+            p.bump()
+        } else {
+            loop {
+                parse_enum_constant(mut p)
+                if !p.eat(.Comma) || p.at(.Semicolon) || p.at(.RBrace) { break }
             }
         }
         p.reduce(list, .EnumConstantList)

@@ -167,11 +167,20 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
         for k in 0..trees.tries[i].catches[j].alternatives.len() {
             let item = trees.tries[i].catches[j].alternatives[k]
             check_locations(mut symbols, mut path, mut trees, mut log, mut env, item.pos)?
-            let ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, item.ty, item.pos)?
+            let at = if k == 0 { Position { file: param.pos.file, offset: param.type_offset } } else { item.pos }
+            let ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, item.ty, at)?
             if ty == ERROR { continue }
+            if type_variable(symbols.types, ty).is_some() {
+                let text = type_text(symbols, ty)
+                log.error(at, "type.found.req", "a catch parameter requires a class",
+                    "(compiler.misc.type.parameter: $text), (compiler.misc.type.req.class)")
+            } else if !subclass_of(mut symbols, mut path, ty, "java/lang/Throwable")? {
+                let text = type_text(symbols, ty)
+                log.error(at, "prob.found.req", "$text cannot be converted to java.lang.Throwable",
+                    "(compiler.misc.inconvertible.types: $text, java.lang.Throwable)")
+            }
             place_locations(symbols, mut trees.annotations, item.pos, ty)
             if k == 0 {
-                let at = Position { file: param.pos.file, offset: param.type_offset }
                 place_modifiers(mut log, symbols, mut trees.annotations, param.annotations, ON_PARAMETER | ON_TYPE_USE, at, param.ty, ty)
             }
             trees.tries[i].catches[j].alternatives[k].ty = ty

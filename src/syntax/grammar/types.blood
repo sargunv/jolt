@@ -282,6 +282,7 @@ priv fn parse_annotation_element_value_contents(mut p: Parser, stop: Kind) {
         let initializer = p.pending
         p.bump()
         let values = p.pending
+        if p.mode == .Compiler && p.at(.Comma) && p.nth(1) == .RBrace { p.bump() }
         let guard = std.u64.MAX
         while !at_expression_list_close(p, .RBrace) && p.advance_loop(mut guard) {
             parse_annotation_element_value(mut p, .RBrace)

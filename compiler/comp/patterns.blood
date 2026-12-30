@@ -79,7 +79,12 @@ namespace jolt_compiler
 priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, id: ExprId, usage: Use = .Value, expected: Type = ERROR) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     if trees.patterns.is_empty() || env.collecting || !(expression(trees, id).kind is .Binary(_, _, _) | .Conditional(_, _, _, _, _) | .Unary(.Bang, _) | .Match(_, _)) {
-        return attr_tree(mut symbols, mut path, mut trees, mut log, mut env, id, usage, expected)?
+        let ty = attr_tree(mut symbols, mut path, mut trees, mut log, mut env, id, usage, expected)?
+        let expr = expression(trees, id)
+        if expr.kind is .Type(_) | .Package(_) && trees.parenthesized.contains(id) {
+            log.error(expression_start(expr), "illegal.parenthesized.expression", "illegal parenthesized expression")
+        }
+        return ty
     }
     let start = env.patterns.len()
     let saved = env.slot
