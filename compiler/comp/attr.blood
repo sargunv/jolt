@@ -1733,6 +1733,9 @@ priv fn attr_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     // TransTypes.visitSelect uses the declaring class for a compound
     // receiver. Its first bound need not provide the selected field.
     let binary = if compound_bounds(symbols.types, site).is_some() { field.owner } else { owner }
+    if binary != owner && field.flags & STATIC == 0 && receiver is .Some(value) {
+        convert_reference(mut symbols, mut path, mut trees, value, Type { base: .Class(binary) })?
+    }
     expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, binary, field, receiver, writing)?
     check_field_init(mut log, symbols, env, field, expr, receiver.is_some(), usage == .Store)
     expr.ty = field.ty

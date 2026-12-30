@@ -92,10 +92,10 @@ priv fn find_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
     caller: Option<Name>, site: Type = ERROR, direct: bool = false) -> Option<FieldLookup>
     needs { std.sys.Fs } fails { classpath.Error } {
     let pending: Vec<Name> = []
-    if compound_bounds(symbols.types, site) is .Some(bounds) {
-        for i in 0..bounds.len() {
-            if bounds[bounds.len() - 1 - i].base is .Class(base) { pending.push(base) }
-        }
+    let root = owner
+    if member_bounds(symbols.types, site) is .Some(bounds) {
+        if !bounds.is_empty() { root = bounds[0] }
+        for i in 0..bounds.len() { pending.push(bounds[bounds.len() - 1 - i]) }
     } else { pending.push(owner) }
     let seen: Set<Name> = Set.new()
     let hidden: Option<FieldSymbol> = .None
@@ -108,7 +108,7 @@ priv fn find_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
             if field.name == name { declared = .Some(field); break }
         }
         if declared is .Some(value) {
-            let scope = field_scope(mut symbols, mut path, caller, owner, value, pos, site, direct)?
+            let scope = field_scope(mut symbols, mut path, caller, root, value, pos, site, direct)?
             if scope.is_none() {
                 if caller.is_some() && hidden.is_none() { hidden = .Some(value) }
                 continue
@@ -245,13 +245,12 @@ priv fn methods_named(mut symbols: Symbols, mut path: classpath.ClassPath, owner
     let pending: Vec<Name> = []
     let root = owner
     let compound = false
-    if compound_bounds(symbols.types, receiver) is .Some(bounds) {
+    if member_bounds(symbols.types, receiver) is .Some(bounds) {
         compound = true
-        for i in 1..bounds.len() {
-            if bounds[i].base is .Class(base) { pending.push(base) }
-        }
-        if complete(mut symbols, mut path, owner)? && symbols.classes.get_view(owner) is .Some(class) && class.flags & INTERFACE != 0 {
-            pending.push(owner)
+        if !bounds.is_empty() { root = bounds[0] }
+        for base in bounds { if base != root { pending.push(base) } }
+        if complete(mut symbols, mut path, root)? && symbols.classes.get_view(root) is .Some(class) && class.flags & INTERFACE != 0 {
+            pending.push(root)
             root = symbols.names.intern("java/lang/Object")
         }
     }

@@ -335,17 +335,25 @@ priv fn assignment(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols,
     .None
 }
 
-// An erasure is a supertype, never evidence that two distinct type
-// variables are interchangeable. Only a variable bound can lead to
-// another variable. Guard against cycles in erroneous declarations.
-priv fn variable_subtype(types: Types, source: Type, target: u32) -> bool {
-    let .Some(first) = type_variable(types, upper_bound(types, source)) else { return false }
-    let current = first
-    for _ in 0..types.variables.len() {
-        if current == target { return true }
-        let .Some(bound) = types.variables[current.to_u64()].bounds.get_view(0) else { break }
-        let .Some(next) = type_variable(types, bound) else { break }
-        current = next
+// The first component of an intersection may be a type variable.
+// Follow it through captures and declared bounds without equating a
+// variable to its erasure. Only interfaces can follow that component.
+priv fn variable_subtype(types: Types, source: Type, target: Type) -> bool {
+    if source.rank != target.rank { return false }
+    let current = source
+    for _ in 0..types.forms.len() {
+        if current.form == target.form { return true }
+        if current.form == 0 { return false }
+        match generic(types, current) {
+            .Variable(index) => {
+                let bounds = types.variables[index.to_u64()].bounds
+                if bounds.is_empty() { return false }
+                current = bounds[0]
+            }
+            .Capture(id, _) => current = types.capture_bounds[id.to_u64()]
+            .Intersection(parts) => current = parts[0]
+            _ => return false
+        }
     }
     false
 }
@@ -399,14 +407,15 @@ priv fn conversion_step(mut symbols: Symbols, mut path: classpath.ClassPath, sou
         return true
     }
     if target.form != 0 && generic(symbols.types, target) is .Capture(_, wildcard) {
+        if variable_subtype(symbols.types, source, target) { return true }
         let .Wildcard(.Super, bound) = generic(symbols.types, wildcard) else { return false }
         if target.rank > 255 - bound.rank { return false }
         let lower = Type { base: bound.base, form: bound.form, rank: target.rank + bound.rank }
         pending.push(ConversionStep { source, target: lower })
         return true
     }
-    if type_variable(symbols.types, target) is .Some(variable) {
-        return source.rank == target.rank && variable_subtype(symbols.types, source, variable)
+    if type_variable(symbols.types, target).is_some() {
+        return variable_subtype(symbols.types, source, target)
     }
     if source.rank < target.rank { return false }
     let .Class(to) = target.base else { return false }

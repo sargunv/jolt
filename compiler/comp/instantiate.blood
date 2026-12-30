@@ -244,12 +244,16 @@ priv fn as_super(mut symbols: Symbols, mut path: classpath.ClassPath, site: Type
     let variables: Set<u32> = Set.new()
     let pending: Vec<Type> = [receiver]
     while (try pending.pop()).ok() is .Some(ty) {
+        if ty.form != 0 && generic(symbols.types, ty) is .Capture(id, _) {
+            if variables.insert(ty.form) { pending.push(symbols.types.capture_bounds[id.to_u64()]) }
+            continue
+        }
         if ty.form != 0 && generic(symbols.types, ty) is .Intersection(bounds) {
-            for bound in bounds { pending.push(bound) }
+            for i in 0..bounds.len() { pending.push(bounds[bounds.len() - 1 - i]) }
             continue
         }
         if type_variable(symbols.types, ty) is .Some(index) {
-            if !variables.insert(index) { continue }
+            if !variables.insert(ty.form) { continue }
             let bounds = symbols.types.variables[index.to_u64()].bounds
             if !bounds.is_empty() {
                 for i in 0..bounds.len() { pending.push(bounds[bounds.len() - 1 - i]) }

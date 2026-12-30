@@ -31,6 +31,7 @@ namespace jolt_compiler
 priv fn capture_type(mut symbols: Symbols, mut path: classpath.ClassPath, ty: Type) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     if ty.rank != 0 { return ty }
+    if ty.form != 0 && generic(symbols.types, ty) is .Capture(id, _) && symbols.types.capture_bounds[id.to_u64()] == ERROR { return ERROR }
     let .Class(name) = ty.base else { return ty }
     let outer = enclosing_argument(symbols.types, ty)
     let parent = if outer.form == 0 { outer } else { capture_type(mut symbols, mut path, outer)? }
@@ -74,6 +75,9 @@ priv fn capture_type(mut symbols: Symbols, mut path: classpath.ClassPath, ty: Ty
                 values[i].base = upper.base
                 values[i].rank = upper.rank
             }
+            // Later bounds can refer to this capture. Keep the resolved
+            // erasure (or the exact type if both bounds coincide).
+            bindings.values.insert(params.start + i.to_u32(), values[i])
         }
     }
     Type { base: ty.base, form: intern_form(mut symbols.types, .Applied(parent, move values)) }
@@ -158,7 +162,7 @@ priv fn project(mut symbols: Symbols, mut path: classpath.ClassPath, ty: Type, u
                 parts[i] = project(mut symbols, mut path, parts[i], up, mut active)?
                 if parts[i] == bottom { return bottom }
             }
-            Type { base: ty.base, rank: ty.rank, form: intern_form(mut symbols.types, .Intersection(move parts)) }
+            Type { base: parts[0].base, rank: ty.rank, form: intern_form(mut symbols.types, .Intersection(move parts)) }
         }
         .Applied(outer, args) => {
             let values = args.clone()
@@ -226,7 +230,11 @@ priv fn contains_argument(symbols: Symbols, target: Type, source: Type, mut pend
     // of that same declaration has been resolved.
     if target.rank == source.rank && target.form == source.form && type_variable(symbols.types, target).is_some() { return true }
     if target.form == 0 { return false }
-    let .Wildcard(variance, bound) = generic(symbols.types, target) else { return false }
+    let .Wildcard(variance, bound) = generic(symbols.types, target) else {
+        // Invariant arguments still compare their nested wildcards by
+        // type equivalence, independently of JVM signature spelling.
+        return same_parameter(symbols.types, target, Parameters {}, source, Parameters {})
+    }
     if unbounded_argument(symbols, target) { return true }
     // Types.isCaptureOf. A capture satisfies its own wildcard, but
     // other comparisons must preserve the fresh variable's identity.

@@ -359,3 +359,39 @@ class ForwardBounds<X extends Y, Y extends Comparable<X>> extends IdentityBase<X
   int compare(X value) { return value.compareTo(value); }
   <A extends B, B extends Comparable<A>> int comparePair(A a, A b) { return a.compareTo(b); }
 }
+
+class DependentCapture {
+  interface Left { int left(); }
+  interface Right { int right(); }
+  static class Base { int count = 2; }
+  static class Value extends Base implements Left, Right {
+    public int left() { return 3; }
+    public int right() { return 5; }
+  }
+
+  static class Pair<B extends A, A extends Base & Left> { B value; }
+
+  static int read(Pair<? extends Right, ? extends Object> pair) {
+    var value = pair.value;
+    return pair.value.count + value.left() + value.right();
+  }
+
+  static int run() {
+    Pair<Value, Value> pair = new Pair<>();
+    pair.value = new Value();
+    return read(pair);
+  }
+
+  static List<Class<? extends Object>> classes(List<Class<?>> types) {
+    return types;
+  }
+
+  interface Box<T> { T get(); }
+
+  static <T> Box<T> meet(Box<? super T> x, Box<? super T> y) { return null; }
+
+  static <T extends Left> int both(Box<T> x, Box<Right> y) {
+    var value = meet(x, y).get();
+    return value.left() + value.right();
+  }
+}

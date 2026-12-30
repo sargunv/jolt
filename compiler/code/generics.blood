@@ -187,6 +187,24 @@ priv fn compound_bounds(types: Types, input: Type) -> Option<[Type]> from { type
     .None
 }
 
+// A dependent intersection can have a variable as its first bound.
+// For member lookup include all of that variable's own bounds, in order.
+// Keep its identity intact in the original type for subtype checks.
+priv fn member_bounds(types: Types, site: Type) -> Option<Vec<Name>> {
+    let .Some(bounds) = compound_bounds(types, site) else { return .None }
+    let pending: Vec<Type> = []
+    for i in 0..bounds.len() { pending.push(bounds[bounds.len() - 1 - i]) }
+    let seen: Set<u32> = Set.new()
+    let result: Vec<Name> = []
+    while (try pending.pop()).ok() is .Some(ty) {
+        if compound_bounds(types, ty) is .Some(parts) {
+            if !seen.insert(ty.form) { continue }
+            for i in 0..parts.len() { pending.push(parts[parts.len() - 1 - i]) }
+        } else if upper_bound(types, ty).base is .Class(name) { result.push(name) }
+    }
+    .Some(move result)
+}
+
 priv fn type_variable(types: Types, ty: Type) -> Option<u32> {
     if ty.form != 0 && generic(types, ty) is .Variable(index) { return .Some(index) }
     .None

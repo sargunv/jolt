@@ -558,7 +558,13 @@ priv fn greatest_lower_bound(mut symbols: Symbols, mut path: classpath.ClassPath
             minimal[0] = ty
         }
         if classes <= 1 {
-            let base = minimal[0].base
+            // Types.makeIntersectionType. A variable has no class
+            // declaration of its own. Its members remain available
+            // through the bounds even though this join erases to Object.
+            let first = minimal[0]
+            let base = if first.form != 0 && generic(symbols.types, first) is .Variable(_) | .Capture(_, _) {
+                Base.Class(symbols.names.intern("java/lang/Object"))
+            } else { first.base }
             return Type { base, form: intern_form(mut symbols.types, .Intersection(move minimal)) }
         }
         let retry = false
