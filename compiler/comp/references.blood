@@ -78,83 +78,98 @@ priv fn array_operation(names: Names, site: Type, name: Name) -> bool {
     site.rank != 0 && (names.text(name) == "<init>" || names.text(name) == "clone")
 }
 
+priv enum ReferenceResolution {
+    Found(ReferenceTarget)
+    Ambiguous(MethodId, MethodId)
+    WrongKind(MethodId)
+    Missing
+}
+
+priv struct ReferenceSearch {
+    priv selected: Candidate
+    priv other: Option<MethodId> = .None
+    priv expanded: bool
+    priv shared: bool
+    priv mixed: bool
+}
+
+priv fn reference_search(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, caller: Name,
+    ids: [MethodId], call: CallSite, params: [Type]) -> Option<ReferenceSearch> needs { std.sys.Fs } fails { classpath.Error } {
+    let lookup = lookup_methods(mut symbols, mut path, trees, caller, ids, call, params, [])?
+    let .Some((index, tie)) = lookup.best else { return .None }
+    let classes = symbols.classes.values_view()
+    let shared = method_at(classes, lookup.candidates[index].id).flags & STATIC != 0
+    let mixed = for i in 0..lookup.results.len() {
+        if lookup.results[i] is .Applicable && (method_at(classes, lookup.candidates[i].id).flags & STATIC != 0) != shared { break true }
+    } else { false }
+    let other: Option<MethodId> = if tie is .Some(i) { .Some(lookup.candidates[i].id) } else { .None }
+    let .Some(selected) = (try lookup.candidates.swap_remove(index)).ok() else { return .None }
+    .Some(ReferenceSearch { selected: move selected, expanded: lookup.expanded, shared, mixed, other })
+}
+
 // A type-qualified reference may be a static call or an unbound
 // instance call. Only the latter consumes the first function parameter
 // as a receiver. A bound receiver is evaluated at the capture site.
 priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, caller: Name, move call: CallSite, name: Name, params: [Type], bound: bool)
-    -> Option<ReferenceTarget> needs { std.sys.Fs } fails { classpath.Error } {
+    -> ReferenceResolution needs { std.sys.Fs } fails { classpath.Error } {
     let site = call.receiver
     let constructor = symbols.names.text(name) == "<init>"
     if array_operation(symbols.names, site, name) {
         if constructor {
             if bound || params.len() != 1 || (!convertible(mut symbols, mut path, params[0], INT)? &&
-                !boxing_conversion(mut symbols, mut path, params[0], INT)?) { return .None }
-            return .Some(ReferenceTarget { id: .None, ty: MethodType { params: [INT], result: site } })
+                !boxing_conversion(mut symbols, mut path, params[0], INT)?) { return .Missing }
+            return .Found(ReferenceTarget { id: .None, ty: MethodType { params: [INT], result: site } })
         }
-        if bound && !params.is_empty() || !bound && (params.len() != 1 || !convertible(mut symbols, mut path, params[0], site)?) { return .None }
-        return .Some(ReferenceTarget { id: .None, ty: MethodType { result: site } })
+        if bound && !params.is_empty() || !bound && (params.len() != 1 || !convertible(mut symbols, mut path, params[0], site)?) { return .Missing }
+        return .Found(ReferenceTarget { id: .None, ty: MethodType { result: site } })
     }
     let owner = if site.rank != 0 { symbols.names.intern("java/lang/Object") }
-        else if site.base is .Class(binary) { binary } else { return .None }
+        else if site.base is .Class(binary) { binary } else { return .Missing }
     let ids = site_methods(mut symbols, mut path, owner, name, site)?
-    let expanded = false
-    // A raw constructor reference infers class arguments from the SAM.
+    // Resolve.resolveMemberReference (JLS 15.13.1). The searches
+    // have independent applicability phases. Do not filter by static
+    // kind until both searches have selected their best method.
     if constructor && site.form == 0 { call.receiver.form = intern_form(mut symbols.types, .Applied(ERROR, [])) }
-    let unbound_site = site
-    let candidates: Vec<Candidate> = []
-    let contracts: Map<(Name, Name), u64> = Map.new()
-    for id in ids {
-        let method = method_at(symbols.classes.values_view(), id)
-        let flags = method.flags
-        let shared = flags & STATIC != 0
-        if bound && shared { continue }
-        let unbound = !bound && !shared && !constructor
-        if unbound && (params.is_empty() || !convertible(mut symbols, mut path, params[0], site)?) { continue }
-        let start = if unbound { 1u64 } else { 0u64 }
-        let actual = params[start..params.len()]
-        if unbound && site.form == 0 && params[0].form != 0 {
-            unbound_site = as_super(mut symbols, mut path, params[0], owner)?
-            call.receiver = unbound_site
-        } else if !constructor { call.receiver = site }
-        let entry = candidate(mut symbols, mut path, id, call, actual)?
-        add_candidate(mut symbols, mut path, mut candidates, mut contracts, move entry)?
-    }
-    let results: Vec<Applicability> = []
-    let winner: Option<u64> = .None
-    for phase in [Phase.Strict, .Loose, .Variable] {
-        expanded = phase == .Variable
-        let mode: Option<bool> = .None
-        for i in 0..candidates.len() {
-            let id = candidates[i].id
-            let method = method_at(symbols.classes.values_view(), id)
-            if expanded && !variable_arity(method) { continue }
-            let shared = method.flags & STATIC != 0
-            let unbound = !bound && !shared && !constructor
-            if !constructor { call.receiver = if unbound { unbound_site } else { site } }
-            let actual = if unbound { params[1..params.len()] } else { params }
-            let result = applicable(mut symbols, mut path, trees, [], caller, mut candidates[i], actual, phase, [], call)?
-            if phase == .Strict { results.push(result) } else { results[i] = result }
-            if !(result is .Applicable) { continue }
-            if mode == .Some(!shared) { return .None }
-            mode = .Some(shared)
+    let direct = reference_search(mut symbols, mut path, trees, caller, ids, call, params)?
+    let indirect: Option<ReferenceSearch> = .None
+    let unbound = if bound || constructor {
+        if direct is .Some(found) && found.shared && found.other.is_none() { return .WrongKind(found.selected.id) }
+        false
+    } else {
+        if !params.is_empty() && convertible(mut symbols, mut path, params[0], site)? {
+            // Even a non-generic subclass can specialize a raw qualifier.
+            let variables = applied_parameters(symbols, owner)
+            if site.form == 0 && variables.start != variables.end {
+                let receiver = as_super(mut symbols, mut path, params[0], owner)?
+                call.receiver = capture_type(mut symbols, mut path, receiver)?
+            }
+            indirect = reference_search(mut symbols, mut path, trees, caller, ids, call, params[1..params.len()])?
         }
-        if select_best(mut symbols, mut path, trees, [], candidates, results, expanded)? is .Some((index, other)) {
-            if other.is_some() { return .None }
-            winner = .Some(index)
-            break
-        }
+        let static_match = direct is .Some(d) && (d.shared || d.mixed)
+        let instance_match = indirect is .Some(u) && (!u.shared || u.mixed)
+        if direct is .Some(d) && d.shared && !instance_match {
+            call.receiver = site
+            false
+        } else if indirect is .Some(u) && !u.shared && !static_match {
+            true
+        } else if direct is .Some(d) && indirect is .Some(u) {
+            return .Ambiguous(d.selected.id, u.selected.id)
+        } else if direct is .Some(d) { return .WrongKind(d.selected.id) }
+        else if indirect is .Some(u) { return .WrongKind(u.selected.id) }
+        else { return .Missing }
     }
-    let .Some(i) = winner else { return .None }
-    let .Some(selected) = (try candidates.swap_remove(i)).ok() else { return .None }
+    let chosen = if unbound { move indirect } else { move direct }
+    let .Some(search) = chosen else { return .Missing }
+    if search.other is .Some(other) { return .Ambiguous(search.selected.id, other) }
+    let expanded = search.expanded
+    let selected = move search.selected
     let method = method_at(symbols.classes.values_view(), selected.id)
     let variables = method.type_params
     if call.expected != ERROR && call.expected != VOID && call.explicit.is_empty() && !selected.raw && !selected.unchecked &&
         (selected.diamond || variables.start != variables.end) {
-        let unbound = !bound && method.flags & STATIC == 0 && !constructor
-        if !constructor { call.receiver = if unbound { unbound_site } else { site } }
         let actual = if unbound { params[1..params.len()] } else { params }
         selected = candidate(mut symbols, mut path, selected.id, call, actual, [], expanded, call.expected)?
-        if !(selected.failure is .Applicable) { return .None }
+        if !(selected.failure is .Applicable) { return .Missing }
     }
     if selected.unchecked { erase_invocation(mut selected) }
     let declaring = symbols.classes.keys_view()[selected.id.class]
@@ -162,7 +177,7 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, tr
     if symbols.names.text(name) == "getClass" && symbols.names.text(declaring) == "java/lang/Object" {
         selected.ty.result = get_class_result(mut symbols.types, site, declaring, selected.ty.result)
     }
-    .Some(ReferenceTarget { unchecked: selected.unchecked, id: .Some(selected.id), ty: move selected.ty, expanded })
+    .Found(ReferenceTarget { unchecked: selected.unchecked, id: .Some(selected.id), ty: move selected.ty, expanded })
 }
 
 priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env,
@@ -203,8 +218,22 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             }
         }
     }
-    let .Some(selected) = reference_method(mut symbols, mut path, trees, env.owner, move call, name, function_type.params, bound)? else {
-        if constructor && site.rank != 0 {
+    let resolution = reference_method(mut symbols, mut path, trees, env.owner, move call, name, function_type.params, bound)?
+    let .Found(selected) = resolution else {
+        let kind = if constructor { "kindname.constructor" } else { "kindname.method" }
+        if resolution is .Ambiguous(left, right) {
+            let (what, details) = ambiguity(symbols, name, left, right)
+            log.error(pos, "prob.found.req", "ambiguous method reference to $what",
+                "(compiler.misc.invalid.mref: $kind, (compiler.misc.ref.ambiguous: $details))")
+        } else if resolution is .WrongKind(id) {
+            let method = method_at(symbols.classes.values_view(), id)
+            let reason = if bound { "bad.static.method.in.bound.lookup" }
+                else if method.flags & STATIC != 0 { "bad.static.method.in.unbound.lookup" }
+                else { "bad.instance.method.in.unbound.lookup" }
+            let signature = method_text(symbols, method)
+            log.error(pos, "prob.found.req", "invalid method reference to $signature",
+                "(compiler.misc.invalid.mref: $kind, (compiler.misc.$reason: $kind, $signature))")
+        } else if constructor && site.rank != 0 {
             let params = function_type.params
             let reason = if params.len() == 1 {
                 let why = conversion_reason(symbols, ConversionFailure { pos, source: params[0], target: INT })

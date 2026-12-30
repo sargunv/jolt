@@ -1,5 +1,6 @@
 import java.util.function.*;
 class Refs {
+    static class Text extends java.util.ArrayList<String> {}
     interface Len { int length(String s); }
     interface Build { Refs make(); }
     static int twice(int value) { return value * 2; }
@@ -7,6 +8,10 @@ class Refs {
     int read() { return 7; }
     IntSupplier supply() { return this::read; }
     static int compute(String value) {
+        BiFunction<Text, Integer, String> get = java.util.List::get;
+        Text text = new Text();
+        text.add(value);
+        assert get.apply(text, 0) == value;
         Len len = String::length;
         IntSupplier size = value::length;
         Build build = Refs::new;

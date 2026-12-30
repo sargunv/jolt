@@ -201,7 +201,7 @@ priv fn complete_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, m
             }
             let speculative = Diagnostics {}
             let call = call_site(mut symbols, mut path, mut speculative, trees, env, item.arg, expr.pos, qualifier.ty, target)?
-            if reference_method(mut symbols, mut path, trees, env.owner, move call, name, inputs, bound)? is .Some(selected) {
+            if reference_method(mut symbols, mut path, trees, env.owner, move call, name, inputs, bound)? is .Found(selected) {
                 item.values.push(selected.ty.result)
                 for ty in selected.ty.thrown { item.raised.push(ty) }
             }

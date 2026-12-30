@@ -12,4 +12,15 @@ class References {
     Runnable bad = Box<String>::run;
     Supplier<Box<?>> wildcard = Box<?>::new;
     Supplier<Box<String>> raw = Box::<String>new;
+
+    static int read(References r, Integer i) { return 1; }
+    int read(int i) { return 2; }
+    static int write(References r, int i) { return 3; }
+    int write(Integer i) { return 4; }
+    BiFunction<References, Integer, Integer> first = References::read;
+    BiFunction<References, Integer, Integer> second = References::write;
+    Runnable bound = this::run;
+    Runnable unbound = References::start;
+    static void run() {}
+    void start() {}
 }

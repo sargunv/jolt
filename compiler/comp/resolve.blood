@@ -549,6 +549,43 @@ priv fn site_methods(mut symbols: Symbols, mut path: classpath.ClassPath, owner:
     ids
 }
 
+priv struct MethodLookup {
+    priv candidates: Vec<Candidate>
+    priv results: Vec<Applicability>
+    priv best: Option<(u64, Option<u64>)>
+    priv expanded: bool
+}
+
+// Resolve.lookupMethod. Stop at the first phase with any applicable
+// method. Keep every outcome in that phase for diagnostics and for
+// deciding the static kind of a method reference.
+priv fn lookup_methods(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, caller: Name,
+    ids: [MethodId], call: CallSite, actual: [Type], kinds: [ArgumentKind]) -> MethodLookup
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let functions: [FunctionArgument] = if ids.len() > 1 { call.functions.view_of() } else { [] }
+    let candidates: Vec<Candidate> = []
+    let contracts: Map<(Name, Name), u64> = Map.new()
+    for id in ids {
+        let entry = candidate(mut symbols, mut path, id, call, actual, kinds)?
+        add_candidate(mut symbols, mut path, mut candidates, mut contracts, move entry)?
+    }
+    let failures: Vec<Applicability> = []
+    let best: Option<(u64, Option<u64>)> = .None
+    let expanded = false
+    for phase in [Phase.Strict, .Loose, .Variable] {
+        expanded = phase == .Variable
+        for i in 0..candidates.len() {
+            let id = candidates[i].id
+            if expanded && !variable_arity(method_at(symbols.classes.values_view(), id)) { continue }
+            let result = applicable(mut symbols, mut path, trees, functions, caller, mut candidates[i], actual, phase, kinds, call)?
+            if phase == .Strict { failures.push(result) } else { failures[i] = result }
+        }
+        best = select_best(mut symbols, mut path, trees, functions, candidates, failures, expanded)?
+        if best.is_some() { break }
+    }
+    MethodLookup { candidates: move candidates, results: move failures, best, expanded }
+}
+
 priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
     mut env: Env, owner: Name, name: Name, args: Arguments, pos: Position, actual: [Type], move call: CallSite, unqualified: bool = false, open: Option<u32> = .None) -> Option<Selected>
     needs { std.sys.Fs } fails { classpath.Error } {
@@ -595,35 +632,20 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             } else { call.functions.push(FunctionArgument {}) }
         }
     }
-    let functions: [FunctionArgument] = if ids.len() > 1 { call.functions.view_of() } else { [] }
-    let candidates: Vec<Candidate> = []
-    let contracts: Map<(Name, Name), u64> = Map.new()
-    for id in ids {
-        let entry = candidate(mut symbols, mut path, id, call, actual, kinds)?
-        add_candidate(mut symbols, mut path, mut candidates, mut contracts, move entry)?
-    }
-    let failures: Vec<Applicability> = []
-    let best: Option<(u64, Option<u64>)> = .None
-    let expanded = false
-    for phase in [Phase.Strict, .Loose, .Variable] {
-        expanded = phase == .Variable
-        for i in 0..candidates.len() {
-            let id = candidates[i].id
-            if expanded && !variable_arity(method_at(symbols.classes.values_view(), id)) { continue }
-            let result = applicable(mut symbols, mut path, trees, functions, caller, mut candidates[i], actual, phase, kinds, call)?
-            if phase == .Strict { failures.push(result) } else { failures[i] = result }
-        }
-        best = select_best(mut symbols, mut path, trees, functions, candidates, failures, expanded)?
-        if best.is_some() { break }
-    }
-    let .Some((winner, other)) = best else {
-        report_no_method(mut log, mut symbols, mut path, pos, owner, name, call, actual, candidates, failures, trees, args)?
+    let lookup = lookup_methods(mut symbols, mut path, trees, caller, ids, call, actual, kinds)?
+    let expanded = lookup.expanded
+    let candidates = std.mem.take(mut lookup.candidates)
+    let .Some((winner, other)) = lookup.best else {
+        report_no_method(mut log, mut symbols, mut path, pos, owner, name, call, actual, candidates, lookup.results, trees, args)?
         return .None
     }
     // Finalize the first reported candidate so diagnostics in deferred
     // arguments and the enclosing expression remain visible.
     let recovery = other.is_some()
-    if other is .Some(i) { report_ambiguity(mut log, symbols, pos, name, candidates[winner].id, candidates[i].id) }
+    if other is .Some(i) {
+        let (what, details) = ambiguity(symbols, name, candidates[winner].id, candidates[i].id)
+        log.error(pos, "ref.ambiguous", "reference to $what is ambiguous", move details)
+    }
     let chosen = candidates[winner].id
     if call.explicit.is_empty() && !candidates[winner].raw {
         let params = method_at(symbols.classes.values_view(), chosen).type_params
@@ -713,7 +735,7 @@ priv fn display_types(symbols: Symbols, types: [Type], mut captures: Map<u32, u6
     text
 }
 
-priv fn report_ambiguity(mut log: Diagnostics, symbols: Symbols, pos: Position, name: Name, a: MethodId, b: MethodId) {
+priv fn ambiguity(symbols: Symbols, name: Name, a: MethodId, b: MethodId) -> (str, str) {
     let left = class_text(symbols, symbols.classes.keys_view()[a.class])
     let right = class_text(symbols, symbols.classes.keys_view()[b.class])
     let first = method_text(symbols, method_at(symbols.classes.values_view(), a)).replace("<init>", left)
@@ -722,7 +744,7 @@ priv fn report_ambiguity(mut log: Diagnostics, symbols: Symbols, pos: Position, 
     let kind = if ctor { "kindname.constructor" } else { "kindname.method" }
     let what: view str = if ctor { left[(if (try left.rfind(".")).ok() is .Some(at) { at + 1 } else { 0 })..left.len()] }
         else { symbols.names.text(name) }
-    log.error(pos, "ref.ambiguous", "reference to $what is ambiguous", "$what, $kind, $first, $left, $kind, $second, $right")
+    (what.to_owned(), "$what, $kind, $first, $left, $kind, $second, $right")
 }
 
 // The synthetic array reuses the contiguous tail of the original
