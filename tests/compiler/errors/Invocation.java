@@ -46,3 +46,12 @@ class InferredBounds {
     make(Box::new);
   }
 }
+
+class Diamond<T> {
+  <U> Diamond(U value) {}
+
+  void invalid() {
+    var plain = new Object<>();
+    var both = new <String> Diamond<>("value");
+  }
+}

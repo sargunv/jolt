@@ -84,6 +84,7 @@ public class Main {
     System.out.println(Control.labeled("ab"));
     System.out.println(Control.labeled(null));
     System.out.println(Control.once(3));
+    GenericSpecificity.check();
     assert Control.shortCircuit(true, true) == 3;
     assert Control.shortCircuit(false, false) == -2;
     System.out.println(Switches.hash("Ea") + Switches.hash("FB") + Switches.hash("🚀"));

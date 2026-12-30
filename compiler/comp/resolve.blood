@@ -146,7 +146,7 @@ priv struct Selected {
 
 // Occupied indices are stable during attribution. A reference to a method
 // must survive completion of other classes mentioned in its signature.
-@derive(Copy)
+@derive(Copy, Eq)
 priv struct MethodId {
     priv site: Name
     priv class: u64
@@ -374,13 +374,15 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: T
             let explicit: [Type] = if !functions.is_empty() && !functions[i].method { functions[i].inputs.view_of() } else { [] }
             // Provisional solutions (notably the RuntimeException default
             // for a throws variable) must not constrain a deferred result.
-            let target = if call.explicit.is_empty() && !entry.raw && !functions.is_empty() { comparison_type(symbols, entry, i, expanded) } else { formal }
+            let target = if call.explicit.is_empty() && !functions.is_empty() { signature_parameter(entry, i, expanded) } else { formal }
+            if type_variable(symbols.types, target) is .Some(index) && index >= entry.variables.start && index < entry.variables.end {
+                target = declared_bound(mut symbols.types, index)
+            }
             let .Found(sam) = function_descriptor(mut symbols, mut path, target, explicit)? else { return .Mismatch(ERROR, formal) }
             if !kinds.is_empty() && kinds[i] is .Lambda(count) &&
                 sam.ty.params.len() != count { return .LambdaArity }
             if !functions.is_empty() {
-                let params = method_at(symbols.classes.values_view(), id).type_params
-                if !function_applicable(mut symbols, mut path, trees, functions[i], sam, params)? { return .LambdaArity }
+                if !function_applicable(mut symbols, mut path, trees, functions[i], sam, entry.variables)? { return .LambdaArity }
             }
             if kinds.is_empty() || !(kinds[i] is .Branches(_)) { continue }
         }
@@ -405,33 +407,44 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: T
     .Applicable
 }
 
-// Explicit type arguments constrain applicability. Specificity compares
-// the declarations, substituting only the receiver type (JLS 15.12.2.5).
-priv fn comparison_type(symbols: Symbols, entry: Candidate, i: u64, expanded: bool) -> Type {
-    let method = method_at(symbols.classes.values_view(), entry.id)
-    if !entry.diamond && method.type_params.start == method.type_params.end { return invocation_parameter(entry.ty.params, i, expanded) }
-    let declared = invocation_parameter(method.params, i, expanded)
-    if type_variable(symbols.types, declared) is .Some(index) &&
-        (entry.diamond || (index >= method.type_params.start && index < method.type_params.end)) {
-        return Type { base: declared.base, rank: declared.rank }
-    }
-    declared
+priv fn signature_parameter(entry: Candidate, i: u64, expanded: bool) -> Type {
+    if entry.formals.is_empty() { return invocation_parameter(entry.ty.params, i, expanded) }
+    invocation_parameter(entry.formals, i, expanded)
 }
 
+// Resolve.signatureMoreSpecific. Instantiate the second signature
+// against the first one's member parameters. The original arguments
+// only determine arity and functional expression specificity.
 priv fn more_specific(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, functions: [FunctionArgument], a: Candidate, b: Candidate, expanded: bool = false) -> bool
     needs { std.sys.Fs } fails { classpath.Error } {
+    if a.id == b.id { return true }
     let n = a.ty.params.len()
     let m = b.ty.params.len()
     if !expanded && n != m { return false }
-    let variables = method_at(symbols.classes.values_view(), b.id).type_params
+    let count = std.num.max(std.num.max(n, m), functions.len())
+    let solution = Bindings {}
+    if b.variables.start != b.variables.end {
+        let context = inference_context(b.variables)
+        for i in 0..count {
+            let left = signature_parameter(a, i, expanded)
+            let right = signature_parameter(b, i, expanded)
+            if reference(left) != reference(right) { return false }
+            if proper(symbols.types, context, right) { continue }
+            reduce_constraint(mut context, mut symbols, mut path, right, left, .Lower)?
+        }
+        solve_bounds(mut context, mut symbols, mut path, mut solution, .All)?
+        if context.unchecked || check_solution(mut symbols, mut path, context, solution)?.is_some() ||
+            !(invocation_bounds(mut symbols, mut path, b.variables, solution)? is .Applicable) { return false }
+    }
     let equivalent = n == m
-    for i in 0..std.num.max(std.num.max(n, m), functions.len()) {
-        let left = comparison_type(symbols, a, i, expanded)
-        let right = comparison_type(symbols, b, i, expanded)
-        if left == right { continue }
+    for i in 0..count {
+        let left = signature_parameter(a, i, expanded)
+        let formal = signature_parameter(b, i, expanded)
+        if left == formal { continue }
         equivalent = false
-        if convertible(mut symbols, mut path, left, right)? { continue }
-        if i >= functions.len() || !function_more_specific(mut symbols, mut path, trees, functions[i], left, right, variables)? { return false }
+        let right = substitute(mut symbols.types, solution, formal)
+        if convertible(mut symbols, mut path, left, right)? && !unchecked_conversion(mut symbols, mut path, left, right)? { continue }
+        if i >= functions.len() || !function_more_specific(mut symbols, mut path, trees, functions[i], left, formal, b.variables)? { return false }
     }
     // Resolve.mostSpecific. Substitution can make different overloads
     // of the same class equally specific. Neither overrides the other.

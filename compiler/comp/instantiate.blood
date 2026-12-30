@@ -271,6 +271,11 @@ priv struct CallSite {
 }
 
 priv struct Candidate {
+    // Member formals before invocation inference. The same fresh
+    // variables are rigid on the left of a specificity comparison
+    // and solved independently on the right.
+    priv variables: Parameters = Parameters {}
+    priv formals: Vec<Type> = []
     priv unchecked: bool = false
     priv problem: Option<InferenceError> = .None
     priv partial: Option<ArgumentKind> = .None
@@ -363,11 +368,11 @@ priv fn check_type_bounds(mut symbols: Symbols, mut path: classpath.ClassPath, m
 // its inference variables. Allocate the whole group before substituting
 // recursive bounds. A diamond constructor has one signature with the
 // class parameters followed by the constructor's own parameters.
-priv fn open_method(mut symbols: Symbols, id: MethodId, diamond: bool, mut site: Bindings, implicit: bool = true)
+priv fn open_method(mut symbols: Symbols, id: MethodId, diamond: bool, mut site: Bindings)
     -> (Parameters, MethodType) {
     let owner = symbols.classes.keys_view()[id.class]
     let class = if diamond { applied_parameters(symbols, owner) } else { Parameters {} }
-    let method = if implicit { method_at(symbols.classes.values_view(), id).type_params } else { Parameters {} }
+    let method = method_at(symbols.classes.values_view(), id).type_params
     let start = symbols.types.variables.len().to_u32()
     for group in [class, method] {
         for index in group.start..group.end {
@@ -422,29 +427,33 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
     }
     let diamond = is_diamond(symbols, call.receiver)
     let implicit = call.explicit.is_empty()
-    let failure = Applicability.Applicable
-    if !implicit && params.start != params.end {
-        if call.explicit.len() != (params.end - params.start).to_u64() { failure = .TypeArity }
-        bind_arguments(mut bindings, params, call.explicit)
-    }
-    if !diamond && (!implicit || params.start == params.end) {
+    if !diamond && params.start == params.end {
         let ty = instantiate(mut symbols.types, method_at(symbols.classes.values_view(), id), bindings)
-        if failure is .Applicable { failure = invocation_bounds(mut symbols, mut path, params, bindings)? }
-        return Candidate { id, ty: move ty, failure }
+        return Candidate { id, ty: move ty }
     }
-    let (variables, ty) = open_method(mut symbols, id, diamond, mut bindings, implicit)
+    // An explicit witness fixes the applicability parameters, but
+    // specificity still compares the two generic member declarations.
+    let (variables, ty) = open_method(mut symbols, id, diamond, mut bindings)
     let problem: Option<InferenceError> = .None
     let solution = Bindings {}
-    let (partial, unchecked) = infer_inputs(mut symbols, mut path, ty, variables, actual, kinds, mut solution, target, call, expanded, mut problem)?
+    let failure = Applicability.Applicable
+    let (partial, unchecked): (Option<ArgumentKind>, bool) = if implicit {
+        infer_inputs(mut symbols, mut path, ty, variables, actual, kinds, mut solution, target, call, expanded, mut problem)?
+    } else {
+        if call.explicit.len() != (variables.end - variables.start).to_u64() { failure = .TypeArity }
+        bind_arguments(mut solution, variables, call.explicit)
+        (.None, false)
+    }
+    let formals = ty.params.clone()
     apply_solution(mut symbols.types, mut ty, solution)
     // Class arguments are checked at the creation or reference site,
     // where a diamond failure has its own diagnostic.
-    if implicit && params.start != params.end {
+    if failure is .Applicable && params.start != params.end {
         let first = variables.end - (params.end - params.start)
         failure = invocation_bounds(mut symbols, mut path, Parameters { start: first, end: variables.end }, solution)?
     }
     if problem.is_some() { failure = .Inference }
-    Candidate { id, ty: move ty, failure, diamond, unchecked, partial: move partial, problem: move problem }
+    Candidate { id, variables, formals: move formals, ty: move ty, failure, diamond, unchecked, partial: move partial, problem: move problem }
 }
 
 // JLS 15.12.2.6. Keep the instantiated parameter types for checking

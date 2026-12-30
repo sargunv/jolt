@@ -69,3 +69,18 @@ class Specificity {
     assert cycle(x -> x, x -> x, "cycle").equals("cycle");
   }
 }
+
+class GenericSpecificity {
+  static <T> int read(java.util.Collection<T> c) { return 1; }
+  static int read(java.util.List<String> c) { return 2; }
+  static <T> int pick(Iterable<? extends T> c, T fallback) { return 3; }
+  static <U extends Number> int pick(java.util.List<U> c, U fallback) { return 4; }
+  static <T> int rank(T value) { return 5; }
+  static int rank(CharSequence value) { return 6; }
+
+  static void check() {
+    assert read(java.util.List.of("a")) == 2;
+    assert pick(java.util.List.of(2), 1) == 4;
+    assert GenericSpecificity.<String>rank("x") == 6;
+  }
+}

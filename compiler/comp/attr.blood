@@ -773,6 +773,20 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             parent
         }
     }
+    // Check.checkDiamond runs before constructor resolution, even for
+    // anonymous classes and explicit arguments on a non-generic class.
+    if diamond_open is .Some(offset) {
+        let params = applied_parameters(symbols, owner)
+        let empty = params.start == params.end
+        if empty || trees.witnesses.contains(id) {
+            let reason = if empty { "diamond.non.generic" } else { "diamond.and.explicit.params" }
+            let ty = self_type(mut symbols, owner)
+            let text = type_text(symbols, ty)
+            log.error(Position { file: expr.pos.file, offset }, "cant.apply.diamond.1", "cannot infer type arguments for $text",
+                "$text, (compiler.misc.$reason: $text)")
+            return ERROR
+        }
+    }
     if target is .New(_, _, _) { place_code_type(symbols, mut trees.annotations, expr.pos, site) }
     let anonymous = trees.anonymous.lookup(id)
     if target is .New(_, _, _) | .EnumConstant && symbols.classes.get_view(owner) is .Some(class) {
