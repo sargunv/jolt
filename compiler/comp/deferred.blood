@@ -323,7 +323,8 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let bindings = Bindings {}
     let context = inference_context(params)
     context.unchecked = chosen.unchecked
-    constrain_inputs(mut context, mut symbols, mut path, open.params, actual, kinds, expanded, call.functions)?
+    chosen.failure = constrain_inputs(mut context, mut symbols, mut path, open.params, actual, kinds, expanded, call.functions)?
+    if !(chosen.failure is .Applicable) { return }
     // For a primitive target, the descriptor body may first supply a
     // wrapper bound that can unbox and widen (JLS 18.5.2.1).
     let primitive = call.expected != ERROR && call.expected != VOID && !reference(call.expected)
@@ -398,8 +399,7 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         }
     }
     solve_bounds(mut context, mut symbols, mut path, mut bindings, if argument { .Constrained } else { .All }, outputs.items_view())?
-    let method_params = Parameters { start: params.end - (declared.end - declared.start), end: params.end }
-    chosen.problem = check_inferred(mut symbols, mut path, context, mut bindings, method_params)?
+    chosen.problem = check_inferred(mut symbols, mut path, context, mut bindings, params, declared)?
     if chosen.problem.is_some() { chosen.failure = .Inference; return }
     chosen.unchecked = context.unchecked || unchecked_bound(mut symbols, mut path, bindings, params)?
     if argument { chosen.partial = partial_call(mut symbols, mut path, context, open.result)? }

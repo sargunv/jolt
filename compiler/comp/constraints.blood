@@ -650,35 +650,30 @@ priv fn check_solution(mut symbols: Symbols, mut path: classpath.ClassPath, cont
     .None
 }
 
-// Infer.GraphSolver and SubstBounds. A solved dependency can make
-// a declared upper bound incompatible with an equality or lower bound.
-// Retry that dependency with its upper bounds before rejecting the
-// invocation. Only failed solutions take this second pass.
+// Infer.GraphSolver and SubstBounds. Collect the dependencies of
+// failed declarations together. Each gets at most one retry with its
+// upper bounds, followed by a check of the complete solution.
 priv fn check_inferred(mut symbols: Symbols, mut path: classpath.ClassPath, context: InferenceContext,
-    mut bindings: Bindings, params: Parameters) -> Option<InferenceError> needs { std.sys.Fs } fails { classpath.Error } {
-    let problem = check_solution(mut symbols, mut path, context, bindings)?
-    if problem.is_some() { return move problem }
+    mut bindings: Bindings, params: Parameters, declared: Parameters) -> Option<InferenceError> needs { std.sys.Fs } fails { classpath.Error } {
+    // A diamond's class parameters precede the method parameters.
+    // The creation or reference site checks those separately.
+    let start = params.end - (declared.end - declared.start)
     for retry in [true, false] {
-        let changed = false
-        for index in params.start..params.end {
+        let problem = check_solution(mut symbols, mut path, context, bindings)?
+        if problem.is_some() { return move problem }
+        let failed: Set<u32> = Set.new()
+        for index in start..params.end {
             let .Some(value) = bindings.values.lookup(index) else { continue }
             for i in 0..symbols.types.variables[index.to_u64()].bounds.len() {
                 let bound = symbols.types.variables[index.to_u64()].bounds[i]
                 let limit = substitute(mut symbols.types, bindings, bound)
                 if limit == ERROR || !proper(symbols.types, context, limit) ||
                     check_extends(mut symbols, mut path, value, limit)? { continue }
-                let deps: Vec<u32> = []
-                dependencies(symbols.types, context, bound, mut deps)
-                if retry && !deps.is_empty() {
-                    for dep in deps {
-                        if dep == index { continue }
-                        let .Some(slot) = context.variables.index_of_opt(dep) else { continue }
-                        let .Some(upper) = solve_step(mut symbols, mut path, context, mut bindings, slot, .Upper)? else { continue }
-                        if upper == ERROR || bindings.values.lookup(dep) == .Some(upper) { continue }
-                        bindings.values.insert(dep, upper)
-                        changed = true
-                    }
-                    if changed { break }
+                if retry {
+                    let deps: Vec<u32> = []
+                    dependencies(symbols.types, context, bound, mut deps)
+                    for dep in deps { if dep != index { let _ = failed.insert(dep) } }
+                    if !failed.is_empty() { continue }
                 }
                 let equal = context.bounds.contains(Bound { index, kind: .Equal, value })
                 let first: InferenceBound = if equal { .Equal } else { .Upper }
@@ -688,11 +683,13 @@ priv fn check_inferred(mut symbols: Symbols, mut path: classpath.ClassPath, cont
                 error.bounds.push(Bound { index, kind: if equal { .Equal } else { .Lower }, value })
                 return .Some(move error)
             }
-            if changed { break }
         }
-        if !changed { break }
-        let failure = check_solution(mut symbols, mut path, context, bindings)?
-        if failure.is_some() { return move failure }
+        if failed.is_empty() { break }
+        for dep in failed.items_view() {
+            let .Some(slot) = context.variables.index_of_opt(dep) else { continue }
+            let .Some(upper) = solve_step(mut symbols, mut path, context, mut bindings, slot, .Upper)? else { continue }
+            if upper != ERROR { bindings.values.insert(dep, upper) }
+        }
     }
     .None
 }

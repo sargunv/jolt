@@ -540,26 +540,19 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
     // An explicit witness fixes the applicability parameters, but
     // specificity still compares the two generic member declarations.
     let (variables, ty) = open_method(mut symbols, id, diamond, mut bindings, merged)
-    let problem: Option<InferenceError> = .None
-    let solution = Bindings {}
-    let failure = Applicability.Applicable
-    let method_params = Parameters { start: variables.end - (params.end - params.start), end: variables.end }
-    let (partial, unchecked): (Option<ArgumentKind>, bool) = if implicit {
-        infer_inputs(mut symbols, mut path, ty, variables, method_params, actual, kinds, mut solution, target, call, expanded, mut problem)?
-    } else {
-        if call.explicit.len() != (variables.end - variables.start).to_u64() { failure = .TypeArity }
-        bind_arguments(mut solution, variables, call.explicit)
-        (.None, false)
-    }
     let formals = ty.params.clone()
-    apply_solution(mut symbols.types, mut ty, solution)
-    // Class arguments are checked at the creation or reference site,
-    // where a diamond failure has its own diagnostic.
-    if !implicit && failure is .Applicable {
-        failure = invocation_bounds(mut symbols, mut path, method_params, solution)?
+    let entry = Candidate { id, variables, formals: move formals, ty: move ty, diamond }
+    if implicit {
+        infer_inputs(mut symbols, mut path, mut entry, actual, kinds, target, call, expanded)?
+    } else if call.explicit.len() != (variables.end - variables.start).to_u64() {
+        entry.failure = .TypeArity
+    } else {
+        let solution = Bindings {}
+        bind_arguments(mut solution, variables, call.explicit)
+        entry.failure = invocation_bounds(mut symbols, mut path, variables, solution)?
+        apply_solution(mut symbols.types, mut entry.ty, solution)
     }
-    if problem.is_some() { failure = .Inference }
-    Candidate { id, variables, formals: move formals, ty: move ty, failure, diamond, unchecked, partial: move partial, problem: move problem }
+    move entry
 }
 
 // JLS 15.12.2.6. Keep the instantiated parameter types for checking

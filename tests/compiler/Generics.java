@@ -397,12 +397,12 @@ class DependentCapture {
 }
 
 class WildcardArguments {
-  <Z, U extends List<? extends Z>> void upper(List<U> values) {}
+  <X, A extends List<? extends X>, Y, B extends List<? extends Y>> void upper(List<A> a, List<B> b) {}
   <Z, U extends List<Z>> void direct(U value) {}
   <Z> void order(Z[] values, java.util.Comparator<Z> comparator) {}
 
   void accept(List<List<?>> values, List[] array, java.util.Comparator<List<?>> comparator) {
-    upper(values);
+    upper(values, values);
     direct(values.get(0));
     order(array, comparator);
   }
