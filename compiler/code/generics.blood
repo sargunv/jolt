@@ -164,52 +164,6 @@ priv fn type_variable(types: Types, ty: Type) -> Option<u32> {
     .None
 }
 
-priv fn resolve_parameters(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
-    owner: Name, package: Name, params: Parameters, declaration: Name) needs { std.sys.Fs } fails { classpath.Error } {
-    for i in params.start.to_u64()..params.end.to_u64() {
-        let pos = symbols.types.variables[i].pos
-        for j in 0..symbols.types.variables[i].bounds.len() {
-            let bound = symbols.types.variables[i].bounds[j]
-            let offset = symbols.types.variables[i].bound_offsets[j]
-            let ty = resolve_type(mut symbols, mut path, mut log, owner, package, bound, Position { file: pos.file, offset }, .Some(declaration))?
-            symbols.types.variables[i].bounds[j] = ty
-            if j == 0 && ty.base is .Class(name) { symbols.types.variables[i].erasure = name }
-            if j == 0 && type_variable(symbols.types, ty).is_none() && ty.base is .Class(name) &&
-                symbols.classes.get_view(name) is .Some(class) && class.flags & INTERFACE != 0 {
-                symbols.types.variables[i].interface_bound = true
-            }
-        }
-    }
-    // The first bound can name a later variable. Follow only variable
-    // edges. An F-bound such as Comparable<T> ends at Comparable.
-    let start = params.start.to_u64()
-    let end = params.end.to_u64()
-    let state = Vec.filled<u8>(end - start, 0)
-    let chain: Vec<u64> = []
-    for i in start..end {
-        let current = i
-        while current >= start && current < end && state[current - start] == 0 {
-            chain.push(current)
-            state[current - start] = 1
-            let .Some(bound) = symbols.types.variables[current].bounds.get_view(0) else { break }
-            let .Some(next) = type_variable(symbols.types, bound) else { break }
-            current = next.to_u64()
-            if current >= start && current < end && state[current - start] == 1 {
-                let var = symbols.types.variables[current]
-                let name = symbols.names.text(var.name)
-                log.error(var.pos, "cyclic.inheritance", "cyclic inheritance involving $name", name.to_owned())
-                break
-            }
-        }
-        let name = symbols.types.variables[current].erasure
-        for index in chain {
-            symbols.types.variables[index].erasure = name
-            state[index - start] = 2
-        }
-        chain.clear()
-    }
-}
-
 // JLS 8.4.2. Compare type variables by position in the respective method.
 // Erased descriptors alone cannot distinguish f(X) from f(Y) or recognize
 // equivalent intersections with different first interface bounds.

@@ -46,7 +46,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Enter.java, comp/MemberEnter.java, comp/TypeEnter.java, comp/Check.java
+// OpenJDK 25.0.3: comp/Enter.java, comp/MemberEnter.java, comp/TypeEnter.java, comp/Check.java, comp/Attr.java
 
 namespace jolt_compiler
 
@@ -64,6 +64,96 @@ priv fn method_descriptor(mut names: Names, params: [Type], result: Type) -> Nam
     names.intern(text)
 }
 
+priv fn resolve_parameters(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    decl: ClassDecl, method: Option<Parameters> = .None) needs { std.sys.Fs } fails { classpath.Error } {
+    let params = method ?? decl.type_params
+    if params.start == params.end { return }
+    let .Some(class) = symbols.classes.index_of_opt(decl.binary) else { return }
+    let owner = if method.is_none() { header_scope(symbols.nests, decl) } else { decl.binary }
+    let first = if method.is_none() { 0u64 } else { symbols.classes.values_view()[class].bound_checks.len() }
+    for i in params.start.to_u64()..params.end.to_u64() {
+        let pos = symbols.types.variables[i].pos
+        for j in 0..symbols.types.variables[i].bounds.len() {
+            let bound = symbols.types.variables[i].bounds[j]
+            let offset = symbols.types.variables[i].bound_offsets[j]
+            let ty = resolve_type(mut symbols, mut path, mut log, owner, decl.package, bound, Position { file: pos.file, offset }, .Some(decl.binary))?
+            symbols.types.variables[i].bounds[j] = ty
+            if j == 0 && type_variable(symbols.types, ty).is_none() && ty.base is .Class(name) &&
+                symbols.classes.get_view(name) is .Some(class) && class.flags & INTERFACE != 0 {
+                symbols.types.variables[i].interface_bound = true
+            }
+        }
+    }
+    let bindings = parameter_erasures(mut symbols, mut log, params)
+    if bindings.values.is_empty() { return }
+    // A type occurrence stores its erasure. Substitute the completed
+    // variables in forward references, including nested type arguments.
+    for i in params.start.to_u64()..params.end.to_u64() {
+        for j in 0..symbols.types.variables[i].bounds.len() {
+            let ty = symbols.types.variables[i].bounds[j]
+            symbols.types.variables[i].bounds[j] = substitute(mut symbols.types, bindings, ty)
+        }
+    }
+    let classes = symbols.classes.values_view_mut()
+    if method.is_none() {
+        for i in 0..classes[class].bases.len() {
+            let ty = classes[class].bases[i]
+            classes[class].bases[i] = substitute(mut symbols.types, bindings, ty)
+        }
+    }
+    for i in first..classes[class].bound_checks.len() {
+        let (ty, _) = classes[class].bound_checks[i]
+        let updated = substitute(mut symbols.types, bindings, ty)
+        classes[class].bound_checks[i].0 = updated
+    }
+}
+
+// Check.checkNonCyclic1 visits every direct variable bound, but does
+// not descend into the arguments of Comparable<T>. Finish each variable
+// after its dependencies so the first bound supplies its final erasure.
+priv fn parameter_erasures(mut symbols: Symbols, mut log: Diagnostics, params: Parameters) -> Bindings {
+    let start = params.start.to_u64()
+    let end = params.end.to_u64()
+    let state = Vec.filled<HeaderState>(end - start, .Unseen)
+    let pending: Vec<(u64, bool)> = []
+    let bindings = Bindings {}
+    for root in start..end {
+        pending.push((root, false))
+        while (try pending.pop()).ok() is .Some((i, leave)) {
+            let variable = symbols.types.variables[i]
+            if leave {
+                state[i - start] = .Done
+                let .Some(bound) = variable.bounds.get_view(0) else { continue }
+                let .Class(name) = bound.base else { continue }
+                let erasure = if type_variable(symbols.types, bound) is .Some(index) {
+                    symbols.types.variables[index.to_u64()].erasure
+                } else { name }
+                if variable.erasure != erasure {
+                    symbols.types.variables[i].erasure = erasure
+                    bindings.values.insert(i.to_u32(), variable_type(mut symbols.types, i.to_u32()))
+                }
+                continue
+            }
+            if state[i - start] is .Active {
+                let name = symbols.names.text(variable.name)
+                log.error(symbols.types.variables[root].pos, "cyclic.inheritance", "cyclic inheritance involving $name", name.to_owned())
+                symbols.types.variables[i].bounds = [ERROR]
+                state[i - start] = .Cycle
+                continue
+            }
+            if !(state[i - start] is .Unseen) { continue }
+            state[i - start] = .Active
+            pending.push((i, true))
+            for j in 0..variable.bounds.len() {
+                let bound = variable.bounds[variable.bounds.len() - 1 - j]
+                if bound.rank == 0 && type_variable(symbols.types, bound) is .Some(index) &&
+                    index >= params.start && index < params.end { pending.push((index.to_u64(), false)) }
+            }
+        }
+    }
+    move bindings
+}
+
 priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, package: Name, ty: Type, pos: Position, defer_to: Option<Name> = .None, type_offset: Option<u32> = .None, receiver: Option<Type> = .None) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     let name = match ty.base { .Class(n) | .BoundClass(n) => n, _ => return ty }
@@ -75,21 +165,18 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
             .Intersection(_) => {
                 let .Some(loc) = site else { return ty }
                 let bounds: Vec<Type> = []
-                let seen: Set<Name> = Set.new()
                 for i in 0..loc.offsets.len() {
                     let at = Position { file: pos.file, offset: loc.offsets[i] }
                     let .Intersection(parts) = generic(symbols.types, ty) else { return ERROR }
                     let part = parts[i]
                     let bound = resolve_type(mut symbols, mut path, mut log, owner, package, part, at)?
-                    if bound.base is .Class(name) {
-                        if i > 0 && symbols.classes.get_view(name) is .Some(class) && class.flags & INTERFACE == 0 {
-                            log.error(at, "intf.expected.here", "interface expected here")
-                        } else if !seen.insert(name) { log.error(at, "repeated.interface", "repeated interface") }
-                    }
                     bounds.push(bound)
                 }
+                if !check_intersection(symbols, mut log, pos, bounds, loc.offsets) { return ERROR }
                 let base = bounds[0].base
-                return Type { base, form: intern_form(mut symbols.types, .Intersection(move bounds)) }
+                let ty = Type { base, form: intern_form(mut symbols.types, .Intersection(move bounds)) }
+                check_intersection_members(mut symbols, mut path, mut log, pos, ty)?
+                return ty
             }
             .Variable(index) => {
                 // Resolve.findType considers a method variable before
@@ -308,7 +395,7 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
                 let method = decl.methods[i]
                 let flags = method_flags(mut log, symbols.names, method, decl)
                 check_parameter_names(mut log, symbols, decl, method.type_params, .Some(method.name))
-                resolve_parameters(mut symbols, mut path, mut log, decl.binary, decl.package, method.type_params, decl.binary)?
+                resolve_parameters(mut symbols, mut path, mut log, decl, .Some(method.type_params))?
                 let params: Vec<Type> = []
                 let names: Set<Name> = Set.new()
                 for param in method.params {
@@ -544,7 +631,7 @@ priv fn enter_bases(mut symbols: Symbols, mut path: classpath.ClassPath, mut log
             resolve_annotation(mut symbols, mut path, mut log, scope, decl.package, mut annotations.entries[id.to_u64()])?
         }
     }
-    resolve_parameters(mut symbols, mut path, mut log, scope, decl.package, decl.type_params, decl.binary)?
+    resolve_parameters(mut symbols, mut path, mut log, decl)?
     let sig = class_signature(symbols, symbols.classes.values_view()[index])
     if !sig.is_empty() {
         let name = symbols.names.intern(sig)

@@ -46,7 +46,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Check.java, code/Types.java
+// OpenJDK 25.0.3: comp/Check.java, code/Types.java, comp/Attr.java
 
 namespace jolt_compiler
 
@@ -108,7 +108,7 @@ priv fn more_derived(symbols: Symbols, mut cache: Map<(Name, Name), bool>, sub: 
     result
 }
 
-priv fn default_conflict(mut symbols: Symbols, mut log: Diagnostics, decl: ClassDecl, sites: [Bindings],
+priv fn default_conflict(mut symbols: Symbols, mut log: Diagnostics, owner: Type, pos: Position, sites: [Bindings],
     first: SuperMethod, other: SuperMethod) {
     let classes = symbols.classes.values_view()
     let method = method_at(classes, first.id)
@@ -116,12 +116,12 @@ priv fn default_conflict(mut symbols: Symbols, mut log: Diagnostics, decl: Class
     let key = if mixed { "abstract.default" } else { "unrelated.defaults" }
     let l = class_text(symbols, first.id.site)
     let r = class_text(symbols, other.id.site)
-    let kind = class_kind(symbols, decl.binary)
-    let ty = class_text(symbols, decl.binary)
+    let kind = if owner.form == 0 && owner.base is .Class(name) { class_kind(symbols, name) } else { "class" }
+    let ty = type_text(symbols, owner)
     let name = symbols.names.text(method.name)
     let args = instantiate(mut symbols.types, method, sites[first.level])
     let params = if args.params.is_empty() { "" } else { type_list(symbols, args.params) }
-    log.error(decl.pos, "types.incompatible", "$ty inherits conflicting methods $name from $l and $r",
+    log.error(pos, "types.incompatible", "$ty inherits conflicting methods $name from $l and $r",
         "$l, $r, (compiler.misc.incompatible.$key: kindname.$kind, $ty, $name, $params, $l, $r)")
 }
 
@@ -142,7 +142,7 @@ priv fn add_interface_candidate(symbols: Symbols, mut cache: Map<(Name, Name), b
 
 // Group first, then compare only the maximally specific contracts of
 // one signature. A class method takes precedence over all defaults.
-priv fn interface_defaults(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, decl: ClassDecl, pos: Position,
+priv fn interface_defaults(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Type, pos: Position,
     sites: [Bindings], bases: Map<Name, Type>, members: [SuperMethod], implementations: Map<(Name, Name), MethodId>) -> Set<(Name, Name)>
     needs { std.sys.Fs } fails { classpath.Error } {
     let groups: Map<(Name, Name), Vec<SuperMethod>> = Map.new()
@@ -169,7 +169,7 @@ priv fn interface_defaults(mut symbols: Symbols, mut path: classpath.ClassPath, 
             }
             if method_at(symbols.classes.values_view(), member.id).flags & ABSTRACT == 0 {
                 if provider is .Some(first) {
-                    default_conflict(mut symbols, mut log, decl, sites, first, member)
+                    default_conflict(mut symbols, mut log, owner, pos, sites, first, member)
                     return move defaults
                 }
                 provider = .Some(member)
@@ -177,9 +177,10 @@ priv fn interface_defaults(mut symbols: Symbols, mut path: classpath.ClassPath, 
         }
         if provider is .Some(first) {
             if group.len() == 1 { let _ = defaults.insert(key) }
-            else if decl.flags & (INTERFACE | ABSTRACT) != 0 {
+            else if owner.form != 0 || (owner.base is .Class(name) && symbols.classes.get_view(name) is .Some(class) &&
+                class.flags & (INTERFACE | ABSTRACT) != 0) {
                 let other = if first.id.class == group[0].id.class { group[1] } else { group[0] }
-                default_conflict(mut symbols, mut log, decl, sites, first, other)
+                default_conflict(mut symbols, mut log, owner, pos, sites, first, other)
                 return move defaults
             }
         }
@@ -187,47 +188,105 @@ priv fn interface_defaults(mut symbols: Symbols, mut path: classpath.ClassPath, 
     move defaults
 }
 
-// An intersection is a synthetic type whose direct supertypes are
-// the bounds. Check repeated parameterizations on the written types.
-// Capture the wildcards before comparing the inherited methods.
-priv fn check_intersections(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, decl: ClassDecl, params: Parameters)
+// Attr.checkIntersection is shared by cast targets and type parameters.
+// The class name and its type application have distinct diagnostic sites.
+priv fn check_intersection(symbols: Symbols, mut log: Diagnostics, pos: Position, bounds: [Type], offsets: [u32]) -> bool {
+    if bounds[0] == ERROR { return false }
+    let seen: Set<Name> = Set.new()
+    let valid = true
+    for i in 0..bounds.len() {
+        let ty = bounds[i]
+        let at = Position { file: pos.file, offset: offsets[i] }
+        let applied = if symbols.types.uses.lookup(at) is .Some(site) { site.application ?? at } else { at }
+        if i == 1 && type_variable(symbols.types, bounds[0]).is_some() {
+            log.error(applied, "type.var.may.not.be.followed.by.other.bounds", "a type variable may not be followed by other bounds")
+            return false
+        }
+        if ty == ERROR { valid = false; continue }
+        let variable = type_variable(symbols.types, ty).is_some()
+        if ty.rank != 0 || (i > 0 && variable) {
+            let text = type_text(symbols, ty)
+            let found = if ty.rank != 0 { text } else { "(compiler.misc.type.parameter: $text)" }
+            log.error(at, "type.found.req", "class type required", "$found, (compiler.misc.type.req.class)")
+            if i == 0 { return false }
+            valid = false
+            continue
+        }
+        let .Class(name) = ty.base else { return false }
+        if i > 0 && symbols.classes.get_view(name) is .Some(class) && class.flags & INTERFACE == 0 {
+            log.error(at, "intf.expected.here", "interface expected here")
+            valid = false
+        } else if !seen.insert(name) {
+            log.error(applied, "repeated.interface", "repeated interface")
+        }
+    }
+    valid
+}
+
+priv fn check_intersections(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, params: Parameters)
     needs { std.sys.Fs } fails { classpath.Error } {
     for i in params.start.to_u64()..params.end.to_u64() {
-        let count = symbols.types.variables[i].bounds.len()
-        if count < 2 { continue }
-        let pos = symbols.types.variables[i].pos
-        let pending: Vec<Type> = []
-        // Direct interfaces precede the superclass in checkClassBounds.
-        let first = if symbols.types.variables[i].interface_bound { 0u64 } else { 1u64 }
-        for j in 0..count {
-            let k = if j < first { j } else { count - 1 - j + first }
-            let bound = symbols.types.variables[i].bounds[k]
-            if bound.base is .Class(name) { let _ = complete(mut symbols, mut path, name)? }
-            pending.push(bound)
-        }
-        let bases = check_class_bounds(mut symbols, mut log, pos, move pending)
-        let sites: Vec<Bindings> = []
-        let members: Vec<SuperMethod> = []
-        for j in 0..bases.len() {
-            let name = bases.keys_view()[j]
-            let .Some(index) = symbols.classes.index_of_opt(name) else { continue }
-            let class = symbols.classes.values_view()[index]
-            if class.flags & INTERFACE == 0 { continue }
-            let ty = capture_type(mut symbols, mut path, bases.values_view()[j])?
-            bases.insert(name, ty)
-            let site = Bindings {}
-            bind_site(symbols, mut site, ty)
-            let class = symbols.classes.values_view()[index]
-            for k in 0..class.methods.len() {
-                let method = class.methods[k]
-                if method.flags & (SYNTHETIC | STATIC | PRIVATE) != 0 { continue }
-                let key = override_key(mut symbols.types, mut symbols.names, method, site)
-                let id = MethodId { site: name, class: index, index: k }
-                members.push(SuperMethod { id, level: sites.len(), params: key })
+        let variable = symbols.types.variables[i]
+        if variable.bounds.len() < 2 || !check_intersection(symbols, mut log, variable.pos, variable.bounds, variable.bound_offsets) { continue }
+        let pos = variable.pos
+        let ty = declared_bound(mut symbols.types, i.to_u32())
+        check_intersection_members(mut symbols, mut path, mut log, pos, ty)?
+    }
+}
+
+// The synthetic class has the written bounds as direct supertypes.
+// Check their arguments before capturing wildcards for member lookup.
+priv fn check_intersection_members(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, pos: Position, owner: Type)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let .Intersection(bounds) = generic(symbols.types, owner) else { return }
+    let pending: Vec<Type> = []
+    // checkClassBounds visits interfaces before the superclass.
+    let first = if bounds[0].base is .Class(name) && symbols.classes.get_view(name) is .Some(class) && class.flags & INTERFACE != 0 { 0u64 } else { 1u64 }
+    if first != 0 { pending.push(bounds[0]) }
+    for i in first..bounds.len() { pending.push(bounds[bounds.len() - 1 - i + first]) }
+    for bound in pending {
+        if bound.base is .Class(name) { let _ = complete(mut symbols, mut path, name)? }
+    }
+    let bases = check_class_bounds(mut symbols, mut log, pos, move pending)
+    let sites: Vec<Bindings> = []
+    let members: Vec<SuperMethod> = []
+    let implementations: Map<(Name, Name), MethodId> = Map.new()
+    for j in 0..bases.len() {
+        let name = bases.keys_view()[j]
+        let .Some(index) = symbols.classes.index_of_opt(name) else { return }
+        let ty = capture_type(mut symbols, mut path, bases.values_view()[j])?
+        bases.insert(name, ty)
+        let site = Bindings {}
+        bind_site(symbols, mut site, ty)
+        let class = symbols.classes.values_view()[index]
+        let interface = class.flags & INTERFACE != 0
+        for k in 0..class.methods.len() {
+            let method = class.methods[k]
+            if method.flags & (SYNTHETIC | PRIVATE) != 0 || symbols.names.text(method.name) == "<init>" { continue }
+            let id = MethodId { site: name, class: index, index: k }
+            let params = override_key(mut symbols.types, mut symbols.names, method, site)
+            if interface {
+                if method.flags & STATIC == 0 { members.push(SuperMethod { id, level: j, params }) }
+            } else {
+                // Interfaces can visit Object before the explicit class.
+                let key = (method.name, params)
+                if implementations.lookup(key) is .Some(prior) && symbols.names.text(prior.site) != "java/lang/Object" { continue }
+                implementations.insert(key, id)
             }
-            sites.push(move site)
         }
-        let _ = interface_defaults(mut symbols, mut path, mut log, decl, pos, sites, bases, members, Map.new())?
+        sites.push(move site)
+    }
+    let _ = interface_defaults(mut symbols, mut path, mut log, owner, pos, sites, bases, members, implementations)?
+    for member in members {
+        let method = method_at(symbols.classes.values_view(), member.id)
+        let .Some(id) = implementations.lookup((method.name, member.params)) else { continue }
+        let .Some(level) = bases.index_of_opt(id.site) else { continue }
+        if method_at(symbols.classes.values_view(), id).flags & ABSTRACT != 0 {
+            let other = SuperMethod { id, level, params: member.params }
+            let _ = compatible_contracts(mut symbols, mut path, mut log, pos, sites, bases, member, other)?
+        } else if method.flags & ABSTRACT != 0 {
+            let _ = check_override(mut symbols, mut path, mut log, pos, id, sites[level], member, sites[member.level])?
+        }
     }
 }
 

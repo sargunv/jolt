@@ -667,7 +667,8 @@ priv fn Parser.ty(p: Parser, mut ctx: Context, item: jolt.Element, at: Option<Po
             let site = ArgumentSite { open: p.position(item) }
             let bounds: Vec<Type> = []
             for part in p.bounds(item) {
-                site.offsets.push(p.type_position(part).offset)
+                let pos = if t.kind(part) == .ArrayType { p.position(t.child(part, .Dimensions)) } else { p.type_position(part) }
+                site.offsets.push(pos.offset)
                 bounds.push(p.ty(mut ctx, part))
             }
             let base = bounds[0].base
@@ -1832,15 +1833,15 @@ priv fn Parser.named_type(p: Parser, mut ctx: Context, item: jolt.Element, text:
     }
     let package_pos: Option<Position> = .None
     let application: Option<Position> = .None
-    if first != name && p.tree.kind(item) == .ClassType {
+    if (first != name || form != 0) && p.tree.kind(item) == .ClassType {
         let (a, b) = p.tree.bounds(p.tree.child(item, .Segments))
         if a < b {
-            package_pos = .Some(p.owner_position(p.tree.child(p.tree.slots[a].child, .Name)))
+            if first != name { package_pos = .Some(p.owner_position(p.tree.child(p.tree.slots[a].child, .Name))) }
             let list = p.tree.child(p.tree.slots[b - 1].child, .TypeArguments)
             if list != .Empty { application = .Some(p.position(list)) }
         }
     }
-    if static_only || qualifier.is_some() || package_pos.is_some() {
+    if static_only || qualifier.is_some() || package_pos.is_some() || application.is_some() {
         let start = p.position(item)
         let pos = if p.tree.kind(item) == .ClassType { p.type_position(item) } else { start }
         ctx.symbols.types.uses.insert(pos, TypeUse { start, static_only, qualifier, package_pos, application, annotated_owner })

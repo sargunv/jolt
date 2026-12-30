@@ -349,3 +349,13 @@ class CommonTypes {
     return numbers[0].intValue() + (first == second ? read(choose(i, d)) : 0);
   }
 }
+
+class IdentityBase<V> {
+  V identity(V value) { return value; }
+}
+
+class ForwardBounds<X extends Y, Y extends Comparable<X>> extends IdentityBase<X> {
+  X echo(X value) { return identity(value); }
+  int compare(X value) { return value.compareTo(value); }
+  <A extends B, B extends Comparable<A>> int comparePair(A a, A b) { return a.compareTo(b); }
+}
