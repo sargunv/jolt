@@ -576,7 +576,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             call.super_call = anonymous.is_some() || target is .Super(_)
             let pos = if target is .New(_, _, _) { expr.pos } else { expression_start(expr) }
             if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, pos, params, call)? is .Some(method) {
-                if anonymous.is_none() { record_throws(mut env, symbols, method.id, expr.pos) }
+                if anonymous.is_none() { record_throws(mut env, method.thrown, expr.pos) }
                 let actual = method.args
                 let descriptor = method.descriptor
                 if !(anonymous.is_some() && target is .New(_, .None, _)) && enclosing_type(symbols.nests, owner) is .Some(outer) {
@@ -661,7 +661,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     let signature = method_text(symbols, method_at(symbols.classes.values_view(), method.id))
                     log.error(expr.pos, "non-static.cant.be.ref", "non-static method $signature referenced from a static context", "kindname.method, $signature")
                 }
-                record_throws(mut env, symbols, method.id, Position { file: expr.pos.file, offset: open })
+                record_throws(mut env, method.thrown, Position { file: expr.pos.file, offset: open })
                 expr.pos.offset = open
                 let declaring = symbols.classes.values_view()[method.id.class]
                 // JLS 13.1 retains Object as the qualifier of its inherited methods.
@@ -1088,7 +1088,15 @@ priv fn attr_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let params: Vec<Type> = []
     for i in args.start..args.end {
         let arg = trees.arguments[i.to_u64()]
-        if functional_argument(trees, arg) { params.push(ERROR) }
+        if functional_argument(trees, arg) {
+            // A reference's qualifier is standalone. Resolve it before
+            // deferring the choice of method to the target descriptor.
+            if expression(trees, arg).kind is .MethodReference(receiver, _) &&
+                expression(trees, receiver).kind is .Ident(_) | .Select(_, _) {
+                let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
+            }
+            params.push(ERROR)
+        }
         else { params.push(attr_expr(mut symbols, mut path, mut trees, mut log, mut env, arg)?) }
     }
     params

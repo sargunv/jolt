@@ -222,6 +222,7 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
                             log.error(exception.pos, "prob.found.req", "$text cannot be converted to java.lang.Throwable",
                                 "(compiler.misc.inconvertible.types: $text, java.lang.Throwable)")
                         }
+                        if type_variable(symbols.types, ty) is .Some(index) { symbols.types.variables[index.to_u64()].throws = true }
                         symbol.exceptions.push(name)
                         thrown.push(ty)
                     }

@@ -40,10 +40,8 @@ priv fn unchecked(mut symbols: Symbols, mut path: classpath.ClassPath, ty: Type)
 
 // Record each invocation separately, in evaluation order. The same exception
 // raised twice can require two diagnostics at different source positions.
-priv fn record_throws(mut env: Env, symbols: Symbols, id: MethodId, pos: Position) {
-    for name in method_at(symbols.classes.values_view(), id).exceptions {
-        env.thrown.push(Thrown { pos, ty: Type { base: .Class(name) } })
-    }
+priv fn record_throws(mut env: Env, thrown: [Type], pos: Position) {
+    for ty in thrown { env.thrown.push(Thrown { pos, ty }) }
 }
 
 // An instance initializer may throw a checked exception only when
@@ -52,8 +50,9 @@ priv fn declared_by_all(mut symbols: Symbols, mut path: classpath.ClassPath, ty:
     needs { std.sys.Fs } fails { classpath.Error } {
     for id in methods {
         let handled = for i in 0..method_at(symbols.classes.values_view(), id).exceptions.len() {
-            let name = method_at(symbols.classes.values_view(), id).exceptions[i]
-            if convertible(mut symbols, mut path, ty, Type { base: .Class(name) })? { break true }
+            let method = method_at(symbols.classes.values_view(), id)
+            let target = if i < method.thrown.len() { method.thrown[i] } else { Type { base: .Class(method.exceptions[i]) } }
+            if convertible(mut symbols, mut path, ty, target)? { break true }
         } else { false }
         if !handled { return false }
     }
@@ -61,10 +60,14 @@ priv fn declared_by_all(mut symbols: Symbols, mut path: classpath.ClassPath, ty:
 }
 
 priv fn check_thrown(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
-    methods: [MethodId], thrown: [Thrown], implicit: bool = false) needs { std.sys.Fs } fails { classpath.Error } {
+    methods: [MethodId], thrown: [Thrown], implicit: bool = false, allowed: [Type] = []) needs { std.sys.Fs } fails { classpath.Error } {
     for site in thrown {
         if unchecked(mut symbols, mut path, site.ty)? || declared_by_all(mut symbols, mut path, site.ty, methods)? { continue }
         let text = type_text(symbols, site.ty)
+        let handled = for target in allowed {
+            if convertible(mut symbols, mut path, site.ty, target)? { break true }
+        } else { false }
+        if handled { continue }
         if site.resource is .Some(resource) {
             let name = symbols.names.text(resource)
             log.error(site.pos, "unreported.exception.implicit.close", "unreported exception $text from closing $name", "$text, $name")

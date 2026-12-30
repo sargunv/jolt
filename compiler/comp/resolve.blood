@@ -83,8 +83,8 @@ priv fn find_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
     found
 }
 
-@derive(Copy)
 priv struct Selected {
+    priv thrown: Vec<Type>
     priv args: Arguments
     priv id: MethodId
     priv owner: Name
@@ -366,7 +366,8 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         check_site(mut log, symbols, caller, chosen.site, symbols.classes.keys_view()[chosen.class], pos, method_text(symbols, method))
     }
     let packed = if expanded { pack_arguments(mut symbols.names, mut trees, pos, candidates[winner].ty, args) } else { args }
-    .Some(Selected { args: packed, id: chosen, owner: chosen.site, descriptor: method.descriptor, flags: method.flags, result: candidates[winner].ty.result, interface: site.flags & INTERFACE != 0 })
+    let thrown = std.mem.take(mut candidates[winner].ty.thrown)
+    .Some(Selected { thrown: move thrown, args: packed, id: chosen, owner: chosen.site, descriptor: method.descriptor, flags: method.flags, result: candidates[winner].ty.result, interface: site.flags & INTERFACE != 0 })
 }
 
 priv fn type_list(symbols: Symbols, types: [Type]) -> str {

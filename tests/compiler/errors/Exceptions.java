@@ -8,4 +8,10 @@ class Exceptions {
     write(input.read(), input.read());
     throw new IOException();
   }
+
+  void absent(java.util.Optional<String> value) {
+    value.orElseThrow(IOException::new);
+    value.orElseThrow(() -> new java.io.EOFException());
+    value.<Exception>orElseThrow(IllegalStateException::new);
+  }
 }

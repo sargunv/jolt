@@ -179,6 +179,7 @@ priv fn as_super(mut symbols: Symbols, mut path: classpath.ClassPath, site: Type
 }
 
 priv struct MethodType {
+    priv thrown: Vec<Type> = []
     priv params: Vec<Type> = []
     priv result: Type
 }
@@ -186,7 +187,13 @@ priv struct MethodType {
 priv fn instantiate(mut types: Types, method: MethodSymbol, bindings: Bindings) -> MethodType {
     let params: Vec<Type> = []
     for ty in method.params { params.push(substitute(mut types, bindings, ty)) }
-    MethodType { params: move params, result: substitute(mut types, bindings, method.result) }
+    let thrown: Vec<Type> = []
+    if method.thrown.is_empty() {
+        for name in method.exceptions { thrown.push(Type { base: .Class(name) }) }
+    } else {
+        for ty in method.thrown { thrown.push(substitute(mut types, bindings, ty)) }
+    }
+    MethodType { params: move params, result: substitute(mut types, bindings, method.result), thrown: move thrown }
 }
 
 // The instantiated descriptor of a functional interface uses the ground
@@ -297,7 +304,9 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
         let erased: Vec<Type> = []
         for ty in method.params { erased.push(Type { base: ty.base, rank: ty.rank }) }
         let result = Type { base: method.result.base, rank: method.result.rank }
-        return Candidate { id, raw: true, ty: MethodType { params: move erased, result } }
+        let thrown: Vec<Type> = []
+        for name in method.exceptions { thrown.push(Type { base: .Class(name) }) }
+        return Candidate { id, raw: true, ty: MethodType { params: move erased, result, thrown: move thrown } }
     }
     // Diamond leaves the class variables open to constructor arguments.
     let diamond = type_arguments(symbols.types, call.receiver) is .Some(args) && args.is_empty()
@@ -314,6 +323,11 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
         } else {
             infer_inputs(mut symbols, mut path, id, params, actual, mut bindings)?
             infer_type(mut symbols.names, symbols.types, params, result, call.expected, mut bindings)
+            for index in params.start..params.end {
+                if symbols.types.variables[index.to_u64()].throws {
+                    default_inference(mut symbols, mut path, mut bindings, index)?
+                }
+            }
         }
         for index in params.start..params.end {
             let .Some(value) = bindings.values.lookup(index) else { continue }

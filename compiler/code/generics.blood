@@ -71,6 +71,7 @@ priv struct Parameters {
 }
 
 priv struct TypeVariable {
+    priv throws: bool = false
     priv name: Name
     priv pos: Position
     priv bound_offsets: Vec<u32> = []

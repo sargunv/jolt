@@ -70,8 +70,8 @@ priv fn attr_resources(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             if env.locals.contains(v.name) { duplicate_variable(mut log, symbols, env, v); continue }
             env.locals.insert(v.name, Local { pos: v.pos, ty, index: slot, readonly: true })
         }
-        for exception in method_at(symbols.classes.values_view(), method.id).exceptions {
-            exceptions.push(Thrown { ty: Type { base: .Class(exception) }, pos: v.pos, resource: if named { .Some(v.name) } else { .None } })
+        for exception in method.thrown {
+            exceptions.push(Thrown { ty: exception, pos: v.pos, resource: if named { .Some(v.name) } else { .None } })
         }
         let decl = var
         decl.variable.ty = ty

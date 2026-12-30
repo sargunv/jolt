@@ -133,7 +133,11 @@ priv fn SignatureReader.method(mut r: SignatureReader, mut names: Names, mut typ
     let params: Vec<Type> = []
     while !r.take(')') { params.push(r.ty(mut names, mut types)?) }
     let result = r.ty(mut names, mut types)?
-    while r.take('^') { let _ = r.ty(mut names, mut types)? }
+    while r.take('^') {
+        let ty = r.ty(mut names, mut types)?
+        if type_variable(types, ty) is .Some(index) { types.variables[index.to_u64()].throws = true }
+        entry.thrown.push(ty)
+    }
     if r.at != r.text.len() { fail Malformed { at: r.at } }
     entry.type_params = r.params
     // Synthetic constructor arguments can be absent from the signature.

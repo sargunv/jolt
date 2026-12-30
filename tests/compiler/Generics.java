@@ -63,3 +63,18 @@ class Producers {
     return text.toString() + wide + result;
   }
 }
+
+class Failures {
+  static <E extends Exception> void raise(java.util.function.Supplier<E> error) throws E {
+    throw error.get();
+  }
+
+  static String run() {
+    try {
+      raise(() -> new java.io.FileNotFoundException("absent"));
+    } catch (java.io.FileNotFoundException failure) {
+      return failure.getMessage();
+    }
+    return "unreachable";
+  }
+}
