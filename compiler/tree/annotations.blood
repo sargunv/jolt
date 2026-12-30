@@ -54,6 +54,7 @@ namespace jolt_compiler
 priv enum Retention { Source, Binary, Runtime }
 
 priv struct Annotation {
+    priv inner_depth: u32 = 0
     priv name_offset: Option<u32> = .None
     priv pos: Position
     priv name: Name

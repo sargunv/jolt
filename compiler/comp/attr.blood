@@ -631,6 +631,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     parent
                 }
             }
+            if target is .New(_, _, _) { place_code_type(symbols, mut trees.annotations, expr.pos, site) }
             let anonymous = trees.anonymous.lookup(id)
             if target is .New(_, _, _) | .EnumConstant && symbols.classes.get_view(owner) is .Some(class) {
                 if target is .New(_, _, _) && class.flags & ENUM != 0 {

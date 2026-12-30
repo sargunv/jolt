@@ -67,3 +67,16 @@ class CodeSites {
     return (@At(30) Serializable & @At(31) Comparable<Integer>) 42;
   }
 }
+
+class Enclosing<T> {
+  class Middle {
+    class Inner<U> {
+      @At(32) Inner() {}
+    }
+  }
+
+  static class Member<V> {}
+
+  Enclosing<String>.@At(33) Middle.@At(34) Inner<@At(35) Integer> item;
+  Enclosing<String>.@At(36) Member<@At(37) Integer> member;
+}

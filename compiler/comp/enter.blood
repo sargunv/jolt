@@ -122,6 +122,13 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
             }
         }
     }
+    // Attr.visitAnnotatedType attributes its operand as a type even
+    // when it qualifies another name. A package cannot fill that role.
+    if ty.base is .Class(_) && symbols.types.uses.lookup(pos) is .Some(use_site) &&
+        use_site.annotated_owner is .Some((prefix, at)) && prefix != name &&
+        find_class(mut symbols, mut path, mut log, owner, package, prefix, at)?.is_none() {
+        return missing_class(mut symbols, mut path, mut log, owner, prefix, at)?
+    }
     let before = log.errors
     // A qualified constructor carries the receiver that selected its
     // member type. Its arguments still use the lexical scope.
@@ -129,6 +136,13 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
         if complete(mut symbols, mut path, name)? { .Some((name, receiver)) } else { .None }
     } else { find_class(mut symbols, mut path, mut log, owner, package, name, pos)? }
     if resolved is .Some((binary, qualifier)) {
+        // A static class has no enclosing type. Its source qualifier
+        // is checked by the validator but contributes no type arguments.
+        if form != 0 && symbols.nests.inner.lookup(binary) is .Some(inner) && inner.flags & STATIC != 0 &&
+            generic(symbols.types, Type { base: ty.base, form }) is .Applied(outer, args) && outer != ERROR {
+            let values = args.clone()
+            form = if values.is_empty() { 0 } else { intern_form(mut symbols.types, .Applied(ERROR, move values)) }
+        }
         let result = Type { base: .Class(binary), rank: ty.rank, form }
         if log.errors != before { return result }
         let at = Position { file: pos.file, offset: type_offset ?? pos.offset }
@@ -188,10 +202,16 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
         }
         return result
     }
+    missing_class(mut symbols, mut path, mut log, owner, name, pos)?
+}
+
+priv fn missing_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, name: Name, pos: Position) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
     let full = symbols.names.text(name).to_owned()
     if (try full.rfind("/")).ok() is .Some(end) {
         let prefix: view str = full[0..end]
-        if symbols.packages.contains(symbols.names.intern(prefix)) || path.is_package(prefix)? {
+        if symbols.packages.contains(symbols.names.intern(prefix)) || path.is_package(prefix)? ||
+            symbols.packages.contains(name) || path.is_package(full)? {
             let simple = full[end + 1..full.len()]
             let container = prefix.to_owned().replace("/", ".")
             log.error(pos, "cant.resolve.location", "cannot find class $simple in $container",

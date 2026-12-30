@@ -85,7 +85,7 @@ priv struct TypeVariable {
 // Keep use-site positions separate from the interned semantic types.
 priv struct ArgumentSite {
     priv diamond: bool = false
-    priv selection: Option<Position> = .None
+    priv selection: Option<(Position, bool)> = .None
     priv open: Position
     priv offsets: Vec<u32> = []
 }
@@ -94,6 +94,8 @@ priv struct ArgumentSite {
 // are available. A static boundary restricts the first segment only.
 @derive(Copy)
 priv struct TypeUse {
+    priv annotated_owner: Option<(Name, Position)> = .None
+    priv application: Option<Position> = .None
     priv package_pos: Option<Position> = .None
     priv start: Position
     priv static_only: bool

@@ -191,7 +191,7 @@ priv fn enter_annotations(mut ctx: Context, mut path: classpath.ClassPath) needs
         }
     }
     for decl in ctx.classes {
-        check_declaration_targets(mut ctx.log, ctx.symbols, ctx.trees.annotations, decl)
+        check_declaration_targets(mut ctx.log, ctx.symbols, mut ctx.trees.annotations, decl)
     }
 }
 

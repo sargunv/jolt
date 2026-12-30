@@ -327,10 +327,10 @@ priv fn check_type_bounds(mut symbols: Symbols, mut path: classpath.ClassPath, m
     let params = applied_parameters(symbols, owner)
     // Check.Validator runs after entry, so a malformed type in a
     // later declaration cannot suppress an earlier class file.
-    if site.selection is .Some(dot) && symbols.nests.inner.lookup(owner) is .Some(inner) {
+    if site.selection is .Some((dot, parameterized_owner)) && symbols.nests.inner.lookup(owner) is .Some(inner) {
         let outer = enclosing_argument(symbols.types, ty)
         let parent = applied_parameters(symbols, inner.owner)
-        if outer.form != 0 && inner.flags & STATIC != 0 {
+        if parameterized_owner && inner.flags & STATIC != 0 {
             log.error(dot, "cant.select.static.class.from.param.type", "cannot select a static class from a parameterized type")
         } else if outer.form != 0 && params.start != params.end && !site.diamond && site.offsets.is_empty() {
             log.error(dot, "improperly.formed.type.param.missing", "some type parameters are missing")

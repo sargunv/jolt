@@ -51,15 +51,24 @@
 namespace jolt_compiler
 
 // JVMS 4.7.20.2. A path belongs to a use of a type, never to the
-// interned type. Store the two bytes of each step in class-file order.
+// interned type. Class selectors keep the number of names to their
+// right until entry can distinguish packages, static and inner classes.
 priv const ARRAY_STEP: u16 = 0
 priv const INNER_STEP: u16 = 0x100
 priv const WILDCARD_STEP: u16 = 0x200
 priv const ARGUMENT_STEP: u16 = 0x300
 
+@derive(Copy)
+priv enum TypeStep {
+    Array
+    Wildcard
+    Argument(u16)
+    Class(u32, u32)
+}
+
 priv struct LocatedList {
     priv list: u32
-    priv path: Vec<u16>
+    priv path: Vec<TypeStep>
 }
 
 priv struct TypeLocations {
@@ -67,7 +76,7 @@ priv struct TypeLocations {
     priv uses: Vec<LocatedList> = []
 }
 
-priv fn locate_list(p: Parser, mut ctx: Context, mut loc: TypeLocations, path: [u16], annotations: jolt.Element) {
+priv fn locate_list(p: Parser, mut ctx: Context, mut loc: TypeLocations, path: [TypeStep], annotations: jolt.Element) {
     let (a, b) = p.tree.bounds(annotations)
     if a == b { return }
     let ids: Vec<u32> = []
@@ -80,18 +89,18 @@ priv fn locate_list(p: Parser, mut ctx: Context, mut loc: TypeLocations, path: [
     loc.uses.push(LocatedList { list: ctx.trees.annotations.lists.len().to_u32(), path: path.to_vec() })
 }
 
-priv fn locate_dimensions(p: Parser, mut ctx: Context, mut loc: TypeLocations, mut path: Vec<u16>, item: jolt.Element) {
+priv fn locate_dimensions(p: Parser, mut ctx: Context, mut loc: TypeLocations, mut path: Vec<TypeStep>, item: jolt.Element) {
     let t = p.tree
     let (start, end) = t.bounds(t.child(item, .Dimensions))
     for i in start..end {
         locate_list(p, mut ctx, mut loc, path, t.child(t.slots[i].child, .Annotations))
-        path.push(ARRAY_STEP)
+        path.push(.Array)
     }
 }
 
 // TypeAnnotations.visitAnnotatedType. An argument's leading annotation
 // applies to the array element. A dimension has its own annotation list.
-priv fn locate(p: Parser, mut ctx: Context, mut loc: TypeLocations, mut path: Vec<u16>,
+priv fn locate(p: Parser, mut ctx: Context, mut loc: TypeLocations, mut path: Vec<TypeStep>,
     item: jolt.Element, prefix: jolt.Element = .Empty, ellipsis: jolt.Element = .Empty) {
     let t = p.tree
     let base = path.len()
@@ -102,35 +111,42 @@ priv fn locate(p: Parser, mut ctx: Context, mut loc: TypeLocations, mut path: Ve
     }
     if ellipsis != .Empty {
         locate_list(p, mut ctx, mut loc, path, ellipsis)
-        path.push(ARRAY_STEP)
+        path.push(.Array)
     }
-    if prefix != .Empty { locate_list(p, mut ctx, mut loc, path, prefix) }
+    if prefix != .Empty && t.kind(node) != .ClassType { locate_list(p, mut ctx, mut loc, path, prefix) }
     match t.kind(node) {
         .WildcardType => {
             let bound = t.child(node, .Bound)
             if bound != .Empty {
-                path.push(WILDCARD_STEP)
+                path.push(.Wildcard)
                 locate(p, mut ctx, mut loc, mut path, bound)
             }
         }
         .PrimitiveType | .TypeParameter | .NameExpression => locate_list(p, mut ctx, mut loc, path, t.child(node, .Annotations))
         .ClassType => {
-            let (start, end) = t.bounds(t.child(node, .Segments))
-            for i in start..end {
-                let segment = t.slots[i].child
-                if t.kind(segment) != .ClassTypeSegmentNode { continue }
-                if i != start { path.push(INNER_STEP) }
-                locate_list(p, mut ctx, mut loc, path, t.child(segment, .Annotations))
-                let name = t.child(segment, .Name)
-                let (a, b) = t.bounds(t.child(name, .RemainingSegments))
-                for j in a..b {
-                    let part = t.slots[j].child
-                    if t.kind(part) == .QualifiedNameSegmentNode {
-                        locate_list(p, mut ctx, mut loc, path, t.child(part, .Annotations))
-                    }
-                }
-                locate_arguments(p, mut ctx, mut loc, mut path, t.child(segment, .TypeArguments))
+            let parts = type_segments(p, node)
+            // An annotated selection is visited before its qualifier.
+            // Type arguments follow the selected class in source order.
+            for remaining in 0..parts.len() {
+                let i = parts.len() - 1 - remaining
+                path.push(.Class(remaining.to_u32(), 0))
+                if i == 0 && prefix != .Empty { locate_list(p, mut ctx, mut loc, path, prefix) }
+                locate_list(p, mut ctx, mut loc, path, parts[i].annotations)
+                path.truncate(path.len() - 1)
             }
+            for i in 0..parts.len() {
+                if parts[i].arguments == .Empty { continue }
+                path.push(.Class((parts.len() - 1 - i).to_u32(), 0))
+                locate_arguments(p, mut ctx, mut loc, mut path, parts[i].arguments)
+                path.truncate(path.len() - 1)
+            }
+        }
+        .FieldAccessExpression => {
+            let first = node
+            while t.kind(first) == .FieldAccessExpression { first = t.child(first, .Receiver) }
+            path.push(.Class(0, 0))
+            locate_list(p, mut ctx, mut loc, path, t.child(first, .Annotations))
+            locate_arguments(p, mut ctx, mut loc, mut path, t.child(node, .TypeArguments))
         }
         _ => {}
     }
@@ -139,7 +155,7 @@ priv fn locate(p: Parser, mut ctx: Context, mut loc: TypeLocations, mut path: Ve
 
 priv fn type_locations(p: Parser, mut ctx: Context, pos: Position, item: jolt.Element, suffix: jolt.Element = .Empty) {
     let loc = TypeLocations {}
-    let path: Vec<u16> = []
+    let path: Vec<TypeStep> = []
     let t = p.tree
     let ellipsis = jolt.Element.Empty
     if suffix != .Empty {
@@ -152,13 +168,13 @@ priv fn type_locations(p: Parser, mut ctx: Context, pos: Position, item: jolt.El
     if !loc.uses.is_empty() { ctx.trees.annotations.locations.insert(pos, move loc) }
 }
 
-priv fn locate_arguments(p: Parser, mut ctx: Context, mut loc: TypeLocations, mut path: Vec<u16>, list: jolt.Element) {
+priv fn locate_arguments(p: Parser, mut ctx: Context, mut loc: TypeLocations, mut path: Vec<TypeStep>, list: jolt.Element) {
     let t = p.tree
     let (first, limit) = t.bounds(t.child(list, .Arguments))
     for j in first..limit {
         let arg = t.slots[j].child
         if t.kind(arg) != .TypeArgument { continue }
-        path.push(ARGUMENT_STEP | ((j - first) / 2).to_u16())
+        path.push(.Argument(((j - first) / 2).to_u16()))
         locate(p, mut ctx, mut loc, mut path, t.child(arg, .Type), t.child(arg, .Annotations))
         path.truncate(path.len() - 1)
     }
@@ -170,21 +186,107 @@ priv fn code_location(p: Parser, mut ctx: Context, pos: Position, target: CodeTa
     prefix: jolt.Element = .Empty, creation: jolt.Element = .Empty, arguments: jolt.Element = .Empty) {
     let t = p.tree
     let loc = TypeLocations {}
-    let path: Vec<u16> = []
+    let path: Vec<TypeStep> = []
     if creation != .Empty {
         let (a, b) = t.bounds(t.child(creation, .DimensionExpressions))
         for i in a..b {
             locate_list(p, mut ctx, mut loc, path, t.child(t.slots[i].child, .Annotations))
-            path.push(ARRAY_STEP)
+            path.push(.Array)
         }
         locate_dimensions(p, mut ctx, mut loc, mut path, creation)
     }
     locate(p, mut ctx, mut loc, mut path, item, prefix)
-    if arguments != .Empty { locate_arguments(p, mut ctx, mut loc, mut path, arguments) }
+    if arguments != .Empty {
+        path.push(.Class(0, 0))
+        locate_arguments(p, mut ctx, mut loc, mut path, arguments)
+    }
     if loc.uses.is_empty() { return }
     let entry = CodeLocation { target, uses: std.mem.take(mut loc.uses) }
     if ctx.trees.annotations.code.index_of_opt(pos) is .Some(index) {
         let entries = ctx.trees.annotations.code.values_view_mut()
         entries[index].sites.push(move entry)
     } else { ctx.trees.annotations.code.insert(pos, CodeLocations { sites: [move entry] }) }
+}
+
+// TypeAnnotations.locateNestedTypes counts enclosing instances. A
+// static class starts a new chain, even in a parameterized qualifier.
+priv fn inner_depth(nests: Nests, name: Name) -> u32 {
+    let depth = 0u32
+    let current = name
+    while nests.inner.lookup(current) is .Some(inner) && !inner.local && inner.flags & STATIC == 0 {
+        depth += 1
+        current = inner.owner
+    }
+    depth
+}
+
+priv fn locate_classes(symbols: Symbols, mut uses: Vec<LocatedList>, root: Type) {
+    for item in mut uses {
+        let ty = root
+        for step in mut item.path {
+            match step {
+                .Array => { if ty.rank != 0 { ty.rank -= 1 } }
+                .Wildcard => {
+                    if ty.form != 0 && generic(symbols.types, ty) is .Wildcard(_, bound) { ty = bound }
+                }
+                .Argument(index) => {
+                    if type_arguments(symbols.types, ty) is .Some(args) && index.to_u64() < args.len() {
+                        ty = args[index.to_u64()]
+                    } else { break }
+                }
+                .Class(remaining, _) => {
+                    let .Class(name) = ty.base else { break }
+                    let depth = inner_depth(symbols.nests, name)
+                    step = .Class(remaining, depth - std.num.min(depth, remaining))
+                    for _ in 0..remaining { ty = enclosing_argument(symbols.types, ty) }
+                }
+            }
+        }
+    }
+}
+
+priv fn place_locations(symbols: Symbols, mut store: Annotations, pos: Position, ty: Type) {
+    if store.locations.index_of_opt(pos) is .Some(index) {
+        let sites = store.locations.values_view_mut()
+        locate_classes(symbols, mut sites[index].uses, ty)
+    }
+}
+
+// A modifier decorates the leftmost written type. Each explicit
+// selection walks out one enclosing instance. Any further selection
+// designates a scoping construct (JLS 9.7.4).
+priv fn place_modifiers(mut log: Diagnostics, symbols: Symbols, mut store: Annotations, list: u32,
+    targets: u16, pos: Position, written: Type, ty: Type) {
+    if list == 0 || type_variable(symbols.types, ty).is_some() { return }
+    let .Class(binary) = ty.base else { return }
+    let depth = inner_depth(symbols.nests, binary)
+    let selections = 0u32
+    if written.base is .Class(name) {
+        let text = symbols.names.text(name)
+        for i in 0..text.len() { if text.byte(i) == '/' { selections += 1 } }
+    }
+    for id in store.lists[list.to_u64() - 1] {
+        let ann = store.entries[id.to_u64()]
+        if ann.targets & ON_TYPE_USE == 0 { continue }
+        if selections <= depth {
+            store.entries[id.to_u64()].inner_depth = depth - selections
+        } else if ann.targets & targets & ON_DECLARATION == 0 {
+            let at = if symbols.types.uses.lookup(pos) is .Some(site) { site.application ?? pos } else { pos }
+            let label = class_text(symbols, ann.name)
+            let scope = class_container(symbols, binary)
+            let text = type_text(symbols, ty)
+            log.error(at, "type.annotation.inadmissible", "cannot annotate the qualifier of $text",
+                "(compiler.misc.type.annotation.1: @$label), $scope, @$label $text")
+        }
+    }
+}
+
+priv fn place_code_type(symbols: Symbols, mut store: Annotations, pos: Position, ty: Type) {
+    let .Some(i) = store.code.index_of_opt(pos) else { return }
+    let entries = store.code.values_view_mut()
+    for site in mut entries[i].sites {
+        if site.target is .New | .Reference(_) | .Cast(_) | .InstanceOf {
+            locate_classes(symbols, mut site.uses, ty)
+        }
+    }
 }

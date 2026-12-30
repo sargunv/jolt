@@ -475,7 +475,7 @@ priv fn code_annotations(mut code: Code, mut method: MethodInfo, store: Annotati
             let header = loc.anonymous && entry.target is .InvocationArgument(_, _)
             for item in entry.uses {
                 if header { collect_list(mut method.type_annotations, store, item, .Supertype(std.u16.MAX), 0) }
-                else if !loc.anonymous || !item.path.any({ step => step != INNER_STEP }) {
+                else if !loc.anonymous || !item.path.any({ step => !(step is .Class(_, _)) }) {
                     collect_list(mut code.type_annotations, store, item, .Code(entry.target, pc), 0)
                 }
             }
@@ -1099,7 +1099,9 @@ priv fn collect_type_annotations(mut annotations: Vec<TypeAnnotation>, store: An
     if list == 0 { return }
     for id in store.lists[list.to_u64() - 1] {
         if store.entries[id.to_u64()].targets & ON_TYPE_USE != 0 {
-            annotations.push(TypeAnnotation { id, site, path: Vec.filled<u16>(rank.to_u64(), ARRAY_STEP) })
+            let path = Vec.filled<u16>(rank.to_u64(), ARRAY_STEP)
+            for _ in 0..store.entries[id.to_u64()].inner_depth { path.push(INNER_STEP) }
+            annotations.push(TypeAnnotation { id, site, path: move path })
         }
     }
 }
@@ -1133,7 +1135,14 @@ priv fn collect_locations(mut annotations: Vec<TypeAnnotation>, store: Annotatio
 priv fn collect_list(mut annotations: Vec<TypeAnnotation>, store: Annotations, item: LocatedList, site: TypeSite, extra: u64) {
     for id in store.lists[item.list.to_u64() - 1] {
         let path = Vec.filled<u16>(extra, ARRAY_STEP)
-        for step in item.path { path.push(step) }
+        for step in item.path {
+            match step {
+                .Array => path.push(ARRAY_STEP)
+                .Wildcard => path.push(WILDCARD_STEP)
+                .Argument(index) => path.push(ARGUMENT_STEP | index)
+                .Class(_, depth) => { for _ in 0..depth { path.push(INNER_STEP) } }
+            }
+        }
         annotations.push(TypeAnnotation { id, site, path: move path })
     }
 }

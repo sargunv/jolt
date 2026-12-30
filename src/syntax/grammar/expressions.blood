@@ -248,6 +248,9 @@ priv fn parse_postfix_expression(mut p: Parser) -> Completed {
                 expression = p.complete(expression.first, .MethodInvocationExpression)
                 type_name_like = false
             }
+            .At if p.mode == .Compiler && type_name_like && starts_array_dimensions(p) => {
+                parse_array_dimensions(mut p)
+            }
             .LBracket if p.nth(1) == .RBracket => {
                 parse_array_dimensions(mut p)
             }
@@ -377,12 +380,13 @@ priv fn parse_primary_expression(mut p: Parser) -> Completed {
         return parse_type(mut p)
     }
 
-    if p.lookahead().starts_primitive_or_void_class_literal() {
+    if p.lookahead().starts_primitive_or_void_class_literal() || (p.mode == .Compiler && annotated_primitive_literal(p)) {
         let literal = p.pending
         if p.at(.VoidKw) {
             parse_void_type(mut p)
         } else {
             let primitive = p.pending
+            parse_annotations(mut p, true)
             p.bump()
             p.reduce(primitive, .PrimitiveType)
             parse_array_dimensions(mut p)
@@ -412,6 +416,13 @@ priv fn parse_primary_expression(mut p: Parser) -> Completed {
 
     let consume = !is_expression_recovery_boundary(p.current())
     expected_bogus_expression(mut p, "expected expression", consume)
+}
+
+// Retain disallowed annotations for javac's diagnostic after .class.
+priv fn annotated_primitive_literal(p: Parser) -> bool {
+    let a = p.lookahead()
+    let _ = a.skip_annotations()
+    a.at_primitive_type_start() && a.skip_type() && a.at(.Dot) && a.nth(1) == .ClassKw
 }
 
 priv fn starts_array_method_reference_type(p: Parser) -> bool {

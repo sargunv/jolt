@@ -439,7 +439,50 @@ priv fn Parser.dimensions(p: Parser, mut log: Diagnostics, ty: Type, item: jolt.
     Type { base: ty.base, rank: rank.to_u8(), form: ty.form }
 }
 
-priv fn Parser.ty(p: Parser, mut ctx: Context, item: jolt.Element, at: Option<Position> = .None) -> Type {
+// The shared grammar groups names up to the next type argument list.
+// Javac represents every selection separately. Preserve the intermediate
+// owners in Outer<T>.Middle.Leaf<U>, including the unparameterized ones.
+@derive(Copy)
+priv struct TypeSegment {
+    priv dot: jolt.Element
+    priv name: jolt.Element
+    priv annotations: jolt.Element
+    priv arguments: jolt.Element
+}
+
+priv fn type_segments(p: Parser, item: jolt.Element) -> Vec<TypeSegment> {
+    let t = p.tree
+    let parts: Vec<TypeSegment> = []
+    let (start, end) = t.bounds(t.child(item, .Segments))
+    for i in start..end {
+        let segment = t.slots[i].child
+        if t.kind(segment) != .ClassTypeSegmentNode { continue }
+        let name = t.child(segment, .Name)
+        let annotations = t.child(segment, .Annotations)
+        let dot = if i == start { jolt.Element.Empty } else { t.slots[i - 1].child }
+        let arguments = t.child(segment, .TypeArguments)
+        if t.kind(name) == .Name {
+            parts.push(TypeSegment { dot, name, annotations, arguments })
+            continue
+        }
+        let first = t.child(t.child(name, .FirstSegment), .Identifier)
+        parts.push(TypeSegment { dot, name: first, annotations, arguments: .Empty })
+        let (a, b) = t.bounds(t.child(name, .RemainingSegments))
+        for j in a..b {
+            let part = t.slots[j].child
+            if t.kind(part) != .QualifiedNameSegmentNode { continue }
+            parts.push(TypeSegment {
+                dot: if j == a { t.child(name, .FirstDot) } else { t.slots[j - 1].child }
+                name: t.child(part, .Identifier)
+                annotations: t.child(part, .Annotations)
+                arguments: if j + 1 == b { arguments } else { .Empty }
+            })
+        }
+    }
+    move parts
+}
+
+priv fn Parser.ty(p: Parser, mut ctx: Context, item: jolt.Element, at: Option<Position> = .None, annotated: bool = false) -> Type {
     let t = p.tree
     let base: Base = match t.kind(item) {
         .VoidType => .Void
@@ -465,31 +508,34 @@ priv fn Parser.ty(p: Parser, mut ctx: Context, item: jolt.Element, at: Option<Po
         .ClassType => {
             let text = ""
             let form = 0u32
-            let (start, end) = t.bounds(t.child(item, .Segments))
-            for i in start..end {
-                let segment = t.slots[i].child
-                if t.kind(segment) != .ClassTypeSegmentNode { continue }
-                let outer = if form == 0 { ERROR } else { Type { base: .Class(ctx.symbols.names.intern(text)), form } }
-                let list = t.child(segment, .TypeArguments)
-                if list != .Empty {
-                    let site = ArgumentSite { open: p.position(list) }
-                    let args = p.type_arguments(mut ctx, list, mut site)
+            let pos = p.type_position(item)
+            let parts = type_segments(p, item)
+            let required: Option<(Name, Position)> = .None
+            for i in 0..parts.len() {
+                let part = parts[i]
+                if part.arguments != .Empty || form != 0 {
+                    let outer = if form == 0 { ERROR } else { Type { base: .Class(ctx.symbols.names.intern(text)), form } }
+                    let applied = part.arguments != .Empty
+                    let site = ArgumentSite { open: if applied { p.position(part.arguments) } else { pos } }
+                    let args = if applied { p.type_arguments(mut ctx, part.arguments, mut site) } else { [] }
                     form = intern_form(mut ctx.symbols.types, .Applied(outer, move args))
-                    if outer != ERROR || t.kind(t.child(segment, .Name)) == .QualifiedName {
-                        site.selection = .Some(p.type_position(item))
+                    // Check.Validator.visitTypeApply visits a direct
+                    // selection, not one wrapped in an annotated type.
+                    if part.dot != .Empty && (!applied || t.first(part.annotations).is_none()) {
+                        site.selection = .Some((p.position(part.dot), outer != ERROR))
                     }
-                    site.diamond = site.offsets.is_empty()
-                    ctx.symbols.types.sites.insert((at ?? p.type_position(item), form), move site)
-                } else if outer != ERROR {
-                    form = intern_form(mut ctx.symbols.types, .Applied(outer, []))
-                    let pos = p.type_position(item)
-                    ctx.symbols.types.sites.insert((at ?? pos, form), ArgumentSite { open: pos, selection: .Some(pos) })
+                    site.diamond = applied && site.offsets.is_empty()
+                    ctx.symbols.types.sites.insert((at ?? pos, form), move site)
                 }
-                let name = p.qualified_name(t.child(segment, .Name), mut ctx.symbols.names)
+                let name = p.identifier(part.name, mut ctx.symbols.names)
                 if !text.is_empty() { text.push("/") }
                 text.push(ctx.symbols.names.text(name))
+                if required.is_none() && i + 1 < parts.len() && ((i == 0 && annotated) || t.first(part.annotations).is_some()) {
+                    let where = p.position(if i == 0 { part.name } else { part.dot })
+                    required = .Some((ctx.symbols.names.intern(text), where))
+                }
             }
-            return p.named_type(mut ctx, item, text, form)
+            return p.named_type(mut ctx, item, text, form, required)
         }
         .IntersectionType => {
             let site = ArgumentSite { open: p.position(item) }
@@ -504,7 +550,7 @@ priv fn Parser.ty(p: Parser, mut ctx: Context, item: jolt.Element, at: Option<Po
             return Type { base, form }
         }
         .ArrayType => {
-            let element = p.ty(mut ctx, t.child(item, .ElementType), at)
+            let element = p.ty(mut ctx, t.child(item, .ElementType), at, annotated)
             return p.dimensions(mut ctx.log, element, item)
         }
         _ => {
@@ -547,6 +593,17 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
     let kind: ExprKind = match t.kind(item) {
         .ClassLiteralExpression => {
             let target = t.child(item, .Target)
+            let first = target
+            while t.kind(first) == .FieldAccessExpression { first = t.child(first, .Receiver) }
+            let annotated = t.first(t.child(first, .Annotations)).is_some()
+            let (a, b) = t.bounds(t.child(item, .Dimensions))
+            for i in a..b {
+                if t.first(t.child(t.slots[i].child, .Annotations)).is_some() { annotated = true }
+            }
+            if annotated && t.last(item) is .Some(last) {
+                let after: jolt.Element = if last.to_u64() + 1 < t.tokens.len() { .Token(last + 1) } else { .Empty }
+                ctx.log.error(p.position(after), "no.annotations.on.dot.class", "no annotations are allowed in the type of a class literal")
+            }
             let ty = if t.kind(target) is .PrimitiveType | .VoidType { p.ty(mut ctx, target) }
                 else {
                     let text = p.type_name(target, mut ctx.symbols.names)
@@ -1441,7 +1498,7 @@ priv fn Parser.type_arguments(p: Parser, mut ctx: Context, list: jolt.Element, m
         if t.kind(arg) != .TypeArgument { continue }
         let child = t.child(arg, .Type)
         site.offsets.push(p.type_position(child).offset)
-        args.push(p.ty(mut ctx, child))
+        args.push(p.ty(mut ctx, child, .None, t.first(t.child(arg, .Annotations)).is_some()))
     }
     args
 }
@@ -1543,7 +1600,7 @@ priv fn identifier_use(mut ctx: Context, name: Name, pos: Position) -> ExprKind 
     .Ident(name)
 }
 
-priv fn Parser.named_type(p: Parser, mut ctx: Context, item: jolt.Element, text: str, form: u32) -> Type {
+priv fn Parser.named_type(p: Parser, mut ctx: Context, item: jolt.Element, text: str, form: u32, annotated_owner: Option<(Name, Position)> = .None) -> Type {
     let name = ctx.symbols.names.intern(text)
     if local_type(ctx.symbols.nests, name) is .Some(local) { return Type { base: .BoundClass(local), form } }
     let first = if (try text.find("/")).ok() is .Some(end) { ctx.symbols.names.intern(text[0..end]) } else { name }
@@ -1556,14 +1613,19 @@ priv fn Parser.named_type(p: Parser, mut ctx: Context, item: jolt.Element, text:
         else if form == 0 { result = variable_type(mut ctx.symbols.types, index) }
     }
     let package_pos: Option<Position> = .None
+    let application: Option<Position> = .None
     if first != name && p.tree.kind(item) == .ClassType {
         let (a, b) = p.tree.bounds(p.tree.child(item, .Segments))
-        if a < b { package_pos = .Some(p.owner_position(p.tree.child(p.tree.slots[a].child, .Name))) }
+        if a < b {
+            package_pos = .Some(p.owner_position(p.tree.child(p.tree.slots[a].child, .Name)))
+            let list = p.tree.child(p.tree.slots[b - 1].child, .TypeArguments)
+            if list != .Empty { application = .Some(p.position(list)) }
+        }
     }
     if static_only || qualifier.is_some() || package_pos.is_some() {
         let start = p.position(item)
         let pos = if p.tree.kind(item) == .ClassType { p.type_position(item) } else { start }
-        ctx.symbols.types.uses.insert(pos, TypeUse { start, static_only, qualifier, package_pos })
+        ctx.symbols.types.uses.insert(pos, TypeUse { start, static_only, qualifier, package_pos, application, annotated_owner })
     }
     result
 }

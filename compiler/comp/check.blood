@@ -149,7 +149,8 @@ priv fn check_class_bounds(mut symbols: Symbols, mut log: Diagnostics, pos: Posi
 // Check.validateAnnotations runs after all @Target declarations have
 // been attributed. A record component can contribute annotations to
 // its field, accessor and constructor parameter. Check it only once.
-priv fn check_declaration_targets(mut log: Diagnostics, symbols: Symbols, store: Annotations, decl: ClassDecl) {
+priv fn check_declaration_targets(mut log: Diagnostics, symbols: Symbols, mut store: Annotations, decl: ClassDecl) {
+    let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
     check_targets(mut log, symbols, store, decl.annotations, decl.target)
     for def in decl.definitions {
         match def {
@@ -158,25 +159,44 @@ priv fn check_declaration_targets(mut log: Diagnostics, symbols: Symbols, store:
                 if i != 0 && decl.fields[i - 1].start == field.start { continue }
                 let targets = ON_FIELD | ON_TYPE_USE
                 if i < (decl.components ?? 0) { targets |= ON_COMPONENT | ON_PARAMETER | ON_METHOD }
-                check_targets(mut log, symbols, store, field.variable.annotations, targets)
+                if i < class.fields.len() {
+                    check_variable_type(mut log, symbols, mut store, field.variable, class.fields[i].ty, targets)
+                }
             }
             .Method(i) => {
                 let method = decl.methods[i]
-                if method.role is .Implicit | .Accessor { continue }
+                if method.role is .Implicit | .Accessor || i >= class.methods.len() { continue }
+                let signature = class.methods[i]
                 let ctor = symbols.names.text(method.name) == "<init>"
                 let targets = if ctor { ON_CONSTRUCTOR | ON_TYPE_USE } else if method.result == VOID { ON_METHOD } else { ON_METHOD | ON_TYPE_USE }
                 check_targets(mut log, symbols, store, method.annotations, targets)
+                let result = if ctor { Type { base: .Class(decl.binary) } } else { signature.result }
+                place_locations(symbols, mut store, method.pos, result)
+                let at = Position { file: method.pos.file, offset: method.result_offset }
+                place_modifiers(mut log, symbols, mut store, method.annotations, targets, at, method.result, result)
                 if method.receiver is .Some(receiver) {
                     check_targets(mut log, symbols, store, receiver.annotations, ON_PARAMETER | ON_TYPE_USE, true)
+                    let scope = if ctor { enclosing_type(symbols.nests, decl.binary) ?? decl.binary } else { decl.binary }
+                    let ty = Type { base: .Class(scope) }
+                    place_locations(symbols, mut store, receiver.pos, ty)
+                    place_modifiers(mut log, symbols, mut store, receiver.annotations, ON_TYPE_USE, receiver.type_pos, receiver.ty, ty)
                 }
                 if method.role == .Compact { continue }
-                for param in method.params {
-                    check_targets(mut log, symbols, store, param.annotations, ON_PARAMETER | ON_TYPE_USE)
+                for j in 0..method.params.len() {
+                    check_variable_type(mut log, symbols, mut store, method.params[j], signature.params[j], ON_PARAMETER | ON_TYPE_USE)
                 }
             }
             .Member(_) | .Initializer(_, _) => {}
         }
     }
+}
+
+priv fn check_variable_type(mut log: Diagnostics, symbols: Symbols, mut store: Annotations, variable: Parameter, ty: Type, targets: u16) {
+    let at = Position { file: variable.pos.file, offset: variable.type_offset }
+    check_targets(mut log, symbols, store, variable.annotations, targets)
+    place_locations(symbols, mut store, variable.pos, ty)
+    place_locations(symbols, mut store, at, ty)
+    place_modifiers(mut log, symbols, mut store, variable.annotations, targets, at, variable.ty, ty)
 }
 
 priv fn check_targets(mut log: Diagnostics, symbols: Symbols, store: Annotations, list: u32, allowed: u16, type_only: bool = false) {
