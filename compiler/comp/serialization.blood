@@ -156,9 +156,7 @@ priv fn Deserializer.restore(d: Deserializer, mut names: Names, mut trees: Trees
         if !reference(ty) { let _ = unbox(mut trees, mut names, value) }
         values.push(value)
     }
-    let start = trees.arguments.len().to_u32()
-    trees.arguments.append_move(move values)
-    let args = Arguments { start, end: trees.arguments.len().to_u32() }
+    let args = add_arguments(mut trees, move values)
     let call = add_expr(mut trees, Expr { pos, ty: Type { base: .Class(site.target) }, kind: .Closure(site.index, args) })
     let yes = finish_block(mut trees, [Statement { pos, kind: .Return(.Some(call)) }], pos, pos)
     let no = finish_block(mut trees, [], pos, pos)

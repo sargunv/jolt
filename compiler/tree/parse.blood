@@ -1486,9 +1486,7 @@ priv fn Parser.expr_list(p: Parser, mut ctx: Context, args: jolt.Element) -> Arg
         if t.kind(arg) == .DimExpression { ids.push(p.expr(mut ctx, t.child(arg, .Expression))) }
         else if arg is .Node(_) { ids.push(p.expr(mut ctx, arg)) }
     }
-    let first = ctx.trees.arguments.len().to_u32()
-    ctx.trees.arguments.append_move(move ids)
-    Arguments { start: first, end: ctx.trees.arguments.len().to_u32() }
+    add_arguments(mut ctx.trees, move ids)
 }
 
 priv fn implicit_super(mut trees: Trees, pos: Position) -> Statement {

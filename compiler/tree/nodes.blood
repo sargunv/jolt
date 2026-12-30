@@ -496,6 +496,14 @@ priv fn null_checked(mut trees: Trees, id: ExprId) -> ExprId {
     add_expr(mut trees, Expr { pos: operand.pos, ty: operand.ty, kind: .RequireNonNull(id) })
 }
 
+// Building an operand may itself append a nested call's arguments.
+// Publish the complete range only after all operands are ready.
+priv fn add_arguments(mut trees: Trees, move ids: Vec<ExprId>) -> Arguments {
+    let start = trees.arguments.len().to_u32()
+    trees.arguments.append_move(move ids)
+    Arguments { start, end: trees.arguments.len().to_u32() }
+}
+
 priv fn arguments(trees: Trees, args: Arguments) -> [ExprId] from { trees } {
     trees.arguments.view_of()[args.start.to_u64()..args.end.to_u64()]
 }

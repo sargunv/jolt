@@ -100,7 +100,7 @@ priv fn reference_adapter(mut symbols: Symbols, mut path: classpath.ClassPath, m
             .Some(adapter_parameter(mut trees, mut env, mut params, param, pos, function.params[0]))
         }
     let offset = params.len()
-    let start = trees.arguments.len().to_u32()
+    let operands: Vec<ExprId> = []
     for i in offset..function.params.len() {
         let index = i - offset
         let formal = invocation_parameter(selected.ty.params, index, selected.expanded)
@@ -114,9 +114,9 @@ priv fn reference_adapter(mut symbols: Symbols, mut path: classpath.ClassPath, m
             } else { formal }
             convert_reference(mut symbols, mut path, mut trees, arg, erased)?
         } else { adapt(mut trees, mut symbols.names, arg, formal) }
-        trees.arguments.push(arg)
+        operands.push(arg)
     }
-    let args = Arguments { start, end: trees.arguments.len().to_u32() }
+    let args = add_arguments(mut trees, move operands)
     if selected.expanded { args = pack_arguments(mut symbols.names, mut trees, pos, selected.ty, args) }
     let value = adapter_expression(mut symbols, mut path, mut trees, mut log, mut env, pos, site, name,
         selected, constructor, receiver, args)?

@@ -123,9 +123,7 @@ priv fn boxed_update(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostic
         write.start = expr.start
         return write
     }
-    let start = trees.arguments.len().to_u32()
-    trees.arguments.append_move(move temps)
-    let defs = Arguments { start, end: trees.arguments.len().to_u32() }
+    let defs = add_arguments(mut trees, move temps)
     let store = add_expr(mut trees, write)
     let kind: ExprKind = if old is .Some(previous) { .Let(defs, .Some(store), previous) } else { .Let(defs, .None, store) }
     Expr { pos, start: expr.start, ty, kind }

@@ -41,7 +41,7 @@ class Adapter extends Refs {
     int offset = 35;
     class Result {
         final int value;
-        Result(int n) { value = offset + n; }
+        Result(Integer n) { value = offset + n; }
     }
     IntFunction<Result> create = Result::new;
     static long first(long... args) { return args[0]; }
