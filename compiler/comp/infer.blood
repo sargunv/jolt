@@ -195,11 +195,22 @@ priv fn least_upper_bound(mut symbols: Symbols, mut path: classpath.ClassPath, v
 
 // JLS 18.5.1. In variable arity calls each trailing argument
 // constrains the element, including arguments beyond the formal list.
-priv fn infer_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, id: MethodId, params: Parameters, actual: [Type], kinds: [ArgumentKind], mut bindings: Bindings)
+priv fn infer_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, id: MethodId, params: Parameters, actual: [Type], kinds: [ArgumentKind], mut bindings: Bindings, result: Type) -> Option<ArgumentKind>
     needs { std.sys.Fs } fails { classpath.Error } {
     let context = InferenceContext { params }
     constrain_inputs(mut context, mut symbols, mut path, id, actual, kinds, mut bindings)?
+    // ArgumentAttr.ResolvedMemberType keeps the constraints before
+    // resolution. Equalities are fixed. Lower bounds can still widen
+    // when the enclosing invocation supplies a target.
+    let partial: Option<ArgumentKind> = .None
+    if type_arguments(symbols.types, result).is_some() {
+        let open = substitute(mut symbols.types, bindings, result)
+        let variables: Vec<u32> = []
+        free_variables(symbols.types, params, open, mut variables)
+        if !variables.is_empty() { partial = .Some(.Poly(params, open)) }
+    }
     solve_bounds(mut context, mut symbols, mut path, mut bindings)?
+    partial
 }
 
 priv fn constrain_inputs(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath,
@@ -220,9 +231,9 @@ priv fn constrain_inputs(mut context: InferenceContext, mut symbols: Symbols, mu
         }
         if type_arguments(symbols.types, formal).is_some() && formal.base is .Class(owner) && formal.rank == value.rank {
             if value.base != formal.base { value = as_super(mut symbols, mut path, value, owner)? }
-            if !kinds.is_empty() && kinds[i] is .Diamond(variables, open) {
+            if !kinds.is_empty() && kinds[i] is .Poly(variables, open) {
                 let projection = as_super(mut symbols, mut path, open, owner)?
-                constrain_diamond(mut context, mut symbols.names, symbols.types, variables, projection, formal, value, mut bindings)
+                constrain_poly(mut context, mut symbols.names, symbols.types, variables, projection, formal, value, mut bindings)
                 continue
             }
         }
@@ -234,7 +245,7 @@ priv fn constrain_inputs(mut context: InferenceContext, mut symbols: Symbols, mu
 // supertype is Box<U> equates U and T. The constructor's lower
 // bound x <: U therefore joins the sibling's lower bound on T.
 // A fixed supertype argument instead supplies an equality.
-priv fn constrain_diamond(mut context: InferenceContext, mut names: Names, types: Types, variables: Parameters,
+priv fn constrain_poly(mut context: InferenceContext, mut names: Names, types: Types, variables: Parameters,
     projection: Type, formal: Type, actual: Type, mut bindings: Bindings) {
     if type_variable(types, projection) is .Some(index) && index >= variables.start && index < variables.end {
         if actual != projection { constrain_argument(mut context, mut names, types, formal, actual, mut bindings) }
@@ -242,27 +253,40 @@ priv fn constrain_diamond(mut context: InferenceContext, mut names: Names, types
     }
     if type_arguments(types, projection) is .Some(open) && type_arguments(types, formal) is .Some(params) &&
         type_arguments(types, actual) is .Some(values) && params.len() == values.len() && params.len() == open.len() {
-        for i in 0..open.len() { constrain_diamond(mut context, mut names, types, variables, open[i], params[i], values[i], mut bindings) }
+        for i in 0..open.len() { constrain_poly(mut context, mut names, types, variables, open[i], params[i], values[i], mut bindings) }
     } else { infer_arguments(types, context.params, formal, actual, mut bindings) }
 }
 
-// ArgumentAttr.ResolvedConstructorType. Check the solution against the
-// lower bounds from the constructor without re-attributing its arguments.
-priv fn complete_diamond(mut symbols: Symbols, mut path: classpath.ClassPath, params: Parameters, open: Type, actual: Type,
+// Infer.generateReturnConstraints. Match the open result against
+// each candidate independently. A lower-bounded wildcard contributes
+// another lower bound, while a concrete type argument fixes the result.
+priv fn complete_poly(mut symbols: Symbols, mut path: classpath.ClassPath, params: Parameters, open: Type, actual: Type,
     expected: Type) -> Type needs { std.sys.Fs } fails { classpath.Error } {
+    let .Class(owner) = expected.base else { return actual }
+    if expected.form == 0 || convertible(mut symbols, mut path, actual, expected)? { return actual }
+    let projection = if open.base == expected.base { open } else { as_super(mut symbols, mut path, open, owner)? }
     let bindings = Bindings {}
-    constrain_result(mut symbols, mut path, params, open, expected, mut bindings)?
+    infer_arguments(symbols.types, params, projection, expected, mut bindings)
+    if bindings.values.is_empty() { return actual }
+    let inputs = Bindings {}
+    infer_arguments(symbols.types, params, open, actual, mut inputs)
     for index in params.start..params.end {
-        let .Some(ty) = bindings.values.lookup(index) else { continue }
-        if type_variable(symbols.types, ty).is_some() { continue }
-        if violated_bound(mut symbols, mut path, bindings, index, ty)?.is_some() { return ERROR }
-        let .Some(args) = type_arguments(symbols.types, actual) else { continue }
-        let i = (index - params.start).to_u64()
-        if i >= args.len() { continue }
-        let lower = args[i]
-        if type_variable(symbols.types, lower) != .Some(index) && !convertible(mut symbols, mut path, lower, ty)? { return ERROR }
+        let lower = inputs.values.lookup(index) ?? ERROR
+        let known = lower != ERROR && type_variable(symbols.types, lower) != .Some(index)
+        let value = bindings.values.lookup(index) ?? lower
+        if value == ERROR { continue }
+        if value.form != 0 && generic(symbols.types, value) is .Wildcard(variance, bound) {
+            if variance == .Super && known && lower != bound {
+                value = least_upper_bound(mut symbols, mut path, [lower, bound])?
+            } else if known && variance != .Super { value = lower }
+            else { value = bound }
+        }
+        bindings.values.insert(index, value)
+        if type_variable(symbols.types, value).is_some() { continue }
+        if known && !convertible(mut symbols, mut path, lower, value)? { return ERROR }
+        if violated_bound(mut symbols, mut path, bindings, index, value)?.is_some() { return ERROR }
     }
-    if bindings.values.is_empty() { actual } else { substitute(mut symbols.types, bindings, open) }
+    substitute(mut symbols.types, bindings, open)
 }
 
 // A bound of C can constrain another variable directly (C extends B)

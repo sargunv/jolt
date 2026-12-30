@@ -149,3 +149,19 @@ class Diamonds {
         + kind(get(new Item<>(new StringBuilder()), "text")) + words;
   }
 }
+
+class TargetBounds {
+  record Cell<T>(T value) {}
+  record Pack<T extends Number>(Cell<T> cell, List<T> items) {}
+
+  static Number first(Pack<? super Integer> input) {
+    return switch (input) {
+      case Pack(Cell(var value), var items) -> value == null ? items.get(0) : value;
+      default -> 0;
+    };
+  }
+
+  static Number make() {
+    return first(new Pack<Number>(new Cell<>(2.5), List.of(3)));
+  }
+}

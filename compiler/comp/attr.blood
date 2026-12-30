@@ -636,8 +636,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 } else if target is .New(_, _, _) {
                     if diamond {
                         if argument {
-                            let variables = symbols.classes.values_view()[method.id.class].type_params
-                            trees.partial_calls.insert(id, .Diamond(variables, self_type(mut symbols, owner)))
+                            if method.partial is .Some(kind) { trees.partial_calls.insert(id, kind) }
                         } else { check_diamond(mut symbols, mut path, mut log, pos, method.id, method.result)? }
                         method.result
                     } else { site }
@@ -728,6 +727,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                             let open: Vec<u32> = []
                             free_variables(symbols.types, params, result, mut open)
                             if !open.is_empty() { trees.partial_calls.insert(id, .Partial(params)) }
+                            else if method.partial is .Some(kind) { trees.partial_calls.insert(id, kind) }
                         }
                     }
                     expr = specialized_read(mut trees, expr, result)

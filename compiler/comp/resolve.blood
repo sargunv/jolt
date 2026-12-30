@@ -84,6 +84,7 @@ priv fn find_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
 }
 
 priv struct Selected {
+    priv partial: Option<ArgumentKind>
     priv thrown: Vec<Type>
     priv args: Arguments
     priv id: MethodId
@@ -196,7 +197,7 @@ priv fn parameter_type(method: MethodType, i: u64, expanded: bool) -> Type {
 }
 
 @derive(Copy)
-priv enum ArgumentKind { Standalone, Lambda(u64), Partial(Parameters), Diamond(Parameters, Type) }
+priv enum ArgumentKind { Standalone, Lambda(u64), Partial(Parameters), Poly(Parameters, Type) }
 
 priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, functions: [FunctionArgument], caller: Name, entry: Candidate, actual: [Type], phase: Phase = .Strict, kinds: [ArgumentKind] = [], super_call: bool = false, implicit: bool = true) -> Applicability
     needs { std.sys.Fs } fails { classpath.Error } {
@@ -224,7 +225,7 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: T
         let value = if kinds.is_empty() { actual[i] } else {
             match kinds[i] {
                 .Partial(params) => complete_result(mut symbols, mut path, params, actual[i], formal)?
-                .Diamond(params, open) => complete_diamond(mut symbols, mut path, params, open, actual[i], formal)?
+                .Poly(params, open) => complete_poly(mut symbols, mut path, params, open, actual[i], formal)?
                 _ => actual[i]
             }
         }
@@ -442,7 +443,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     }
     let packed = if expanded { pack_arguments(mut symbols.names, mut trees, pos, candidates[winner].ty, args) } else { args }
     let thrown = std.mem.take(mut candidates[winner].ty.thrown)
-    .Some(Selected { thrown: move thrown, args: packed, id: chosen, owner: chosen.site, descriptor: method.descriptor, flags: method.flags, result: candidates[winner].ty.result, interface: site.flags & INTERFACE != 0 })
+    .Some(Selected { partial: candidates[winner].partial, thrown: move thrown, args: packed, id: chosen, owner: chosen.site, descriptor: method.descriptor, flags: method.flags, result: candidates[winner].ty.result, interface: site.flags & INTERFACE != 0 })
 }
 
 priv fn type_list(symbols: Symbols, types: [Type]) -> str {

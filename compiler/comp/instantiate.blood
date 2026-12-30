@@ -255,6 +255,7 @@ priv struct CallSite {
 }
 
 priv struct Candidate {
+    priv partial: Option<ArgumentKind> = .None
     priv raw: bool = false
     priv diamond: bool = false
     priv id: MethodId
@@ -363,13 +364,14 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
         return Candidate { id, raw: true, ty: MethodType { params: move erased, result, thrown: move thrown } }
     }
     // Diamond leaves the class variables open to constructor arguments.
+    let partial: Option<ArgumentKind> = .None
     let diamond = is_diamond(symbols, call.receiver)
     let result = method.result
     if diamond {
         let variables = symbols.classes.values_view()[id.class].type_params
         result = self_type(mut symbols, owner)
         constrain_result(mut symbols, mut path, variables, result, call.expected, mut bindings)?
-        infer_inputs(mut symbols, mut path, id, variables, actual, kinds, mut bindings)?
+        partial = infer_inputs(mut symbols, mut path, id, variables, actual, kinds, mut bindings, if call.argument { result } else { ERROR })?
         if !call.argument {
             for index in variables.start..variables.end { default_inference(mut symbols, mut path, mut bindings, index)? }
         }
@@ -380,7 +382,8 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
             if call.explicit.len() != (params.end - params.start).to_u64() { failure = .TypeArity }
             bind_arguments(mut bindings, params, call.explicit)
         } else {
-            infer_inputs(mut symbols, mut path, id, params, actual, kinds, mut bindings)?
+            let open = infer_inputs(mut symbols, mut path, id, params, actual, kinds, mut bindings, if call.argument && !diamond { result } else { ERROR })?
+            if !diamond { partial = open }
             infer_type(mut symbols.names, symbols.types, params, result, call.expected, mut bindings)
             for index in params.start..params.end {
                 if symbols.types.variables[index.to_u64()].throws {
@@ -398,7 +401,7 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
     }
     let ty = instantiate(mut symbols.types, method_at(symbols.classes.values_view(), id), bindings)
     if diamond { ty.result = substitute(mut symbols.types, bindings, result) }
-    Candidate { id, ty: move ty, failure, diamond }
+    Candidate { id, ty: move ty, failure, diamond, partial }
 }
 
 priv fn call_site(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, trees: Trees,
