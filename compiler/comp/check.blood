@@ -293,6 +293,49 @@ priv fn check_string_limit(mut log: Diagnostics, names: Names, pos: Position, va
     if length >= 65535 { log.error(pos, "limit.string", "constant string too long") }
 }
 
+priv fn class_kind(symbols: Symbols, name: Name) -> str {
+    let .Some(c) = symbols.classes.get_view(name) else { return "class" }
+    if c.flags & ENUM != 0 { "enum" }
+    else if c.flags & ANNOTATION != 0 { "annotation" }
+    else if c.flags & INTERFACE != 0 { "interface" }
+    else if c.components.is_some() { "record" }
+    else { "class" }
+}
+
+priv fn duplicate_class_name(mut log: Diagnostics, symbols: Symbols, pos: Position, binary: Name) {
+    let owner = class_container(symbols, binary)
+    let tag = if symbols.nests.inner.lookup(binary) is .Some(inner) { class_kind(symbols, inner.owner) } else { "package" }
+    let name = class_text(symbols, binary)
+    let kind = class_kind(symbols, binary)
+    log.error(pos, "already.defined", "$kind $name is already defined in $tag $owner", "kindname.$kind, $name, kindname.$tag, $owner")
+}
+
+// A duplicate member cannot enter the same scope twice. An enclosing
+// name is also illegal, but the two declarations have distinct symbols.
+priv fn unique_class_name(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl) -> bool {
+    let .Some(inner) = symbols.nests.inner.lookup(decl.binary) else { return true }
+    if symbols.names.text(decl.simple).is_empty() { return true }
+    if !inner.local && symbols.classes.contains(decl.binary) {
+        duplicate_class_name(mut log, symbols, decl.pos, decl.binary)
+        return false
+    }
+    let owner = inner.owner
+    loop {
+        if symbols.nests.inner.lookup(owner) is .Some(parent) {
+            if parent.simple != decl.simple {
+                owner = parent.owner
+                continue
+            }
+        } else {
+            let text = symbols.names.text(owner)
+            let start = if (try text.rfind("/")).ok() is .Some(i) { i + 1 } else { 0 }
+            if text[start..text.len()] != symbols.names.text(decl.simple) { return true }
+        }
+        duplicate_class_name(mut log, symbols, decl.pos, owner)
+        return true
+    }
+}
+
 priv fn duplicate_parameter(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl, method: Name, pos: Position, name: Name, kind: str) {
     let param = symbols.names.text(name)
     let ctor = symbols.names.text(method) == "<init>"

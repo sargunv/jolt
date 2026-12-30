@@ -61,6 +61,14 @@ priv fn missing_package(mut log: Diagnostics, names: Names, pos: Position, packa
     log.error(pos, "doesnt.exist", "package $text does not exist", move text)
 }
 
+priv fn check_variable_access(mut log: Diagnostics, symbols: Symbols, pos: Position, index: u32) {
+    if symbols.types.uses.lookup(pos) is .Some(site) && site.static_only {
+        let text = symbols.names.text(symbols.types.variables[index.to_u64()].name)
+        log.error(site.start, "non-static.cant.be.ref", "non-static type variable $text referenced from a static context",
+            "kindname.type.variable, $text")
+    }
+}
+
 // The first segment of a type in a declaration can be a local name.
 // Imports instead start in the unnamed package. After a type prefix,
 // each subsequent segment names a member of that type. Keep the
@@ -73,16 +81,23 @@ priv fn qualified_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let text = symbols.names.text(name).to_owned()
     let site: Option<Name> = .None
     let qualifier: Option<Name> = .None
+    let variable: Option<u32> = .None
     let prefix = ""
     for part in text.split("/") {
         let segment = symbols.names.intern(part)
         if site is .Some(outer) {
             qualifier = site
-            site = member_type(symbols, mut log, outer, segment, pos)
+            site = member_type(symbols, mut log, outer, segment, pos, variable)
+            variable = .None
             let .Some(binary) = site else { return .None }
             if !complete(mut symbols, mut path, binary)? { return .None }
         } else if prefix.is_empty() && scope is .Some((owner, package)) {
-            if find_class(mut symbols, mut path, mut log, owner, package, segment, pos)? is .Some((binary, _)) { site = .Some(binary) }
+            if symbols.types.uses.lookup(pos) is .Some(loc) && loc.qualifier is .Some(index) &&
+                symbols.types.variables[index.to_u64()].name == segment {
+                check_variable_access(mut log, symbols, pos, index)
+                site = .Some(symbols.types.variables[index.to_u64()].erasure)
+                variable = .Some(index)
+            } else if find_class(mut symbols, mut path, mut log, owner, package, segment, pos)? is .Some((binary, _)) { site = .Some(binary) }
             prefix.push(part)
         } else {
             if !prefix.is_empty() { prefix.push("/") }
@@ -147,13 +162,7 @@ priv fn class_container(symbols: Symbols, name: Name) -> str {
 priv fn class_location(symbols: Symbols, name: Name) -> str {
     let text = class_text(symbols, name)
     let location = class_container(symbols, name)
-    let tag = if symbols.classes.get_view(name) is .Some(c) {
-        if c.flags & ENUM != 0 { "enum" }
-        else if c.flags & ANNOTATION != 0 { "annotation" }
-        else if c.flags & INTERFACE != 0 { "interface" }
-        else if c.parent is .Some(base) && symbols.names.text(base) == "java/lang/Record" { "record" }
-        else { "class" }
-    } else { "class" }
+    let tag = class_kind(symbols, name)
     "kindname.$tag, $text, $location"
 }
 
@@ -163,7 +172,19 @@ priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
     if local_type(symbols.nests, name) is .Some(binary) { return .Some((binary, .None)) }
     let scope = owner
     loop {
-        if member_type(symbols, mut log, scope, name, pos) is .Some(binary) && complete(mut symbols, mut path, binary)? { return .Some((binary, .None)) }
+        if member_type(symbols, mut log, scope, name, pos) is .Some(binary) && complete(mut symbols, mut path, binary)? {
+            if symbols.types.uses.lookup(pos) is .Some(site) && site.static_only &&
+                enclosing_type(symbols.nests, binary) is .Some(parent) {
+                let here = applied_parameters(symbols, scope)
+                let there = applied_parameters(symbols, parent)
+                if here.start != here.end && there.start != there.end {
+                    let text = class_text(symbols, binary)
+                    log.error(site.start, "non-static.cant.be.ref", "non-static class $text cannot be referenced from a static context",
+                        "kindname.class, $text")
+                }
+            }
+            return .Some((binary, .None))
+        }
         let .Some(inner) = symbols.nests.inner.lookup(scope) else { break }
         if inner.simple == name { return .Some((scope, .None)) }
         scope = inner.owner

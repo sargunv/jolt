@@ -144,6 +144,8 @@ priv fn Parser.has_entry(p: Parser, start: u64, end: u64, kind: jolt.Kind) -> bo
 }
 
 priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, package: Name, source: Name, outer: Option<Name> = .None, in_interface: bool = false, local: bool = false) {
+    let index = ctx.order.len()
+    ctx.order.push(0)
     let t = parser.tree
     let simple = parser.identifier(t.child(item, .Name), mut ctx.symbols.names)
     let binary = if outer is .Some(owner) {
@@ -228,6 +230,7 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
     }
     ctx.static_boundary = boundary
     ctx.variables.truncate(scope)
+    ctx.order[index] = ctx.classes.len()
     ctx.classes.push(move decl)
 }
 
@@ -299,6 +302,8 @@ priv fn Parser.class_body(p: Parser, mut ctx: Context, mut decl: ClassDecl, body
 
 priv fn Parser.anonymous_class(p: Parser, mut ctx: Context, body: jolt.Element, id: ExprId, constant: Option<Position> = .None) {
     let .Some((owner, package, source)) = p.enclosing else { p.unsupported(mut ctx.log, body); return }
+    let index = ctx.order.len()
+    ctx.order.push(0)
     let simple = ctx.symbols.names.intern("")
     let pos = constant ?? p.position(body)
     let flags: u16 = if constant.is_some() { ENUM | FINAL } else { 0 }
@@ -310,6 +315,7 @@ priv fn Parser.anonymous_class(p: Parser, mut ctx: Context, body: jolt.Element, 
     let nested = Parser { tree: p.tree, file: p.file, enclosing: .Some((binary, package, source)) }
     nested.class_body(mut ctx, mut decl, body, true)
     ctx.trees.anonymous.insert(id, ctx.classes.len())
+    ctx.order[index] = ctx.classes.len()
     ctx.classes.push(move decl)
 }
 
@@ -1391,19 +1397,26 @@ priv fn Parser.annotation_value(p: Parser, mut ctx: Context, element: jolt.Eleme
 
 priv fn Parser.named_type(p: Parser, mut ctx: Context, item: jolt.Element, text: str, form: u32) -> Type {
     let name = ctx.symbols.names.intern(text)
-    if form == 0 {
-        for i in 0..ctx.variables.len() {
-            let index = ctx.variables[ctx.variables.len() - 1 - i]
-            if ctx.symbols.types.variables[index.to_u64()].name == name {
-                if ctx.variables.len() - 1 - i < ctx.static_boundary {
-                    ctx.log.error(p.position(item), "non-static.cant.be.ref",
-                        "non-static type variable $text referenced from a static context", "kindname.type.variable, $text")
-                }
-                return variable_type(mut ctx.symbols.types, index)
-            }
-        }
+    if local_type(ctx.symbols.nests, name) is .Some(local) { return Type { base: .Class(local), form } }
+    let first = if (try text.find_from("/", 0)).ok() is .Some(end) { ctx.symbols.names.intern(text[0..end]) } else { name }
+    let qualifier: Option<u32> = .None
+    let static_only = ctx.static_boundary != 0
+    let result = Type { base: .Class(name), form }
+    for i in 0..ctx.variables.len() {
+        let at = ctx.variables.len() - 1 - i
+        let index = ctx.variables[at]
+        if ctx.symbols.types.variables[index.to_u64()].name != first { continue }
+        static_only = at < ctx.static_boundary
+        if first != name { qualifier = .Some(index) }
+        else if form == 0 { result = variable_type(mut ctx.symbols.types, index) }
+        break
     }
-    return Type { base: .Class(local_type(ctx.symbols.nests, name) ?? name), form }
+    if static_only || qualifier.is_some() {
+        let start = p.position(item)
+        let pos = if p.tree.kind(item) == .ClassType { p.type_position(item) } else { start }
+        ctx.symbols.types.uses.insert(pos, TypeUse { start, static_only, qualifier })
+    }
+    result
 }
 
 // JLS 8.9.3. The constants and the two public methods take part in

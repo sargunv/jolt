@@ -43,11 +43,14 @@ priv struct Context {
     priv symbols: Symbols = Symbols {}
     priv trees: Trees = Trees {}
     priv log: Diagnostics = Diagnostics {}
+    // The parser finishes nested classes first for bytecode emission.
+    // Enter declarations in source order, with each owner in scope.
+    priv order: Vec<u64> = []
     priv classes: Vec<ClassDecl> = []
 }
 
 priv fn enter(mut ctx: Context) {
-    for i in 0..ctx.classes.len() {
+    for i in ctx.order {
         let decl = ctx.classes[i]
         let _ = ctx.symbols.packages.insert(decl.package)
         if decl.flags & PUBLIC != 0 && !ctx.symbols.nests.inner.contains(decl.binary) {
@@ -58,6 +61,7 @@ priv fn enter(mut ctx: Context) {
                     "$kind $simple is public, should be declared in a file named $simple.java", "kindname.$kind, $simple")
             }
         }
+        if !unique_class_name(mut ctx.log, ctx.symbols, decl) { continue }
         if ctx.symbols.classes.contains(decl.binary) {
             let name = ctx.symbols.names.text(decl.binary).to_owned().replace("/", ".")
             ctx.log.error(decl.pos, "duplicate.class", "duplicate class: $name", move name)
@@ -112,8 +116,8 @@ pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation 
         }
         check_cycles(mut ctx.log, ctx.symbols, ctx.classes)
         enter_permits(mut ctx.symbols, mut path, mut ctx.log, ctx.classes)?
-        for decl in mut ctx.classes {
-            member_enter(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut decl)?
+        for i in ctx.order {
+            member_enter(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut ctx.classes[i])?
         }
         if !ctx.trees.annotations.lists.is_empty() || !ctx.trees.annotations.values.is_empty() { enter_annotations(mut ctx, mut path)? }
         check_imports(mut ctx.log, ctx.symbols)

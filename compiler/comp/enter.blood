@@ -92,6 +92,15 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
                 return Type { base, form: intern_form(mut symbols.types, .Intersection(move bounds)) }
             }
             .Variable(index) => {
+                // Resolve.findType considers a method variable before
+                // immediate members, and a class variable after them.
+                let params = applied_parameters(symbols, owner)
+                let simple = symbols.types.variables[index.to_u64()].name
+                if index >= params.start && index < params.end && symbols.nests.members.contains((owner, simple)) {
+                    let member = Type { base: .Class(simple), rank: ty.rank }
+                    return resolve_type(mut symbols, mut path, mut log, owner, package, member, pos, defer_to, type_offset)?
+                }
+                check_variable_access(mut log, symbols, pos, index)
                 let erasure = symbols.types.variables[index.to_u64()].erasure
                 return Type { base: .Class(erasure), rank: ty.rank, form }
             }
@@ -200,13 +209,6 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
             .Field(i) => {
                 let var = decl.fields[i].variable
                 let ty = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, var.ty, Position { file: decl.pos.file, offset: var.type_offset }, .Some(decl.binary))?
-                if var.flags & STATIC != 0 && decl.type_params.start != decl.type_params.end &&
-                    ty.base is .Class(binary) && enclosing_type(symbols.nests, binary).is_some() &&
-                    var.ty.base is .Class(simple) && symbols.nests.inner.lookup(binary) is .Some(inner) && inner.simple == simple {
-                    let name = class_text(symbols, binary)
-                    log.error(Position { file: var.pos.file, offset: var.type_offset }, "non-static.cant.be.ref",
-                        "non-static class $name cannot be referenced from a static context", "kindname.class, $name")
-                }
                 check_flags(mut log, var.pos, var.flags, field_mask)
                 let flags = if interface { field_mask } else { var.flags & field_mask }
                 if variables.lookup(var.name) is .Some(first) {

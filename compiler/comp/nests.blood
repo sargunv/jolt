@@ -211,9 +211,8 @@ priv fn merge_members(best: MemberLookup, branch: MemberLookup) -> MemberLookup 
 // Each direct base contributes one lookup result. An ambiguity within
 // an interface is a resolution error, so a concrete result from an earlier
 // branch wins. Cache the result per base to avoid revisiting diamonds.
-priv fn member_type(symbols: Symbols, mut log: Diagnostics, owner: Name, name: Name, pos: Position) -> Option<Name> {
-    if !symbols.nests.member_names.contains(name) { return .None }
-    if symbols.nests.members.lookup((owner, name)) is .Some(member) { return .Some(member) }
+priv fn lookup_member(symbols: Symbols, owner: Name, name: Name) -> MemberLookup {
+    if symbols.nests.members.lookup((owner, name)) is .Some(member) { return .Found(member) }
     let pending: Vec<(Name, bool)> = [(owner, false)]
     let results: Map<Name, MemberLookup> = Map.new()
     while (try pending.pop()).ok() is .Some((current, visited)) {
@@ -240,17 +239,27 @@ priv fn member_type(symbols: Symbols, mut log: Diagnostics, owner: Name, name: N
         for base in class.interfaces { pending.push((base, false)) }
         if class.parent is .Some(parent) { pending.push((parent, false)) }
     }
-    match results.lookup(owner) ?? .Missing {
+    results.lookup(owner) ?? .Missing
+}
+
+priv fn member_type(symbols: Symbols, mut log: Diagnostics, owner: Name, name: Name, pos: Position,
+    variable: Option<u32> = .None) -> Option<Name> {
+    if !symbols.nests.member_names.contains(name) { return .None }
+    let found = lookup_member(symbols, owner, name)
+    if variable is .Some(index) {
+        for bound in symbols.types.variables[index.to_u64()].bounds {
+            if bound.base is .Class(base) && base != owner {
+                found = merge_members(found, lookup_member(symbols, base, name))
+            }
+        }
+    }
+    match found {
         .Missing => .None
         .Found(member) => .Some(member)
         .Ambiguous(first, second) => {
             let label = symbols.names.text(name)
-            if symbols.nests.inner.lookup(first) is .Some(left) && symbols.nests.inner.lookup(second) is .Some(right) {
-                let a = class_text(symbols, left.owner)
-                let b = class_text(symbols, right.owner)
-                log.error(pos, "ref.ambiguous", "reference to $label is ambiguous",
-                    "$label, kindname.class, $a.$label, $a, kindname.class, $b.$label, $b")
-            }
+            log.error(pos, "ref.ambiguous", "reference to $label is ambiguous",
+                "$label, ${class_location(symbols, first)}, ${class_location(symbols, second)}")
             .Some(first)
         }
     }

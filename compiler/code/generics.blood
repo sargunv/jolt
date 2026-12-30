@@ -89,7 +89,17 @@ priv struct ArgumentSite {
     priv offsets: Vec<u32> = []
 }
 
+// Keep the lexical context of a type use until member declarations
+// are available. A static boundary restricts the first segment only.
+@derive(Copy)
+priv struct TypeUse {
+    priv start: Position
+    priv static_only: bool
+    priv qualifier: Option<u32>
+}
+
 priv struct Types {
+    priv uses: Map<Position, TypeUse> = Map.new()
     // Recursive bounds can mention their capture. Keep bounds outside
     // the interned forms so completing a capture never changes a key.
     priv capture_bounds: Vec<Type> = []
