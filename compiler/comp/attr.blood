@@ -1136,7 +1136,7 @@ priv fn attr_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             // A reference's qualifier is standalone. Resolve it before
             // deferring the choice of method to the target descriptor.
             if expression(trees, arg).kind is .MethodReference(receiver, _) &&
-                expression(trees, receiver).kind is .Ident(_) | .Select(_, _) {
+                expression(trees, receiver).kind is .Ident(_) | .Select(_, _) | .Constructor(_, _) | .Call(_, _, _, _) {
                 let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
             }
             params.push(ERROR)

@@ -179,7 +179,9 @@ priv fn complete_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, m
             let result = if item.outputs.any({ i => !bindings.values.contains(i) }) && item.formal != VOID { ERROR }
                 else { substitute(mut symbols.types, bindings, item.formal) }
             let provisional = substitute(mut symbols.types, initial, item.formal)
-            let checked = check_lambda_body(mut symbols, mut path, mut trees, mut log, mut env, index, expr.pos, inputs, result, item.formal, item.variables, provisional)?
+            let checked = if trees.checked_lambdas.remove(index) is .Some(saved) { move saved } else {
+                check_lambda_body(mut symbols, mut path, mut trees, mut log, mut env, index, expr.pos, inputs, result, item.formal, item.variables, provisional)?
+            }
             for value in checked.returns { item.values.push(expression(trees, value).ty) }
             for raised in checked.thrown { item.raised.push(raised.ty) }
             trees.checked_lambdas.insert(index, move checked)
@@ -195,7 +197,7 @@ priv fn complete_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, m
             }
             let speculative = Diagnostics {}
             let call = call_site(mut symbols, mut path, mut speculative, trees, env, item.arg, expr.pos, qualifier.ty, target)?
-            if reference_method(mut symbols, mut path, env.owner, move call, name, inputs, bound)? is .Some(selected) {
+            if reference_method(mut symbols, mut path, trees, env.owner, move call, name, inputs, bound)? is .Some(selected) {
                 item.values.push(selected.ty.result)
                 for ty in selected.ty.thrown { item.raised.push(ty) }
             }

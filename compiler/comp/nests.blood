@@ -29,7 +29,7 @@ namespace jolt_compiler
 // Lower omits the receiver null check for bare this and new expressions.
 // A parenthesized receiver is a distinct tree in javac.
 priv fn direct_receiver(expr: Expr) -> bool {
-    expr.start == expr.pos.offset && expr.kind is .This | .Constructor(.New(_, _, _), _)
+    expr.start == expr.pos.offset && expr.kind is .This | .Constructor(.New(_, _, _), _) | .Construct(_, _)
 }
 
 priv fn nest_host(nests: Nests, name: Name) -> Name {

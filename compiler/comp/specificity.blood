@@ -1,0 +1,224 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2012, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Resolve.java, comp/DeferredAttr.java
+
+namespace jolt_compiler
+
+// JLS 15.12.2.1, 15.12.2.5. Only explicitly typed lambdas and exact
+// references give us result types independent of the overload. Keep
+// the original result expressions until the winner supplies conversions.
+priv struct FunctionArgument {
+    priv exact: bool = false
+    priv method: bool = false
+    priv inputs: Vec<Type> = []
+    priv results: Vec<ExprId> = []
+    priv referent: Type = ERROR
+    priv accepts_void: bool = true
+    priv accepts_value: bool = true
+}
+
+// A return belongs to the nearest lambda or method. Traverse statements
+// only, leaving local classes and lambdas inside expressions alone.
+priv fn block_results(trees: Trees, body: Block, mut values: Vec<ExprId>) -> bool {
+    let empty = false
+    let blocks: Vec<Block> = [body]
+    while (try blocks.pop()).ok() is .Some(block) {
+        for i in block.start..block.limit {
+            match trees.statements[i.to_u64()].kind {
+                .Return(.Some(id)) => values.push(id)
+                .Return(.None) => { empty = true }
+                .Block(child) | .Label(_, child, _) | .Loop(_, child, _, _) => blocks.push(child)
+                .If(_, yes, no) => { blocks.push(yes); blocks.push(no) }
+                .ForEach(index) => blocks.push(trees.for_loops[index.to_u64()].body)
+                .Switch(index) => { for arm in trees.switches[index.to_u64()].cases { blocks.push(arm.body) } }
+                .Try(index) => {
+                    let item = trees.tries[index.to_u64()]
+                    blocks.push(item.body)
+                    for handler in item.catches { blocks.push(handler.body) }
+                    if item.cleanup is .Some(cleanup) { blocks.push(cleanup) }
+                }
+                _ => {}
+            }
+        }
+    }
+    empty
+}
+
+priv fn function_argument(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, arg: ExprId) -> FunctionArgument needs { std.sys.Fs } fails { classpath.Error } {
+    let expr = expression(trees, arg)
+    let info = FunctionArgument {}
+    if expr.kind is .MethodReference(receiver, name) {
+        let qualifier = expression(trees, receiver)
+        let site = qualifier.ty
+        let .Some(id) = exact_reference(mut symbols, mut path, site, name)? else { return info }
+        let owner = symbols.classes.keys_view()[id.class]
+        let bindings = member_bindings(mut symbols, mut path, site, owner)?
+        let method = method_at(symbols.classes.values_view(), id)
+        let constructor = symbols.names.text(name) == "<init>"
+        if !constructor && method.flags & STATIC == 0 && qualifier.kind is .Type(_) { info.inputs.push(site) }
+        let ty = instantiate(mut symbols.types, method, bindings)
+        for input in ty.params { info.inputs.push(input) }
+        info.exact = true
+        info.method = true
+        info.referent = if constructor { site } else { ty.result }
+        info.accepts_value = info.referent != VOID
+        return info
+    }
+    let .Lambda(index) = expr.kind else { return info }
+    let lambda = trees.lambdas[index.to_u64()]
+    match lambda.body {
+        .Block(block) => {
+            let empty = block_results(trees, block, mut info.results)
+            info.accepts_void = info.results.is_empty()
+            info.accepts_value = !empty && (!info.results.is_empty() ||
+                (block.start < block.limit && trees.statements[block.limit.to_u64() - 1].kind is .Throw(_)))
+        }
+        .Expression(value, _) => {
+            info.accepts_void = expression(trees, value).kind is .Call(_, _, _, _) | .Assign(_, _, _) | .Update(_, _, _) | .Constructor(_, _)
+            info.results.push(value)
+        }
+    }
+    for param in lambda.params {
+        if param.inferred { return info }
+        info.inputs.push(resolve_type(mut symbols, mut path, mut log, env.owner, env.package, param.ty, param.pos)?)
+    }
+    info.exact = true
+    if info.results.is_empty() || info.results.any({ id => functional_argument(trees, id) }) { return info }
+    // A standalone result can be attributed once in the actual lexical
+    // scope. Reuse the checked body for inference and final conversion.
+    let checked = check_lambda_body(mut symbols, mut path, mut trees, mut log, mut env, index, expr.pos, info.inputs, ERROR)?
+    for id in checked.returns {
+        if expression(trees, id).ty == VOID { info.accepts_value = false }
+    }
+    trees.checked_lambdas.insert(index, move checked)
+    info
+}
+
+priv fn function_applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees,
+    info: FunctionArgument, descriptor: FunctionDescriptor, variables: Parameters) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    let function = descriptor.ty
+    if function.result == VOID && !info.accepts_void || function.result != VOID && !info.accepts_value { return false }
+    if !info.exact { return true }
+    if info.inputs.len() != function.params.len() { return false }
+    let free: Vec<u32> = []
+    for i in 0..info.inputs.len() {
+        let input = function.params[i]
+        free_variables(symbols.types, variables, input, mut free)
+        if !free.is_empty() { free.clear(); continue }
+        if info.inputs[i] == input { continue }
+        if !info.method || !convertible(mut symbols, mut path, input, info.inputs[i])? &&
+            !boxing_conversion(mut symbols, mut path, input, info.inputs[i])? { return false }
+    }
+    let result = function.result
+    if result == VOID { return true }
+    free_variables(symbols.types, variables, result, mut free)
+    if !free.is_empty() {
+        // A proper lower bound from the body must fit the declared
+        // upper bound even before the inference variable is solved.
+        let .Some(index) = type_variable(symbols.types, result) else { return true }
+        if result.rank != 0 { return true }
+        result = declared_bound(mut symbols.types, index)
+        free.clear()
+        free_variables(symbols.types, variables, result, mut free)
+        if !free.is_empty() { return true }
+    }
+    if info.method {
+        return convertible(mut symbols, mut path, info.referent, result)? || boxing_conversion(mut symbols, mut path, info.referent, result)?
+    }
+    for id in info.results {
+        let value = expression(trees, id)
+        if value.ty == ERROR { continue }
+        if fits(value, result) || convertible(mut symbols, mut path, value.ty, result)? || boxing_conversion(mut symbols, mut path, value.ty, result)? { continue }
+        if reference(result) && fits(value, unboxed(symbols.names, result)) { continue }
+        return false
+    }
+    true
+}
+
+priv fn function_more_specific(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees,
+    info: FunctionArgument, left: Type, right: Type) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    if !info.exact || left.base == right.base { return false }
+    if convertible(mut symbols, mut path, right, left)? { return false }
+    let .Some(a) = function_descriptor(mut symbols, mut path, left)? else { return false }
+    let .Some(b) = function_descriptor(mut symbols, mut path, right)? else { return false }
+    if wildcard_target(symbols.types, left) {
+        let captured = capture_type(mut symbols, left)
+        let signature = function_type(mut symbols, mut path, captured, a.id)?
+        if signature.params.len() != b.ty.params.len() { return false }
+        for i in 0..signature.params.len() {
+            if !convertible(mut symbols, mut path, b.ty.params[i], signature.params[i])? { return false }
+        }
+    }
+    let first = method_at(symbols.classes.values_view(), a.id).type_params
+    let second = method_at(symbols.classes.values_view(), b.id).type_params
+    if first.end - first.start != second.end - second.start || a.ty.params.len() != b.ty.params.len() { return false }
+    for i in 0..first.end - first.start {
+        let x = declared_bound(mut symbols.types, first.start + i)
+        let y = declared_bound(mut symbols.types, second.start + i)
+        if !same_parameter(symbols.types, x, first, y, second) { return false }
+    }
+    for i in 0..a.ty.params.len() {
+        if !same_parameter(symbols.types, a.ty.params[i], first, b.ty.params[i], second) { return false }
+    }
+    align_method(mut symbols, b.id, a.id, mut b.ty)
+    let x = a.ty.result
+    let y = b.ty.result
+    if y == VOID { return true }
+    if x == VOID { return false }
+    if reference(x) != reference(y) {
+        if info.method { return reference(info.referent) == reference(x) }
+        for id in info.results {
+            let ty = expression(trees, id).ty
+            if ty == ERROR || reference(ty) != reference(x) { return false }
+        }
+        return !info.results.is_empty()
+    }
+    convertible(mut symbols, mut path, x, y)?
+}

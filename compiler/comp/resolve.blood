@@ -197,7 +197,7 @@ priv fn parameter_type(method: MethodType, i: u64, expanded: bool) -> Type {
 @derive(Copy)
 priv enum ArgumentKind { Standalone, Lambda(u64), Partial(Parameters), Diamond(Parameters, Type) }
 
-priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, caller: Name, entry: Candidate, actual: [Type], phase: Phase = .Strict, kinds: [ArgumentKind] = [], super_call: bool = false) -> Applicability
+priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, functions: [FunctionArgument], caller: Name, entry: Candidate, actual: [Type], phase: Phase = .Strict, kinds: [ArgumentKind] = [], super_call: bool = false, implicit: bool = true) -> Applicability
     needs { std.sys.Fs } fails { classpath.Error } {
     let id = entry.id
     if !(entry.failure is .Applicable) { return entry.failure }
@@ -207,9 +207,17 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, caller: 
     for i in 0..actual.len() {
         let formal = parameter_type(entry.ty, i, expanded)
         if actual[i] == ERROR {
-            let .Some(sam) = function_descriptor(mut symbols, mut path, formal)? else { return .Mismatch(ERROR, formal) }
+            let explicit: [Type] = if !functions.is_empty() && !functions[i].method { functions[i].inputs.view_of() } else { [] }
+            // Provisional solutions (notably the RuntimeException default
+            // for a throws variable) must not constrain a deferred result.
+            let target = if implicit && !entry.raw && !functions.is_empty() { comparison_type(symbols, entry, i, expanded) } else { formal }
+            let .Some(sam) = function_descriptor(mut symbols, mut path, target, explicit)? else { return .Mismatch(ERROR, formal) }
             if !kinds.is_empty() && kinds[i] is .Lambda(count) &&
                 sam.ty.params.len() != count { return .LambdaArity }
+            if !functions.is_empty() {
+                let params = method_at(symbols.classes.values_view(), id).type_params
+                if !function_applicable(mut symbols, mut path, trees, functions[i], sam, params)? { return .LambdaArity }
+            }
             continue
         }
         let value = if kinds.is_empty() { actual[i] } else {
@@ -250,15 +258,16 @@ priv fn comparison_type(symbols: Symbols, entry: Candidate, i: u64, expanded: bo
     declared
 }
 
-priv fn more_specific(mut symbols: Symbols, mut path: classpath.ClassPath, a: Candidate, b: Candidate, expanded: bool = false) -> bool
+priv fn more_specific(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, functions: [FunctionArgument], a: Candidate, b: Candidate, expanded: bool = false) -> bool
     needs { std.sys.Fs } fails { classpath.Error } {
     let n = a.ty.params.len()
     let m = b.ty.params.len()
     if !expanded && n != m { return false }
-    for i in 0..std.num.max(n, m) {
+    for i in 0..std.num.max(std.num.max(n, m), functions.len()) {
         let left = comparison_type(symbols, a, i, expanded)
         let right = comparison_type(symbols, b, i, expanded)
-        if !convertible(mut symbols, mut path, left, right)? { return false }
+        if convertible(mut symbols, mut path, left, right)? { continue }
+        if i >= functions.len() || !function_more_specific(mut symbols, mut path, trees, functions[i], left, right)? { return false }
     }
     true
 }
@@ -330,6 +339,13 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             }
         }
     }
+    let functions: Vec<FunctionArgument> = []
+    if functional && ids.len() > 1 {
+        for i in args.start..args.end {
+            let arg = trees.arguments[i.to_u64()]
+            functions.push(function_argument(mut symbols, mut path, mut trees, mut log, mut env, arg)?)
+        }
+    }
     let candidates: Vec<Candidate> = []
     for id in ids { candidates.push(candidate(mut symbols, mut path, id, call, actual, kinds)?) }
     let failures: Vec<Applicability> = []
@@ -340,12 +356,12 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         for i in 0..candidates.len() {
             let id = candidates[i].id
             if expanded && !variable_arity(method_at(symbols.classes.values_view(), id)) { continue }
-            let result = applicable(mut symbols, mut path, caller, candidates[i], actual, phase, kinds, call.super_call)?
+            let result = applicable(mut symbols, mut path, trees, functions, caller, candidates[i], actual, phase, kinds, call.super_call, call.explicit.is_empty())?
             if phase == .Strict { failures.push(result) } else { failures[i] = result }
             if !(result is .Applicable) { continue }
             if best is .Some(previous) {
-                if more_specific(mut symbols, mut path, candidates[previous], candidates[i], expanded)? { continue }
-                if !more_specific(mut symbols, mut path, candidates[i], candidates[previous], expanded)? { continue }
+                if more_specific(mut symbols, mut path, trees, functions, candidates[previous], candidates[i], expanded)? { continue }
+                if !more_specific(mut symbols, mut path, trees, functions, candidates[i], candidates[previous], expanded)? { continue }
             }
             best = .Some(i)
         }
@@ -362,10 +378,11 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         if !(failures[i] is .Applicable) { continue }
         let chosen = candidates[winner].id
         let other = candidates[i].id
-        if more_specific(mut symbols, mut path, candidates[winner], candidates[i], expanded)? {
-            if chosen.site == other.site || chosen.class == other.class || !more_specific(mut symbols, mut path, candidates[i], candidates[winner], expanded)? { continue }
+        if more_specific(mut symbols, mut path, trees, functions, candidates[winner], candidates[i], expanded)? {
+            let same = candidates[winner].ty.params == candidates[i].ty.params || method_at(symbols.classes.values_view(), chosen).parameter_key == method_at(symbols.classes.values_view(), other).parameter_key
+            if same && (chosen.site == other.site || chosen.class == other.class) || !more_specific(mut symbols, mut path, trees, functions, candidates[i], candidates[winner], expanded)? { continue }
         }
-        let (left, right) = ambiguous_pair(mut symbols, mut path, candidates, failures, winner, i, expanded)?
+        let (left, right) = ambiguous_pair(mut symbols, mut path, trees, functions, candidates, failures, winner, i, expanded)?
         report_ambiguity(mut log, symbols, pos, name, candidates[left].id, candidates[right].id)
         // Finalize the first reported candidate so diagnostics in both
         // deferred arguments and the enclosing expression remain visible.
@@ -438,7 +455,7 @@ priv fn display_types(symbols: Symbols, types: [Type], mut captures: Map<u32, u6
 
 // javac searches each declaring scope in reverse declaration order.
 // Only an ambiguous overload set needs the full maximal-candidate scan.
-priv fn ambiguous_pair(mut symbols: Symbols, mut path: classpath.ClassPath, candidates: [Candidate],
+priv fn ambiguous_pair(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, functions: [FunctionArgument], candidates: [Candidate],
     failures: [Applicability], chosen: u64, other: u64, expanded: bool) -> (u64, u64) needs { std.sys.Fs } fails { classpath.Error } {
     let first: Option<u64> = .None
     let start = 0u64
@@ -450,7 +467,7 @@ priv fn ambiguous_pair(mut symbols: Symbols, mut path: classpath.ClassPath, cand
             if !(failures[i] is .Applicable) { continue }
             let dominated = for k in 0..candidates.len() {
                 if k == i || !(failures[k] is .Applicable) { continue }
-                if more_specific(mut symbols, mut path, candidates[k], candidates[i], expanded)? && !more_specific(mut symbols, mut path, candidates[i], candidates[k], expanded)? {
+                if more_specific(mut symbols, mut path, trees, functions, candidates[k], candidates[i], expanded)? && !more_specific(mut symbols, mut path, trees, functions, candidates[i], candidates[k], expanded)? {
                     break true
                 }
             } else { false }

@@ -168,6 +168,10 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         check_lambda_body(mut symbols, mut path, mut trees, mut log, mut enclosing, index, pos, method.params, result)?
     }
     problem = checked.problem
+    if result == VOID && trees.lambdas[index.to_u64()].body is .Expression(value, _) {
+        trees.statements[checked.body.start.to_u64()].kind = .Exec(value)
+        checked.returns.clear()
+    }
     for id in checked.returns {
         if assignment(mut trees, mut log, mut symbols, mut path, id, result)? is .Some(failure) && problem.is_none() {
             problem = .Some(LambdaFailure { pos: failure.pos, kind: .Result(.Return, failure) })
