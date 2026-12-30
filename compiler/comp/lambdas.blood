@@ -78,6 +78,7 @@ namespace jolt_compiler
 // body. Keep the result expressions for conversion after inference.
 // Captures and checked exceptions belong to that same visit.
 priv struct CheckedLambda {
+    priv unchecked_result: bool = false
     priv non_statement: Option<Position> = .None
     priv pending_calls: Vec<u64> = []
     priv params: Vec<Parameter>
@@ -160,7 +161,7 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
     if !env.pending_returns.is_empty() {
         complete_returns(mut symbols, mut path, mut trees, mut log, mut env, formal, variables, provisional)?
     }
-    let checked = CheckedLambda { non_statement, params: move params, returns: move env.returns, body, thrown: move env.thrown,
+    let checked = CheckedLambda { unchecked_result: env.unchecked_result, non_statement, params: move params, returns: move env.returns, body, thrown: move env.thrown,
         free: move env.free, pending_calls: move env.pending_calls, instance: env.uses_this, problems: move env.rejected }
     leave_capture_scope(mut symbols.nests, mut enclosing)
     checked
@@ -218,6 +219,7 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         if assignment(mut trees, mut log, mut symbols, mut path, id, result)? is .Some(failure) {
             problems.push(FunctionFailure { pos: failure.pos, kind: .Result(.Return, failure) })
         }
+        if expression(trees, id).unchecked_result { checked.unchecked_result = true }
     }
     if !recovery && !checked.thrown.is_empty() {
         trees.exceptions.push(ExceptionCheck { sites: std.mem.take(mut checked.thrown), allowed: method.thrown.clone() })
@@ -225,13 +227,16 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     if !problems.is_empty() { return error }
     // Flow sees the checked source body even when Lower discards the
     // enclosing branch before LambdaToMethod creates its factory.
+    let unchecked_result = result != VOID && checked.unchecked_result
     if enclosing.discarded {
         trees.lambdas[index.to_u64()].params = move checked.params
         trees.lambdas[index.to_u64()].body = .Block(checked.body)
-        return Expr { pos, ty: sam.primary, kind: .PrunedLambda(index) }
+        return Expr { pos, unchecked_result, ty: sam.primary, kind: .PrunedLambda(index) }
     }
     let end = trees.lambdas[index.to_u64()].end
-    finish_lambda(mut symbols, mut trees, mut log, mut enclosing, move checked, move sam, pos, end, false)
+    let value = finish_lambda(mut symbols, mut trees, mut log, mut enclosing, move checked, move sam, pos, end, false)
+    value.unchecked_result = unchecked_result
+    value
 }
 
 priv fn lambda_name(mut symbols: Symbols, enclosing: Env, class_index: u64, adapter: bool) -> Name {
@@ -468,7 +473,10 @@ priv fn assign_result(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbo
         env.returns.push(id)
         return
     }
-    let .Some(problem) = assignment(mut trees, mut log, mut symbols, mut path, id, target)? else { return }
+    let .Some(problem) = assignment(mut trees, mut log, mut symbols, mut path, id, target)? else {
+        if env.lambda && context is .Return && expression(trees, id).unchecked_result { env.unchecked_result = true }
+        return
+    }
     if !env.lambda || env.result != target {
         report_conversion(mut log, symbols, problem, context)
     } else {

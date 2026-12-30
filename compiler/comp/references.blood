@@ -250,9 +250,12 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             return error
         }
     }
-    let nonnull = direct_receiver(expression(trees, receiver))
     let site = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
-    let bound = !(expression(trees, receiver).kind is .Type(_))
+    // An argument's qualifier may already have been attributed during
+    // overload resolution. The instance receiver occupies slot zero.
+    let qualifier = expression(trees, receiver).kind
+    let nonnull = !trees.parenthesized.contains(receiver) && (qualifier is .Construct(_, _) || !env.is_static && qualifier is .Local(0))
+    let bound = !(qualifier is .Type(_))
     check_function(mut symbols, mut path, mut log, env, sam, pos)?
     let function_type = sam.ty
     let constructor = symbols.names.text(name) == "<init>"
@@ -335,6 +338,8 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         log.error(pos, "prob.found.req", "incompatible return type in method reference", "(compiler.misc.incompatible.ret.type.in.mref: $reason)")
         return error
     }
+    let unchecked_result = required != VOID && unchecked_conversion(mut symbols, mut path, result, required)?
+    if unchecked_result { note_unchecked(mut log, pos) }
     for ty in selected.ty.thrown {
         if unchecked(mut symbols, mut path, ty)? { continue }
         let handled = for allowed in function_type.thrown {
@@ -364,7 +369,7 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     check_identity(mut log, symbols, expression(trees, receiver).pos, target)
     if selected.id is .Some(chosen) { check_identity_call(mut log, symbols, trees, chosen, id, call.explicit) }
     if env.discarded {
-        return Expr { pos, ty: sam.primary, kind: if bound { .Convert(receiver) } else { .Pruned } }
+        return Expr { pos, unchecked_result, ty: sam.primary, kind: if bound { .Convert(receiver) } else { .Pruned } }
     }
     let adapter = super_call || needs_adapter(symbols, env.owner, selected, function_type.params, constructor)
     let arg: Option<ExprId> = .None
@@ -388,8 +393,10 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         arg = .Some(value)
     }
     if adapter {
-        return reference_adapter(mut symbols, mut path, mut trees, mut log, mut env, pos, move sam,
+        let value = reference_adapter(mut symbols, mut path, mut trees, mut log, mut env, pos, move sam,
             selected, receiver, arg, name, constructor)?
+        value.unchecked_result = unchecked_result
+        return value
     }
     let .Some(chosen) = selected.id else { return error }
     let start = trees.arguments.len().to_u32()
@@ -414,5 +421,5 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let instantiated = method_descriptor(mut symbols.names, function_type.params, required)
     let closure = make_closure(symbols, sam, descriptor, instantiated, implementation)
     let ordinal = register_closure(mut symbols, mut trees, env.owner, sam.primary, args, move closure)
-    Expr { pos, ty: sam.primary, kind: .Closure(ordinal, args) }
+    Expr { pos, unchecked_result, ty: sam.primary, kind: .Closure(ordinal, args) }
 }

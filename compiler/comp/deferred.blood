@@ -553,10 +553,9 @@ priv fn resume_call(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         infer_deferred(mut symbols, mut path, mut trees, mut log, mut env, inner.open ?? inner.pos.offset, inner.args, inner.call,
             inner.actual, inner.kinds, mut inner.chosen, inner.array.is_some())?
     }
-    let result = inner.chosen.ty.result
     if inner.chosen.problem.is_none() {
         check_arguments(mut symbols, mut path, mut trees, mut log, mut env, inner.args, inner.actual, inner.kinds,
-            inner.chosen, inner.pos, if inner.report_at.is_some() { inner.report_at } else { inner.open }, inner.array.is_some(), inner.call, false, false)?
+            mut inner.chosen, inner.pos, if inner.report_at.is_some() { inner.report_at } else { inner.open }, inner.array.is_some(), inner.call, false, false)?
         if inner.array is .Some(id) {
             trees.expressions[id.index.to_u64()] = varargs_array(mut symbols.names, inner.pos, inner.chosen.ty, inner.args)
         }
@@ -564,7 +563,7 @@ priv fn resume_call(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         record_throws(mut env, inner.chosen.ty.thrown, at)
     }
     leave_locals(mut env, base)
-    (result, move inner.chosen.problem)
+    (inner.chosen.ty.result, move inner.chosen.problem)
 }
 
 // Commit the selected target once, after overload resolution. Each
@@ -596,6 +595,7 @@ priv fn commit_argument(mut symbols: Symbols, mut path: classpath.ClassPath, mut
                     return .Some(move problem)
                 }
                 assign_result(mut trees, mut log, mut symbols, mut path, mut env, arm.id, formal, context)?
+                if expression(trees, arm.id).unchecked_result { expr.unchecked_result = true }
             }
             if expr.kind is .Conditional(cond, yes, no, parens, _) {
                 let join = if reference(formal) {
@@ -617,7 +617,7 @@ priv struct ArgumentFailure {
 }
 
 priv fn check_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut env: Env, args: Arguments, actual: [Type], kinds: [ArgumentKind], candidate: Candidate, pos: Position, open: Option<u32>,
+    mut env: Env, args: Arguments, actual: [Type], kinds: [ArgumentKind], mut candidate: Candidate, pos: Position, open: Option<u32>,
     expanded: bool, call: CallSite, recovery: bool, polymorphic: bool) needs { std.sys.Fs } fails { classpath.Error } {
     for i in 0..actual.len() {
         let arg = trees.arguments[args.start.to_u64() + i]
@@ -633,7 +633,10 @@ priv fn check_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut
                 report_call_failure(mut log, mut symbols, mut path, trees, at, call, candidate, args, values, .Applicable, move reason)?
                 return
             }
-            if kinds[i] is .Branches(_) { continue }
+            if kinds[i] is .Branches(_) {
+                if expression(trees, arg).unchecked_result { candidate.unchecked = true }
+                continue
+            }
         }
         if polymorphic { continue }
         if actual[i] != ERROR {
@@ -667,7 +670,9 @@ priv fn check_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut
             }
         }
         let .Some(failure) = problem else {
-            trees.expressions[arg.index.to_u64()] = Expr { pos: value.pos, start: expr.start, kind: value.kind, ty: value.ty }
+            if value.unchecked_result { candidate.unchecked = true }
+            value.start = expr.start
+            trees.expressions[arg.index.to_u64()] = value
             continue
         }
         let method = method_at(symbols.classes.values_view(), candidate.id)
@@ -685,5 +690,11 @@ priv fn check_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut
         }
         report_call_failure(mut log, mut symbols, mut path, trees, at, call, candidate, args, actual, .Applicable, move reason)?
         return
+    }
+    // Attr.checkMethod erases the return and throws types after the
+    // deferred arguments have contributed their unchecked conversions.
+    if candidate.unchecked {
+        note_unchecked(mut log, pos)
+        erase_invocation(mut candidate)
     }
 }

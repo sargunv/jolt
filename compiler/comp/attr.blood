@@ -58,6 +58,7 @@ priv struct Env {
     priv patterns: Vec<u32> = []
     priv compact: Option<Position> = .None
     priv lambda: bool = false
+    priv unchecked_result: bool = false
     priv returns: Vec<ExprId> = []
     priv pending_returns: Vec<DeferredReturn> = []
     priv rejected: Vec<FunctionFailure> = []
@@ -207,6 +208,9 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let argument = usage == .Argument
             let _ = attr_switch(mut symbols, mut path, mut trees, mut log, mut env, index, true, expected, argument)?
             expr.ty = trees.switches[index.to_u64()].result
+            if expected != ERROR {
+                expr.unchecked_result = trees.switches[index.to_u64()].yields.any({ arm => expression(trees, arm).unchecked_result })
+            }
             if argument {
                 let arms: Vec<ArgumentArm> = []
                 for j in 0..trees.switches[index.to_u64()].yields.len() {
@@ -456,6 +460,7 @@ priv fn attr_conditional(mut symbols: Symbols, mut path: classpath.ClassPath, mu
     if !basic && expected != ERROR {
         assign_result(mut trees, mut log, mut symbols, mut path, mut env, yes, expected, .Conditional)?
         assign_result(mut trees, mut log, mut symbols, mut path, mut env, no, expected, .Conditional)?
+        expr.unchecked_result = expression(trees, yes).unchecked_result || expression(trees, no).unchecked_result
         expr.ty = expected
     } else {
         expr.ty = conditional_type(mut symbols, mut path, trees, mut log, [yes, no])?

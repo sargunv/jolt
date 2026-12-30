@@ -322,8 +322,11 @@ priv fn assignment(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols,
     }
     match assignment_conversion(mut symbols, mut path, expr, to)? {
         .Direct => {
-            if unchecked_conversion(mut symbols, mut path, expr.ty, to)? { note_unchecked(mut log, expr.pos) }
             convert_reference(mut symbols, mut path, mut trees, id, to)?
+            if unchecked_conversion(mut symbols, mut path, expr.ty, to)? {
+                trees.expressions[id.index.to_u64()].unchecked_result = true
+                note_unchecked(mut log, expr.pos)
+            }
         }
         .BoxOrUnbox => adapt(mut trees, mut symbols.names, id, to)
         .NarrowAndBox(primitive) => {
