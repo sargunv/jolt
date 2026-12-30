@@ -43,7 +43,7 @@ priv fn serialized_name(mut symbols: Symbols, site: LambdaSite, sam: MethodId, f
     if site.pending_var is .Some(name) { text.push("${symbols.names.text(name)}=") }
     let captures = arguments(trees, args)
     for i in 0..free.len() {
-        type_signature(mut text, symbols.names, symbols.types, types[i])
+        type_signature(mut text, symbols.names, symbols.types, symbols.nests, types[i])
         text.push(" ")
         let capture = expression(trees, captures[i + if instance { 1 } else { 0 }])
         if capture.kind is .CaptureField(id) { capture = expression(trees, id) }

@@ -1,3 +1,25 @@
+class LocalOwner<T> {
+    void instance() {
+        class Parent {}
+        class Child extends Parent {}
+        Runnable action = new Runnable() {
+            class Member<U> {}
+            Member<T> field = new Member<>();
+            public void run() { assert field != null; }
+        };
+        action.run();
+        assert new Child() instanceof Parent;
+    }
+
+    static void nested() {
+        class Local<U> {
+            class Member<V> {}
+            Member<U> field = new Member<>();
+        }
+        assert new Local<String>().field != null;
+    }
+}
+
 class Locals {
     static int f(int value) {
         var prefix = new String("x");

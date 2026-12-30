@@ -1094,8 +1094,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     let class_lint = enclosing_lint | suppressions(symbols.names, trees.annotations, decl.annotations)
     log.suppressed = class_lint
     if symbols.nests.inner.lookup(decl.binary) is .Some(inner) && inner.local {
-        // Attr.visitClassDef enters local members in the declaring block.
-        // Only here is the enclosing method's static context known.
+        // Attr.visitClassDef checks local members in the declaring block.
         check_parameter_names(mut log, symbols, decl, decl.type_params)
         for method in decl.methods {
             if method.receiver is .Some(receiver) { check_receiver(mut symbols, mut path, mut log, decl, method, receiver)? }

@@ -36,6 +36,7 @@ priv struct Parser {
     priv assignments: u8 = 0
     priv arrays: u8 = 0
     priv enclosing: Option<(Name, Name, Name)> = .None
+    priv static_context: bool = false
     priv tree: view jolt.Tree
     priv file: u32
 }
@@ -206,7 +207,7 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
         if interface || record || enumeration { flags |= STATIC }
         let nests = ctx.symbols.nests
         let host = nest_host(nests, owner)
-        register_inner(mut ctx.symbols.nests, binary, Inner { owner, host, simple, flags, local })
+        register_inner(mut ctx.symbols.nests, binary, Inner { owner, host, simple, flags, local, static_context: local && parser.static_context })
     }
     // Bind local types in source order. Their headers and member types
     // are entered before attribution revisits the enclosing block.
@@ -217,6 +218,7 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
     let type_params = parser.type_parameters(mut ctx, item, .Some(binary))
     let p = parser
     p.enclosing = .Some((binary, package, source))
+    p.static_context = false
     p.classes += 1
     if local { p.locals += 1 }
     let decl = ClassDecl { modifiers, outer, start: parser.position(item), pos, simple, binary, package, flags, source, type_params, annotations }
@@ -326,8 +328,10 @@ priv fn Parser.class_body(p: Parser, mut ctx: Context, mut decl: ClassDecl, memb
                     ctx.log.error(p.position(member), "instance.initializer.not.allowed.in.records", "instance initializer not allowed in record")
                 }
                 let saved = ctx.static_boundary
-                if t.kind(member) == .StaticInitializer { ctx.static_boundary = ctx.variables.len() }
-                let block = p.block(mut ctx, t.child(member, .Body))
+                let initializer = p
+                initializer.static_context = t.kind(member) == .StaticInitializer
+                if initializer.static_context { ctx.static_boundary = ctx.variables.len() }
+                let block = initializer.block(mut ctx, t.child(member, .Body))
                 block.open = p.position(member).offset
                 ctx.static_boundary = saved
                 decl.definitions.push(.Initializer(t.kind(member) == .StaticInitializer, block))
@@ -347,13 +351,14 @@ priv fn Parser.anonymous_class(p: Parser, mut ctx: Context, body: jolt.Element, 
     let flags: u16 = if constant.is_some() { ENUM | FINAL } else { 0 }
     let binary = numbered_class(mut ctx.symbols, owner, simple)
     let host = nest_host(ctx.symbols.nests, owner)
-    register_inner(mut ctx.symbols.nests, binary, Inner { owner, host, simple, flags, local: true })
+    register_inner(mut ctx.symbols.nests, binary, Inner { owner, host, simple, flags, local: true, static_context: constant.is_some() || p.static_context })
     let decl = ClassDecl { outer: .Some(owner), start: pos, pos, simple, binary, package, flags, source }
     if constant.is_some() {
         decl.bases.push(Supertype { pos, ty: Type { base: .BoundClass(owner) }, interface: false })
     }
     let nested = p
     nested.enclosing = .Some((binary, package, source))
+    nested.static_context = false
     nested.class_body(mut ctx, mut decl, p.tree.child(body, .Members), true)
     let at = expression(ctx.trees, id).pos
     if constant.is_none() && ctx.trees.annotations.code.index_of_opt(at) is .Some(site) {
@@ -1275,7 +1280,8 @@ priv fn Parser.parameter(p: Parser, mut ctx: Context, param: jolt.Element, last:
     }
 }
 
-priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> MethodDecl {
+priv fn Parser.method(parser: Parser, mut ctx: Context, item: jolt.Element) -> MethodDecl {
+    let p = parser
     let t = p.tree
     let token = t.child(item, .Name)
     let constructor = t.kind(item) is .ConstructorDeclaration | .CompactConstructorDeclaration
@@ -1283,7 +1289,8 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
     let flags = p.modifiers(mut ctx.log, item)
     let scope = ctx.variables.len()
     let boundary = ctx.static_boundary
-    if flags & STATIC != 0 { ctx.static_boundary = scope }
+    p.static_context = flags & STATIC != 0
+    if p.static_context { ctx.static_boundary = scope }
     let owner: Option<Name> = if p.enclosing is .Some((binary, _, _)) { .Some(binary) } else { .None }
     let type_params = p.type_parameters(mut ctx, item, owner)
     let element = t.kind(item) == .AnnotationElementDeclaration
@@ -1391,11 +1398,15 @@ priv fn Parser.check_variable_type(p: Parser, mut log: Diagnostics, names: Names
     }
 }
 
-priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut vars: Vec<VarDecl>, implicit_static: bool = false) {
+priv fn Parser.variables(parser: Parser, mut ctx: Context, item: jolt.Element, mut vars: Vec<VarDecl>, implicit_static: bool = false) {
+    let p = parser
     let t = p.tree
     let flags = p.modifiers(mut ctx.log, item)
     let boundary = ctx.static_boundary
-    if implicit_static || flags & STATIC != 0 { ctx.static_boundary = ctx.variables.len() }
+    if implicit_static || flags & STATIC != 0 {
+        ctx.static_boundary = ctx.variables.len()
+        p.static_context = true
+    }
     let annotations = p.annotations(mut ctx, item)
     let type_node = t.child(item, .Type)
     let inferred = t.kind(type_node) == .Identifier
@@ -1929,7 +1940,7 @@ priv fn Parser.named_type(p: Parser, mut ctx: Context, item: jolt.Element, text:
     if ctx.symbols.nests.local_types.lookup(name) is .Some(local) { return Type { base: .BoundClass(local), form } }
     let first = if (try text.find("/")).ok() is .Some(end) { ctx.symbols.names.intern(text[0..end]) } else { name }
     let qualifier: Option<u32> = .None
-    let static_only = ctx.static_boundary != 0
+    let static_only = p.static_context
     let result = Type { base: .Class(name), form }
     if lexical_variable(ctx, first) is .Some((index, restricted)) {
         static_only = restricted

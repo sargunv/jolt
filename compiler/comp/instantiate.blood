@@ -70,7 +70,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: code/Types.java, comp/Infer.java, comp/Check.java, code/Type.java, comp/Resolve.java
+// OpenJDK 25.0.3: code/Types.java, comp/Infer.java, comp/Check.java, code/Type.java, comp/Resolve.java, comp/Enter.java
 
 namespace jolt_compiler
 
@@ -154,13 +154,13 @@ priv fn diamond_owner(symbols: Symbols, ty: Type) -> Option<Name> {
 }
 
 // A use of this in Outer<T>.Inner<U> has both sets of variables.
-// A static member or local declaration stops the enclosing type chain.
+// Local and anonymous classes also have a parameterized enclosing
+// type when declared in an instance context (Enter.visitClassDef).
 priv fn self_type(mut symbols: Symbols, owner: Name) -> Type {
     let params = applied_parameters(symbols, owner)
     let ty = Type { base: .Class(owner) }
     let outer = ERROR
-    if symbols.nests.inner.lookup(owner) is .Some(inner) && !inner.local && inner.flags & STATIC == 0 {
-        let parent = inner.owner
+    if enclosing_type(symbols.nests, owner) is .Some(parent) {
         let enclosing = self_type(mut symbols, parent)
         if enclosing.form != 0 { outer = enclosing }
     }

@@ -194,10 +194,14 @@ priv fn project_member_type(mut symbols: Symbols, mut path: classpath.ClassPath,
     if type_variable(symbols.types, ty).is_some() { return ty }
     let .Class(binary) = ty.base else { return ty }
     let .Some(inner) = symbols.nests.inner.lookup(binary) else { return ty }
-    if inner.local { return ty }
     if inner.flags & STATIC != 0 { return with_enclosing(mut symbols.types, ty, ERROR) }
     let params = applied_parameters(symbols, binary)
     if ty.form == 0 && params.start != params.end { return ty }
+    if inner.local {
+        let .Some(parent) = enclosing_type(symbols.nests, binary) else { return ty }
+        let enclosing = self_type(mut symbols, parent)
+        return with_enclosing(mut symbols.types, ty, enclosing)
+    }
     let parent = inner.owner
     let scope = owner
     loop {

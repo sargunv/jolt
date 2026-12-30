@@ -865,7 +865,7 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
         signature_classes(mut info.declared_types, types, field.ty)
         let signature: Option<Name> = if field.ty.form != 0 {
             let text = ""
-            type_signature(mut text, names, types, field.ty)
+            type_signature(mut text, names, types, nests, field.ty)
             .Some(names.intern(text))
         } else { .None }
         let item = FieldInfo { annotations: decl.fields[i].variable.annotations, signature, name: field.name, flags: field.flags,

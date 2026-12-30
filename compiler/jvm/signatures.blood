@@ -52,22 +52,22 @@ namespace jolt_compiler
 
 // JVMS 4.7.9.1. The descriptor names the erased type used in bytecode.
 // A Signature attribute supplies type variables and arguments to clients.
-priv fn type_signature(mut text: str, names: Names, types: Types, ty: Type) {
+priv fn type_signature(mut text: str, names: Names, types: Types, nests: Nests, ty: Type) {
     if ty.form == 0 { descriptor(mut text, names, ty); return }
     for _ in 0..ty.rank { text.push("[") }
     match generic(types, ty) {
-        .Intersection(bounds) => type_signature(mut text, names, types, bounds[0])
-        .Capture(_, wildcard) => type_signature(mut text, names, types, wildcard)
+        .Intersection(bounds) => type_signature(mut text, names, types, nests, bounds[0])
+        .Capture(_, wildcard) => type_signature(mut text, names, types, nests, wildcard)
         .Variable(index) => text.push("T${names.text(types.variables[index.to_u64()].name)};")
         .Applied(_, _) => {
             text.push("L")
-            class_type_signature(mut text, names, types, ty)
+            class_type_signature(mut text, names, types, nests, ty)
             text.push(";")
         }
         .Wildcard(variance, bound) => {
             if variance == .Any { text.push("*"); return }
             text.push(if variance == .Super { "-" } else { "+" })
-            type_signature(mut text, names, types, bound)
+            type_signature(mut text, names, types, nests, bound)
         }
     }
 }
@@ -75,18 +75,21 @@ priv fn type_signature(mut text: str, names: Names, types: Types, ty: Type) {
 // Types.assembleClassSig. Only a parameterized enclosing type
 // contributes a separate segment. A static nested type keeps its
 // binary name even when it has type arguments of its own.
-priv fn class_type_signature(mut text: str, names: Names, types: Types, ty: Type) {
+priv fn class_type_signature(mut text: str, names: Names, types: Types, nests: Nests, ty: Type) {
     let .Class(name) = ty.base else { return }
     let .Applied(outer, args) = generic(types, ty) else { return }
     let binary = names.text(name)
-    if parameterized(types, outer) && outer.base is .Class(parent) && binary.starts_with("${names.text(parent)}\u{24}") {
-        class_type_signature(mut text, names, types, outer)
+    // A local or anonymous class has an erased owner in the signature.
+    // Its members can still require a separate nested segment.
+    let local = nests.inner.lookup(name) is .Some(inner) && inner.local
+    if !local && parameterized(types, outer) && outer.base is .Class(parent) && binary.starts_with("${names.text(parent)}\u{24}") {
+        class_type_signature(mut text, names, types, nests, outer)
         text.push(".")
         text.push(binary[names.text(parent).len() + 1..binary.len()])
     } else { text.push(binary) }
     if args.is_empty() { return }
     text.push("<")
-    for arg in args { type_signature(mut text, names, types, arg) }
+    for arg in args { type_signature(mut text, names, types, nests, arg) }
     text.push(">")
 }
 
@@ -102,7 +105,7 @@ priv fn formal_signature(mut text: str, symbols: Symbols, params: Parameters) {
             if j != 0 || variable.interface_bound {
                 text.push(":")
             }
-            type_signature(mut text, symbols.names, symbols.types, bound)
+            type_signature(mut text, symbols.names, symbols.types, symbols.nests, bound)
         }
     }
     text.push(">")
@@ -115,13 +118,13 @@ priv fn method_signature(symbols: Symbols, method: MethodSymbol, thrown: [Type])
     let text = ""
     formal_signature(mut text, symbols, method.type_params)
     text.push("(")
-    for ty in method.params { type_signature(mut text, symbols.names, symbols.types, ty) }
+    for ty in method.params { type_signature(mut text, symbols.names, symbols.types, symbols.nests, ty) }
     text.push(")")
-    type_signature(mut text, symbols.names, symbols.types, method.result)
+    type_signature(mut text, symbols.names, symbols.types, symbols.nests, method.result)
     if generic_throws {
         for ty in thrown {
             text.push("^")
-            type_signature(mut text, symbols.names, symbols.types, ty)
+            type_signature(mut text, symbols.names, symbols.types, symbols.nests, ty)
         }
     }
     text
@@ -132,7 +135,7 @@ priv fn class_signature(symbols: Symbols, class: ClassSymbol) -> str {
     let text = ""
     formal_signature(mut text, symbols, class.type_params)
     if class.bases.len() == class.interfaces.len() { text.push("Ljava/lang/Object;") }
-    for ty in class.bases { type_signature(mut text, symbols.names, symbols.types, ty) }
+    for ty in class.bases { type_signature(mut text, symbols.names, symbols.types, symbols.nests, ty) }
     text
 }
 
