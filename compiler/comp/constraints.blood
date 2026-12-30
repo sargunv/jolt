@@ -684,8 +684,11 @@ priv fn check_inferred(mut symbols: Symbols, mut path: classpath.ClassPath, cont
             for i in 0..symbols.types.variables[index.to_u64()].bounds.len() {
                 let bound = symbols.types.variables[index.to_u64()].bounds[i]
                 let limit = substitute(mut symbols.types, bindings, bound)
+                // Infer.CheckInst compares the inferred type itself.
+                // Replacing a capture with its upper bound here would
+                // lose identities such as K = C = capture of ? super T.
                 if limit == ERROR || !proper(symbols.types, context, limit) ||
-                    check_extends(mut symbols, mut path, value, limit)? { continue }
+                    convertible(mut symbols, mut path, value, limit)? { continue }
                 if retry && retry_dependencies(symbols.types, context, index, bound, mut failed) { continue }
                 let equal = context.bounds.contains(Bound { index, kind: .Equal, value })
                 let first: InferenceBound = if equal { .Equal } else { .Upper }

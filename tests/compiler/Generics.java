@@ -30,6 +30,14 @@ class Integers extends Generics<Integer> {
 }
 
 class Inferred {
+  static <E, K extends E> java.util.TreeSet<K> sorted(java.util.Comparator<E> order) {
+    return new java.util.TreeSet<>(order);
+  }
+
+  static <K> java.util.SortedSet<K> keys(java.util.Comparator<? super K> order) {
+    return sorted(order);
+  }
+
   static <E> E element(List<? extends E>[] items) {
     return items[0].get(0);
   }
@@ -59,6 +67,7 @@ class Inferred {
   }
 
   static int run() {
+    assert keys(String.CASE_INSENSITIVE_ORDER).add("value");
     assert copied(List.of("item")).equals("item");
     Integer[] ints = {7};
     Number[] one = first(ints);
