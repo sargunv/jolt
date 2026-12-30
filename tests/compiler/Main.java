@@ -51,7 +51,9 @@ public class Main {
     System.out.println(Failures.missing());
     Row<String> row = new Row<>("id");
     System.out.println(row.key() + row.count());
-    System.out.println(new Range(4, 2).equals(new Range(4, 4)));
+    Range range = new Range(4, 2);
+    assert range.contains().test(4) && !range.contains().test(3);
+    System.out.println(range.equals(new Range(4, 4)));
     System.out.println(new Checked(" sample ").name());
     System.out.println(new Ticket(5).value());
     System.out.println(Paint.run());

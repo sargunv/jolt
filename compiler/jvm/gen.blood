@@ -46,7 +46,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: jvm/Gen.java, comp/LambdaToMethod.java
+// OpenJDK 25.0.3: jvm/Gen.java, comp/LambdaToMethod.java, comp/Lower.java
 
 namespace jolt_compiler
 
@@ -1313,7 +1313,8 @@ priv fn record_object_method(mut pool: Pool, mut names: Names, class: ClassSymbo
 }
 
 // The implicit constructor precedes source methods. Bridges are lowered
-// before the generated object methods and accessors.
+// before the generated object methods and accessors. LambdaToMethod
+// then appends the deserializer and lambda bodies in their existing order.
 priv fn record_code_order(names: Names, decl: ClassDecl) -> Vec<u64> {
     if decl.components.is_none() { return [] }
     let order: Vec<u64> = []
@@ -1325,6 +1326,7 @@ priv fn record_code_order(names: Names, decl: ClassDecl) -> Vec<u64> {
             let stage: u64 = match decl.methods[i].role {
                 .Implicit => 0
                 .ObjectMethod | .Accessor => 2
+                _ if decl.methods[i].flags & (SYNTHETIC | BRIDGE) == SYNTHETIC => 2
                 _ => 1
             }
             if stage == phase { order.push(i) }

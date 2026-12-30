@@ -14,6 +14,10 @@ record Range(int low, int high) {
   Range {
     high = Math.max(low, high);
   }
+
+  java.util.function.IntPredicate contains() {
+    return value -> value >= low && value <= high;
+  }
 }
 
 record Checked(String name) {
