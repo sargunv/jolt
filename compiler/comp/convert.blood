@@ -435,7 +435,7 @@ priv fn conversion_step(mut symbols: Symbols, mut path: classpath.ClassPath, sou
         // invocation. Wildcard containment uses strict subtyping.
         if site == ERROR { return false }
         if site.form == 0 && parameterized(symbols.types, target) { return unchecked }
-        return compatible_arguments(symbols, site, target, mut pending)
+        return compatible_arguments(mut symbols, site, target, mut pending)
     }
     let seen: Set<Name> = Set.new()
     let bases: Vec<Name> = [start]

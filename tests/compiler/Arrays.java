@@ -1,4 +1,16 @@
 class Arrays {
+  interface Task<X extends Throwable> {
+    void run() throws X;
+  }
+
+  static Task<? extends Throwable>[] tasks(Task<?>[] values) {
+    return values;
+  }
+
+  static Task<? extends Throwable>[][] nestedTasks(Task<? super Exception>[][] values) {
+    return values;
+  }
+
   static int total(int n) {
     int[] a = new int[n];
     for (int i = 1; i < a.length; i++) a[i] = a[i - 1] + i;

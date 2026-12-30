@@ -262,7 +262,7 @@ priv fn contains_argument(symbols: Symbols, target: Type, source: Type, mut pend
     true
 }
 
-priv fn compatible_arguments(symbols: Symbols, source: Type, target: Type, mut pending: Vec<ConversionStep>) -> bool {
+priv fn compatible_arguments(mut symbols: Symbols, source: Type, target: Type, mut pending: Vec<ConversionStep>) -> bool {
     let .Some(args) = type_arguments(symbols.types, source) else { return true }
     let .Some(params) = type_arguments(symbols.types, target) else { return true }
     let owner = enclosing_argument(symbols.types, target)
@@ -270,8 +270,22 @@ priv fn compatible_arguments(symbols: Symbols, source: Type, target: Type, mut p
     if owner != ERROR && outer != ERROR && owner != outer { pending.push(ConversionStep { source: outer, target: owner }) }
     if args.is_empty() || params.is_empty() { return true }
     if args.len() != params.len() { return false }
-    for i in 0..args.len() {
-        if !contains_argument(symbols, params[i], args[i], mut pending) { return false }
+    let count = args.len()
+    for i in 0..count {
+        let .Some(xs) = type_arguments(symbols.types, source) else { return false }
+        let .Some(ys) = type_arguments(symbols.types, target) else { return false }
+        let x = xs[i]
+        let y = ys[i]
+        // Types.wildUpperBound. Both ? and ? super L inherit the
+        // formal upper bound. Array components retain wildcards
+        // because capture conversion does not descend into arrays.
+        if y.form != 0 && generic(symbols.types, y) is .Wildcard(.Extends, _) &&
+            x.form != 0 && generic(symbols.types, x) is .Wildcard(variance, _) && variance != .Extends &&
+            target.base is .Class(name) {
+            let formals = applied_parameters(symbols, name)
+            if i < (formals.end - formals.start).to_u64() { x = declared_bound(mut symbols.types, formals.start + i.to_u32()) }
+        }
+        if !contains_argument(symbols, y, x, mut pending) { return false }
     }
     true
 }
