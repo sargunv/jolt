@@ -289,11 +289,25 @@ priv fn constrain_inputs(mut context: InferenceContext, mut symbols: Symbols, mu
             }
             continue
         }
-        let value = invocation_value(symbols.types, kinds, i, actual[i], formal)
-        if !kinds.is_empty() && kinds[i] is .Poly(inner) {
+        if kinds.is_empty() { constrain_argument(mut context, mut symbols, mut path, formal, actual[i])? }
+        else { constrain_value(mut context, mut symbols, mut path, formal, actual[i], kinds[i])? }
+    }
+}
+
+priv fn constrain_value(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath,
+    formal: Type, actual: Type, kind: ArgumentKind) needs { std.sys.Fs } fails { classpath.Error } {
+    match kind {
+        .Branches(arms) => {
+            for arm in arms { constrain_value(mut context, mut symbols, mut path, formal, arm.ty, arm.kind)? }
+        }
+        .Poly(inner) => {
             adopt(mut context, inner)
             reduce_constraint(mut context, mut symbols, mut path, formal, inner.result, .Lower)?
-        } else { constrain_argument(mut context, mut symbols, mut path, formal, value)? }
+        }
+        _ => {
+            let value = invocation_value(symbols.types, kind, actual, formal)
+            constrain_argument(mut context, mut symbols, mut path, formal, value)?
+        }
     }
 }
 

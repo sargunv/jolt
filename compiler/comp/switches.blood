@@ -29,7 +29,7 @@ namespace jolt_compiler
 // A switch expression introduces a yield target and hides enclosing
 // break/continue targets. A statement switch only intercepts break.
 priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut env: Env, index: u32, value: bool, expected: Type = ERROR) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    mut env: Env, index: u32, value: bool, expected: Type = ERROR, argument: bool = false) -> bool needs { std.sys.Fs } fails { classpath.Error } {
     let i = index.to_u64()
     let selector = trees.switches[i].selector
     let pos = trees.switches[i].pos
@@ -62,12 +62,13 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let saved = (env.breakable, env.continuable, env.has_break, env.yielding)
     env.breakable = !value
     env.has_break = false
-    let base = env.yields.len()
     let boundary = env.label_boundary
     let outer_target = env.yield_target
+    let outer_use = env.yield_use
     if value {
         env.label_boundary = env.labels.len()
         env.yield_target = expected
+        env.yield_use = if argument { .Argument } else { .Value }
         env.continuable = false
         env.yielding = true
     }
@@ -155,8 +156,8 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     if !value && enhanced && !fallback { log.error(pos, "not.exhaustive.statement", "switch statement does not cover all possible input values") }
     if value {
         if !fallback { log.error(pos, "not.exhaustive", "switch expression does not cover all possible input values") }
-        if base == env.yields.len() { log.error(pos, "switch.expression.no.result.expressions", "switch expression has no result expressions") }
-        let values = env.yields[base..env.yields.len()]
+        if trees.switches[i].yields.is_empty() { log.error(pos, "switch.expression.no.result.expressions", "switch expression has no result expressions") }
+        let values = trees.switches[i].yields.view_of()
         let result = if expected != ERROR { expected } else { switch_type(mut symbols, mut path, trees, values)? }
         // TransTypes.visitYield translates the value at its own erasure
         // first. A common reference type survives a widening conversion
@@ -166,15 +167,16 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             if reference(first) && values.all({ id => expression(trees, id).ty == first }) &&
                 convertible(mut symbols, mut path, first, expected)? { result = first }
         }
-        for j in base..env.yields.len() {
-            let id = env.yields[j]
-            if type_variable(symbols.types, result).is_some() { trees.switches[i].yields.push(id) }
-            assign_result(mut trees, mut log, mut symbols, mut path, mut env, id, result, .Switch)?
+        if !argument {
+            for j in 0..trees.switches[i].yields.len() {
+                let id = trees.switches[i].yields[j]
+                assign_result(mut trees, mut log, mut symbols, mut path, mut env, id, result, .Switch)?
+            }
         }
         trees.switches[i].result = result
-        env.yields.truncate(base)
         env.label_boundary = boundary
         env.yield_target = outer_target
+        env.yield_use = outer_use
     }
     end_scope(mut env, slot, scope)
     let exits = env.has_break

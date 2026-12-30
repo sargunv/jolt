@@ -109,15 +109,12 @@ priv fn function_argument(mut symbols: Symbols, mut path: classpath.ClassPath, m
     }
     if expr.kind is .Switch(index) {
         info.selection = true
-        let values: Vec<ExprId> = []
-        for arm in trees.switches[index.to_u64()].cases {
-            for i in arm.body.start..arm.body.limit {
-                if trees.statements[i.to_u64()].kind is .Yield(value) { values.push(value) }
-            }
-        }
         // A yield may depend on declarations local to its arm. Leave
         // attribution to the switch, which owns that scope.
-        for id in values { info.branches.push(function_argument(mut symbols, mut path, mut trees, mut log, mut env, id, true)?) }
+        for j in 0..trees.switches[index.to_u64()].yields.len() {
+            let id = trees.switches[index.to_u64()].yields[j]
+            info.branches.push(function_argument(mut symbols, mut path, mut trees, mut log, mut env, id, true)?)
+        }
         return info
     }
     if expr.kind is .MethodReference(receiver, name) {

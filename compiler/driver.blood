@@ -38,6 +38,7 @@ pub struct Compilation {
 }
 
 priv struct Context {
+    priv yields: Vec<ExprId> = []
     priv static_boundary: u64 = 0
     priv variables: Vec<u32> = []
     priv symbols: Symbols = Symbols {}

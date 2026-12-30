@@ -239,6 +239,8 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
 
 priv fn Parser.class_body(p: Parser, mut ctx: Context, mut decl: ClassDecl, members: jolt.Element, anonymous: bool) {
     let t = p.tree
+    let base = ctx.yields.len()
+    defer ctx.yields.truncate(base)
     let pos = decl.pos
     let flags = decl.flags
     let interface = flags & INTERFACE != 0
@@ -654,6 +656,8 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             return id
         }
         .LambdaExpression => {
+            let base = ctx.yields.len()
+            defer ctx.yields.truncate(base)
             let body = t.child(item, .Body)
             let value: LambdaBody = if t.kind(body) == .Block { .Block(p.block(mut ctx, body)) }
                 else { .Expression(p.expr(mut ctx, body), p.position(body)) }
@@ -922,7 +926,11 @@ priv fn Parser.statement(p: Parser, mut ctx: Context, mut items: Vec<Statement>,
             .Assert(cond, if message == .Empty { .None } else { .Some(p.expr(mut ctx, message)) })
         }
         .ThrowStatement => .Throw(p.expr(mut ctx, t.child(node, .Expression)))
-        .YieldStatement => .Yield(p.expr(mut ctx, t.child(node, .Expression)))
+        .YieldStatement => {
+            let id = p.expr(mut ctx, t.child(node, .Expression))
+            ctx.yields.push(id)
+            .Yield(id)
+        }
         .LabeledStatement => {
             let name = p.identifier(t.child(node, .Label), mut ctx.symbols.names)
             let body = t.child(node, .Body)
@@ -1277,6 +1285,10 @@ priv fn Parser.switch_tree(p: Parser, mut ctx: Context, item: jolt.Element, valu
     let t = p.tree
     let before = ctx.trees.tries.len()
     let selector = p.expr(mut ctx, t.child(item, .Selector))
+    // DeferredAttr.SwitchExpressionScanner needs every result, including
+    // yields inside loops, try blocks and statement switches. Collect
+    // them as we build the tree. A nested expression owns its own list.
+    let outer: Vec<ExprId> = if value { std.mem.take(mut ctx.yields) } else { [] }
     let tree = Switch { pos: p.position(item), end: p.position(t.child(t.child(item, .Body), .CloseBrace)), selector }
     let (a, b) = t.bounds(t.child(t.child(item, .Body), .Entries))
     for i in a..b {
@@ -1289,7 +1301,7 @@ priv fn Parser.switch_tree(p: Parser, mut ctx: Context, item: jolt.Element, valu
             if t.kind(node) is .Block | .ThrowStatement { p.block(mut ctx, node) }
             else {
                 let id = p.expr(mut ctx, node)
-                let kind: StatementKind = if value { .Yield(id) } else { .Exec(id) }
+                let kind: StatementKind = if value { ctx.yields.push(id); .Yield(id) } else { .Exec(id) }
                 statements.push(Statement { pos: p.position(node), kind })
                 finish_block(mut ctx.trees, move statements, pos, pos)
             }
@@ -1317,6 +1329,7 @@ priv fn Parser.switch_tree(p: Parser, mut ctx: Context, item: jolt.Element, valu
         tree.cases.push(move arm)
     }
     if value {
+        tree.yields = std.mem.replace(mut ctx.yields, move outer)
         for i in before..ctx.trees.tries.len() {
             let guarded = ctx.trees.tries[i]
             if guarded.monitor.is_some() || !guarded.resources.is_empty() || guarded.body.start < guarded.body.limit &&

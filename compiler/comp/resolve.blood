@@ -293,14 +293,7 @@ priv enum Phase { Strict, Loose, Variable }
 priv fn functional_argument(trees: Trees, id: ExprId) -> bool {
     match expression(trees, id).kind {
         .Conditional(_, yes, no, _, _) => functional_argument(trees, yes) || functional_argument(trees, no)
-        .Switch(index) => {
-            for arm in trees.switches[index.to_u64()].cases {
-                for i in arm.body.start..arm.body.limit {
-                    if trees.statements[i.to_u64()].kind is .Yield(value) && functional_argument(trees, value) { return true }
-                }
-            }
-            false
-        }
+        .Switch(index) => trees.switches[index.to_u64()].yields.any({ id => functional_argument(trees, id) })
         kind => deferred(kind)
     }
 }
@@ -314,17 +307,47 @@ priv fn invocation_parameter(params: [Type], i: u64, expanded: bool) -> Type {
     if expanded && i + 1 >= n { component_type(params[n - 1]) } else { params[i] }
 }
 
-priv enum ArgumentKind { Standalone, Captured(Type), Conditional(ExprId), Lambda(u64), Poly(PartialCall) }
+priv enum ArgumentKind { Standalone, Captured(Type), Branches(Vec<ArgumentArm>), Lambda(u64), Poly(PartialCall) }
+
+// ArgumentAttr.ConditionalType and SwitchExpressionType. Keep the
+// alternatives, including nested calls, until the winner supplies the
+// target. A conditional with numeric or boolean operands is standalone.
+priv struct ArgumentArm {
+    priv id: ExprId
+    priv ty: Type
+    priv kind: ArgumentKind
+}
+
+priv fn argument_arm(mut trees: Trees, id: ExprId) -> ArgumentArm {
+    let kind = trees.partial_calls.remove(id) ?? ArgumentKind.Standalone
+    ArgumentArm { id, ty: expression(trees, id).ty, kind: move kind }
+}
 
 // Resolve.MethodResultInfo.check uses the same captured upper bound
 // for inference and applicability. Identity conversions keep the
 // original capture, including the lower bound of a capture target.
-priv fn invocation_value(types: Types, kinds: [ArgumentKind], i: u64, actual: Type, formal: Type) -> Type {
-    if kinds.is_empty() || actual == formal { return actual }
-    let .Captured(value) = kinds[i] else { return actual }
+priv fn invocation_value(types: Types, kind: ArgumentKind, actual: Type, formal: Type) -> Type {
+    if actual == formal { return actual }
+    let .Captured(value) = kind else { return actual }
     if captured_argument(types, formal) && generic(types, formal) is .Capture(_, wildcard) &&
         generic(types, wildcard) is .Wildcard(.Super, lower) && lower == actual { return actual }
     value
+}
+
+priv fn argument_matches(mut symbols: Symbols, mut path: classpath.ClassPath, kind: ArgumentKind,
+    actual: Type, formal: Type, phase: Phase) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    let value = match kind {
+        .Branches(arms) => {
+            for arm in arms {
+                if !argument_matches(mut symbols, mut path, arm.kind, arm.ty, formal, phase)? { return false }
+            }
+            return true
+        }
+        .Poly(inner) => complete_result(mut symbols, mut path, inner, formal)?
+        _ => invocation_value(symbols.types, kind, actual, formal)
+    }
+    value != ERROR && (convertible(mut symbols, mut path, value, formal)? ||
+        phase != .Strict && boxing_conversion(mut symbols, mut path, value, formal)?)
 }
 
 priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, functions: [FunctionArgument], caller: Name, mut entry: Candidate, actual: [Type], phase: Phase, kinds: [ArgumentKind], call: CallSite) -> Applicability
@@ -359,24 +382,10 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: T
             }
             continue
         }
-        if !kinds.is_empty() && kinds[i] is .Conditional(arg) &&
-            expression(trees, arg).kind is .Conditional(_, yes, no, _, _) {
-            for arm in [yes, no] {
-                let ty = expression(trees, arm).ty
-                if convertible(mut symbols, mut path, ty, formal)? { continue }
-                if phase != .Strict && boxing_conversion(mut symbols, mut path, ty, formal)? { continue }
-                return .Mismatch(ty, formal)
-            }
-            continue
-        }
-        let value = if kinds.is_empty() { actual[i] } else {
-            match kinds[i] {
-                .Poly(inner) => complete_result(mut symbols, mut path, inner, formal)?
-                _ => invocation_value(symbols.types, kinds, i, actual[i], formal)
-            }
-        }
-        if convertible(mut symbols, mut path, value, formal)? { continue }
-        if phase != .Strict && boxing_conversion(mut symbols, mut path, value, formal)? { continue }
+        if !kinds.is_empty() {
+            if argument_matches(mut symbols, mut path, kinds[i], actual[i], formal, phase)? { continue }
+        } else if convertible(mut symbols, mut path, actual[i], formal)? ||
+            phase != .Strict && boxing_conversion(mut symbols, mut path, actual[i], formal)? { continue }
         if expanded && i + 1 >= n { return .VarargMismatch(actual[i], formal) }
         return .Mismatch(actual[i], formal)
     }
@@ -610,19 +619,6 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
                 report_call_failure(mut log, mut symbols, mut path, trees, at, call, entry, args, actual, .Applicable, move reason)?
             }
         }
-    }
-    // Commit the nested invocation type used for applicability. When
-    // the argument will be unboxed, TransTypes.retype first casts the
-    // erased return value to the inferred wrapper.
-    for i in 0..kinds.len() {
-        let .Poly(inner) = kinds[i] else { continue }
-        let formal = invocation_parameter(candidates[winner].ty.params, i, expanded)
-        let result = complete_result(mut symbols, mut path, inner, formal)?
-        if result == ERROR || result == actual[i] { continue }
-        let arg = trees.arguments[args.start.to_u64() + i]
-        let erased = expression(trees, erased_operand(trees, arg))
-        let resolved = specialized_read(mut trees, erased, result)
-        trees.expressions[arg.index.to_u64()] = resolved
     }
     // A signature-polymorphic declaration participates in normal
     // overload resolution, but the call uses its own argument types

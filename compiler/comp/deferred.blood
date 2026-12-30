@@ -365,25 +365,47 @@ priv fn type_parameter_list(symbols: Symbols, params: Parameters) -> str {
     names
 }
 
+// Commit the selected target once, after overload resolution. Each
+// erased read gets its own cast before the control-flow paths merge.
+priv fn commit_argument(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, arg: ExprId, kind: ArgumentKind, formal: Type) needs { std.sys.Fs } fails { classpath.Error } {
+    let expr = expression(trees, arg)
+    match kind {
+        .Poly(inner) => {
+            let result = complete_result(mut symbols, mut path, inner, formal)?
+            if result == ERROR || result == expr.ty { return }
+            let erased = expression(trees, erased_operand(trees, arg))
+            let resolved = specialized_read(mut trees, erased, result)
+            trees.expressions[arg.index.to_u64()] = resolved
+        }
+        .Branches(arms) => {
+            let context: ResultContext = if expr.kind is .Switch(_) { .Switch } else { .Conditional }
+            for arm in arms {
+                commit_argument(mut symbols, mut path, mut trees, mut log, mut env, arm.id, arm.kind, formal)?
+                assign_result(mut trees, mut log, mut symbols, mut path, mut env, arm.id, formal, context)?
+            }
+            if expr.kind is .Conditional(cond, yes, no, parens, _) {
+                let join = if reference(formal) {
+                    reference_join(mut symbols, mut path, operand_type(trees, yes), operand_type(trees, no))?
+                } else { ERROR }
+                expr.kind = .Conditional(cond, yes, no, parens, join)
+            } else if expr.kind is .Switch(index) { trees.switches[index.to_u64()].result = formal }
+            expr.ty = formal
+            trees.expressions[arg.index.to_u64()] = expr
+        }
+        _ => {}
+    }
+}
+
 priv fn check_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
     mut env: Env, args: Arguments, actual: [Type], kinds: [ArgumentKind], candidate: Candidate, pos: Position, open: Option<u32>,
     expanded: bool, call: CallSite, recovery: bool, polymorphic: bool) needs { std.sys.Fs } fails { classpath.Error } {
     for i in 0..actual.len() {
         let arg = trees.arguments[args.start.to_u64() + i]
         let formal = if polymorphic { actual[i] } else { invocation_parameter(candidate.ty.params, i, expanded) }
-        if !kinds.is_empty() && kinds[i] is .Conditional(_) {
-            let expr = expression(trees, arg)
-            let .Conditional(cond, yes, no, parens, _) = expr.kind else { continue }
-            for arm in [yes, no] {
-                assign_result(mut trees, mut log, mut symbols, mut path, mut env, arm, formal, .Conditional)?
-            }
-            let join = if reference(formal) {
-                reference_join(mut symbols, mut path, operand_type(trees, yes), operand_type(trees, no))?
-            } else { ERROR }
-            expr.ty = formal
-            expr.kind = .Conditional(cond, yes, no, parens, join)
-            trees.expressions[arg.index.to_u64()] = expr
-            continue
+        if !kinds.is_empty() {
+            commit_argument(mut symbols, mut path, mut trees, mut log, mut env, arg, kinds[i], formal)?
+            if kinds[i] is .Branches(_) { continue }
         }
         if polymorphic { continue }
         if actual[i] != ERROR {

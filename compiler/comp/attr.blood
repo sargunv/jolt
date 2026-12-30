@@ -72,7 +72,7 @@ priv struct Env {
     priv has_continue: bool = false
     priv yielding: bool = false
     priv yield_target: Type = ERROR
-    priv yields: Vec<ExprId> = []
+    priv yield_use: Use = .Value
     priv owner: Name
     priv package: Name
     priv locals: Map<Name, Local> = Map.new()
@@ -147,8 +147,17 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         .Closure(_, _) | .ReadTarget(_) | .Let(_, _, _) | .Temp(_) => return expr.ty
         .Switch(index) => {
-            let _ = attr_switch(mut symbols, mut path, mut trees, mut log, mut env, index, true, expected)?
+            let argument = usage == .Argument
+            let _ = attr_switch(mut symbols, mut path, mut trees, mut log, mut env, index, true, expected, argument)?
             expr.ty = trees.switches[index.to_u64()].result
+            if argument && expr.ty != ERROR {
+                let arms: Vec<ArgumentArm> = []
+                for j in 0..trees.switches[index.to_u64()].yields.len() {
+                    let value = trees.switches[index.to_u64()].yields[j]
+                    arms.push(argument_arm(mut trees, value))
+                }
+                trees.partial_calls.insert(id, .Branches(move arms))
+            }
         }
         .Array(form, args, _) => {
             expr.ty = if expr.ty == ERROR { expected }
@@ -270,13 +279,14 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let base = env.locals.len()
             let discarded = env.discarded
             let truth = constant_condition(trees, cond)
+            let arm_use: Use = if usage == .Argument { .Argument } else { .Value }
             env.discarded = discarded || truth == .Some(false)
             expose_patterns(mut env, trees, cond, true)
-            let a = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, yes, .Value, expected)?
+            let a = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, yes, arm_use, expected)?
             leave_locals(mut env, base)
             env.discarded = discarded || truth == .Some(true)
             expose_patterns(mut env, trees, cond, false)
-            let b = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, no, .Value, expected)?
+            let b = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, no, arm_use, expected)?
             leave_locals(mut env, base)
             env.discarded = discarded
             if truth.is_some() { record_pruned(mut symbols, trees, env, cond) }
@@ -290,11 +300,12 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 type_variable(symbols.types, a).is_some() || type_variable(symbols.types, b).is_some()
             let standalone = expected == ERROR && usage != .Argument
             let primitive = (standalone || !expr.variable_result) && ((numeric(x) && numeric(y)) || (x == BOOLEAN && y == BOOLEAN))
-            if usage == .Argument && !primitive && a != b {
+            if usage == .Argument && !primitive && (a != b || trees.partial_calls.contains(yes) || trees.partial_calls.contains(no)) {
                 let left = if reference(a) { a } else { wrapper(mut symbols.names, a) }
                 let right = if reference(b) { b } else { wrapper(mut symbols.names, b) }
                 expr.ty = reference_join(mut symbols, mut path, left, right)?
-                trees.partial_calls.insert(id, .Conditional(id))
+                let arms: Vec<ArgumentArm> = [argument_arm(mut trees, yes), argument_arm(mut trees, no)]
+                trees.partial_calls.insert(id, .Branches(move arms))
                 trees.expressions[id.index.to_u64()] = expr
                 return expr.ty
             }
@@ -1130,8 +1141,8 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
             .Yield(id) => {
                 if !env.yielding { log.error(stmt.pos, "no.switch.expression", "yield outside switch expression") }
                 let expected = env.yield_target
-                let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, .Value, expected)?
-                env.yields.push(id)
+                let usage = env.yield_use
+                let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, usage, expected)?
                 abrupt = true
             }
             .ForEach(index) => {

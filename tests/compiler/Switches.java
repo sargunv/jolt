@@ -88,3 +88,23 @@ class Switches {
     return n;
   }
 }
+
+class SwitchTargets {
+  static <T> T empty() { return null; }
+  static String choose(String s) { return "text"; }
+  static String choose(Object o) { return "object"; }
+
+  static String run(int n) {
+    return choose(n == 1 ? empty() : "one") + choose(switch (n) {
+      case 0 -> empty();
+      case 1 -> {
+        if (n > 2) yield empty();
+        yield "a";
+      }
+      default -> switch (n - 2) {
+        case 0 -> empty();
+        default -> "b";
+      };
+    });
+  }
+}
