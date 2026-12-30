@@ -220,6 +220,9 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
         }
     }
     p.class_body(mut ctx, mut decl, t.child(item, .Body), false)
+    if enumeration && decl.sealing == .Sealed {
+        if decl.methods.any({ method => method.flags & ABSTRACT != 0 }) { decl.flags |= ABSTRACT }
+    }
     ctx.static_boundary = boundary
     ctx.variables.truncate(scope)
     ctx.classes.push(move decl)
@@ -291,14 +294,16 @@ priv fn Parser.class_body(p: Parser, mut ctx: Context, mut decl: ClassDecl, body
     }
 }
 
-priv fn Parser.anonymous_class(p: Parser, mut ctx: Context, body: jolt.Element, id: ExprId) {
+priv fn Parser.anonymous_class(p: Parser, mut ctx: Context, body: jolt.Element, id: ExprId, constant: Option<Position> = .None) {
     let .Some((owner, package, source)) = p.enclosing else { p.unsupported(mut ctx.log, body); return }
     let simple = ctx.symbols.names.intern("")
-    let pos = p.position(body)
+    let pos = constant ?? p.position(body)
+    let flags: u16 = if constant.is_some() { ENUM | FINAL } else { 0 }
     let binary = numbered_class(mut ctx.symbols, owner, simple)
     let host = nest_host(ctx.symbols.nests, owner)
-    register_inner(mut ctx.symbols.nests, binary, Inner { owner, host, simple, flags: 0, local: true })
-    let decl = ClassDecl { start: pos, pos, simple, binary, package, flags: 0, source }
+    register_inner(mut ctx.symbols.nests, binary, Inner { owner, host, simple, flags, local: true })
+    let decl = ClassDecl { start: pos, pos, simple, binary, package, flags, source }
+    if constant.is_some() { decl.bases.push(Supertype { pos, ty: Type { base: .Class(owner) }, interface: false }) }
     let nested = Parser { tree: p.tree, file: p.file, enclosing: .Some((binary, package, source)) }
     nested.class_body(mut ctx, mut decl, body, true)
     ctx.trees.anonymous.insert(id, ctx.classes.len())
@@ -1282,9 +1287,15 @@ priv fn Parser.enum_header(p: Parser, mut ctx: Context, mut decl: ClassDecl, bod
         let id = t.child(item, .Name)
         let at = p.position(id)
         let name = p.identifier(id, mut ctx.symbols.names)
-        if t.child(item, .Body) != .Empty { p.unsupported(mut ctx.log, t.child(item, .Body)) }
+        let init = add_expr(mut ctx.trees, Expr { pos: at, kind: .Error })
+        let implementation = t.child(item, .Body)
+        if implementation != .Empty {
+            decl.flags &= ~FINAL
+            decl.sealing = .Sealed
+            p.anonymous_class(mut ctx, implementation, init, .Some(at))
+        }
         let args = p.args(mut ctx, item)
-        let init = add_expr(mut ctx.trees, Expr { pos: at, kind: .Constructor(.New(ty, .None), args) })
+        ctx.trees.expressions[init.index.to_u64()].kind = .Constructor(.EnumConstant, args)
         let variable = Parameter { name, pos: at, type_offset: at.offset, ty, flags: PUBLIC | STATIC | FINAL | ENUM, annotations: p.annotations(mut ctx, item) }
         decl.definitions.push(.Field(decl.fields.len()))
         decl.fields.push(VarDecl { start: p.position(item), variable, init: .Some(init) })

@@ -355,10 +355,11 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 }
                 expr.kind = if !write && local.value is .Some(value) { .Literal(value) } else { .Local(local.index) }
                 expr.ty = local.ty
-            } else if find_field(mut symbols, mut path, mut log, env.owner, name, expr.pos)? is .Some(field) {
+            } else if env.owner != env.package && find_field(mut symbols, mut path, mut log, env.owner, name, expr.pos)? is .Some(field) {
                 if field.flags & STATIC == 0 { env.uses_this = true }
                 check_field_access(mut log, symbols.names, env, field, expr.pos, write)
                 expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, env.owner, field, .None, write)?
+                check_enum_reference(mut log, symbols, env, field, expr)
                 expr.ty = field.ty
             } else if captured_local(mut symbols, mut trees, mut log, mut env, name, expr.pos, true) is .Some(value) {
                 expr = value
@@ -377,6 +378,9 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 expr.ty = Type { base: .Class(binary) }
             } else if usage == .Receiver {
                 expr.kind = .Package(name)
+            } else if env.owner == env.package {
+                let text = symbols.names.text(name)
+                log.error(expr.pos, "cant.resolve", "cannot find variable $text", "kindname.variable, $text, , ")
             } else {
                 missing_member(mut log, symbols.names, expr.pos, "variable", name, env.owner)
             }
@@ -441,6 +445,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     log.error(expr.pos, "non-static.cant.be.ref", "non-static field $text referenced from a static context", "kindname.variable, $text")
                 }
                 expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, owner, field, .Some(receiver), write)?
+                check_enum_reference(mut log, symbols, env, field, expr)
                 expr.ty = field.ty
                 if field.ty.form != 0 {
                     let bindings = member_bindings(mut symbols, mut path, site, field.owner)?
@@ -504,6 +509,10 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     site = resolved
                     name
                 }
+                .EnumConstant => {
+                    site = Type { base: .Class(env.owner) }
+                    env.owner
+                }
                 .This => {
                     site = self_type(mut symbols, env.owner)
                     env.owner
@@ -516,6 +525,17 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 }
             }
             let anonymous = trees.anonymous.lookup(id)
+            if target is .New(_, _) | .EnumConstant && symbols.classes.get_view(owner) is .Some(class) {
+                if target is .New(_, _) && class.flags & ENUM != 0 {
+                    log.error(expr.pos, "enum.cant.be.instantiated", "enum types cannot be instantiated")
+                    return ERROR
+                }
+                if anonymous.is_none() && class.flags & ABSTRACT != 0 {
+                    let text = class_text(symbols, owner)
+                    log.error(expr.pos, "abstract.cant.be.instantiated", "$text is abstract and cannot be instantiated", text)
+                    return ERROR
+                }
+            }
             let implements = anonymous.is_some() && symbols.classes.get_view(owner) is .Some(base) && base.flags & INTERFACE != 0
             if implements { owner = symbols.names.intern("java/lang/Object") }
             let name = symbols.names.intern("<init>")
@@ -559,13 +579,15 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 }
                 expr.kind = .Construct(Member { owner, name, descriptor, flags: method.flags }, actual)
                 let diamond = type_arguments(symbols.types, site) is .Some(types) && types.is_empty()
-                expr.ty = if implements && diamond {
+                expr.ty = if target is .EnumConstant { site }
+                else if implements && diamond {
                     interface_diamond(mut symbols, site, expected)
                 } else if target is .New(_, _) {
                     diamond_type(mut symbols, mut path, mut log, pos, site, expected, method.id, params)?
                 } else { VOID }
                 if anonymous is .Some(child) && log.errors == 0 {
                     attr_anonymous(mut symbols, mut path, mut trees, mut log, mut env, child, mut expr, method.id, implements, diamond, target is .New(_, .Some(_)))?
+                    if target is .EnumConstant { expr.ty = site }
                 }
             }
         }

@@ -30,8 +30,10 @@ namespace jolt_compiler
 // annotation can appear before its declaration, even on another annotation.
 priv fn enter_annotations(mut ctx: Context, mut path: classpath.ClassPath) needs { std.sys.Fs } fails { classpath.Error } {
     for decl in ctx.classes {
-        let env = Env { declarations: ctx.classes, owner: decl.binary, package: decl.package, is_static: true, result: VOID }
+        let scope = header_scope(ctx.symbols.nests, decl)
+        let env = Env { declarations: ctx.classes, owner: scope, package: decl.package, is_static: true, result: VOID }
         check_annotations(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut env, decl.annotations)?
+        env.owner = decl.binary
         for def in decl.definitions {
             match def {
                 .Field(i) => {

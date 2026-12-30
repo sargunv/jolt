@@ -681,14 +681,16 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
         if declaration.role == .EnumLookup {
             item.parameters.push((.None, MANDATED))
         } else if ctor && decl.flags & ENUM != 0 {
-            if item.signature.is_none() { item.signature = .Some(method.descriptor) }
+            if declaration.role != .Anonymous && item.signature.is_none() { item.signature = .Some(method.descriptor) }
             item.descriptor = enum_descriptor(mut names, method.descriptor)
             item.parameters.push((.None, SYNTHETIC))
             item.parameters.push((.None, SYNTHETIC))
-            for p in declaration.params { item.parameters.push((.None, p.flags & FINAL)) }
-        } else if outer.is_some() {
-            let extra: u16 = if decl.flags & PRIVATE != 0 { SYNTHETIC } else { MANDATED }
-            item.parameters.push((.None, FINAL | extra))
+        }
+        if ctor && (decl.flags & ENUM != 0 || outer.is_some()) {
+            if outer.is_some() {
+                let extra: u16 = if decl.flags & PRIVATE != 0 { SYNTHETIC } else { MANDATED }
+                item.parameters.push((.None, FINAL | extra))
+            }
             for j in 0..method.params.len() {
                 let flags = if declaration.params.get_view(j) is .Some(p) { p.flags & FINAL } else { 0 }
                 item.parameters.push((.None, flags))
@@ -707,7 +709,8 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
     }
     // Pool slots follow code generation order. The class file lists
     // record constructors first, in declaration order.
-    let order = if decl.flags & ENUM != 0 { enum_code_order(decl) } else { record_code_order(decl) }
+    let enumeration = decl.flags & ENUM != 0 && !names.text(decl.simple).is_empty()
+    let order = if enumeration { enum_code_order(decl) } else { record_code_order(decl) }
     for step in 0..class.methods.len() {
         let i = if order.is_empty() { step } else { order[step] }
         let declaration = decl.methods[i]
@@ -730,7 +733,7 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
         }
         info.methods.append_move(move others)
     }
-    if decl.flags & ENUM != 0 { order_enum_methods(mut info, decl) }
+    if enumeration { order_enum_methods(mut info, decl) }
     write_class(mut names, move pool, info, nests, trees.annotations)?
 }
 

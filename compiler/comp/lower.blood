@@ -43,7 +43,7 @@ priv fn lower_initializers(mut symbols: Symbols, mut trees: Trees, mut decl: Cla
                 let is_static = field.flags & STATIC != 0
                 if is_static && field.constant.is_some() { continue }
                 let member = Member { owner: decl.binary, name: field.name, descriptor: field.descriptor, flags: field.flags }
-                let pos = if is_static { decl.fields[i].variable.pos } else { decl.fields[i].start }
+                let pos = if is_static && field.flags & ENUM == 0 { decl.fields[i].variable.pos } else { decl.fields[i].start }
                 last_assignment = pos
                 let left = add_expr(mut trees, Expr { pos, kind: .Field(.None, member), ty: field.ty })
                 let id = add_expr(mut trees, Expr { pos, kind: .Assign(.Assign, left, right), ty: field.ty })

@@ -125,6 +125,7 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
     let diamond = symbols.nests.diamonds.contains(decl.binary)
     let overrides: Set<u64> = Set.new()
     let concrete = decl.flags & (ABSTRACT | INTERFACE) == 0
+    let enumeration = decl.flags & ENUM != 0 && decl.sealing == .Sealed
     for j in 1..order.len() {
         let index = order[j]
         let class = classes[index]
@@ -136,6 +137,7 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
             let selected = implementations.lookup(key)
             if concrete && method.flags & ABSTRACT != 0 && !defaults.contains(key) &&
                 !(selected is .Some(impl_id) && method_at(classes, impl_id).flags & ABSTRACT == 0) {
+                if enumeration { concrete = false; continue }
                 let text = class_text(symbols, owner.name)
                 let parent = class_text(symbols, class.name)
                 let signature = method_text(symbols, method)
@@ -147,6 +149,14 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
             let target = method_at(classes, id)
             if id.class == order[0] && method.params.len() == target.params.len() {
                 if diamond { let _ = overrides.insert(id.index) }
+                if method.flags & FINAL != 0 {
+                    let derived = class_text(symbols, owner.name)
+                    let base = class_text(symbols, class.name)
+                    let what = method_text(symbols, target)
+                    let original = method_text(symbols, method)
+                    log.error(decl.methods[id.index].pos, "override.meth", "cannot override final method $original",
+                        "(compiler.misc.cant.override: $what, $derived, $original, $base), final")
+                }
                 // Erasing a generic signature is a subsignature. Adding
                 // type arguments to an inherited raw parameter is not.
                 for k in 0..method.params.len() {
@@ -181,6 +191,7 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
     }
     let entries = symbols.classes.values_view_mut()
     entries[order[0]].bridges = move bridges
+    if enumeration && !concrete { entries[order[0]].flags |= ABSTRACT }
 }
 
 priv fn add_bridges(mut symbols: Symbols, mut trees: Trees, mut decl: ClassDecl) {

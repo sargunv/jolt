@@ -101,7 +101,7 @@ priv fn enter_permits(mut symbols: Symbols, mut path: classpath.ClassPath, mut l
     }
     if !sealed.is_empty() {
         for decl in classes {
-            if symbols.nests.inner.lookup(decl.binary) is .Some(inner) && inner.local { continue }
+            if symbols.nests.inner.lookup(decl.binary) is .Some(inner) && inner.local && decl.flags & ENUM == 0 { continue }
             let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { continue }
             let entries = symbols.classes.values_view_mut()
             for j in 0..entries[index].bases.len() {
@@ -125,7 +125,7 @@ priv fn check_sealing(symbols: Symbols, mut log: Diagnostics, decl: ClassDecl) {
         let .Some(parent) = symbols.classes.get_view(name) else { continue }
         if !parent.sealed { continue }
         restricted = true
-        if symbols.nests.inner.lookup(decl.binary) is .Some(inner) && inner.local {
+        if symbols.nests.inner.lookup(decl.binary) is .Some(inner) && inner.local && decl.flags & ENUM == 0 {
             let simple = symbols.names.text(decl.simple)
             log.error(decl.pos, "local.classes.cant.extend.sealed", "local classes cannot extend sealed types", simple.to_owned())
         } else if !parent.permitted.contains(decl.binary) {

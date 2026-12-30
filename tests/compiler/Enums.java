@@ -52,3 +52,24 @@ record Paint(Color color) implements Palette {
 }
 
 enum Nothing {}
+
+enum Operation {
+  PLUS(1) {
+    int apply(int x) {
+      return x + operand;
+    }
+  },
+  TIMES(2) {
+    int apply(int x) {
+      return x * operand;
+    }
+  };
+
+  final int operand;
+
+  Operation(int operand) {
+    this.operand = operand;
+  }
+
+  abstract int apply(int value);
+}

@@ -170,6 +170,7 @@ priv struct Member {
 
 @derive(Copy)
 priv enum ConstructorTarget {
+    EnumConstant
     New(Type, Option<ExprId>)
     This
     Super(Option<ExprId>)

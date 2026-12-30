@@ -99,8 +99,9 @@ priv fn attr_anonymous(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         }
         let _ = symbols.nests.diamonds.insert(binary)
     }
+    let constant = decl.flags & ENUM != 0
     let entries = symbols.classes.values_view_mut()
-    entries[index].bases.push(expr.ty)
+    if !constant { entries[index].bases.push(expr.ty) }
     if implements { entries[index].interfaces.push(base) }
     else { entries[index].parent = .Some(base) }
     let sig = class_signature(symbols, symbols.classes.values_view()[index])
@@ -137,10 +138,11 @@ priv fn attr_anonymous(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     for ty in method.params { params.push(substitute(mut symbols.types, bindings, ty)) }
     let descriptor = method_descriptor(mut symbols.names, params, VOID)
     let start = trees.arguments.len().to_u32()
-    let slot: u16 = if outer.is_some() { 2 } else { 1 }
+    let slot: u16 = if constant { 3 } else if outer.is_some() { 2 } else { 1 }
     if !qualified && enclosing is .Some(owner) {
         let ctor = Env { owner: binary, package: env.package, constructor: true, is_static: false, result: VOID }
-        let arg = enclosing_instance(mut symbols, mut trees, mut log, mut ctor, owner, pos)
+        let scope = enclosing_subclass(mut symbols, mut path, binary, owner)?
+        let arg = enclosing_instance(mut symbols, mut trees, mut log, mut ctor, scope, pos)
         trees.arguments.push(arg)
     }
     for ty in params {
@@ -154,7 +156,9 @@ priv fn attr_anonymous(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let args = Arguments { start, end: trees.arguments.len().to_u32() }
     args = forward_captures(mut trees, pos, inherited, args)
     trees.expressions[call.index.to_u64()] = Expr { pos, kind: .Construct(parent, args), ty: VOID }
-    let ctor = MethodSymbol { name: parent.name, flags: parent.flags & VARARGS, descriptor, parameter_key: descriptor,
+    if constant { enum_call(mut trees, mut symbols.names, call, .None) }
+    let flags = (parent.flags & VARARGS) | (if constant { PRIVATE } else { 0 })
+    let ctor = MethodSymbol { name: parent.name, flags, descriptor, parameter_key: descriptor,
         params: move params, result: VOID, exceptions: move exceptions }
     let classes = symbols.classes.values_view_mut()
     classes[index].methods[0] = move ctor
