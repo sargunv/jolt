@@ -70,15 +70,30 @@ priv fn check_flags(mut log: Diagnostics, pos: Position, flags: u16, allowed: u1
     }
 }
 
-priv fn method_flags(mut log: Diagnostics, names: Names, method: MethodDecl, interface: bool, record: bool) -> u16 {
+// Check.checkFlags validates source modifiers independently of the
+// flags supplied by the declaration kind and its enclosing type.
+priv fn check_class_flags(mut log: Diagnostics, nests: Nests, decl: ClassDecl) {
+    let access = if decl.outer.is_none() { PUBLIC }
+        else if nests.inner.lookup(decl.binary) is .Some(inner) && inner.local { STATIC }
+        else { ACCESS | STATIC }
+    let allowed = access | FINAL | ABSTRACT | STRICTFP | INTERFACE
+    if decl.flags & ENUM != 0 { allowed &= ~(ABSTRACT | FINAL) }
+    if decl.components.is_some() { allowed &= ~ABSTRACT }
+    check_flags(mut log, decl.pos, decl.modifiers | (decl.flags & INTERFACE), allowed)
+}
+
+priv fn method_flags(mut log: Diagnostics, names: Names, method: MethodDecl, decl: ClassDecl) -> u16 {
     let flags = method.flags
     let allowed = ACCESS | STATIC | FINAL | SYNCHRONIZED | NATIVE | ABSTRACT | STRICTFP
-    if record { allowed &= ~NATIVE }
+    if decl.components.is_some() { allowed &= ~NATIVE }
     let implicit = 0u16
     if names.text(method.name) == "<init>" {
-        allowed = ACCESS
-    } else if interface {
-        if flags & (DEFAULT | PRIVATE | STATIC) != 0 {
+        if decl.flags & ENUM != 0 {
+            allowed = PRIVATE
+            implicit = PRIVATE
+        } else { allowed = ACCESS }
+    } else if decl.flags & INTERFACE != 0 {
+        if decl.flags & ANNOTATION == 0 && flags & (DEFAULT | PRIVATE | STATIC) != 0 {
             allowed = PUBLIC | PRIVATE | STATIC | ABSTRACT | DEFAULT | STRICTFP
             if flags & PRIVATE == 0 { implicit = PUBLIC }
         } else {
@@ -247,7 +262,7 @@ priv fn check_bodies(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl) {
             }
         } else if flags & ABSTRACT != 0 {
             if interface {
-                if method.flags & (PRIVATE | STATIC | DEFAULT) == 0 && method.body is .Some(body) {
+                if (decl.flags & ANNOTATION != 0 || method.flags & (PRIVATE | STATIC | DEFAULT) == 0) && method.body is .Some(body) {
                     log.error(opening(body), "intf.meth.cant.have.body", "interface abstract methods cannot have body")
                 }
             }

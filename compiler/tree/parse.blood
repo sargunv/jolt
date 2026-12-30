@@ -174,7 +174,10 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
     let enumeration = t.kind(item) == .EnumDeclaration
     let keyword: jolt.Field = if record { .RecordKeyword } else if enumeration { .EnumKeyword } else if interface { .InterfaceKeyword } else { .ClassKeyword }
     let pos = parser.position(t.child(item, keyword))
-    let flags = parser.modifiers(mut ctx.log, item)
+    let modifiers = parser.modifiers(mut ctx.log, item)
+    // Enter adds these before checking conflicting access modifiers.
+    if in_interface { modifiers |= PUBLIC | STATIC }
+    let flags = if enumeration || record { modifiers & ~ABSTRACT } else { modifiers }
     let annotations = parser.annotations(mut ctx, item)
     if interface { flags |= INTERFACE | ABSTRACT }
     if record { flags |= FINAL }
@@ -188,7 +191,6 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
         }
     }
     if outer is .Some(owner) {
-        if in_interface { flags |= PUBLIC | STATIC }
         if interface || record || enumeration { flags |= STATIC }
         let nests = ctx.symbols.nests
         let host = nest_host(nests, owner)
@@ -205,7 +207,7 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
     p.enclosing = .Some((binary, package, source))
     p.classes += 1
     if local { p.locals += 1 }
-    let decl = ClassDecl { outer, start: parser.position(item), pos, simple, binary, package, flags, source, type_params, annotations }
+    let decl = ClassDecl { modifiers, outer, start: parser.position(item), pos, simple, binary, package, flags, source, type_params, annotations }
     decl.target |= ON_TYPE_USE
     if annotation { decl.target |= ON_ANNOTATION }
     if t.kind(item) is .ClassDeclaration | .InterfaceDeclaration { p.sealing(mut ctx, mut decl, item) }

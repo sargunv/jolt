@@ -30,6 +30,7 @@ namespace jolt_compiler
 priv enum Sealing { Open, Sealed, NonSealed }
 
 priv struct ClassDecl {
+    priv modifiers: u16 = 0
     priv outer: Option<Name> = .None
     priv target: u16 = ON_TYPE
     priv creation: Option<Position> = .None
