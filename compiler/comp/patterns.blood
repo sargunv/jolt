@@ -70,7 +70,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Attr.java, comp/TransPatterns.java, comp/MatchBindingsComputer.java
+// OpenJDK 25.0.3: comp/Attr.java, comp/TransPatterns.java, comp/MatchBindingsComputer.java, comp/Check.java
 
 namespace jolt_compiler
 
@@ -103,7 +103,10 @@ priv fn attr_pattern(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
     let pos = Position { file: v.pos.file, offset: v.type_offset }
     let ty = pattern_type(mut symbols, mut path, mut log, env, pattern, source)?
     check_instanceof(mut symbols, mut path, mut log, diagnostic_position(trees, operand), pos, source, ty)?
-    if pattern.record.is_none() && duplicate_local(symbols.nests, env, v.name) { duplicate_variable(mut log, symbols, env, v) }
+    if pattern.record.is_none() && !pattern.unnamed && duplicate_local(symbols.nests, env, v.name) {
+        if immediate_binding(env, v.name) { binding_clash(mut log, mut pattern, v.pos) }
+        else { duplicate_variable(mut log, symbols, env, v) }
+    }
     if env.slot == std.u16.MAX { log.error(pos, "limit.locals", "too many local variables"); return .None }
     let raw = expression(trees, erased_operand(trees, operand)).ty
     pattern.cast = !convertible(mut symbols, mut path, Type { base: raw.base, rank: raw.rank }, Type { base: ty.base, rank: ty.rank })?
@@ -136,7 +139,11 @@ priv fn matching_patterns(trees: Trees, id: ExprId, outcome: bool) -> Vec<u32> {
                 let p = trees.patterns[index.to_u64()]
                 if !p.unnamed && p.record.is_none() { result.push(index) }
             }
-            _ => {}
+            _ => {
+                if trees.recovered_bindings.get_view((current, truth)) is .Some(indices) {
+                    for index in indices { result.push(index) }
+                }
+            }
         }
     }
     move result
@@ -147,16 +154,15 @@ priv fn expose_patterns(mut env: Env, trees: Trees, id: ExprId, truth: bool) {
     for index in matching_patterns(trees, id, truth) {
         let p = trees.patterns[index.to_u64()]
         let v = p.variable
-        if !env.locals.contains(v.name) {
-            env.locals.insert(v.name, Local { pos: v.pos, ty: v.ty, index: p.slot, finality: finality(v) })
-        }
+        if env.locals.index_of_opt(v.name) is .Some(at) && at < env.binding_base { continue }
+        env.locals.insert(v.name, Local { pos: v.pos, ty: v.ty, index: p.slot, finality: finality(v), binding: !p.clash && !p.preserved })
     }
 }
 
 priv fn preserve_patterns(mut env: Env, mut trees: Trees, id: ExprId, truth: bool) {
     if env.patterns.is_empty() { return }
-    expose_patterns(mut env, trees, id, truth)
     for index in matching_patterns(trees, id, truth) { trees.patterns[index.to_u64()].preserved = true }
+    expose_patterns(mut env, trees, id, truth)
 }
 
 // javac hoists bindings that survive an abrupt arm into the enclosing
@@ -181,27 +187,60 @@ priv fn finish_patterns(mut env: Env, mut trees: Trees, start: u64, saved: u16, 
     trees.pattern_scopes.insert(id, PatternScope { indices: move indices, statement })
 }
 
-// The operand evaluated second sees the first operand's bindings on
-// the short-circuit continuation. On the other path neither declaration
-// sees the other, but the JLS still forbids declaring the same name twice.
-priv fn check_split_bindings(trees: Trees, mut log: Diagnostics, pos: Position, left: (ExprId, bool), right: (ExprId, bool)) {
+// Check.checkUnique only considers bindings introduced by the immediate
+// scope. A declaration hoisted past an abrupt branch behaves like a local.
+priv fn immediate_binding(env: Env, name: Name) -> bool {
+    env.locals.index_of_opt(name) is .Some(at) && at >= env.binding_base && env.locals.values_view()[at].binding
+}
+
+priv fn binding_clash(mut log: Diagnostics, mut pattern: TypePattern, pos: Position) {
+    log.error(pos, "match.binding.exists", "illegal attempt to redefine an existing match binding")
+    pattern.clash = true
+}
+
+// The intersection is empty in a valid program. Keep the right binding
+// after a clash so subsequent reads can still be checked against its type.
+priv fn intersect_bindings(mut trees: Trees, mut log: Diagnostics, pos: Position,
+    left: (ExprId, bool), right: (ExprId, bool), mut common: Vec<u32>) {
     let names: Set<Name> = Set.new()
-    for i in matching_patterns(trees, left.0, left.1) { let _ = names.insert(trees.patterns[i.to_u64()].variable.name) }
+    for i in matching_patterns(trees, left.0, left.1) {
+        let p = trees.patterns[i.to_u64()]
+        if !p.clash { let _ = names.insert(p.variable.name) }
+    }
     if names.is_empty() { return }
     for i in matching_patterns(trees, right.0, right.1) {
-        if names.contains(trees.patterns[i.to_u64()].variable.name) {
-            log.error(pos, "match.binding.exists", "illegal attempt to redefine an existing match binding")
+        let p = trees.patterns[i.to_u64()]
+        if !p.clash && names.contains(p.variable.name) {
+            binding_clash(mut log, mut trees.patterns[i.to_u64()], pos)
+            common.push(i)
         }
     }
 }
 
-// MatchBindingsComputer.conditional. The selected arm can see bindings
-// from the condition. Check its other path and compare the two arms
-// for each possible outcome (JLS 6.3.1.4).
-priv fn check_conditional_bindings(trees: Trees, mut log: Diagnostics, pos: Position, cond: ExprId, yes: ExprId, no: ExprId) {
+// The left operand's bindings on the continuation path are already in
+// scope. Use that index for the disjoint union, even in a long && chain.
+priv fn check_binary_bindings(mut trees: Trees, mut log: Diagnostics, env: Env, id: ExprId,
+    pos: Position, left: ExprId, right: ExprId, continuation: bool) {
+    for index in matching_patterns(trees, right, continuation) {
+        let p = trees.patterns[index.to_u64()]
+        if !p.clash && immediate_binding(env, p.variable.name) {
+            binding_clash(mut log, mut trees.patterns[index.to_u64()], pos)
+        }
+    }
+    let common: Vec<u32> = []
+    intersect_bindings(mut trees, mut log, pos, (left, !continuation), (right, !continuation), mut common)
+    if !common.is_empty() { trees.recovered_bindings.insert((id, !continuation), move common) }
+}
+
+// MatchBindingsComputer.conditional. Each arm sees one side of the
+// condition. Intersect it with the opposite side and with the other arm.
+priv fn check_conditional_bindings(mut trees: Trees, mut log: Diagnostics, id: ExprId, cond: ExprId, yes: ExprId, no: ExprId) {
+    let pos = expression(trees, id).pos
     for truth in [true, false] {
-        check_split_bindings(trees, mut log, pos, (cond, true), (no, truth))
-        check_split_bindings(trees, mut log, pos, (cond, false), (yes, truth))
-        check_split_bindings(trees, mut log, pos, (yes, truth), (no, truth))
+        let common: Vec<u32> = []
+        intersect_bindings(mut trees, mut log, pos, (cond, true), (no, truth), mut common)
+        intersect_bindings(mut trees, mut log, pos, (cond, false), (yes, truth), mut common)
+        intersect_bindings(mut trees, mut log, pos, (yes, truth), (no, truth), mut common)
+        if !common.is_empty() { trees.recovered_bindings.insert((id, truth), move common) }
     }
 }

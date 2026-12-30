@@ -209,6 +209,8 @@ priv fn attr_binary(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     attr_operand(mut symbols, mut path, mut trees, mut log, mut env, first)?
     let units: Vec<u16> = []
     let scope = env.locals.len()
+    let outer = env.binding_base
+    env.binding_base = scope
     let previous: Option<jolt.Kind> = .None
     let prefix = false
     while (try spine.pop()).ok() is .Some(current) {
@@ -226,7 +228,7 @@ priv fn attr_binary(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         attr_operand(mut symbols, mut path, mut trees, mut log, mut env, right)?
         env.discarded = discarded
         if op is .AndAnd | .OrOr && !env.patterns.is_empty() {
-            check_split_bindings(trees, mut log, expr.pos, (left, op == .OrOr), (right, op == .OrOr))
+            check_binary_bindings(mut trees, mut log, env, current, expr.pos, left, right, op == .AndAnd)
         }
         let a = expression(trees, left)
         let b = expression(trees, right)
@@ -257,6 +259,7 @@ priv fn attr_binary(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         trees.expressions[current.index.to_u64()] = expr
     }
     leave_locals(mut env, scope)
+    env.binding_base = outer
     if prefix {
         let value = string_constant(mut symbols.names, move units)
         trees.expressions[id.index.to_u64()].kind = .Literal(value)

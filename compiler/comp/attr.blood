@@ -41,9 +41,11 @@ priv struct Local {
     priv finality: Finality = .Mutable
     priv value: Option<Constant> = .None
     priv inferring: bool = false
+    priv binding: bool = false
 }
 
 priv struct Env {
+    priv binding_base: u64 = 0
     priv pattern_region: Option<u32> = .None
     // Dead arms still participate in type checking and definite assignment.
     // Only the code that survives lowering can require synthetic fields.
@@ -421,6 +423,8 @@ priv fn attr_conditional(mut symbols: Symbols, mut path: classpath.ClassPath, mu
     let truth = prunable_condition(trees, cond)
     let arm_use: Use = if usage == .Argument { .Argument } else { .Value }
     env.discarded = discarded || truth == .Some(false)
+    let outer = env.binding_base
+    env.binding_base = base
     expose_patterns(mut env, trees, cond, true)
     let a = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, yes, arm_use, expected)?
     leave_locals(mut env, base)
@@ -430,7 +434,8 @@ priv fn attr_conditional(mut symbols: Symbols, mut path: classpath.ClassPath, mu
     leave_locals(mut env, base)
     env.discarded = discarded
     if truth.is_some() { record_pruned(mut symbols, trees, env, cond) }
-    if !env.patterns.is_empty() { check_conditional_bindings(trees, mut log, expr.pos, cond, yes, no) }
+    env.binding_base = outer
+    if !env.patterns.is_empty() { check_conditional_bindings(mut trees, mut log, id, cond, yes, no) }
     let pending = a == ERROR || b == ERROR
     if pending && usage != .Argument { return ERROR }
     // JLS 15.25. A reference conditional takes its target
@@ -1243,6 +1248,7 @@ priv fn attr_if(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: 
     let start = env.patterns.len()
     let saved = env.slot
     let frames: Vec<(ExprId, u64, bool, Liveness)> = []
+    let outer = env.binding_base
     let cond = first
     let yes = then_body
     let no = else_body
@@ -1253,6 +1259,7 @@ priv fn attr_if(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: 
         let discarded = env.discarded
         let truth = prunable_condition(trees, cond)
         env.discarded = discarded || truth == .Some(false)
+        env.binding_base = locals
         expose_patterns(mut env, trees, cond, true)
         let exits = attr_block(mut symbols, mut path, mut trees, mut log, mut env, yes)?
         leave_locals(mut env, locals)
@@ -1275,6 +1282,7 @@ priv fn attr_if(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: 
         }
         end = join_liveness(exits, end)
     }
+    env.binding_base = outer
     if !nested { finish_patterns(mut env, mut trees, start, saved, first, true) }
     end
 }
@@ -1332,6 +1340,8 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     let nested = outer && else_if(trees, body).is_some()
     env.collecting = nested
     let base = env.locals.len()
+    let bindings = env.binding_base
+    if body.open != body.end.offset { env.binding_base = base }
     let slot = env.slot
     let live: Liveness = .Alive
     for i in body.start.to_u64()..body.limit.to_u64() {
@@ -1421,6 +1431,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 trees.statements[i].kind = .Block(scope)
             }
             .Loop(condition, block, update, kind) => {
+                let outer_bindings = env.binding_base
                 let post = kind is .Do(_)
                 let start = env.patterns.len()
                 let saved = env.slot
@@ -1442,6 +1453,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 }
                 live = if exits.breaks { .Alive } else if infinite { .Dead }
                     else if post { exits.condition } else { .Alive }
+                env.binding_base = outer_bindings
                 end_scope(mut env, saved, locals)
                 if condition is .Some(cond) {
                     if !exits.crossed && !crossed_label(env, labels) { preserve_patterns(mut env, mut trees, cond, false) }
@@ -1485,6 +1497,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     }
     leave_types(mut symbols.nests, types)
     env.collecting = outer
+    env.binding_base = bindings
     if nested { leave_locals(mut env, base) }
     else if !shared { end_scope(mut env, slot, base) }
     live
@@ -1497,7 +1510,10 @@ priv fn attr_loop_test(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let .Some(cond) = condition else { return true }
     env.collecting = true
     attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
-    if !post { expose_patterns(mut env, trees, cond, true) }
+    if !post {
+        env.binding_base = env.locals.len()
+        expose_patterns(mut env, trees, cond, true)
+    }
     let .Literal(.Integer(n)) = expression(trees, cond).kind else { return false }
     if n == 0 && !post { trees.liveness.error(pos, "unreachable.stmt", "unreachable statement") }
     n != 0

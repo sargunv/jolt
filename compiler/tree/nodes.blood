@@ -375,6 +375,7 @@ priv struct TypePattern {
     priv slot: u16 = 0
     priv cast: bool = false
     priv preserved: bool = false
+    priv clash: bool = false
 }
 
 priv struct RecordPattern {
@@ -417,6 +418,7 @@ priv struct Trees {
     priv class_arms: Set<(ExprId, bool)> = Set.new()
     priv loop_labels: Map<Position, Name> = Map.new()
     priv patterns: Vec<TypePattern> = []
+    priv recovered_bindings: Map<(ExprId, bool), Vec<u32>> = Map.new()
     priv pattern_scopes: Map<ExprId, PatternScope> = Map.new()
     priv for_loops: Vec<ForEach> = []
     priv annotations: Annotations = Annotations {}

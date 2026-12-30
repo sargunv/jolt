@@ -72,7 +72,7 @@ priv fn dominated(mut symbols: Symbols, mut path: classpath.ClassPath, covered: 
 // TransPatterns.handleSwitch combines each label with its own accessor
 // tests. The bootstrap proves the outer type only if every label agrees.
 // Evaluate the user guard once, after any one alternative matched.
-priv fn alternative_guard(mut trees: Trees, alternatives: [(u32, Option<ExprId>)], pos: Position, input: u16, source: Type) -> ExprId {
+priv fn alternative_guard(mut trees: Trees, mut log: Diagnostics, alternatives: [(u32, Option<ExprId>)], pos: Position, input: u16, source: Type) -> ExprId {
     let selector = add_expr(mut trees, Expr { pos, ty: source, kind: .Local(input) })
     let first = trees.patterns[alternatives[0].0.to_u64()].variable.ty
     let same = alternatives.all { entry =>
@@ -87,7 +87,12 @@ priv fn alternative_guard(mut trees: Trees, alternatives: [(u32, Option<ExprId>)
         if components is .Some(rest) {
             condition = add_expr(mut trees, Expr { pos, ty: BOOLEAN, kind: .Binary(.AndAnd, condition, rest) })
         }
-        result = if k == 0 { condition } else { add_expr(mut trees, Expr { pos, ty: BOOLEAN, kind: .Binary(.OrOr, result, condition) }) }
+        if k == 0 { result = condition; continue }
+        let common: Vec<u32> = []
+        let at = pattern_position(trees.patterns[index.to_u64()])
+        intersect_bindings(mut trees, mut log, at, (result, true), (condition, true), mut common)
+        result = add_expr(mut trees, Expr { pos, ty: BOOLEAN, kind: .Binary(.OrOr, result, condition) })
+        if !common.is_empty() { trees.recovered_bindings.insert((result, true), move common) }
     }
     result
 }
@@ -142,7 +147,7 @@ priv fn attr_case(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 binds = !names.is_empty()
                 if binds { for id in components { expose_patterns(mut env, trees, id, true) } }
             } else if duplicate_local(symbols.nests, env, v.name) { duplicate_variable(mut log, symbols, env, v) }
-            else { env.locals.insert(v.name, Local { pos: v.pos, ty, index: p.slot, finality: finality(v) }) }
+            else { env.locals.insert(v.name, Local { pos: v.pos, ty, index: p.slot, finality: finality(v), binding: true }) }
         }
         bindings.named = bindings.named || binds
         // Alternatives introduce no common variable in a valid case.
@@ -157,7 +162,9 @@ priv fn attr_case(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     }
     if count > 1 {
         let pos = trees.switches[i].cases[j].pos
-        components.push(alternative_guard(mut trees, alternatives, pos, input, source))
+        let condition = alternative_guard(mut trees, mut log, alternatives, pos, input, source)
+        expose_patterns(mut env, trees, condition, true)
+        components.push(condition)
     }
     let user = trees.switches[i].cases[j].guard
     if user is .Some(guard) {
