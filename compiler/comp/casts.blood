@@ -46,9 +46,44 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Check.java, comp/Attr.java, code/Types.java, comp/TransTypes.java
+// OpenJDK 25.0.3: comp/Check.java, comp/Attr.java, code/Types.java, comp/TransTypes.java, jvm/Gen.java
 
 namespace jolt_compiler
+
+// Types.skipTypeVars stops at arrays and intersections. In particular,
+// the bound of T can permit an unboxing cast that T[] cannot make.
+priv fn skip_type_vars(mut types: Types, source: Type) -> Type {
+    let ty = source
+    for _ in 0..types.variables.len() + types.capture_bounds.len() {
+        if ty.rank != 0 || ty.form == 0 { break }
+        match generic(types, ty) {
+            .Variable(index) => ty = declared_bound(mut types, index)
+            .Capture(id, _) => ty = types.capture_bounds[id.to_u64()]
+            _ => break
+        }
+    }
+    ty
+}
+
+// JLS 5.5. Both a cast and a pattern use the same conversion test.
+// A cast from Object to int checks for Integer before unboxing.
+priv enum CastConversion { Direct, Reference, BoxOrUnbox, NarrowAndUnbox(Type), Invalid }
+
+priv fn cast_conversion(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, target: Type) -> CastConversion
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if source == target || numeric(source) && numeric(target) { return .Direct }
+    if reference(source) && reference(target) {
+        return if possible_cast(mut symbols, mut path, source, target)? { .Reference } else { .Invalid }
+    }
+    if primitive(source) == primitive(target) { return .Invalid }
+    let bound = skip_type_vars(mut symbols.types, source)
+    if boxing_conversion(mut symbols, mut path, bound, target)? { return .BoxOrUnbox }
+    if primitive(target) {
+        let boxed = wrapper(mut symbols.names, target)
+        if convertible(mut symbols, mut path, boxed, bound)? { return .NarrowAndUnbox(boxed) }
+    }
+    .Invalid
+}
 
 // Types.isCastable and disjointType depend on each other through
 // wildcard bounds. Reaching a pair already under consideration is not
@@ -332,10 +367,11 @@ priv fn as_sub(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type
 priv fn checked_test(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, target: Type) -> bool
     needs { std.sys.Fs } fails { classpath.Error } {
     if reifiable(symbols, target) { return true }
-    if type_variable(symbols.types, target).is_some() { return convertible(mut symbols, mut path, source, target)? }
+    if convertible(mut symbols, mut path, source, target)? {
+        return !unchecked_conversion(mut symbols, mut path, source, target)?
+    }
+    if type_variable(symbols.types, target).is_some() || source.rank != target.rank || source.form == 0 { return false }
     let .Class(child) = target.base else { return false }
-    if source.rank != target.rank || source.form == 0 { return false }
-    if convertible(mut symbols, mut path, source, target)? { return true }
     let inferred = as_sub(mut symbols, mut path, Type { base: source.base, form: source.form }, child)?
     inferred != ERROR && convertible(mut symbols, mut path, inferred, Type { base: target.base, form: target.form })?
 }
@@ -344,6 +380,10 @@ priv fn checked_test(mut symbols: Symbols, mut path: classpath.ClassPath, source
 // A nested record component needs no preview feature for an exact match.
 priv fn check_instanceof(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
     pos: Position, pattern: Position, source: Type, target: Type) needs { std.sys.Fs } fails { classpath.Error } {
+    if source == VOID {
+        log.error(pos, "illegal.start.of.type", "illegal start of type")
+        return
+    }
     if primitive(source) { primitive_pattern(mut log, pos) }
     if primitive(target) { primitive_pattern(mut log, pattern) }
     check_pattern_cast(mut symbols, mut path, mut log, pos, source, target, true)?
@@ -352,15 +392,7 @@ priv fn check_instanceof(mut symbols: Symbols, mut path: classpath.ClassPath, mu
 priv fn check_pattern_cast(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, pos: Position, source: Type, target: Type, type_test: bool = false)
     needs { std.sys.Fs } fails { classpath.Error } {
     if source == ERROR || target == ERROR || source == target { return }
-    let valid = if reference(source) && reference(target) { possible_cast(mut symbols, mut path, source, target)? }
-        else if primitive(source) && primitive(target) { numeric(source) && numeric(target) }
-        else {
-            let bound = if type_variable(symbols.types, source) is .Some(index) { declared_bound(mut symbols.types, index) }
-                else { upper_bound(symbols.types, source) }
-            boxing_conversion(mut symbols, mut path, bound, target)? ||
-                primitive(target) && convertible(mut symbols, mut path, wrapper(mut symbols.names, target), bound)?
-        }
-    if !valid {
+    if cast_conversion(mut symbols, mut path, source, target)? is .Invalid {
         report_conversion(mut log, symbols, ConversionFailure { pos, source, target })
     } else if primitive(source) || primitive(target) {
         if !type_test { primitive_pattern(mut log, pos) }
@@ -369,6 +401,22 @@ priv fn check_pattern_cast(mut symbols: Symbols, mut path: classpath.ClassPath, 
         let b = type_text(symbols, target)
         log.error(pos, "instanceof.reifiable.not.safe", "$a cannot be safely cast to $b", "$a, $b")
     }
+}
+
+// Gen.visitTypeCast uses the erased operand. Types.asSuper recognizes
+// Object as a supertype even for the null type. A different array
+// descriptor still needs its own checkcast.
+priv fn erased_cast(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, operand: ExprId, target: Type)
+    -> ExprKind needs { std.sys.Fs } fails { classpath.Error } {
+    let raw = expression(trees, operand).ty
+    let from_ty = Type { base: raw.base, rank: raw.rank }
+    let to_ty = Type { base: target.base, rank: target.rank }
+    if from_ty == to_ty { return .Convert(operand) }
+    if target.rank != 0 { return .CheckCast(operand, field_descriptor(mut symbols.names, target)) }
+    let .Class(name) = target.base else { return .Error }
+    if symbols.names.text(name) == "java/lang/Object" ||
+        raw.base != .Null && convertible(mut symbols, mut path, from_ty, to_ty)? { return .Convert(operand) }
+    .CheckCast(operand, name)
 }
 
 // TransTypes.visitTypeCast checks every explicit component before
@@ -385,20 +433,12 @@ priv fn intersection_cast(mut symbols: Symbols, mut path: classpath.ClassPath, m
     for i in 0..n {
         let .Intersection(parts) = generic(symbols.types, target) else { return error }
         let bound = parts[(i + 1) % n]
-        let .Class(name) = bound.base else { return error }
-        if !possible_cast(mut symbols, mut path, source, bound)? {
-            report_conversion(mut log, symbols, ConversionFailure { pos: expression(trees, operand).pos, source, target: bound })
-            return error
-        }
         if source.base != .Null && !convertible(mut symbols, mut path, source, bound)? &&
             !checked_test(mut symbols, mut path, source, bound)? { note_unchecked(mut log, pos) }
         let primary = i + 1 == n
         if !primary && bound.base == expected.base && expected.rank == 0 { continue }
-        let current = expression(trees, value).ty
-        let erased = Type { base: current.base, rank: current.rank }
-        let kind: ExprKind = if (!primary || current.base != .Null) && convertible(mut symbols, mut path, erased, Type { base: bound.base })? {
-            .Convert(value)
-        } else { .CheckCast(value, name) }
+        if !primary && expression(trees, value).ty.base == .Null { continue }
+        let kind = erased_cast(mut symbols, mut path, trees, value, bound)?
         if primary { return Expr { pos, ty: target, kind } }
         if kind is .CheckCast(_, _) { value = add_expr(mut trees, Expr { pos, ty: bound, kind }) }
     }

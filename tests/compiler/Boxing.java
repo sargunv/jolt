@@ -13,9 +13,12 @@ class Boxing {
         return inc(1) + choose(a) + (a == b ? wide : d) + small;
     }
     static Object box(int value) { return value; }
+    static <T, U extends T> int unbox(U value) { return (int) value; }
     static int compute() {
         Integer i = 2;
         Object o = box(i);
+        assert unbox(o) == i;
+        assert (String) (Object) null == null;
         Number n = 42;
         return (int) o + n.intValue() + (int) sum(i, 2, true);
     }

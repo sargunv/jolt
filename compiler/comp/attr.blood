@@ -247,9 +247,8 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         .InstanceOf(operand, target) => {
             let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
             let ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, target, expr.pos)?
-            let value = expression(trees, operand)
             place_code_type(symbols, mut trees.annotations, expr.pos, ty)
-            check_instanceof(mut symbols, mut path, mut log, value.pos, expr.pos, source, ty)?
+            check_instanceof(mut symbols, mut path, mut log, diagnostic_position(trees, operand), expr.pos, source, ty)?
             expr.ty = BOOLEAN
             expr.kind = .InstanceOf(erased_operand(trees, operand), ty)
         }
@@ -345,56 +344,40 @@ priv fn attr_cast(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     let target_type = if deferred(expression(trees, operand).kind) { to } else { ERROR }
     let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand, .Cast(to), target_type)?
     if source == ERROR || to == ERROR { return ERROR }
-    if to.form != 0 && generic(symbols.types, to) is .Intersection(_) {
-        expr = intersection_cast(mut symbols, mut path, mut trees, mut log, operand, to, expected, expr.pos)?
-    } else if reference(source) && reference(to) && source != to {
-        if !possible_cast(mut symbols, mut path, source, to)? {
-            report_conversion(mut log, symbols, ConversionFailure { pos: expression(trees, operand).pos, source, target: to })
+    let conversion = cast_conversion(mut symbols, mut path, source, to)?
+    expr.ty = to
+    match conversion {
+        .Invalid => {
+            report_conversion(mut log, symbols, ConversionFailure { pos: diagnostic_position(trees, operand), source, target: to })
             return ERROR
         }
-        if source.base != .Null && to.form != 0 && !checked_test(mut symbols, mut path, source, to)? {
-            note_unchecked(mut log, expr.pos)
+        _ if to.form != 0 && generic(symbols.types, to) is .Intersection(_) => {
+            expr = intersection_cast(mut symbols, mut path, mut trees, mut log, operand, to, expected, expr.pos)?
         }
-        let name = if to.rank > 0 { field_descriptor(mut symbols.names, to) }
-            else if to.base is .Class(name) { name } else { return ERROR }
-        expr.ty = to
-        let erased = erased_operand(trees, operand)
-        let raw = expression(trees, erased).ty
-        let from_ty = Type { base: raw.base, rank: raw.rank }
-        let to_ty = Type { base: to.base, rank: to.rank }
-        expr.kind = if from_ty == to_ty || (to.rank == 0 && source.base != .Null && convertible(mut symbols, mut path, from_ty, to_ty)?) { .Convert(erased) }
-            else { .CheckCast(erased, name) }
-    } else if boxing_conversion(mut symbols, mut path, source, to)? {
-        adapt(mut trees, mut symbols.names, operand, to)
-        expr.kind = .Convert(operand)
-        expr.ty = to
-    } else if reference(source) && !reference(to) && unboxed(symbols.names, source) == source {
-        let ty = wrapper(mut symbols.names, to)
-        let .Class(name) = ty.base else { return ERROR }
-        let bound = if type_variable(symbols.types, source) is .Some(index) { declared_bound(mut symbols.types, index) }
-            else { upper_bound(symbols.types, source) }
-        if !convertible(mut symbols, mut path, ty, bound)? {
-            report_conversion(mut log, symbols, ConversionFailure { pos: expression(trees, operand).pos, source, target: to })
-            return ERROR
+        .Reference => {
+            if to.form != 0 && !checked_test(mut symbols, mut path, source, to)? {
+                note_unchecked(mut log, expr.pos)
+            }
+            expr.kind = erased_cast(mut symbols, mut path, trees, erased_operand(trees, operand), to)?
         }
-        let at = expression_start(expression(trees, operand))
-        let cast = add_expr(mut trees, Expr { pos: at, ty, kind: .CheckCast(operand, name) })
-        let _ = unbox(mut trees, mut symbols.names, cast)
-        expr.kind = .Convert(cast)
-        expr.ty = to
-    } else if source == to || (numeric(source) && numeric(to)) {
-        convert(mut trees, operand, to)
-        let value = expression(trees, operand)
-        // Keep the cast at its source position and the invocation
-        // underneath it at its own position, including implicit unboxing.
-        expr.ty = to
-        expr.kind = if value.kind is .Literal(_) | .ErasedRead(_) | .Convert(_) { value.kind }
-            else { .Convert(operand) }
-    } else {
-        let a = type_text(symbols, source)
-        let b = type_text(symbols, to)
-        log.error(expression(trees, operand).pos, "prob.found.req", "incompatible types: $a cannot be converted to $b",
-            "(compiler.misc.inconvertible.types: $a, $b)")
+        .BoxOrUnbox => {
+            adapt(mut trees, mut symbols.names, operand, to)
+            expr.kind = .Convert(operand)
+        }
+        .NarrowAndUnbox(ty) => {
+            let .Class(name) = ty.base else { return ERROR }
+            let at = expression_start(expression(trees, operand))
+            let cast = add_expr(mut trees, Expr { pos: at, ty, kind: .CheckCast(operand, name) })
+            let _ = unbox(mut trees, mut symbols.names, cast)
+            expr.kind = .Convert(cast)
+        }
+        .Direct => {
+            convert(mut trees, operand, to)
+            let value = expression(trees, operand)
+            // Keep the operand's invocation at its own position.
+            expr.kind = if value.kind is .Literal(_) | .ErasedRead(_) | .Convert(_) { value.kind }
+                else { .Convert(operand) }
+        }
     }
     finish_expr(mut symbols, mut path, mut trees, id, expr, usage)?
 }

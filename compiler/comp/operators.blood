@@ -245,7 +245,7 @@ priv fn attr_binary(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             prefix = false
         }
         if op is .EqEq | .BangEq && reference(a.ty) && reference(b.ty) &&
-            !possible_cast(mut symbols, mut path, a.ty, b.ty)? && !possible_cast(mut symbols, mut path, b.ty, a.ty)? {
+            !possible_cast(mut symbols, mut path, a.ty, b.ty)? {
             let captures: Map<u32, u64> = Map.new()
             let x = display_type(symbols, a.ty, mut captures)
             let y = display_type(symbols, b.ty, mut captures)

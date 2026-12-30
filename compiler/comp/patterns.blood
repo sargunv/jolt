@@ -102,7 +102,7 @@ priv fn attr_pattern(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
     let v = pattern.variable
     let pos = Position { file: v.pos.file, offset: v.type_offset }
     let ty = pattern_type(mut symbols, mut path, mut log, env, pattern, source)?
-    check_instanceof(mut symbols, mut path, mut log, expression(trees, operand).pos, pos, source, ty)?
+    check_instanceof(mut symbols, mut path, mut log, diagnostic_position(trees, operand), pos, source, ty)?
     if pattern.record.is_none() && duplicate_local(symbols.nests, env, v.name) { duplicate_variable(mut log, symbols, env, v) }
     if env.slot == std.u16.MAX { log.error(pos, "limit.locals", "too many local variables"); return .None }
     let raw = expression(trees, erased_operand(trees, operand)).ty
