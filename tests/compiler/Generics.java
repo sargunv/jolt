@@ -30,6 +30,13 @@ class Integers extends Generics<Integer> {
 }
 
 class Inferred {
+  record Rows<T>(List<List<? extends T>> values) {
+    @SafeVarargs
+    static <V> Rows<V> of(List<? extends V>... rows) {
+      return new Rows<>(java.util.Arrays.asList(rows));
+    }
+  }
+
   static <K, V> java.util.function.Predicate<java.util.Map.Entry<V, K>> inverse(
       java.util.function.Predicate<? super java.util.Map.Entry<K, V>> test) {
     return entry -> test.test(java.util.Map.entry(entry.getValue(), entry.getKey()));
@@ -77,6 +84,8 @@ class Inferred {
   }
 
   static int run() {
+    Rows<Number> rows = Rows.of(List.of(1), List.of(2.5));
+    assert rows.values().get(1).get(0).doubleValue() == 2.5;
     Choice<Number> choice = new LastNumber();
     assert choice.pick(1, 2) == 2;
     assert reversed(entry -> entry.getValue().length() == entry.getKey(), 3, "abc");

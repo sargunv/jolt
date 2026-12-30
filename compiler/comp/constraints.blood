@@ -386,6 +386,11 @@ priv fn solve_bounds(mut context: InferenceContext, mut symbols: Symbols, mut pa
             roots.push(i)
         }
     }
+    solve_graph(context, mut symbols, mut path, mut bindings, roots)?
+}
+
+priv fn solve_graph(context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath, mut bindings: Bindings,
+    roots: [u64]) needs { std.sys.Fs } fails { classpath.Error } {
     if roots.is_empty() { return }
     if context.variables.len() == 1 {
         solve_component(mut symbols, mut path, context, mut bindings, roots)?
@@ -623,11 +628,11 @@ priv struct InferenceError {
     priv bounds: Vec<Bound> = []
 }
 
-// Substituting a lower-bound solution can invalidate an upper bound on
+// Substituting a lower-bound solution can invalidate a bound on
 // another variable, including one imported from a nested invocation.
-priv fn retry_dependencies(types: Types, context: InferenceContext, index: u32, upper: Type, mut failed: Set<u32>) -> bool {
+priv fn retry_dependencies(types: Types, context: InferenceContext, index: u32, bound: Type, mut failed: Set<u32>) -> bool {
     let free: Vec<u32> = []
-    dependencies(types, context, upper, mut free)
+    dependencies(types, context, bound, mut free)
     let retry = false
     for dep in free {
         if dep == index { continue }
@@ -652,6 +657,19 @@ priv fn check_solution(mut symbols: Symbols, mut path: classpath.ClassPath, cont
         }
         if valid { continue }
         if retry && bound.kind == .Upper && retry_dependencies(symbols.types, context, index, bound.value, mut failed) { continue }
+        // For L <: E and E = F<T> it is the substitution into F<T>
+        // that can fail, even when L itself has no free variables.
+        if retry && bound.kind == .Lower && context.variables.get_view(index) is .Some(offsets) {
+            let again = false
+            for offset in offsets {
+                let eq = context.bounds.items_view()[offset]
+                if eq.kind == .Equal && substitute(mut symbols.types, bindings, eq.value) == value {
+                    again = retry_dependencies(symbols.types, context, index, eq.value, mut failed)
+                    break
+                }
+            }
+            if again { continue }
+        }
         let equal = context.bounds.contains(Bound { index, kind: .Equal, value })
         let first: InferenceBound = if equal { .Equal } else { .Upper }
         let second: InferenceBound = if !equal && value != ERROR { .Lower } else { bound.kind }
@@ -678,7 +696,7 @@ priv fn check_solution(mut symbols: Symbols, mut path: classpath.ClassPath, cont
 }
 
 // Infer.GraphSolver and SubstBounds. Collect the dependencies of
-// failed upper bounds together. Each gets at most one retry with its
+// failed bounds together. Each gets at most one retry with its
 // upper bounds, followed by a check of the complete solution.
 priv fn check_inferred(mut symbols: Symbols, mut path: classpath.ClassPath, context: InferenceContext,
     mut bindings: Bindings) -> Option<InferenceError> needs { std.sys.Fs } fails { classpath.Error } {
@@ -715,6 +733,14 @@ priv fn check_inferred(mut symbols: Symbols, mut path: classpath.ClassPath, cont
             let upper = solve_step(mut symbols, mut path, context, mut bindings, slot, .Upper)? ?? ERROR
             bindings.values.insert(dep, if upper == ERROR { previous } else { upper })
         }
+        // Roll back the other solutions so dependent signatures see
+        // the new substitutions. Retain the original set of roots.
+        let roots: Vec<u64> = []
+        for slot in 0..context.variables.len() {
+            let index = context.variables.keys_view()[slot]
+            if !failed.contains(index) && bindings.values.remove(index).is_some() { roots.push(slot) }
+        }
+        solve_graph(context, mut symbols, mut path, mut bindings, roots)?
     }
     .None
 }
