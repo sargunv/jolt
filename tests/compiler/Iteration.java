@@ -26,3 +26,16 @@ class LoopBindings {
     return text;
   }
 }
+
+abstract class Covariant<T> implements Iterable<T> {
+  interface Cursor<E> extends java.util.Iterator<E> {}
+
+  public abstract Cursor<T> iterator();
+
+  static <N extends Number & Iterable<Integer>> void read(
+      N numbers, Covariant<String> words, List<? extends int[]> rows) {
+    for (double n : numbers) System.out.println(n);
+    for (var word : words) System.out.println(word.length());
+    for (var row : rows) for (int n : row) System.out.println(n);
+  }
+}

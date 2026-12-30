@@ -655,6 +655,11 @@ priv fn attr_ident(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     finish_expr(mut symbols, mut path, mut trees, id, expr, usage)?
 }
 
+priv fn cannot_dereference(mut log: Diagnostics, symbols: Symbols, pos: Position, site: Type) {
+    let text = type_text(symbols, site)
+    log.error(pos, "cant.deref", "$text cannot be dereferenced", move text)
+}
+
 priv fn attr_select(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
     mut env: Env, id: ExprId, usage: Use, receiver: ExprId, name: Name, site_type: Option<Type>) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
@@ -688,7 +693,7 @@ priv fn attr_select(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         return INT
     }
     let .Class(owner) = site.base else {
-        log.error(expr.pos, "cant.deref", "cannot dereference primitive")
+        cannot_dereference(mut log, symbols, expr.pos, site)
         return ERROR
     }
     if expression(trees, receiver).kind is .Type(_) {
@@ -901,7 +906,7 @@ priv fn attr_apply(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
             }
         } else if site.base is .Class(binary) { owner = binary }
         else {
-            log.error(expr.pos, "cant.deref", "cannot dereference primitive")
+            cannot_dereference(mut log, symbols, expr.pos, site)
             return ERROR
         }
         static_only = expression(trees, receiver).kind is .Type(_)
@@ -1358,7 +1363,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
             }
             .ForEach(index) => {
                 let loop_tree = trees.for_loops[index.to_u64()]
-                let scope = attr_foreach(mut symbols, mut path, mut trees, mut log, mut env, loop_tree)?
+                let scope = attr_foreach(mut symbols, mut path, mut trees, mut log, mut env, loop_tree, stmt.pos)?
                 trees.statements[i].kind = .Block(scope)
             }
             .Loop(condition, block, update, kind) => {
@@ -1371,16 +1376,15 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 if kind is .For(init) {
                     let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, init, true)?
                 }
-                if condition is .Some(cond) {
-                    env.collecting = true
-                    attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
-                    if !post { expose_patterns(mut env, trees, cond, true) }
-                    if expression(trees, cond).kind is .Literal(.Integer(n)) {
-                        if n == 0 && !post { log.error(stmt.pos, "unreachable.stmt", "unreachable statement") }
-                        abrupt = n != 0
-                    }
-                } else { abrupt = true }
-                let exits = attr_loop_body(mut symbols, mut path, mut trees, mut log, mut env, block, update)?
+                let exits = if post {
+                    let exits = attr_loop_body(mut symbols, mut path, mut trees, mut log, mut env, block)?
+                    abrupt = attr_loop_test(mut symbols, mut path, mut trees, mut log, mut env, condition, true, stmt.pos)?
+                    exits
+                } else {
+                    abrupt = attr_loop_test(mut symbols, mut path, mut trees, mut log, mut env, condition, false, stmt.pos)?
+                    if kind is .For(_) { let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, update)? }
+                    attr_loop_body(mut symbols, mut path, mut trees, mut log, mut env, block)?
+                }
                 abrupt = !exits.breaks && (abrupt || post && !exits.reaches_test)
                 end_scope(mut env, saved, locals)
                 if condition is .Some(cond) {
@@ -1422,13 +1426,26 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     abrupt
 }
 
+// A for condition introduces bindings in both the update and body.
+// A do condition follows its body, so only its false bindings escape.
+priv fn attr_loop_test(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, condition: Option<ExprId>, post: bool, pos: Position) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    let .Some(cond) = condition else { return true }
+    env.collecting = true
+    attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
+    if !post { expose_patterns(mut env, trees, cond, true) }
+    let .Literal(.Integer(n)) = expression(trees, cond).kind else { return false }
+    if n == 0 && !post { log.error(pos, "unreachable.stmt", "unreachable statement") }
+    n != 0
+}
+
 @derive(Copy)
 priv struct LoopExits {
     priv breaks: bool
     priv reaches_test: bool
 }
 
-priv fn attr_loop_body(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, block: Block, update: Block) -> LoopExits
+priv fn attr_loop_body(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, block: Block) -> LoopExits
     needs { std.sys.Fs } fails { classpath.Error } {
     let saved = (env.breakable, env.continuable, env.has_break, env.has_continue)
     env.breakable = true
@@ -1436,7 +1453,6 @@ priv fn attr_loop_body(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     env.has_break = false
     env.has_continue = false
     let stops = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
-    let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, update)?
     let exits = LoopExits { breaks: env.has_break, reaches_test: !stops || env.has_continue }
     env.has_continue = saved.3
     env.breakable = saved.0
