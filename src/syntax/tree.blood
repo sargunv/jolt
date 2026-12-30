@@ -62,7 +62,7 @@ pub enum ParseMode { Syntax, Compiler }
 /// Parse against the translated spelling, then map all coordinates to the
 /// original source. Files without Unicode escapes need no second text buffer.
 pub fn parse(source: str, mode: ParseMode = .Syntax) -> Tree from { source } {
-    let translation = translate(source)
+    let translation = translate(source, mode)
     let b = if translation.replacements.is_empty() {
         build_tree(source, mode)
     } else {
@@ -77,6 +77,9 @@ pub fn parse(source: str, mode: ParseMode = .Syntax) -> Tree from { source } {
         }
         for diagnostic in mut b.input.diagnostics {
             diagnostic.span = raw_span(translation.replacements, diagnostic.span)
+            if diagnostic.number_error is .Underscore(at) {
+                diagnostic.number_error = .Underscore(raw_offset(translation.replacements, at))
+            }
         }
         for mismatch in mut b.unexpected {
             mismatch.span = raw_span(translation.replacements, mismatch.span)

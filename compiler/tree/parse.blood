@@ -110,61 +110,6 @@ priv fn Parser.modifiers(p: Parser, mut log: Diagnostics, item: jolt.Element) ->
     flags
 }
 
-priv fn Parser.syntax_error(p: Parser, mut log: Diagnostics, d: jolt.Diagnostic) {
-    let pos = Position { file: p.file, offset: d.span.start.to_u32() }
-    let message = d.message
-    if message == "array initializer cannot follow dimension expressions" {
-        log.error(pos, "illegal.array.creation.both.dimension.and.initialization", message.clone())
-        return
-    }
-    if message == "sized array dimension cannot follow unsized dimensions" {
-        let end = Position { file: p.file, offset: d.span.end.to_u32() }
-        log.error(end, "expected", "']' expected", "']'")
-        return
-    }
-    if d.code == "java.parse.expected_syntax" || message == "unexpected token in expression" {
-        let prev = p.tree.tokens.view_of().partition_point { t => t.span.start < d.span.start }
-        let end = if prev == 0 { pos } else { Position { file: p.file, offset: p.tree.tokens[prev - 1].span.end.to_u32() } }
-        if message.starts_with("expected `") {
-            if (try message.find_from("`", 10)).ok() is .Some(close) {
-                let token = message[10..close]
-                log.error(end, "expected", "'$token' expected", "'$token'")
-                return
-            }
-        }
-        match message {
-            "unexpected token in expression" => log.error(end, "expected", "';' expected", "';'")
-            "expected expression" | "expected assignment left-hand side" => log.error(pos, "illegal.start.of.expr", "illegal start of expression")
-            "expected array initializer or dimension expression" => log.error(pos, "array.dimension.missing", "array dimension missing")
-            "expected statement" => log.error(pos, "illegal.start.of.stmt", "illegal start of statement")
-            "expected type" | "expected reference type" | "expected class or interface type" |
-            "expected array element type" | "expected class type in object creation" =>
-                log.error(pos, "illegal.start.of.type", "illegal start of type")
-            "expected identifier" | "expected variable name" | "expected name" |
-            "expected type parameter name" | "expected lambda parameter name" =>
-                log.error(end, "expected", "<identifier> expected", "token.identifier")
-            "expected top-level type declaration" =>
-                log.error(pos, "expected4", "class, interface, enum, or record expected", "class, interface, enum, record")
-            _ => log.error(pos, "expected", message.clone())
-        }
-        return
-    }
-    let key = match d.code {
-        "java.parse.invalid_statement_expression" => "not.stmt"
-        "java.parse.invalid_switch_guard" => "guard.not.allowed"
-        "java.parse.invalid_switch_default" => "default.label.not.allowed"
-        "java.lex.unterminated_block_comment" => "unclosed.comment"
-        "java.lex.unterminated_character_literal" => "unclosed.char.lit"
-        "java.lex.unterminated_string_literal" => "unclosed.str.lit"
-        "java.lex.unterminated_text_block" => "unclosed.text.block"
-        "java.lex.invalid_escape_sequence" => "illegal.esc.char"
-        "java.lex.malformed_unicode_escape" => "illegal.unicode.esc"
-        "java.lex.unknown_character" => "illegal.char"
-        _ => "illegal.start.of.expr"
-    }
-    log.error(pos, key, message.clone())
-}
-
 priv fn Parser.has_entry(p: Parser, start: u64, end: u64, kind: jolt.Kind) -> bool {
     for i in start..end {
         if p.tree.kind(p.tree.slots[i].child) == kind { return true }
@@ -470,8 +415,13 @@ priv fn parse_unit(mut ctx: Context, file: u32, unit: Unit) {
     let tree = unit.tree
     ctx.symbols.imports.push(Imports {})
     let p = Parser { tree, file }
-    for d in tree.diagnostics { p.syntax_error(mut ctx.log, d) }
-    if !tree.diagnostics.is_empty() { return }
+    if !tree.diagnostics.is_empty() {
+        for d in tree.diagnostics {
+            syntax_error(tree, file, mut ctx.log, d)
+            if d.span.start == tree.source.len() { break }
+        }
+        return
+    }
     let name = ctx.symbols.names.intern(unit.filename)
     let package = ctx.symbols.names.intern("")
     let items = tree.field(tree.root(), .Items)
@@ -849,9 +799,7 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             let raw = t.token(index).span.text(t.source)
             let expr = literal(mut ctx.symbols.names, mut ctx.log, t.kind(token), raw, pos, negated) catch {
                 Malformed { .. } => {
-                    if t.kind(token) == .IntegerLiteral {
-                        ctx.log.error(pos, "int.number.too.large", "integer number too large")
-                    } else { p.unsupported(mut ctx.log, token) }
+                    p.unsupported(mut ctx.log, token)
                     Expr { pos, kind: .Error }
                 }
             }
