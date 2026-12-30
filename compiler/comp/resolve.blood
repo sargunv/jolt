@@ -373,17 +373,22 @@ priv fn methods_named(mut symbols: Symbols, mut path: classpath.ClassPath, owner
     let declared = result.len()
     for id in inherited { result.push(id) }
     if !constructor && declared > 0 && result.len() > 1 && result[0].class != result[result.len() - 1].class {
-        remove_overridden(mut symbols, mut path, root, mut result, declared)?
+        // A raw receiver erases each declaration independently. A
+        // superclass m(Object) can remain callable alongside m(Number)
+        // even when the parameterized declarations override.
+        let origin = if receiver.form == 0 && receiver.base == .Class(root) { receiver } else { self_type(mut symbols, root) }
+        remove_overridden(mut symbols, mut path, origin, mut result, declared)?
     }
     result
 }
 
 // Resolve.notOverriddenIn. A superclass method m(T) can be overridden
 // by m(List) even though their declaration descriptors differ. Index
-// the class chain by erasure at the declaration of the lookup class.
+// the class chain by erasure at the lookup class.
 // Grouped method ids let us project each declaring class only once.
-priv fn remove_overridden(mut symbols: Symbols, mut path: classpath.ClassPath, root: Name, mut methods: Vec<MethodId>, declared: u64)
+priv fn remove_overridden(mut symbols: Symbols, mut path: classpath.ClassPath, origin: Type, mut methods: Vec<MethodId>, declared: u64)
     needs { std.sys.Fs } fails { classpath.Error } {
+    let .Class(root) = origin.base else { return }
     let seen: Map<Name, MethodId> = Map.new()
     let owner = root
     let site = Bindings {}
@@ -395,7 +400,6 @@ priv fn remove_overridden(mut symbols: Symbols, mut path: classpath.ClassPath, r
             owner = current
             site = Bindings {}
             if generic_declaration(symbols, current) {
-                let origin = self_type(mut symbols, root)
                 site = member_bindings(mut symbols, mut path, origin, current)?
             }
         }

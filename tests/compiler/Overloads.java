@@ -94,6 +94,15 @@ class GenericSpecificity {
     @Override int size(java.util.List value) { return 3; }
   }
 
+  static class Bounded<T extends Number> extends Base<T> {
+    @Override int size(T value) { return value.intValue(); }
+  }
+
+  @SuppressWarnings("unchecked")
+  static int rawSize(Bounded raw, Object value) {
+    return raw.size(value);
+  }
+
   static <T> int read(java.util.Collection<T> c) { return 1; }
   static int read(java.util.List<String> c) { return 2; }
   static <T> int pick(Iterable<? extends T> c, T fallback) { return 3; }
@@ -114,6 +123,7 @@ class GenericSpecificity {
 
   static void check() {
     Overload child = new Overload();
+    assert rawSize(new Bounded<Integer>(), 7) == 7;
     Base<java.util.List<?>> base = child;
     assert child.size(java.util.List.of("x")) == 2;
     assert base.size(java.util.List.of("x")) == 1;
