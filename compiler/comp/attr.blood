@@ -392,6 +392,13 @@ priv fn attr_cast(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     finish_expr(mut symbols, mut path, mut trees, id, expr, usage)?
 }
 
+// Attr.isBooleanOrNumeric treats a literal null as standalone. A
+// method type variable is classified before target type inference.
+priv fn boolean_or_numeric(symbols: Symbols, expr: Expr) -> bool {
+    if expr.poly_operand || type_variable(symbols.types, expr.ty).is_some() { return false }
+    expr.kind is .Conditional(_, _, _, _, _) | .Null || primitive(unboxed(symbols.names, expr.ty))
+}
+
 priv fn attr_conditional(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
     mut env: Env, id: ExprId, usage: Use, cond: ExprId, yes: ExprId, no: ExprId, parens: bool, expected: Type) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
@@ -411,50 +418,37 @@ priv fn attr_conditional(mut symbols: Symbols, mut path: classpath.ClassPath, mu
     leave_locals(mut env, base)
     env.discarded = discarded
     if truth.is_some() { record_pruned(mut symbols, trees, env, cond) }
+    if !env.patterns.is_empty() { check_conditional_bindings(trees, mut log, expr.pos, cond, yes, no) }
     let pending = a == ERROR || b == ERROR
     if pending && usage != .Argument { return ERROR }
     // JLS 15.25. A reference conditional takes its target
     // from the assignment or the selected overload. Preserve
     // both arms until that overload is known.
-    let x = unboxed(symbols.names, a)
-    let y = unboxed(symbols.names, b)
-    expr.variable_result = expression(trees, yes).variable_result || expression(trees, no).variable_result ||
-        type_variable(symbols.types, a).is_some() || type_variable(symbols.types, b).is_some()
-    let standalone = expected == ERROR && usage != .Argument
-    let primitive = (standalone || !expr.variable_result) && ((numeric(x) && numeric(y)) || (x == BOOLEAN && y == BOOLEAN))
-    if pending || usage == .Argument && !primitive && (a != b || trees.partial_calls.contains(yes) || trees.partial_calls.contains(no)) {
+    let left = expression(trees, yes)
+    let right = expression(trees, no)
+    let basic = boolean_or_numeric(symbols, left) && boolean_or_numeric(symbols, right)
+    expr.poly_operand = !basic
+    if pending || usage == .Argument && !basic && (a != b || trees.partial_calls.contains(yes) || trees.partial_calls.contains(no)) {
         let arms: Vec<ArgumentArm> = [argument_arm(mut trees, yes), argument_arm(mut trees, no)]
         trees.partial_calls.insert(id, .Branches(move arms))
         if pending { return ERROR }
-        let left = if reference(a) { a } else { wrapper(mut symbols.names, a) }
-        let right = if reference(b) { b } else { wrapper(mut symbols.names, b) }
-        expr.ty = reference_join(mut symbols, mut path, left, right)?
+        expr.ty = conditional_type(mut symbols, mut path, trees, mut log, [yes, no])?
         trees.expressions[id.index.to_u64()] = expr
         return expr.ty
     }
-    if a != b || reference(a) && reference(expected) && a != expected {
-        if a != b && primitive {
-            a = unbox(mut trees, mut symbols.names, yes)
-            b = unbox(mut trees, mut symbols.names, no)
-        } else if !reference(expected) && reference(a) != reference(b) {
-            if !reference(a) { box_value(mut trees, mut symbols.names, yes); a = expression(trees, yes).ty }
-            if !reference(b) { box_value(mut trees, mut symbols.names, no); b = expression(trees, no).ty }
-        } else if reference(expected) {
-            assign_result(mut trees, mut log, mut symbols, mut path, mut env, yes, expected, .Conditional)?
-            assign_result(mut trees, mut log, mut symbols, mut path, mut env, no, expected, .Conditional)?
-            a = expected
-            b = expected
+    if !basic && expected != ERROR {
+        assign_result(mut trees, mut log, mut symbols, mut path, mut env, yes, expected, .Conditional)?
+        assign_result(mut trees, mut log, mut symbols, mut path, mut env, no, expected, .Conditional)?
+        expr.ty = expected
+    } else {
+        expr.ty = conditional_type(mut symbols, mut path, trees, mut log, [yes, no])?
+        if expr.ty == ERROR { return ERROR }
+        for arm in [yes, no] {
+            let ty = expression(trees, arm).ty
+            if reference(ty) && primitive(expr.ty) { let _ = unbox(mut trees, mut symbols.names, arm) }
+            else if primitive(ty) && reference(expr.ty) { box_value(mut trees, mut symbols.names, arm) }
         }
     }
-    expr.ty = if a == b { a }
-        else if numeric(a) && numeric(b) { conditional_type(expression(trees, yes), expression(trees, no)) }
-        else if convertible(mut symbols, mut path, a, b)? { b }
-        else if convertible(mut symbols, mut path, b, a)? { a }
-        else if reference(a) && reference(b) { reference_join(mut symbols, mut path, a, b)? }
-        else {
-            log.error(expr.pos, "prob.found.req", "incompatible conditional operands")
-            return ERROR
-        }
     if reference(expr.ty) {
         let left = operand_type(trees, yes)
         let right = operand_type(trees, no)
@@ -962,7 +956,7 @@ priv fn attr_apply(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
             let declaration = declaring.methods[method.id.index]
             if type_variable(symbols.types, declaration.result) is .Some(index) {
                 let params = declaration.type_params
-                expr.variable_result = index >= params.start && index < params.end
+                expr.poly_operand = index >= params.start && index < params.end
             }
             if usage == .Argument && implicit && method.partial is .Some(kind) {
                 trees.partial_calls.insert(id, move kind)

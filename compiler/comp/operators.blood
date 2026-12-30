@@ -192,7 +192,7 @@ priv fn attr_binary(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, right)?
         env.discarded = discarded
         if op is .AndAnd | .OrOr && !env.patterns.is_empty() {
-            check_split_bindings(trees, mut log, expr.pos, left, right, op == .OrOr)
+            check_split_bindings(trees, mut log, expr.pos, (left, op == .OrOr), (right, op == .OrOr))
         }
         let a = expression(trees, left)
         let b = expression(trees, right)

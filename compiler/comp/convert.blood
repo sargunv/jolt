@@ -70,7 +70,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Check.java, comp/ConstFold.java, code/Types.java, code/Symbol.java
+// OpenJDK 25.0.3: comp/Check.java, comp/ConstFold.java, code/Types.java, code/Symbol.java, comp/Attr.java, jvm/Code.java, comp/TransTypes.java
 
 namespace jolt_compiler
 
@@ -103,11 +103,51 @@ priv fn fits(expr: Expr, to: Type) -> bool {
 
 priv fn reference(ty: Type) -> bool { ty.rank > 0 || ty.base is .Class(_) | .Null }
 
-priv fn conditional_type(a: Expr, b: Expr) -> Type {
-    if a.ty.base is .Short | .Byte && b.ty.base is .Short | .Byte { return Type { base: .Short } }
-    if a.ty == INT && fits(a, b.ty) { return b.ty }
-    if b.ty == INT && fits(b, a.ty) { return a.ty }
-    promote(a.ty, b.ty)
+// Attr.condType (JLS 15.25 and 15.28.1). A standalone conditional
+// and a standalone switch have the same rules, for any number of arms.
+priv fn conditional_type(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, mut log: Diagnostics, arms: [ExprId])
+    -> Type needs { std.sys.Fs } fails { classpath.Error } {
+    if arms.is_empty() { return ERROR }
+    let first = expression(trees, arms[0]).ty
+    if arms.all({ id => expression(trees, id).ty == first }) { return first }
+
+    // A narrow operand can absorb int constants in its range. Only
+    // one narrow type can qualify, so this needs at most two scans.
+    let narrow = ERROR
+    let promoted = ERROR
+    let primitives = true
+    for id in arms {
+        let ty = expression(trees, id).ty
+        if ty == ERROR { return ERROR }
+        let value = unboxed(symbols.names, ty)
+        if !primitive(value) || promoted != ERROR && (value == BOOLEAN) != (promoted == BOOLEAN) {
+            primitives = false
+            break
+        }
+        if value.base is .Byte | .Short | .Char { narrow = value }
+        promoted = if promoted == ERROR || promoted == value { value }
+            else if promoted.base is .Short | .Byte && value.base is .Short | .Byte { Type { base: .Short } }
+            else { promote(promoted, value) }
+    }
+    if primitives {
+        if narrow != ERROR && arms.all({ id =>
+            let e = expression(trees, id)
+            unboxed(symbols.names, e.ty) == narrow || e.ty == INT && fits(e, narrow)
+        }) { return narrow }
+        return promoted
+    }
+    let values: Vec<Type> = []
+    for id in arms {
+        let expr = expression(trees, id)
+        if expr.ty == ERROR { return ERROR }
+        if expr.ty == VOID {
+            log.error(expr.pos, "void.not.allowed.here", "void is not allowed here")
+            return ERROR
+        }
+        if expr.ty.base == .Null { continue }
+        values.push(if reference(expr.ty) { expr.ty } else { wrapper(mut symbols.names, expr.ty) })
+    }
+    least_upper_bound(mut symbols, mut path, values)?
 }
 
 // JLS 5.1.3 first saturates a floating-point input to int or long, then
@@ -168,14 +208,14 @@ priv fn convert(mut trees: Trees, id: ExprId, to: Type, target_context: bool = f
         trees.expressions[id.index.to_u64()].ty = to
         return
     }
-    let kind: ExprKind = if expr.kind is .Literal(value) {
+    let kind: ExprKind = if expr.kind is .Literal(value) && !reference(to) {
         .Literal(convert_constant(value, to.base))
     } else { .Convert(add_expr(mut trees, expr)) }
     trees.expressions[id.index.to_u64()] = Expr { pos: expr.pos, ty: to, kind }
 }
 
 // The verifier knows only the erasure of the first bound. A use at
-// another bound requires a checkcast on each path producing the value.
+// another bound requires a checkcast.
 priv fn convert_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, id: ExprId, to: Type)
     needs { std.sys.Fs } fails { classpath.Error } {
     let expr = expression(trees, id)
@@ -184,11 +224,8 @@ priv fn convert_reference(mut symbols: Symbols, mut path: classpath.ClassPath, m
         let value = expr
         value.ty = to
         match expr.kind {
-            .Conditional(cond, yes, no, parens, _) => {
-                convert_reference(mut symbols, mut path, mut trees, yes, to)?
-                convert_reference(mut symbols, mut path, mut trees, no, to)?
-                value.kind = .Conditional(cond, yes, no, parens, to)
-            }
+            // A switch passes the target to its yields. A conditional
+            // translates both arms at its own erasure and casts the join.
             .Switch(index) => {
                 let i = index.to_u64()
                 for j in 0..trees.switches[i].yields.len() {
@@ -243,10 +280,10 @@ priv fn conversion_reason(symbols: Symbols, problem: ConversionFailure) -> str {
     "(compiler.misc.$key: $source, $target)"
 }
 
-priv fn report_conversion(mut log: Diagnostics, symbols: Symbols, problem: ConversionFailure) {
+priv fn report_conversion(mut log: Diagnostics, symbols: Symbols, problem: ConversionFailure, context: ResultContext = .Return) {
     let source = type_text(symbols, problem.source)
     let target = type_text(symbols, problem.target)
-    log.error(problem.pos, "prob.found.req", "incompatible types: $source cannot be converted to $target", conversion_reason(symbols, problem))
+    log.error(problem.pos, "prob.found.req", "incompatible types: $source cannot be converted to $target", result_reason(symbols, context, problem))
 }
 
 // Types.isSubtypeUncheckedInternal. A raw projection onto a reifiable
@@ -441,46 +478,14 @@ priv fn closure_order(symbols: Symbols, ranks: Map<Name, u32>, a: Name, b: Name)
     std.text.cmp(symbols.names.text(a), symbols.names.text(b))
 }
 
+// Code.State.commonSuperClass merges the erased types on the JVM
+// stack. The source type can retain additional intersection bounds.
 priv fn reference_join(mut symbols: Symbols, mut path: classpath.ClassPath, a: Type, b: Type) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     if a == b || b.base == .Null { return a }
     if a.base == .Null { return b }
     if convertible(mut symbols, mut path, a, b)? { return b }
     if convertible(mut symbols, mut path, b, a)? { return a }
-    let object = symbols.names.intern("java/lang/Object")
-    let rank = std.num.min(a.rank, b.rank)
-    if rank != 0 && (!(a.base is .Class(_)) && a.rank == rank || !(b.base is .Class(_)) && b.rank == rank) {
-        return Type { base: .Class(object), rank: rank - 1 }
-    }
-    if a.rank != b.rank { return Type { base: .Class(object), rank } }
-    let .Class(left) = a.base else { return ERROR }
-    let .Class(right) = b.base else { return ERROR }
-    let first = hierarchy_order(mut symbols, mut path, left)?
-    let second = hierarchy_order(mut symbols, mut path, right)?
-    let common: Set<u64> = Set.new()
-    for index in second { let _ = common.insert(index) }
-    let ranks: Map<Name, u32> = Map.new()
-    let depth: u32 = 0
-    let best = object
-    for index in first {
-        if !common.contains(index) { continue }
-        let class = symbols.classes.values_view()[index]
-        let name = class.name
-        if name == object { continue }
-        if class.flags & INTERFACE == 0 { best = name; break }
-        let candidate = class_rank(symbols, mut ranks, name)
-        if candidate > depth || candidate == depth && symbols.names.text(name) < symbols.names.text(best) {
-            best = name
-            depth = candidate
-        }
-    }
-    let result = Type { base: .Class(best), rank }
-    // Two different implementations may project to the same parameterized
-    // supertype. Keep its arguments for member lookup on an inferred local.
-    if a.form != 0 && b.form != 0 {
-        let x = as_super(mut symbols, mut path, a, best)?
-        let y = as_super(mut symbols, mut path, b, best)?
-        if x == y { result.form = x.form }
-    }
-    result
+    let join = least_upper_bound(mut symbols, mut path, [a, b])?
+    Type { base: join.base, rank: join.rank }
 }

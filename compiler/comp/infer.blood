@@ -171,16 +171,21 @@ priv fn lub(mut symbols: Symbols, mut path: classpath.ClassPath, values: [Type],
         if class.parent is .Some(parent) { let _ = skip.insert(parent) }
         for parent in class.interfaces { let _ = skip.insert(parent) }
     }
-    let bounds: Vec<Type> = []
+    let minimal: Vec<Name> = []
     let ranks: Map<Name, u32> = Map.new()
-    let depth = 0u32
-    let best = symbols.names.intern("java/lang/Object")
     for i in 0..counts.len() {
         if counts.values_view()[i] != values.len() { continue }
         let .Class(name) = counts.keys_view()[i].base else { continue }
         if skip.contains(name) { continue }
         let .Some(class) = symbols.classes.get_view(name) else { continue }
-        let rank = if class.flags & INTERFACE != 0 { class_rank(symbols, mut ranks, name) } else { std.u32.MAX }
+        if class.flags & INTERFACE == 0 { ranks.insert(name, std.u32.MAX) }
+        else { let _ = class_rank(symbols, mut ranks, name) }
+        minimal.push(name)
+    }
+    if minimal.is_empty() { return Type { base: .Class(symbols.names.intern("java/lang/Object")) } }
+    minimal.sort_by { a, b => closure_order(symbols, ranks, a, b) }
+    let bounds: Vec<Type> = []
+    for name in minimal {
         let ty = as_super(mut symbols, mut path, values[0], name)?
         for j in 1..values.len() {
             if ty.form == 0 { break }
@@ -188,17 +193,9 @@ priv fn lub(mut symbols: Symbols, mut path: classpath.ClassPath, values: [Type],
             if ty != other { ty = merge_parameterized(mut symbols, mut path, ty, other, mut active)? }
         }
         bounds.push(ty)
-        if rank > depth || rank == depth && symbols.names.text(name) < symbols.names.text(best) {
-            best = name
-            depth = rank
-            let first = bounds[0]
-            bounds[bounds.len() - 1] = first
-            bounds[0] = ty
-        }
     }
-    if bounds.is_empty() { return Type { base: .Class(best) } }
     if bounds.len() == 1 { return bounds[0] }
-    Type { base: .Class(best), form: intern_form(mut symbols.types, .Intersection(move bounds)) }
+    Type { base: bounds[0].base, form: intern_form(mut symbols.types, .Intersection(move bounds)) }
 }
 
 priv fn contains_type(mut symbols: Symbols, mut path: classpath.ClassPath, target: Type, source: Type) -> bool

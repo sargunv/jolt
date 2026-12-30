@@ -359,7 +359,7 @@ priv fn assign_result(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbo
     }
     let .Some(problem) = assignment(mut trees, mut log, mut symbols, mut path, id, target)? else { return }
     if !env.lambda || env.result != target {
-        report_conversion(mut log, symbols, problem)
+        report_conversion(mut log, symbols, problem, context)
     } else if env.rejected.is_none() {
         env.rejected = .Some(FunctionFailure { pos: problem.pos, kind: .Result(context, problem) })
     }
@@ -377,14 +377,16 @@ priv fn function_reason(symbols: Symbols, failure: FunctionFailure) -> str {
         .Inconvertible(source, target) => return conversion_reason(symbols, ConversionFailure { pos: failure.pos, source, target })
         .Parameters => return "(compiler.misc.incompatible.arg.types.in.lambda)"
         .Missing(ty) => "(compiler.misc.missing.ret.val: ${type_text(symbols, ty)})"
-        .Result(context, problem) => {
-            let why = conversion_reason(symbols, problem)
-            match context {
-                .Return => why
-                .Conditional => "(compiler.misc.incompatible.type.in.conditional: $why)"
-                .Switch => "(compiler.misc.incompatible.type.in.switch.expression: $why)"
-            }
-        }
+        .Result(context, problem) => result_reason(symbols, context, problem)
     }
     "(compiler.misc.incompatible.ret.type.in.lambda: $reason)"
+}
+
+priv fn result_reason(symbols: Symbols, context: ResultContext, problem: ConversionFailure) -> str {
+    let why = conversion_reason(symbols, problem)
+    match context {
+        .Return => why
+        .Conditional => "(compiler.misc.incompatible.type.in.conditional: $why)"
+        .Switch => "(compiler.misc.incompatible.type.in.switch.expression: $why)"
+    }
 }

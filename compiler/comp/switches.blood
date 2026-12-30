@@ -188,7 +188,7 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         else if trees.switches[i].yields.is_empty() { log.error(pos, "switch.expression.no.result.expressions", "switch expression has no result expressions") }
         else if !fallback { trees.liveness.error(pos, "not.exhaustive", "switch expression does not cover all possible input values") }
         let values = trees.switches[i].yields.view_of()
-        let result = if expected != ERROR { expected } else { switch_type(mut symbols, mut path, trees, values)? }
+        let result = if expected != ERROR { expected } else { conditional_type(mut symbols, mut path, trees, mut log, values)? }
         // TransTypes.visitYield translates the value at its own erasure
         // first. A common reference type survives a widening conversion
         // at the join, including any cast on a generic read.
@@ -215,43 +215,4 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     env.has_break = saved.2
     env.yielding = saved.3
     fallback && abrupt && !exits
-}
-
-// Attr.condType (JLS 15.28.1). Poly switches check each yield against
-// the target. Only a standalone switch needs to combine its result types.
-priv fn switch_type(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, yields: [ExprId]) -> Type
-    needs { std.sys.Fs } fails { classpath.Error } {
-    if yields.is_empty() { return ERROR }
-    let first = expression(trees, yields[0]).ty
-    if yields.all({ id => expression(trees, id).ty == first }) { return first }
-    let primitive = true
-    let boolean = true
-    let numeric_result = ERROR
-    let narrow = ERROR
-    for id in yields {
-        let ty = expression(trees, id).ty
-        if ty == ERROR { return ERROR }
-        let value = unboxed(symbols.names, ty)
-        boolean = boolean && value == BOOLEAN
-        if !numeric(value) { primitive = false; continue }
-        if value.base is .Byte | .Short | .Char { narrow = value }
-        numeric_result = if numeric_result == ERROR || numeric_result == value { value }
-            else if numeric_result.base is .Short | .Byte && value.base is .Short | .Byte { Type { base: .Short } }
-            else { promote(numeric_result, value) }
-    }
-    if boolean { return BOOLEAN }
-    if primitive {
-        if narrow != ERROR && yields.all({ id =>
-            let e = expression(trees, id)
-            unboxed(symbols.names, e.ty) == narrow || e.ty == INT && fits(e, narrow)
-        }) { return narrow }
-        return numeric_result
-    }
-    let values: Vec<Type> = []
-    for id in yields {
-        let ty = expression(trees, id).ty
-        if ty.base == .Null { continue }
-        values.push(if reference(ty) { ty } else { wrapper(mut symbols.names, ty) })
-    }
-    least_upper_bound(mut symbols, mut path, values)?
 }

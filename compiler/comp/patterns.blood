@@ -184,13 +184,24 @@ priv fn finish_patterns(mut env: Env, mut trees: Trees, start: u64, saved: u16, 
 // The operand evaluated second sees the first operand's bindings on
 // the short-circuit continuation. On the other path neither declaration
 // sees the other, but the JLS still forbids declaring the same name twice.
-priv fn check_split_bindings(trees: Trees, mut log: Diagnostics, pos: Position, left: ExprId, right: ExprId, truth: bool) {
+priv fn check_split_bindings(trees: Trees, mut log: Diagnostics, pos: Position, left: (ExprId, bool), right: (ExprId, bool)) {
     let names: Set<Name> = Set.new()
-    for i in matching_patterns(trees, left, truth) { let _ = names.insert(trees.patterns[i.to_u64()].variable.name) }
+    for i in matching_patterns(trees, left.0, left.1) { let _ = names.insert(trees.patterns[i.to_u64()].variable.name) }
     if names.is_empty() { return }
-    for i in matching_patterns(trees, right, truth) {
+    for i in matching_patterns(trees, right.0, right.1) {
         if names.contains(trees.patterns[i.to_u64()].variable.name) {
             log.error(pos, "match.binding.exists", "illegal attempt to redefine an existing match binding")
         }
+    }
+}
+
+// MatchBindingsComputer.conditional. The selected arm can see bindings
+// from the condition. Check its other path and compare the two arms
+// for each possible outcome (JLS 6.3.1.4).
+priv fn check_conditional_bindings(trees: Trees, mut log: Diagnostics, pos: Position, cond: ExprId, yes: ExprId, no: ExprId) {
+    for truth in [true, false] {
+        check_split_bindings(trees, mut log, pos, (cond, true), (no, truth))
+        check_split_bindings(trees, mut log, pos, (cond, false), (yes, truth))
+        check_split_bindings(trees, mut log, pos, (yes, truth), (no, truth))
     }
 }

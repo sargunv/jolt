@@ -11,7 +11,18 @@ class Operands {
     return names.get(0);
   }
 
+  static int common(boolean first, String text, StringBuilder buffer) {
+    var value = first ? text : buffer;
+    return value.length();
+  }
+
+  static Comparable<?> boxed(boolean first) {
+    return first ? Boolean.TRUE : Integer.valueOf(1);
+  }
+
   static int run(boolean first) {
+    assert common(first, "word", new StringBuilder("more")) == 4;
+    assert boxed(first) != null;
     int n;
     int value = first ? n = 2 : (n = 3);
     int[] a = {value, n};
