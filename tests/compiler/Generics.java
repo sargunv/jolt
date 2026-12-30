@@ -125,7 +125,15 @@ class Producers {
     return b.get();
   }
 
+  static <T> T first(java.util.function.Function<String, Iterable<T>> source) {
+    return source.apply("abc").iterator().next();
+  }
+
   static Object run() {
+    assert first(s -> {
+      String word = s.repeat(2);
+      return () -> List.of(word).iterator();
+    }).length() == 6;
     java.util.function.Supplier<List<String>> empty = factory("empty", () -> new java.util.ArrayList<>(2));
     java.util.function.Supplier<List<Integer>> list = factory(1, () -> { return java.util.Collections.emptyList(); });
     assert empty.get().add("ok") && list.get().isEmpty();

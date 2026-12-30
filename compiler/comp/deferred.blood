@@ -286,6 +286,7 @@ priv fn complete_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, m
 // Retain its lexical scope until the other returns have supplied bounds.
 priv struct DeferredReturn {
     priv id: ExprId
+    priv result: Type = ERROR
     priv locals: Map<Name, Local>
     priv slot: u16
 }
@@ -332,9 +333,43 @@ priv fn complete_returns(mut symbols: Symbols, mut path: classpath.ClassPath, mu
     for pending in move returns {
         env.locals = move pending.locals
         env.slot = pending.slot
+        // JLS 18.2.1. A returned lambda with proper inputs contributes
+        // constraints from its own results to the enclosing invocation.
+        // Retain its scope until the descriptor is instantiated.
+        let expr = expression(trees, pending.id)
+        if target == ERROR && formal != ERROR && expr.kind is .Lambda(index) &&
+            function_descriptor(mut symbols, mut path, formal)? is .Found(sam) &&
+            sam.ty.params.len() == trees.lambdas[index.to_u64()].params.len() &&
+            sam.ty.params.all({ ty => proper(symbols.types, context, ty) }) && !proper(symbols.types, context, sam.ty.result) {
+            let fallback = if function_descriptor(mut symbols, mut path, provisional)? is .Found(desc) { desc.ty.result } else { ERROR }
+            let checked = check_lambda_body(mut symbols, mut path, mut trees, mut log, mut env, index, expr.pos, sam.ty.params, ERROR, sam.ty.result, params, fallback)?
+            trees.checked_lambdas.insert(index, move checked)
+            env.pending_returns.push(DeferredReturn { id: pending.id, result: sam.ty.result, locals: std.mem.replace(mut env.locals, Map.new()), slot: pending.slot })
+            continue
+        }
         let required = if target == ERROR && functional_argument(trees, pending.id) { provisional } else { target }
         let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, pending.id, .Value, required)?
         env.returns.push(pending.id)
+    }
+}
+
+priv fn constrain_returns(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, checked: CheckedLambda,
+    formal: Type, bindings: Bindings, mut context: InferenceContext, mut next: Vec<Deferred>, mut adopted: Vec<ExprId>)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    for id in checked.returns {
+        let value = expression(trees, id).ty
+        if trees.partial_calls.get_view(id) is .Some(kind) {
+            constrain_value(mut context, mut symbols, mut path, formal, value, kind)?
+            propagate_calls(mut symbols, mut path, trees, id, kind, mut context, mut next, mut adopted)?
+        } else {
+            let ty = substitute(mut symbols.types, bindings, value)
+            constrain_argument(mut context, mut symbols, mut path, formal, ty)?
+        }
+    }
+    for nested in checked.nested {
+        if expression(trees, nested.id).kind is .Lambda(index) && trees.checked_lambdas.get_view(index) is .Some(child) {
+            constrain_returns(mut symbols, mut path, trees, child, nested.result, bindings, mut context, mut next, mut adopted)?
+        }
     }
 }
 
@@ -475,16 +510,7 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
                 let ty = substitute(mut symbols.types, bindings, value)
                 constrain_argument(mut context, mut symbols, mut path, item.formal, ty)?
             } else if expression(trees, item.arg).kind is .Lambda(index) && trees.checked_lambdas.get_view(index) is .Some(checked) {
-                for id in checked.returns {
-                    let value = expression(trees, id).ty
-                    if trees.partial_calls.get_view(id) is .Some(kind) {
-                        constrain_value(mut context, mut symbols, mut path, item.formal, value, kind)?
-                        propagate_calls(mut symbols, mut path, trees, id, kind, mut context, mut next, mut adopted)?
-                    } else {
-                        let ty = substitute(mut symbols.types, bindings, value)
-                        constrain_argument(mut context, mut symbols, mut path, item.formal, ty)?
-                    }
-                }
+                constrain_returns(mut symbols, mut path, trees, checked, item.formal, bindings, mut context, mut next, mut adopted)?
             }
         }
         if !progress {

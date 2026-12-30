@@ -78,6 +78,7 @@ namespace jolt_compiler
 // body. Keep the result expressions for conversion after inference.
 // Captures and checked exceptions belong to that same visit.
 priv struct CheckedLambda {
+    priv nested: Vec<DeferredReturn> = []
     priv unchecked_result: bool = false
     priv non_statement: Option<Position> = .None
     priv pending_calls: Vec<u64> = []
@@ -162,7 +163,7 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
     if !env.pending_returns.is_empty() {
         complete_returns(mut symbols, mut path, mut trees, mut log, mut env, formal, variables, provisional)?
     }
-    let checked = CheckedLambda { unchecked_result: env.unchecked_result, non_statement, params: move params, returns: move env.returns, body, thrown: move env.thrown,
+    let checked = CheckedLambda { unchecked_result: env.unchecked_result, non_statement, params: move params, returns: move env.returns, nested: move env.pending_returns, body, thrown: move env.thrown,
         free: move env.free, pending_calls: move env.pending_calls, instance: env.uses_this, problems: move env.rejected }
     leave_capture_scope(mut symbols.nests, mut enclosing)
     checked
@@ -172,7 +173,7 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
 // locals, or throw a checked exception. Finish it in the lambda scope.
 priv fn commit_returns(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
     mut enclosing: Env, mut checked: CheckedLambda, pos: Position, result: Type) needs { std.sys.Fs } fails { classpath.Error } {
-    if !checked.returns.any({ id => trees.partial_calls.contains(id) }) { return }
+    if checked.nested.is_empty() && !checked.returns.any({ id => trees.partial_calls.contains(id) }) { return }
     enter_capture_scope(mut symbols.nests, mut enclosing)
     let env = lambda_env(enclosing, result)
     env.scope_offset = pos.offset
@@ -180,6 +181,13 @@ priv fn commit_returns(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     env.free = std.mem.replace(mut checked.free, Map.new())
     env.pending_calls = std.mem.take(mut checked.pending_calls)
     env.thrown = std.mem.take(mut checked.thrown)
+    let nested = std.mem.take(mut checked.nested)
+    for pending in move nested {
+        env.locals = move pending.locals
+        env.slot = pending.slot
+        let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, pending.id, .Value, result)?
+        checked.returns.push(pending.id)
+    }
     for id in checked.returns {
         let .Some(kind) = trees.partial_calls.remove(id) else { continue }
         if commit_argument(mut symbols, mut path, mut trees, mut log, mut env, id, kind, result)? is .Some((value, _)) {
