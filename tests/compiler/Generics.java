@@ -435,6 +435,9 @@ class NestedTarget {
   static void run(Object input) {
     var text = identity(identity(map(s -> s.trim())));
     assert text.length() == 3;
+    List<? extends List<? extends Number>> rows = List.of(List.of(42));
+    var first = rows.stream().map(List::getFirst).findFirst().get();
+    assert first.intValue() == 42;
     var words = identity(array(map(s -> s.trim()), map(s -> s.substring(1))));
     assert words.getClass() == String[].class && words[1].equals("bc");
     assert apply(map(s -> s.length()), n -> n.intValue()) == 3;

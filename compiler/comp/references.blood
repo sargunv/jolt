@@ -70,7 +70,55 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Resolve.java, comp/LambdaToMethod.java, comp/Attr.java, comp/ArgumentAttr.java
+// /*
+//  * Copyright (c) 2015, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2003, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Resolve.java, comp/LambdaToMethod.java, comp/Attr.java, comp/ArgumentAttr.java, comp/InferenceContext.java, code/Types.java
 
 namespace jolt_compiler
 
@@ -162,7 +210,7 @@ priv fn reference_search(mut symbols: Symbols, mut path: classpath.ClassPath, tr
 // A type-qualified reference may be a static call or an unbound
 // instance call. Only the latter consumes the first function parameter
 // as a receiver. A bound receiver is evaluated at the capture site.
-priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, caller: Name, mut call: CallSite, name: Name, params: [Type], bound: bool)
+priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, caller: Name, mut call: CallSite, name: Name, params: [Type], bound: bool)
     -> ReferenceResolution needs { std.sys.Fs } fails { classpath.Error } {
     let site = call.receiver
     let constructor = symbols.names.text(name) == "<init>"
@@ -194,7 +242,17 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, tr
             let variables = applied_parameters(symbols, owner)
             if site.form == 0 && variables.start != variables.end {
                 let receiver = as_super(mut symbols, mut path, params[0], owner)?
-                call.receiver = capture_type(mut symbols, mut path, receiver)?
+                // Deferred attribution and final checking visit the same
+                // reference. A second capture would give its result a
+                // different identity, even for the same projected site.
+                if call.tree is .Some(id) && trees.reference_captures.lookup(id) is .Some((original, captured)) && original == receiver {
+                    call.receiver = captured
+                } else {
+                    call.receiver = capture_type(mut symbols, mut path, receiver)?
+                    if call.receiver != receiver && call.tree is .Some(id) {
+                        trees.reference_captures.insert(id, (receiver, call.receiver))
+                    }
+                }
             }
             indirect = reference_search(mut symbols, mut path, trees, caller, ids, call, params[1..params.len()], mut failed)?
         }
@@ -288,7 +346,7 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             }
         }
     }
-    let resolution = reference_method(mut symbols, mut path, trees, env.owner, mut call, name, function_type.params, bound)?
+    let resolution = reference_method(mut symbols, mut path, mut trees, env.owner, mut call, name, function_type.params, bound)?
     let .Found(selected) = resolution else {
         let kind = if constructor { "kindname.constructor" } else { "kindname.method" }
         let detail = if resolution is .Inapplicable(lookup) && site.base is .Class(owner) {
