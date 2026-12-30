@@ -18,3 +18,11 @@ class Iteration {
     return total;
   }
 }
+
+class LoopBindings {
+  static String read(Object input, int n) {
+    while (n > 0 && false) { if (n-- > 0) break; }
+    for (int i = 0; !(input instanceof String text); i++) input = "value";
+    return text;
+  }
+}

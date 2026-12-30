@@ -127,7 +127,7 @@ priv struct Statement {
 }
 
 @derive(Copy)
-priv enum LoopKind { While, For, Do(Position) }
+priv enum LoopKind { While, For(Block), Do(Position) }
 
 @derive(Copy)
 priv enum StatementKind {

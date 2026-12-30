@@ -556,8 +556,7 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
                 return abrupt
             }
             let otherwise: Vec<u64> = []
-            let entry = branch_if(mut code, mut pool, mut names, trees, cond, false, mut otherwise)?
-            let then_abrupt = emit_block(mut code, mut pool, mut names, trees, result, yes)?
+            let (entry, then_abrupt) = guarded_body(mut code, mut pool, mut names, trees, result, yes, .Some(cond), mut otherwise)?
             let done: Vec<u64> = []
             if !then_abrupt && no.start != no.limit { done = forward(mut code)? }
             let then_locals: Vec<Type> = if entry.is_empty() { [] } else {
@@ -592,6 +591,9 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
         .Try(index) => abrupt = emit_try(mut code, mut pool, mut names, trees, index, result)?
         .Switch(index) => abrupt = emit_switch(mut code, mut pool, mut names, trees, index, result)?.0
         .Loop(condition, block, update, kind) => {
+            let base = code.locals.len()
+            let mapping = code.mapping.changes.len()
+            if kind is .For(init) { let _ = emit_block(mut code, mut pool, mut names, trees, result, init, true)? }
             let post = kind is .Do(_)
             let levels = (code.break_level, code.continue_level)
             code.break_level = code.regions.len()
@@ -601,11 +603,9 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
             let head = code.instructions.len()
             code.pending_frame = true
             let done: Vec<u64> = []
-            let entry = if !post && condition is .Some(cond) && !(expression(trees, cond).kind is .Literal(.Integer(1))) {
-                if kind is .For { mark_line(mut code, line_number(trees, expression(trees, cond).pos)) }
-                branch_if(mut code, mut pool, mut names, trees, cond, false, mut done)?
-            } else { save_locals(code) }
-            let falls = !emit_block(mut code, mut pool, mut names, trees, result, block)?
+            if kind is .For(_) && condition is .Some(cond) { mark_line(mut code, line_number(trees, expression(trees, cond).pos)) }
+            let (entry, stops) = guarded_body(mut code, mut pool, mut names, trees, result, block, if post { .None } else { condition }, mut done)?
+            let falls = !stops
             code.break_level = levels.0
             code.continue_level = levels.1
             let next = std.mem.replace(mut code.continues, move continues)
@@ -646,6 +646,11 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
             done.append_move(move exit.jumps)
             join_here(mut code, done)
             abrupt = !post_exit && done.is_empty()
+            if code.locals.len() != base {
+                close_locals(mut code, base)?
+                code.locals.truncate(base)
+                restore_slots(mut code, mapping)
+            }
         }
         .Exec(id) => emit_discard(mut code, mut pool, mut names, trees, id)?
         .ForEach(_) => fail .Code
@@ -791,6 +796,26 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
     }
     if enumeration { order_enum_methods(mut info, decl) }
     write_class(mut names, move pool, info, nests, trees.annotations)?
+}
+
+// Gen.genStat emits a body only when its true edge is live. A
+// constant final operand of && decides that edge, but the prefix
+// must still run, with all of its ordinary short-circuit branches.
+priv fn guarded_body(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, result: Type, body: Block,
+    condition: Option<ExprId>, mut exits: Vec<u64>) -> (Vec<Type>, bool) fails { Limit, Abrupt } {
+    let entry = if condition is .Some(id) && constant_condition(trees, id) != .Some(true) {
+        if expression(trees, id).kind is .Binary(.AndAnd, left, right) && constant_condition(trees, right) is .Some(value) {
+            let skip = branch_if(mut code, mut pool, mut names, trees, left, false, mut exits)?
+            if !value {
+                merge_locals(mut code, skip)
+                exits.append_move(forward(mut code)?)
+                return (save_locals(code), true)
+            }
+            move skip
+        } else { branch_if(mut code, mut pool, mut names, trees, id, false, mut exits)? }
+    } else { save_locals(code) }
+    let stops = emit_block(mut code, mut pool, mut names, trees, result, body)?
+    (move entry, stops)
 }
 
 // Leave conditions as branches until the context needs a boolean value.

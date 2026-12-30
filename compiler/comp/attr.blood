@@ -1045,6 +1045,11 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 let start = env.patterns.len()
                 let saved = env.slot
                 let locals = env.locals.len()
+                // A basic for owns its initializer declarations. Bindings
+                // proved by a false condition belong to the outer scope.
+                if kind is .For(init) {
+                    let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, init, true)?
+                }
                 if condition is .Some(cond) {
                     env.collecting = true
                     attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
@@ -1056,8 +1061,8 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 } else { abrupt = true }
                 let exits = attr_loop_body(mut symbols, mut path, mut trees, mut log, mut env, block, update)?
                 abrupt = !exits.breaks && (abrupt || post && !exits.reaches_test)
+                end_scope(mut env, saved, locals)
                 if condition is .Some(cond) {
-                    leave_locals(mut env, locals)
                     if !exits.breaks && !crossed_label(env, labels) { preserve_patterns(mut env, mut trees, cond, false) }
                     finish_patterns(mut env, mut trees, start, saved, cond, true)
                 }

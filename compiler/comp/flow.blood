@@ -376,8 +376,9 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
                 let steps = f.exits.continues.len()
                 let outer = f.loop_base
                 let writes = f.loop_writes.len()
-                f.loop_base = f.variables.len()
                 let keep = if cond is .Some(id) { f.bind_patterns(id) } else { f.variables.len() }
+                if kind is .For(init) { let _ = f.block(mut log, init, true) }
+                f.loop_base = f.variables.len()
                 let entry = if !post && cond is .Some(id) { f.condition(mut log, id) } else { f.state.clone() }
                 let falls = !f.block(mut log, inner)
                 let reaches = join_exits(mut f.state, mut f.exits.continues, steps, falls)

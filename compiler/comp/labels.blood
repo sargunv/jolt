@@ -55,8 +55,7 @@ priv fn check_jump(mut env: Env, mut log: Diagnostics, names: Names, pos: Positi
     log.error(pos, "undef.label", "undefined label: $text", text.to_owned())
 }
 
-// A lowered for statement has a block for its initializer. A continue
-// targets the loop at its end, skipping the initializer.
+// The enhanced for loop is lowered inside a synthetic block.
 priv fn label_loop(mut trees: Trees, body: Block, name: Name) {
     if body.start == body.limit { return }
     let target = trees.statements[body.start.to_u64()]

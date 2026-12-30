@@ -817,21 +817,23 @@ priv fn Parser.statement(p: Parser, mut ctx: Context, mut items: Vec<Statement>,
                 return
             }
             if t.kind(form) != .BasicForStatement { p.unsupported(mut ctx.log, form); return }
-            // The initializer's variables are in scope through the update.
-            let scope: Vec<Statement> = []
+            let setup: Vec<Statement> = []
             let init = t.child(t.child(form, .Initializer), .Value)
-            if init != .Empty { p.statement(mut ctx, mut scope, init) }
-            p.statement(mut ctx, mut scope, form)
-            .Block(finish_block(mut ctx.trees, move scope, pos, pos))
+            if init != .Empty { p.statement(mut ctx, mut setup, init) }
+            let before = finish_block(mut ctx.trees, move setup, pos, pos)
+            let condition = t.child(form, .Condition)
+            let cond: Option<ExprId> = if condition == .Empty { .None } else { .Some(p.expr(mut ctx, condition)) }
+            let update = p.block(mut ctx, t.child(t.child(form, .Update), .Expressions))
+            let body = p.block(mut ctx, t.child(form, .Body))
+            .Loop(cond, body, update, .For(before))
         }
-        .DoStatement | .WhileStatement | .BasicForStatement => {
+        .DoStatement | .WhileStatement => {
             let condition = t.child(node, .Condition)
             let cond: Option<ExprId> = if condition == .Empty { .None } else { .Some(p.expr(mut ctx, condition)) }
             let body = p.block(mut ctx, t.child(node, .Body))
             let update = p.block(mut ctx, t.child(t.child(node, .Update), .Expressions))
             let kind: LoopKind = match t.kind(node) {
                 .DoStatement => .Do(p.position(t.child(node, .WhileKeyword)))
-                .BasicForStatement => .For
                 _ => .While
             }
             .Loop(cond, body, update, kind)
