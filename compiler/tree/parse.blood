@@ -1783,7 +1783,15 @@ priv fn Parser.annotation_value(p: Parser, mut ctx: Context, element: jolt.Eleme
             }
             .Array(p.position(item), move items)
         }
-        _ => .Expression(p.expr(mut ctx, item))
+        _ => {
+            let id = p.expr(mut ctx, item)
+            let expr = expression(ctx.trees, id)
+            let at = if t.kind(item) == .ArrayCreationExpression { p.type_position(t.child(item, .Type)) }
+                else if t.kind(item) == .ParenthesizedExpression { p.position(item) }
+                else if expr.kind is .Call(_, _, _, open) { Position { file: expr.pos.file, offset: open } }
+                else { expr.pos }
+            .Expression(id, at)
+        }
     }
     let id = ctx.trees.annotations.values.len().to_u32()
     ctx.trees.annotations.values.push(move value)

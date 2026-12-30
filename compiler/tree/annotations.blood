@@ -71,10 +71,10 @@ priv struct AnnotationPair {
 }
 
 priv enum ElementValue {
-    Expression(ExprId)
+    Expression(ExprId, Position)
     Literal(u8, Constant)
     Class(Name)
-    Enum(Name, Name)
+    Enum(Name, Name, Position)
     Nested(u32)
     Array(Position, Vec<u32>)
 }

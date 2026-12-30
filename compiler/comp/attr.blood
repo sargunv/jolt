@@ -162,13 +162,8 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     }
     match expr.kind {
         .ClassLiteral(ty) => {
-            let before = log.errors
-            let target = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, ty, expression_start(expr))?
-            if target == ERROR || log.errors != before { return ERROR }
-            if type_variable(symbols.types, target).is_some() {
-                log.error(expr.pos, "type.var.cant.be.deref", "cannot select from a type variable")
-                return ERROR
-            }
+            let target = resolve_class_literal(mut symbols, mut path, mut log, env, expr, ty)?
+            if target == ERROR { return ERROR }
             let (ty, arg) = class_literal_type(mut symbols, target)
             expr.ty = ty
             if target.rank != 0 { expr.kind = .Literal(.Class(field_descriptor(mut symbols.names, target))) }
@@ -1503,6 +1498,18 @@ priv fn infer_local(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
 
 // JLS 15.8.2. The expression type uses the boxed argument, while the
 // class constant (including an annotation value) names the original type.
+priv fn resolve_class_literal(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, env: Env, expr: Expr, ty: Type) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let before = log.errors
+    let target = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, ty, expression_start(expr))?
+    if target == ERROR || log.errors != before { return ERROR }
+    if type_variable(symbols.types, target).is_some() {
+        log.error(expr.pos, "type.var.cant.be.deref", "cannot select from a type variable")
+        return ERROR
+    }
+    target
+}
+
 priv fn class_literal_type(mut symbols: Symbols, target: Type) -> (Type, Type) {
     let class = symbols.names.intern("java/lang/Class")
     let arg = if reference(target) { target }

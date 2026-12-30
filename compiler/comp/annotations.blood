@@ -46,7 +46,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Annotate.java, comp/Check.java
+// OpenJDK 25.0.3: comp/Annotate.java, comp/Check.java, comp/MemberEnter.java
 
 namespace jolt_compiler
 
@@ -113,13 +113,13 @@ priv fn enter_annotations(mut ctx: Context, mut path: classpath.ClassPath) needs
                 let value = ctx.trees.annotations.values[ann.pairs[0].value.to_u64()]
                 match ctx.symbols.names.text(ann.name) {
                     "java/lang/annotation/Retention" => {
-                        if value is .Enum(_, name) { classes[index].retention = retention_policy(ctx.symbols.names.text(name)) }
+                        if value is .Enum(_, name, _) { classes[index].retention = retention_policy(ctx.symbols.names.text(name)) }
                     }
                     "java/lang/annotation/Target" => {
                         if value is .Array(_, ids) {
                             let targets = 0u16
                             for id in ids {
-                                if ctx.trees.annotations.values[id.to_u64()] is .Enum(_, name) {
+                                if ctx.trees.annotations.values[id.to_u64()] is .Enum(_, name, _) {
                                     targets |= element_target(ctx.symbols.names.text(name))
                                 }
                             }
@@ -288,39 +288,47 @@ priv fn check_annotations(mut symbols: Symbols, mut path: classpath.ClassPath, m
 }
 
 priv fn check_annotation(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut env: Env, id: u32) needs { std.sys.Fs } fails { classpath.Error } {
+    mut env: Env, id: u32, expected: Type = ERROR) needs { std.sys.Fs } fails { classpath.Error } {
     let index = id.to_u64()
-    let pos = trees.annotations.entries[index].pos
+    let ann = trees.annotations.entries[index]
+    let pos = ann.pos
+    let at = Position { file: pos.file, offset: ann.name_offset ?? pos.offset }
     resolve_annotation(mut symbols, mut path, mut log, env.owner, env.package, mut trees.annotations.entries[index])?
     let name = trees.annotations.entries[index].name
     let .Some(owner) = symbols.classes.index_of_opt(name) else { return }
+    if expected != ERROR && expected.base != .Class(name) {
+        report_conversion(mut log, symbols, ConversionFailure { pos: at, source: Type { base: .Class(name) }, target: expected })
+    }
     let text = class_text(symbols, name)
     if symbols.classes.values_view()[owner].flags & ANNOTATION == 0 {
         log.error(pos, "not.annotation.type", "$text is not an annotation type", move text)
         return
     }
+    let elements: Map<Name, Type> = Map.new()
+    for method in symbols.classes.values_view()[owner].methods {
+        if method.params.is_empty() && method.flags & SYNTHETIC == 0 { elements.insert(method.name, method.result) }
+    }
     let seen: Set<Name> = Set.new()
     for i in 0..trees.annotations.entries[index].pairs.len() {
         let pair = trees.annotations.entries[index].pairs[i]
-        if !seen.insert(pair.name) {
-            let key = symbols.names.text(pair.name)
-            log.error(pair.pos, "duplicate.annotation.member.value", "duplicate value of $key in $text", "$key, $text")
-            continue
-        }
-        let result = for method in symbols.classes.values_view()[owner].methods {
-            if method.name == pair.name { break method.result }
-        } else { ERROR }
-        if result == ERROR {
+        let .Some(result) = elements.lookup(pair.name) else {
             let key = symbols.names.text(pair.name)
             log.error(pair.pos, "cant.resolve.location.args", "cannot find annotation element $key()",
                 "kindname.method, $key, , , (compiler.misc.location: kindname.annotation, $text, null)")
             continue
         }
+        if result == ERROR { continue }
         check_element(mut symbols, mut path, mut trees, mut log, mut env, pair.value, result)?
+        if !seen.insert(pair.name) {
+            let key = symbols.names.text(pair.name)
+            trees.annotations.validation.push(Diagnostic { severity: .Error, position: .Some(pair.pos),
+                key: "compiler.err.duplicate.annotation.member.value", message: "duplicate value of $key in $text", arguments: "$key, $text" })
+        }
     }
     let missing: Vec<str> = []
     for method in symbols.classes.values_view()[owner].methods {
-        if !method.has_default && method.flags & ABSTRACT != 0 && !seen.contains(method.name) {
+        if !method.has_default && method.flags & ABSTRACT != 0 && method.result != ERROR &&
+            elements.contains(method.name) && !seen.contains(method.name) {
             missing.push(symbols.names.text(method.name).to_owned())
         }
     }
@@ -329,6 +337,20 @@ priv fn check_annotation(mut symbols: Symbols, mut path: classpath.ClassPath, mu
         let list = std.text.join(missing, ",")
         trees.annotations.validation.push(Diagnostic { severity: .Error, position: .Some(pos), key: "compiler.err.$key",
             message: "missing value for $list in annotation $text", arguments: "$text, $list" })
+    } else if symbols.names.text(name) == "java/lang/annotation/Target" && trees.annotations.entries[index].pairs.len() == 1 {
+        let value = trees.annotations.entries[index].pairs[0].value
+        if trees.annotations.values[value.to_u64()] is .Array(_, ids) {
+            let targets = 0u16
+            for id in ids {
+                let .Enum(_, key, at) = trees.annotations.values[id.to_u64()] else { continue }
+                let target = element_target(symbols.names.text(key))
+                if targets & target != 0 {
+                    trees.annotations.validation.push(Diagnostic { severity: .Error, position: .Some(at),
+                        key: "compiler.err.repeated.annotation.target", message: "repeated annotation target" })
+                }
+                targets |= target
+            }
+        }
     }
 }
 
@@ -337,17 +359,55 @@ priv fn finish_validation(mut log: Diagnostics, mut store: Annotations) {
     for message in move validation { log.report(move message) }
 }
 
+// MemberEnter.InitTreeVisitor admits constant expressions. Annotate
+// also admits class literals. Inspect the original tree before folding
+// can discard a conditional branch or lower a field access.
+priv fn annotation_expression(trees: Trees, root: ExprId) -> bool {
+    let pending: Vec<ExprId> = []
+    let id = root
+    loop {
+        match expression(trees, id).kind {
+            .Ident(_) | .Literal(_) | .Null | .This | .Super(_) | .ClassLiteral(_) => {}
+            .Select(child, _) | .Unary(_, child) | .Cast(_, child, _) => { id = child; continue }
+            .Binary(_, left, right) => {
+                pending.push(right)
+                id = left
+                continue
+            }
+            .Conditional(cond, a, b, _, _) => {
+                pending.push(b)
+                pending.push(a)
+                id = cond
+                continue
+            }
+            _ => return false
+        }
+        let .Some(next) = (try pending.pop()).ok() else { return true }
+        id = next
+    }
+}
+
 priv fn check_element(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
     mut env: Env, id: u32, expected: Type) needs { std.sys.Fs } fails { classpath.Error } {
     let index = id.to_u64()
+    if trees.annotations.values[index] is .Expression(expr, at) && expression(trees, expr).kind is .Array(_, _, _) {
+        if expected.rank == 0 {
+            log.error(expression(trees, expr).pos, "annotation.value.not.allowable.type", "array initializer is not allowed here")
+        }
+        log.error(at, "new.not.allowed.in.annotation", "new is not allowed in an annotation")
+        return
+    }
     if expected.rank != 0 {
         let item = component_type(expected)
         if trees.annotations.values[index] is .Array(_, ids) {
-            let children = ids.clone()
-            for child in children { check_element(mut symbols, mut path, mut trees, mut log, mut env, child, item)? }
+            for i in 0..ids.len() {
+                let .Array(_, items) = trees.annotations.values[index] else { return }
+                let child = items[i]
+                check_element(mut symbols, mut path, mut trees, mut log, mut env, child, item)?
+            }
         } else {
             let pos = match trees.annotations.values[index] {
-                .Expression(expr) => expression(trees, expr).pos
+                .Expression(_, at) => at
                 .Nested(child) => trees.annotations.entries[child.to_u64()].pos
                 _ => return
             }
@@ -358,48 +418,89 @@ priv fn check_element(mut symbols: Symbols, mut path: classpath.ClassPath, mut t
         }
         return
     }
+    let flags = if expected.base is .Class(name) && complete(mut symbols, mut path, name)? &&
+        symbols.classes.get_view(name) is .Some(class) { class.flags } else { 0u16 }
     match trees.annotations.values[index] {
-        .Expression(expr) => {
-            let tree = expression(trees, expr)
-            if tree.kind is .ClassLiteral(target) {
-                let ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, target, expression_start(tree))?
-                if ty == ERROR { return }
-                let (actual, _) = class_literal_type(mut symbols, ty)
-                if !convertible(mut symbols, mut path, actual, expected)? {
-                    report_conversion(mut log, symbols, ConversionFailure { pos: tree.pos, source: actual, target: expected })
-                }
-                trees.annotations.values[index] = .Class(field_descriptor(mut symbols.names, ty))
-                return
-            }
-            attr_init(mut symbols, mut path, mut trees, mut log, mut env, expr, expected)?
-            let value = expression(trees, expr)
-            if value.kind is .Literal(constant) {
-                let tag: u8 = match expected.base {
-                    .Boolean => 'Z'
-                    .Char => 'C'
-                    .Byte => 'B'
-                    .Short => 'S'
-                    .Long => 'J'
-                    .Float => 'F'
-                    .Double => 'D'
-                    .Class(_) => 's'
-                    _ => 'I'
-                }
-                let key: Constant = match constant {
-                    .String(name) => Constant.Utf8(name)
-                    .StringUnits(i) => .Utf8Units(i)
-                    _ => constant
-                }
-                trees.annotations.values[index] = .Literal(tag, key)
-            } else if value.kind is .Field(_, field) && field.flags & STATIC != 0 {
-                trees.annotations.values[index] = .Enum(field.descriptor, field.name)
-            } else if value.ty != ERROR {
-                log.error(tree.pos, "attribute.value.must.be.constant", "annotation value must be a constant expression")
-            }
+        .Expression(expr, pos) => {
+            check_element_expression(mut symbols, mut path, mut trees, mut log, mut env, index, expr, pos, expected, flags)?
         }
-        .Nested(child) => check_annotation(mut symbols, mut path, mut trees, mut log, mut env, child)?
+        .Nested(child) => {
+            if flags & ANNOTATION == 0 {
+                let ty = type_text(symbols, expected)
+                log.error(trees.annotations.entries[child.to_u64()].pos, "annotation.not.valid.for.type", "annotation is not valid for $ty", move ty)
+            }
+            let target = if flags & ANNOTATION != 0 { expected } else { ERROR }
+            check_annotation(mut symbols, mut path, mut trees, mut log, mut env, child, target)?
+        }
         .Array(pos, _) => log.error(pos, "annotation.value.not.allowable.type", "array initializer is not allowed here")
         _ => {}
+    }
+}
+
+priv fn check_element_expression(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees,
+    mut log: Diagnostics, mut env: Env, index: u64, expr: ExprId, pos: Position, expected: Type, flags: u16)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let tree = expression(trees, expr)
+    if flags & ANNOTATION != 0 {
+        log.error(pos, "annotation.value.must.be.annotation", "annotation value must be an annotation")
+        return
+    }
+    if !annotation_expression(trees, expr) {
+        log.error(pos, "expression.not.allowable.as.annotation.value", "expression is not allowed as an annotation value")
+        return
+    }
+    let class_literal = expected.base is .Class(owner) && symbols.names.text(owner) == "java/lang/Class"
+    if tree.kind is .ClassLiteral(target) && !trees.parenthesized.contains(expr) {
+        let ty = resolve_class_literal(mut symbols, mut path, mut log, env, tree, target)?
+        if ty == ERROR { return }
+        let (actual, _) = class_literal_type(mut symbols, ty)
+        if !convertible(mut symbols, mut path, actual, expected)? {
+            report_conversion(mut log, symbols, ConversionFailure { pos, source: actual, target: expected })
+        }
+        trees.annotations.values[index] = .Class(field_descriptor(mut symbols.names, ty))
+        return
+    }
+    let before = log.errors
+    attr_init(mut symbols, mut path, mut trees, mut log, mut env, expr, expected)?
+    let value = expression(trees, expr)
+    if log.errors != before || value.ty == ERROR { return }
+    if class_literal {
+        log.error(pos, "annotation.value.must.be.class.literal", "annotation value must be a class literal")
+        return
+    }
+    if flags & ENUM != 0 {
+        if value.kind is .Field(_, field) && field.flags & ENUM != 0 &&
+            (tree.kind is .Ident(_) || tree.kind is .Select(receiver, _) && expression(trees, receiver).kind is .Type(_)) {
+            trees.annotations.values[index] = .Enum(field.descriptor, field.name, pos)
+        } else {
+            log.error(pos, "enum.annotation.must.be.enum.constant", "annotation value must be an enum constant")
+        }
+        return
+    }
+    if !constant_type(symbols.names, expected) {
+        log.error(pos, "annotation.value.not.allowable.type", "invalid annotation element type")
+        return
+    }
+    if value.kind is .Literal(constant) {
+        let tag: u8 = match expected.base {
+            .Boolean => 'Z'
+            .Char => 'C'
+            .Byte => 'B'
+            .Short => 'S'
+            .Long => 'J'
+            .Float => 'F'
+            .Double => 'D'
+            .Class(_) => 's'
+            _ => 'I'
+        }
+        let key: Constant = match constant {
+            .String(name) => Constant.Utf8(name)
+            .StringUnits(i) => .Utf8Units(i)
+            _ => constant
+        }
+        trees.annotations.values[index] = .Literal(tag, key)
+    } else {
+        log.error(pos, "attribute.value.must.be.constant", "annotation value must be a constant expression")
     }
 }
 

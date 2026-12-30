@@ -563,12 +563,12 @@ priv fn Writer.annotation(mut w: Writer, mut names: Names, store: Annotations, e
 
 priv fn Writer.element(mut w: Writer, mut names: Names, store: Annotations, id: u32) fails { Limit } {
     match store.values[id.to_u64()] {
-        .Expression(_) => fail .Code
+        .Expression(_, _) => fail .Code
         .Literal(tag, value) => {
             w.body.push_byte(tag)
             w.constant(names, value)?
         }
-        .Enum(descriptor, name) => {
+        .Enum(descriptor, name, _) => {
             w.body.push_byte('e')
             w.annotation_type(names, descriptor)?
             w.constant(names, .Utf8(name))?
