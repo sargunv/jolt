@@ -14,6 +14,8 @@ pub struct CompileArgs {
     pub java_home: Option<str>
     /// Print javac diagnostic keys and counts
     pub draw_diagnostics: bool
+    /// UTF-8 file of additional source paths, one per line, relative to the working directory
+    pub source_list: Option<str>
     /// Java source files to compile together
     @cli.Command(positional: true)
     pub files: Vec<str>
@@ -71,8 +73,21 @@ priv fn print_diagnostics(result: jolt_compiler.Compilation, sources: [jolt_comp
     for d in result.diagnostics.notes { std.sys.Stdio.eprintln("note: ${d.message}") }
 }
 
-priv fn compile_sources(cwd: str, options: CompileArgs) -> u8
+priv fn read_input(cwd: str, file: str) -> str needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.read_text(absolute(cwd, file)) catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "$file: ${kind.message()}" }
+        Malformed { .. } => fail Problem { message: "$file: expected UTF-8 input" }
+    }
+}
+
+priv fn compile_sources(cwd: str, move options: CompileArgs) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Problem, std.sys.IoError } {
+    if options.source_list is .Some(list) {
+        let text = read_input(cwd, list)?
+        for line in move text.lines() {
+            if !line.is_empty() { options.files.push(move line) }
+        }
+    }
     if options.files.is_empty() { fail Problem { message: "expected at least one Java source file" } }
     let home = options.java_home ?? (std.sys.Env.var("JAVA_HOME") ?? "")
     if home.is_empty() { fail Problem { message: "set JAVA_HOME or pass --java-home pointing to JDK 25" } }
@@ -85,12 +100,9 @@ priv fn compile_sources(cwd: str, options: CompileArgs) -> u8
     }
     defer classpath.ClassPath.close(move path)
     let sources: Vec<jolt_compiler.Source> = []
-    for file in options.files {
-        let text = std.sys.Fs.read_text(absolute(cwd, file)) catch {
-            std.sys.IoError { kind, .. } => fail Problem { message: "$file: ${kind.message()}" }
-            Malformed { .. } => fail Problem { message: "$file: expected UTF-8 source" }
-        }
-        sources.push(jolt_compiler.Source { path: file.clone(), text: move text })
+    for file in move options.files {
+        let text = read_input(cwd, file)?
+        sources.push(jolt_compiler.Source { path: move file, text: move text })
     }
     let result = jolt_compiler.compile(sources, mut path) catch {
         classpath.Error { message } => fail Problem { message: move message }

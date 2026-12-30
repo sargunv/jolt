@@ -96,7 +96,13 @@ def benchmark(work, jolt, warm_jolt, case, warmups, runs):
                 times[name].append(elapsed)
             digest = fingerprint(output)
             if i == 0:
-                actual = observe(work, output, classpath, case.main)
+                actual = observe(
+                    work,
+                    output,
+                    classpath,
+                    case.main,
+                    inspect_options=case.inspect_options,
+                )
                 if expected is None:
                     expected = actual
                 if error := difference(expected, actual):

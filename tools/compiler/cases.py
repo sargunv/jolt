@@ -23,6 +23,7 @@ class Case:
     classpath: tuple[Path, ...] = ()  # pinned binary dependencies, in order
     module_path: tuple[Path, ...] = ()  # named dependencies for compilation
     assertions: bool = False  # run this program again with -ea
+    inspect_options: tuple[str, ...] = ()
 
 
 def program(name, body, members="", *, dependency=None, assertions=False):
@@ -2282,10 +2283,24 @@ def library(pattern):
             modular = any(
                 Path(file).name == "module-info.java" for file in sources
             )
+            # Keep the installed jdk.compiler out of Inspect's parent loader.
+            # Its replacement needs the same dependencies and access to the
+            # base class of AnnotationProxyMaker's exception proxies.
+            inspect_options = ()
+            if name == "jdk-compiler":
+                inspect_options = (
+                    "--limit-modules",
+                    "java.compiler,jdk.internal.opt,jdk.zipfs",
+                    "--add-modules",
+                    "jdk.internal.opt,jdk.zipfs",
+                    "--add-exports",
+                    "java.base/sun.reflect.annotation=ALL-UNNAMED",
+                )
             yield Case(
                 name,
                 sources,
                 None,
                 classpath=() if modular else dependencies,
                 module_path=dependencies if modular else (),
+                inspect_options=inspect_options,
             )

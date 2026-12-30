@@ -98,15 +98,29 @@ def write_sources(root, sources):
 
 def compile_command(jolt, output, classpath, files, module_path=""):
     compiler = [jolt, "compile"] if jolt else JAVAC
-    return [
+    options = [
         *compiler,
         "-d",
         output,
         "--class-path" if not jolt else "--classpath",
         classpath,
         *(["--module-path", module_path] if module_path else []),
-        *files,
     ]
+    command = [*options, *files]
+    # CreateProcess limits the whole command line to 32,767 UTF-16 units.
+    # Leave room for flags added by callers. Preserve the order of the batch.
+    if (
+        os.name == "nt"
+        and len(subprocess.list2cmdline(command).encode("utf-16-le")) > 60000
+    ):
+        manifest = output.with_name(output.name + ".sources")
+        paths = [Path(file).as_posix() for file in command[len(options) :]]
+        lines = paths if jolt else [f'"{path}"' for path in paths]
+        manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        if jolt:
+            return [*options, "--source-list", manifest]
+        return [*options, f"@{manifest}"]
+    return command
 
 
 def class_paths(output):
@@ -164,6 +178,7 @@ def observe(
     client_compiler=None,
     *,
     assertions=False,
+    inspect_options=(),
 ):
     """Verify every class, then compare API and exact observable output."""
     cp = os.pathsep.join(map(str, [output, classpath]))
@@ -171,7 +186,14 @@ def observe(
     # Give the verifier its own loader. The output can itself contain an
     # Inspect.class, and must never resolve a missing dependency from work.
     api = run(
-        [*java, work, "Inspect", output, *str(classpath).split(os.pathsep)]
+        [
+            *java,
+            work,
+            *inspect_options,
+            "Inspect",
+            output,
+            *str(classpath).split(os.pathsep),
+        ]
     )
     if main is None:
         return {"api": api.stdout}
@@ -308,6 +330,7 @@ def compare(case: Case, root, work, jolt):
         case.main,
         case.client,
         assertions=case.assertions,
+        inspect_options=case.inspect_options,
     )
     actual = observe(
         work,
@@ -316,6 +339,7 @@ def compare(case: Case, root, work, jolt):
         case.main,
         case.client,
         assertions=case.assertions,
+        inspect_options=case.inspect_options,
     )
     if mismatch := difference(expected, actual):
         return "mismatch", mismatch
