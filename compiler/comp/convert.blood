@@ -46,7 +46,31 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Check.java, comp/ConstFold.java
+// /*
+//  * Copyright (c) 2003, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Check.java, comp/ConstFold.java, code/Types.java, code/Symbol.java
 
 namespace jolt_compiler
 
@@ -357,21 +381,25 @@ priv fn operand_type(trees: Trees, id: ExprId) -> Type {
     Type { base: expr.ty.base, rank: expr.ty.rank }
 }
 
-// For a join with several common interfaces javac erases to the one
-// with the longest path to Object, breaking ties by qualified name.
+// Types.rank is the longest path to Object. TypeSymbol.precedes
+// breaks ties by qualified name when ordering a supertype closure.
 // The hierarchy is complete. A provisional zero also bounds cycles in
 // malformed declarations.
-priv fn interface_rank(symbols: Symbols, mut ranks: Map<Name, u32>, root: Name) -> u32 {
+priv fn class_rank(symbols: Symbols, mut ranks: Map<Name, u32>, root: Name) -> u32 {
+    if ranks.lookup(root) is .Some(rank) { return rank }
     let pending: Vec<(Name, bool)> = [(root, false)]
     while (try pending.pop()).ok() is .Some((name, visited)) {
         let .Some(class) = symbols.classes.get_view(name) else { continue }
         if !visited {
             if ranks.lookup(name).is_some() { continue }
             ranks.insert(name, 0)
+            if symbols.names.text(name) == "java/lang/Object" { continue }
             pending.push((name, true))
+            if class.parent is .Some(parent) { pending.push((parent, false)) }
             for base in class.interfaces { pending.push((base, false)) }
         } else {
             let depth: u32 = 1
+            if class.parent is .Some(parent) { depth += ranks.lookup(parent) ?? 0 }
             for base in class.interfaces {
                 if ranks.lookup(base) is .Some(rank) { depth = std.num.max(depth, rank + 1) }
             }
@@ -379,6 +407,13 @@ priv fn interface_rank(symbols: Symbols, mut ranks: Map<Name, u32>, root: Name) 
         }
     }
     if ranks.lookup(root) is .Some(rank) { rank } else { 0 }
+}
+
+priv fn closure_order(symbols: Symbols, ranks: Map<Name, u32>, a: Name, b: Name) -> Ordering {
+    let left = ranks.lookup(a) ?? 0
+    let right = ranks.lookup(b) ?? 0
+    if left != right { return right.cmp(left) }
+    std.text.cmp(symbols.names.text(a), symbols.names.text(b))
 }
 
 priv fn reference_join(mut symbols: Symbols, mut path: classpath.ClassPath, a: Type, b: Type) -> Type
@@ -408,7 +443,7 @@ priv fn reference_join(mut symbols: Symbols, mut path: classpath.ClassPath, a: T
         let name = class.name
         if name == object { continue }
         if class.flags & INTERFACE == 0 { best = name; break }
-        let candidate = interface_rank(symbols, mut ranks, name)
+        let candidate = class_rank(symbols, mut ranks, name)
         if candidate > depth || candidate == depth && symbols.names.text(name) < symbols.names.text(best) {
             best = name
             depth = candidate

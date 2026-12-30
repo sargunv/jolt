@@ -857,7 +857,7 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
                 method.result
             } else { site }
         } else { VOID }
-        if anonymous is .Some(child) && log.errors == 0 {
+        if anonymous is .Some(child) {
             attr_anonymous(mut symbols, mut path, mut trees, mut log, mut env, child, mut expr, method.id, implements, diamond, target is .New(_, .Some(_), _))?
             if target is .EnumConstant { expr.ty = site }
         }
@@ -1048,21 +1048,11 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         let method = decl.methods[i]
         if method.role == .Anonymous { continue }
         log.suppressed |= suppressions(symbols.names, trees.annotations, method.annotations)
-        if overrides.contracts.get_view(i) is .Some(contracts) {
-            let id = MethodId { site: decl.binary, class: class_index, index: i }
-            for member in contracts {
-                check_override(mut symbols, mut path, mut log, method.pos, id, overrides.sites[0], member.id, overrides.sites[member.level])?
-            }
-        }
-        let signature = symbols.classes.values_view()[class_index].methods[i]
         warn_strictfp(mut log, method.pos, method.flags)
-        check_deprecated_annotation(mut log, method.pos, signature.deprecation)
-        if !(method.role is .ExplicitAccessor(_)) && !overrides.methods.contains(i) {
-            check_override_annotation(mut log, symbols, decl, trees.annotations, method)
-        }
-        if overrides.deprecated.get_view(i) is .Some(inherited) {
-            for id in inherited { check_method_use(mut log, symbols, method.pos, decl.binary, id) }
-        }
+        check_deprecated_annotation(mut log, method.pos, symbols.classes.values_view()[class_index].methods[i].deprecation)
+        let method_id = MethodId { site: decl.binary, class: class_index, index: i }
+        check_method_overrides(mut symbols, mut path, mut log, decl, trees.annotations, overrides, method_id)?
+        let signature = symbols.classes.values_view()[class_index].methods[i]
         check_varargs(mut log, symbols, trees.annotations, method, signature)
         // RecordPhase binds explicit accessors and constructors. Attr
         // validates them in declaration order, along with other methods.

@@ -301,15 +301,11 @@ priv fn methods_named(mut symbols: Symbols, mut path: classpath.ClassPath, owner
     if inherited.len() > 1 {
         let ranks: Map<Name, u32> = Map.new()
         let classes = symbols.classes.values_view()
-        for id in inherited { let _ = interface_rank(symbols, mut ranks, classes[id.class].name) }
+        for id in inherited { let _ = class_rank(symbols, mut ranks, classes[id.class].name) }
         inherited.sort_by { a, b =>
             let x = classes[a.class].name
             let y = classes[b.class].name
-            let left = ranks.lookup(x) ?? 0
-            let right = ranks.lookup(y) ?? 0
-            if x == y { a.index.cmp(b.index) }
-            else if left != right { right.cmp(left) }
-            else { std.text.cmp(symbols.names.text(x), symbols.names.text(y)) }
+            if x == y { a.index.cmp(b.index) } else { closure_order(symbols, ranks, x, y) }
         }
     }
     for id in inherited { result.push(id) }

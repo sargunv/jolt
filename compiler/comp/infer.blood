@@ -180,7 +180,7 @@ priv fn lub(mut symbols: Symbols, mut path: classpath.ClassPath, values: [Type],
         let .Class(name) = counts.keys_view()[i].base else { continue }
         if skip.contains(name) { continue }
         let .Some(class) = symbols.classes.get_view(name) else { continue }
-        let rank = if class.flags & INTERFACE != 0 { interface_rank(symbols, mut ranks, name) } else { std.u32.MAX }
+        let rank = if class.flags & INTERFACE != 0 { class_rank(symbols, mut ranks, name) } else { std.u32.MAX }
         let ty = as_super(mut symbols, mut path, values[0], name)?
         for j in 1..values.len() {
             if ty.form == 0 { break }
