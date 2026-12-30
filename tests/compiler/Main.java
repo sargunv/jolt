@@ -100,6 +100,7 @@ public class Main {
     assert FunctionalTarget.run() == 11;
     NestedTarget.run("capture");
     assert Control.shortCircuit(true, true) == 3;
+    assert Control.triangle(4) == 5;
     assert Control.shortCircuit(false, false) == -2;
     System.out.println(Switches.hash("Ea") + Switches.hash("FB") + Switches.hash("🚀"));
     System.out.println(Switches.nullable("yes") + Switches.nullable(null));

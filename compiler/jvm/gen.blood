@@ -46,7 +46,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: jvm/Gen.java, comp/LambdaToMethod.java, comp/Lower.java
+// OpenJDK 25.0.3: jvm/Gen.java, comp/LambdaToMethod.java, comp/Lower.java, jvm/Code.java
 
 namespace jolt_compiler
 
@@ -840,6 +840,9 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
             join_here(mut code, done)
             abrupt = !post_exit && done.is_empty()
             if code.locals.len() != base {
+                // Code.endScope pins the end of each live initializer
+                // variable before an enclosing branch can reuse the exit.
+                if code.locals[base..code.locals.len()].any({ ty => ty != ERROR }) { fix_position(mut code)? }
                 close_locals(mut code, base)?
                 code.locals.truncate(base)
                 restore_slots(mut code, mapping)

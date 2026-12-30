@@ -16,6 +16,18 @@ class Control {
     return acc;
   }
 
+  static int triangle(int n) {
+    int total = 0;
+    while (n-- > 0) {
+      if (n > 1) {
+        for (int i = 0; i < n; i++) total += i;
+        continue;
+      }
+      total += n;
+    }
+    return total;
+  }
+
   static int edges(Object input, int[] values) {
     int size;
     int total = 0;
