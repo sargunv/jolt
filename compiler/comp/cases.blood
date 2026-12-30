@@ -197,7 +197,8 @@ priv fn case_constant(mut symbols: Symbols, mut path: classpath.ClassPath, mut t
     needs { std.sys.Fs } fails { classpath.Error } {
     let label = expression(trees, id)
     if enumeration && ty.base is .Class(owner) && label.kind is .Ident(name) {
-        if find_field(mut symbols, mut path, mut log, owner, name, label.pos)? is .Some(field) && field.flags & ENUM != 0 {
+        if find_field(mut symbols, mut path, mut log, owner, name, label.pos, .Some(env.owner))? is .Some(lookup) && lookup.field.flags & ENUM != 0 {
+            let field = lookup.field
             let member = Member { owner, name, flags: field.flags, descriptor: field.descriptor }
             trees.expressions[id.index.to_u64()] = Expr { pos: label.pos, ty, kind: .Field(.None, member) }
             return .Some(.Field(owner, name, field.descriptor))

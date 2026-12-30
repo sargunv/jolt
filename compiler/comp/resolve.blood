@@ -22,7 +22,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Resolve.java
+// OpenJDK 25.0.3: comp/Resolve.java, code/Symbol.java
 
 namespace jolt_compiler
 
@@ -50,9 +50,46 @@ priv fn check_site(mut log: Diagnostics, symbols: Symbols, caller: Name, site: N
     log.error(pos, "not.def.access.class.intf.cant.access", "$member is defined in an inaccessible class or interface", "$member, $where")
 }
 
+// Symbol.isAccessibleIn (JLS 8.2). Once a superclass outside the
+// declaring package loses a member, no subclass can inherit it back.
+priv fn inherits_package_member(symbols: Symbols, site: Name, owner: Name) -> bool {
+    let current = site
+    for _ in 0..symbols.classes.len() {
+        if current == owner { return true }
+        if !accessible(symbols, current, owner, 0) { return false }
+        let .Some(class) = symbols.classes.get_view(current) else { return false }
+        let .Some(parent) = class.parent else { return false }
+        current = parent
+    }
+    false
+}
+
+// Resolve.findField checks access before combining paths. Keep an
+// inaccessible declaration for diagnostics only. A protected access
+// may require a synthetic accessor on an enclosing subclass.
+priv struct FieldLookup {
+    priv field: FieldSymbol
+    priv scope: Option<Name> = .None
+}
+
+priv fn field_scope(mut symbols: Symbols, mut path: classpath.ClassPath, caller: Option<Name>, owner: Name,
+    field: FieldSymbol, pos: Position, site: Type, direct: bool) -> Option<Name> needs { std.sys.Fs } fails { classpath.Error } {
+    if field.flags & ACCESS == 0 && !inherits_package_member(symbols, owner, field.owner) { return .None }
+    let .Some(from) = caller else {
+        if field.flags & STATIC != 0 && import_accessible(symbols, pos.file.to_u64(), field.owner, field.flags) { return .Some(owner) }
+        return .None
+    }
+    if field.flags & PRIVATE != 0 && owner != field.owner { return .None }
+    if member_accessible(symbols, from, site, field.owner, field.flags) { return .Some(from) }
+    if field.flags & PROTECTED == 0 { return .None }
+    if direct { return .Some(from) }
+    protected_scope(mut symbols, mut path, from, field.owner, owner, field.flags)?
+}
+
 // A declaration hides all fields above it on its own inheritance path.
 // Visit superclass first, then interfaces in source order, once per type.
-priv fn find_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, name: Name, pos: Position, site: Type = ERROR) -> Option<FieldSymbol>
+priv fn find_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, name: Name, pos: Position,
+    caller: Option<Name>, site: Type = ERROR, direct: bool = false) -> Option<FieldLookup>
     needs { std.sys.Fs } fails { classpath.Error } {
     let pending: Vec<Name> = []
     if compound_bounds(symbols.types, site) is .Some(bounds) {
@@ -62,34 +99,36 @@ priv fn find_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
     } else { pending.push(owner) }
     let seen: Set<Name> = Set.new()
     let hidden: Option<FieldSymbol> = .None
-    let found: Option<FieldSymbol> = .None
+    let found: Option<FieldLookup> = .None
     while (try pending.pop()).ok() is .Some(current) {
         if !seen.insert(current) || !complete(mut symbols, mut path, current)? { continue }
         let .Some(symbol) = symbols.classes.get_view(current) else { continue }
-        let declared = false
+        let declared: Option<FieldSymbol> = .None
         for field in symbol.fields {
-            if field.name != name { continue }
-            declared = true
-            if field.flags & PRIVATE != 0 && (owner != current || type_variable(symbols.types, site).is_some()) {
-                if owner == current { hidden = .Some(field) }
-                break
+            if field.name == name { declared = .Some(field); break }
+        }
+        if declared is .Some(value) {
+            let scope = field_scope(mut symbols, mut path, caller, owner, value, pos, site, direct)?
+            if scope.is_none() {
+                if caller.is_some() && hidden.is_none() { hidden = .Some(value) }
+                continue
             }
             if found is .Some(other) {
-                let a = class_text(symbols, other.owner)
+                let a = class_text(symbols, other.field.owner)
                 let b = class_text(symbols, current)
                 let text = symbols.names.text(name)
                 log.error(pos, "ref.ambiguous", "reference to $text is ambiguous",
                     "$text, kindname.variable, $text, $a, kindname.variable, $text, $b")
                 return found
             }
-            found = .Some(field)
-            break
+            found = .Some(FieldLookup { field: value, scope })
+            continue
         }
-        if declared { continue }
         for i in 0..symbol.interfaces.len() { pending.push(symbol.interfaces[symbol.interfaces.len() - i - 1]) }
         if symbol.parent is .Some(parent) { pending.push(parent) }
     }
-    if found.is_some() { found } else { hidden }
+    if found.is_none() && hidden is .Some(field) { return .Some(FieldLookup { field }) }
+    move found
 }
 
 priv struct Selected {

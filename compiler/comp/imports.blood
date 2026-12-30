@@ -443,12 +443,12 @@ priv fn static_imports(symbols: Symbols, file: u32, name: Name) -> Vec<Name> {
     candidates
 }
 
-priv fn imported_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, caller: Name, name: Name, pos: Position)
+priv fn imported_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, name: Name, pos: Position)
     -> Option<(Name, FieldSymbol)> needs { std.sys.Fs } fails { classpath.Error } {
     let selected: Option<(Name, FieldSymbol)> = .None
     for owner in static_imports(symbols, pos.file, name) {
-        let .Some(field) = find_field(mut symbols, mut path, mut log, owner, name, pos)? else { continue }
-        if field.flags & STATIC == 0 || !accessible(symbols, caller, owner, field.flags) { continue }
+        let .Some(lookup) = find_field(mut symbols, mut path, mut log, owner, name, pos, .None)? else { continue }
+        let field = lookup.field
         if selected is .Some((_, previous)) {
             if previous.owner == field.owner { continue }
             let text = symbols.names.text(name)

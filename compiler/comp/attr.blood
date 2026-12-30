@@ -432,6 +432,11 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             }
         }
         .Ident(name) => {
+            // An inaccessible inherited field cannot hide a local,
+            // an enclosing instance field or a static import.
+            let member: Option<FieldLookup> = if expr.ty == ERROR && env.owner != env.package && !env.locals.contains(name) {
+                find_field(mut symbols, mut path, mut log, env.owner, name, expr.pos, .Some(env.owner))?
+            } else { .None }
             if expr.ty != ERROR {
                 expr.ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, expr.ty, expr.pos)?
                 if expr.ty.rank != 0 { expr.kind = .Type(field_descriptor(mut symbols.names, expr.ty)) }
@@ -447,23 +452,28 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 }
                 expr.kind = if !write && local.value is .Some(value) { .Literal(value) } else { .Local(local.index) }
                 expr.ty = local.ty
-            } else if env.owner != env.package && find_field(mut symbols, mut path, mut log, env.owner, name, expr.pos)? is .Some(field) {
+            } else if member is .Some(lookup) && lookup.scope.is_some() {
+                let field = lookup.field
                 if field.flags & STATIC == 0 { env.uses_this = true }
                 check_field_access(mut log, symbols.names, env, field, expr.pos, write)
                 let site = if field.ty.form == 0 { Type { base: .Class(env.owner) } } else { self_type(mut symbols, env.owner) }
-                return attr_field(mut symbols, mut path, mut trees, mut log, mut env, id, usage, field, site, .None)?
+                return attr_field(mut symbols, mut path, mut trees, mut log, mut env, id, usage, lookup, site, .None)?
             } else if captured_local(mut symbols, mut trees, mut log, mut env, name, expr.pos, .Some(usage)) is .Some(value) {
                 expr = value
-            } else if outer_field(mut symbols, mut path, mut log, env.owner, name, expr.pos)? is .Some((outer, field)) {
+            } else if outer_field(mut symbols, mut path, mut log, env.owner, name, expr.pos)? is .Some((outer, lookup)) {
+                let field = lookup.field
                 let receiver: Option<ExprId> = if field.flags & STATIC != 0 { .None } else {
                     .Some(enclosing_instance(mut symbols, mut trees, mut log, mut env, outer, expr.pos, .Some(name)))
                 }
                 let site = self_type(mut symbols, outer)
-                return attr_field(mut symbols, mut path, mut trees, mut log, mut env, id, usage, field, site, receiver)?
-            } else if imported_field(mut symbols, mut path, mut log, env.owner, name, expr.pos)? is .Some((owner, field)) {
+                return attr_field(mut symbols, mut path, mut trees, mut log, mut env, id, usage, lookup, site, receiver)?
+            } else if imported_field(mut symbols, mut path, mut log, name, expr.pos)? is .Some((owner, field)) {
                 check_deprecated(mut log, symbols, expr.pos, .Some(env.owner), field.owner, field.deprecation, .Field(field.name))
                 expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, owner, field, .None, write)?
                 expr.ty = field.ty
+            } else if member is .Some(hidden) {
+                field_access_error(mut log, symbols, hidden.field, expr.pos)
+                return ERROR
             } else if usage == .Receiver && symbols.types.uses.lookup(expr.pos) is .Some(use_site) &&
                 use_site.qualifier is .Some(index) && symbols.types.variables[index.to_u64()].name == name {
                 let variable = variable_type(mut symbols.types, index)
@@ -533,7 +543,8 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 log.error(expression(trees, receiver).pos, "not.encl.class", "$text is not an enclosing class", move text)
                 return ERROR
             }
-            if find_field(mut symbols, mut path, mut log, owner, name, expr.pos, site)? is .Some(field) {
+            if find_field(mut symbols, mut path, mut log, owner, name, expr.pos, .Some(env.owner), site, expression(trees, receiver).kind is .Super(_))? is .Some(lookup) {
+                let field = lookup.field
                 check_site(mut log, symbols, env.owner, owner, field.owner, expr.pos, symbols.names.text(name))
                 if self_write && env.early && (!qualified_this || owner == env.owner) {
                     check_field_access(mut log, symbols.names, env, field, expr.pos, true, qualified_this)
@@ -542,7 +553,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     let text = symbols.names.text(name)
                     log.error(expr.pos, "non-static.cant.be.ref", "non-static field $text referenced from a static context", "kindname.variable, $text")
                 }
-                return attr_field(mut symbols, mut path, mut trees, mut log, mut env, id, usage, field, site, .Some(receiver))?
+                return attr_field(mut symbols, mut path, mut trees, mut log, mut env, id, usage, lookup, site, .Some(receiver))?
             } else {
                 missing_member(mut log, symbols.names, expr.pos, "variable", name, owner)
             }
@@ -1269,30 +1280,35 @@ priv fn get_class_result(mut types: Types, site: Type, object: Name, declared: T
     Type { base: declared.base, form }
 }
 
+priv fn field_access_error(mut log: Diagnostics, symbols: Symbols, field: FieldSymbol, pos: Position) {
+    let what = symbols.names.text(field.name)
+    let where = class_text(symbols, field.owner)
+    if field.flags & ACCESS == 0 {
+        log.error(pos, "not.def.public.cant.access", "$what is not public in $where", "$what, $where")
+    } else {
+        let modifier = modifiers_text(field.flags & ACCESS)
+        log.error(pos, "report.access", "$what has $modifier access in $where", "$what, $modifier, $where")
+    }
+}
+
 // The expression retains the declared storage type for writes. The
 // caller checks the assigned value against the type viewed at the site.
 priv fn attr_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut env: Env, id: ExprId, usage: Use, field: FieldSymbol, site: Type, receiver: Option<ExprId>) -> Type
+    mut env: Env, id: ExprId, usage: Use, lookup: FieldLookup, site: Type, receiver: Option<ExprId>) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     let .Class(owner) = site.base else { return ERROR }
     let expr = expression(trees, id)
     let pos = expr.pos
     let writing = usage is .Store | .Update
     let access: Option<AccessSite> = .None
-    let direct = receiver is .Some(value) && expression(trees, value).kind is .Super(_)
+    let field = lookup.field
     if receiver is .Some(value) && expression(trees, value).kind is .Super(.Some(outer)) {
         access = .Some(access_site(mut symbols.nests, outer, true))
     }
-    if !member_accessible(symbols, env.owner, site, field.owner, field.flags) && !(direct && field.flags & PROTECTED != 0) {
-        if field.flags & PROTECTED != 0 &&
-            protected_scope(mut symbols, mut path, env.owner, field.owner, owner, field.flags)? is .Some(scope) {
-            if scope != env.owner { access = .Some(access_site(mut symbols.nests, scope, false)) }
-        } else {
-            let what = symbols.names.text(field.name)
-            let modifier = modifiers_text(field.flags & ACCESS)
-            let where = class_text(symbols, field.owner)
-            log.error(pos, "report.access", "$what has $modifier access in $where", "$what, $modifier, $where")
-        }
+    if lookup.scope is .Some(scope) {
+        if scope != env.owner { access = .Some(access_site(mut symbols.nests, scope, false)) }
+    } else {
+        field_access_error(mut log, symbols, field, pos)
     }
     check_deprecated(mut log, symbols, pos, .Some(env.owner), field.owner, field.deprecation, .Field(field.name))
     // TransTypes.visitSelect uses the declaring class for a compound

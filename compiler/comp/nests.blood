@@ -82,12 +82,12 @@ priv fn enclosing_type(nests: Nests, name: Name) -> Option<Name> {
     .None
 }
 
-priv fn outer_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, name: Name, pos: Position) -> Option<(Name, FieldSymbol)>
+priv fn outer_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, name: Name, pos: Position) -> Option<(Name, FieldLookup)>
     needs { std.sys.Fs } fails { classpath.Error } {
     let scope = owner
     while symbols.nests.inner.lookup(scope) is .Some(inner) {
         scope = inner.owner
-        if find_field(mut symbols, mut path, mut log, scope, name, pos)? is .Some(field) { return .Some((scope, field)) }
+        if find_field(mut symbols, mut path, mut log, scope, name, pos, .Some(owner))? is .Some(lookup) && lookup.scope.is_some() { return .Some((scope, lookup)) }
     }
     .None
 }
