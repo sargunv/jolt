@@ -455,14 +455,12 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
                         duplicate_member(mut log, symbols, decl, first, "method", "$name()")
                     } else { duplicate_member(mut log, symbols, decl, var.pos, "variable", name) }
                 } else { variables.insert(var.name, decl.fields[i].start) }
-                let lazy = false
-                if flags & FINAL != 0 && constant_type(symbols.names, ty) && decl.fields[i].init is .Some(expr) &&
-                    needs_lazy_constant(trees, expr) {
-                    lazy = true
-                    symbols.constants.insert((decl.binary, var.name), Initializer { package: decl.package, index: i, expr })
-                }
+                let value: FieldValue = if flags & FINAL != 0 && constant_type(symbols.names, ty) &&
+                    decl.fields[i].init is .Some(expr) && needs_lazy_constant(trees, expr) {
+                    .Pending(Initializer { package: decl.package, index: i, expr })
+                } else { .Ordinary }
                 fields.push(FieldSymbol {
-                    lazy
+                    value
                     owner: decl.binary
                     name: var.name
                     flags

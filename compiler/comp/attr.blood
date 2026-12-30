@@ -1168,9 +1168,9 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 check_type_use(mut log, symbols, at, decl.binary, field.ty)
                 validate_type(mut symbols, mut path, mut log, at)?
                 if decl.fields[i].init is .Some(id) {
-                    if field.lazy {
+                    if field.value is .Pending(_) {
                         let _ = field_constant(mut symbols, mut path, mut trees, mut log, field)?
-                    } else {
+                    } else if field.value is .Ordinary {
                         let env = Env { declarations, owner: decl.binary, package: decl.package, initializing: .Some(field.offset), scope_offset: variable.pos.offset, pending_var: .Some(field.name), result: field.ty, is_static: field.flags & STATIC != 0 }
                         attr_init(mut symbols, mut path, mut trees, mut log, mut env, id, field.ty)?
                         if !env.thrown.is_empty() { initializers.push((env.is_static, move env.thrown)) }

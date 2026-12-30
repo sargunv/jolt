@@ -27,10 +27,12 @@
 namespace jolt_compiler
 
 @derive(Copy)
+priv enum FieldValue { Ordinary, Pending(Initializer), NonConstant, Constant(Constant) }
+
+@derive(Copy)
 priv struct FieldSymbol {
-    priv lazy: bool = false
+    priv value: FieldValue = .Ordinary
     priv deprecation: classpath.Deprecation = .None
-    priv constant: Option<Constant> = .None
     priv owner: Name
     priv name: Name
     priv descriptor: Name
@@ -200,7 +202,6 @@ priv struct Symbols {
     priv checked_annotations: Set<Name> = Set.new()
     priv types: Types = Types {}
     priv nests: Nests = Nests {}
-    priv constants: Map<(Name, Name), Initializer> = Map.new()
     priv imports: Vec<Imports> = []
     priv packages: Map<Name, Position> = Map.new()
     priv names: Names = Names {}

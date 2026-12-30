@@ -189,7 +189,7 @@ priv fn read_binary(mut names: Names, mut types: Types, mut nests: Nests, expect
                         classpath.read_deprecation_attribute(file, mut data, kind, mut field.deprecation)?
                         continue
                     }
-                    if field.constant.is_some() { fail Malformed { at: 0 } }
+                    if field.value is .Constant(_) { fail Malformed { at: 0 } }
                     let value = file.literal(data.u2()?)?
                     data.end()?
                     let constant: Constant = match move value {
@@ -200,7 +200,7 @@ priv fn read_binary(mut names: Names, mut types: Types, mut nests: Nests, expect
                         .String(units) if is_string(names, field.ty) => string_constant(mut names, move units)
                         _ => fail Malformed { at: 0 }
                     }
-                    field.constant = .Some(constant)
+                    field.value = .Constant(constant)
                 }
                 symbol.fields.push(field)
             }

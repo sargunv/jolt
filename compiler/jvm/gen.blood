@@ -934,7 +934,8 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
     for name in class.permitted.items_view() { info.permitted.push(name) }
     for i in 0..class.fields.len() {
         let field = class.fields[i]
-        if field.flags & STATIC != 0 && field.constant.is_some() && decl.fields[i].init is .Some(id) {
+        let value: Option<Constant> = if field.value is .Constant(c) { .Some(c) } else { .None }
+        if field.flags & STATIC != 0 && value.is_some() && decl.fields[i].init is .Some(id) {
             constant_refs(mut pool, names, trees, trees.constant_refs.lookup(id))?
         }
         let signature: Option<Name> = if field.ty.form != 0 {
@@ -943,7 +944,7 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
             .Some(names.intern(text))
         } else { .None }
         let item = FieldInfo { annotations: decl.fields[i].variable.annotations, signature, name: field.name, flags: field.flags,
-            descriptor: field.descriptor, value: field.constant }
+            descriptor: field.descriptor, value }
         if signature.is_some() { signature_classes(mut item.signature_types, types, field.ty) }
         if field.flags & ENUM == 0 {
             variable_locations(mut item.type_annotations, trees.annotations, decl.fields[i].variable, .Field)

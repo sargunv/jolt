@@ -1,5 +1,7 @@
 class EntryOrder {
   Missing field;
+  static final int LIMIT = first;
+  static final int LIMIT = second;
 
   void test() {
     class EntryOrder {}

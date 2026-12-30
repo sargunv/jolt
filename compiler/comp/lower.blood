@@ -53,7 +53,7 @@ priv fn lower_initializers(mut symbols: Symbols, mut trees: Trees, mut decl: Cla
                 let .Some(right) = decl.fields[i].init else { continue }
                 let field = symbols.classes.values_view()[index].fields[i]
                 let is_static = field.flags & STATIC != 0
-                if is_static && field.constant.is_some() { continue }
+                if is_static && field.value is .Constant(_) { continue }
                 let member = Member { owner: decl.binary, name: field.name, descriptor: field.descriptor, flags: field.flags }
                 let pos = if is_static && field.flags & ENUM == 0 { decl.fields[i].variable.pos } else { decl.fields[i].start }
                 trees.maker_pos = pos
