@@ -126,6 +126,18 @@ test "single imports resolve inherited member types and check unused declaration
     }
 }
 
+test "imports see completed hierarchies and cycle checks visit all type qualifiers" {
+    provide { std.sys.Host } {
+        let dir = "tests/compiler/imports"
+        check_diagnostics(["$dir/Header.java", "$dir/api/Child.java", "$dir/api/Parent.java"], true)?
+        check_diagnostics(["$dir/Derived.java", "$dir/Witness.java", "$dir/api/Child.java", "$dir/api/Parent.java"], true)?
+        check_diagnostics(["$dir/api/Parent.java", "$dir/api/Child.java", "$dir/Derived.java", "$dir/Witness.java", "$dir/Header.java"], true)?
+        check_diagnostics(["$dir/Client.java", "$dir/api/Child.java", "$dir/api/Parent.java"], false)?
+        check_diagnostics(["$dir/api/Child.java", "$dir/api/Parent.java", "$dir/Client.java"], false)?
+        check_diagnostics(["$dir/DeepCycle.java"], false)?
+    }
+}
+
 test "package-private methods are not inherited across package boundaries" {
     provide { std.sys.Host } {
         let dir = "tests/compiler/inheritance"

@@ -106,7 +106,7 @@ priv fn package_class(mut symbols: Symbols, mut path: classpath.ClassPath, name:
 // qualifying type as well as the declaration. A subclass can fix
 // the type arguments of an inherited member's enclosing instance.
 priv fn qualified_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
-    name: Name, pos: Position, owner: Name, package: Name) -> Option<(Name, Option<Type>)>
+    name: Name, pos: Position, owner: Name, package: Name, mut qualifiers: Vec<u64>) -> Option<(Name, Option<Type>)>
     needs { std.sys.Fs } fails { classpath.Error } {
     if package_class(mut symbols, mut path, name)? {
         if symbols.classes.get_view(name) is .Some(class) && class.hidden {
@@ -126,6 +126,9 @@ priv fn qualified_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         let segment = symbols.names.intern(part)
         if site.base is .Class(outer) {
             qualifier = .Some(site)
+            if symbols.classes.get_view(outer) is .Some(symbol) && symbol.source_decl is .Some(index) {
+                qualifiers.push(index)
+            }
             let .Some(binary) = member_type(symbols, mut log, outer, segment, pos, site) else { return .None }
             if !complete(mut symbols, mut path, binary)? { return .None }
             site = Type { base: .Class(binary) }
@@ -377,40 +380,36 @@ priv fn import_target(mut symbols: Symbols, mut path: classpath.ClassPath, mut l
     .Some(.Members(name, clause.is_static))
 }
 
-priv fn enter_imports(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, source: Option<SourceModule>) -> Vec<NamedImport>
-    needs { std.sys.Fs } fails { classpath.Error } {
-    let named: Vec<NamedImport> = []
+priv fn enter_imports(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    source: Option<SourceModule>, file: u64, mut named: Vec<NamedImport>) needs { std.sys.Fs } fails { classpath.Error } {
     let core = symbols.names.intern("java/lang")
-    for file in 0..symbols.imports.len() {
-        if !symbols.imports[file].modules.is_empty() { module_imports(mut symbols, mut path, mut log, file, source)? }
-        symbols.imports[file].on_demand.push(.Package(core))
-        let stars: Set<Name> = Set.new()
-        let clauses = std.mem.take(mut symbols.imports[file].clauses)
-        for clause in clauses {
-            let pos = clause.pos
-            let .Some(scope) = import_target(mut symbols, mut path, mut log, clause)? else {
-                if clause.is_static && !clause.star {
-                    log.error(pos, "static.imp.only.classes.and.interfaces", "static import only from classes and interfaces")
-                }
-                continue
+    if !symbols.imports[file].modules.is_empty() { module_imports(mut symbols, mut path, mut log, file, source)? }
+    symbols.imports[file].on_demand.push(.Package(core))
+    let stars: Set<Name> = Set.new()
+    let clauses = std.mem.take(mut symbols.imports[file].clauses)
+    for clause in clauses {
+        let pos = clause.pos
+        let .Some(scope) = import_target(mut symbols, mut path, mut log, clause)? else {
+            if clause.is_static && !clause.star {
+                log.error(pos, "static.imp.only.classes.and.interfaces", "static import only from classes and interfaces")
             }
-            if scope is .Members(owner, is_static) {
-                let member: Option<Name> = .None
-                if !clause.star {
-                    let simple = clause.path[clause.path.len() - 1].0
-                    named.push(NamedImport { pos, simple, owner, is_static })
-                    if !is_static { symbols.imports[file].named.insert(simple, owner) }
-                    member = .Some(simple)
-                }
-                if is_static {
-                    if clause.star && !stars.insert(owner) { continue }
-                    symbols.imports[file].statics.push(StaticImport { pos, owner, member })
-                }
-            }
-            if clause.star { symbols.imports[file].on_demand.push(scope) }
+            continue
         }
+        if scope is .Members(owner, is_static) {
+            let member: Option<Name> = .None
+            if !clause.star {
+                let simple = clause.path[clause.path.len() - 1].0
+                named.push(NamedImport { pos, simple, owner, is_static })
+                if !is_static { symbols.imports[file].named.insert(simple, owner) }
+                member = .Some(simple)
+            }
+            if is_static {
+                if clause.star && !stars.insert(owner) { continue }
+                symbols.imports[file].statics.push(StaticImport { pos, owner, member })
+            }
+        }
+        if clause.star { symbols.imports[file].on_demand.push(scope) }
     }
-    move named
 }
 
 priv fn class_container(symbols: Symbols, name: Name) -> str {
@@ -451,7 +450,8 @@ priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
         scope = inner.owner
     }
     if symbols.names.text(name).contains("/") {
-        return qualified_type(mut symbols, mut path, mut log, name, pos, owner, package)?
+        let qualifiers: Vec<u64> = []
+        return qualified_type(mut symbols, mut path, mut log, name, pos, owner, package, mut qualifiers)?
     }
     let file = pos.file.to_u64()
     if symbols.imports[file].named.lookup(name) is .Some(binary) { return .Some((binary, .None)) }

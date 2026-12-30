@@ -46,7 +46,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Enter.java, comp/MemberEnter.java, comp/TypeEnter.java
+// OpenJDK 25.0.3: comp/Enter.java, comp/MemberEnter.java, comp/TypeEnter.java, comp/Check.java
 
 namespace jolt_compiler
 
@@ -402,10 +402,12 @@ priv fn header_scope(nests: Nests, decl: ClassDecl) -> Name {
     if nests.inner.lookup(decl.binary) is .Some(inner) { inner.owner } else { decl.package }
 }
 
-// TypeEnter.HierarchyPhase looks up supertypes without their type
-// arguments. A declared member is already in scope. Finding an inherited
-// member first requires completion of its qualifying class.
-priv fn hierarchy_target(mut symbols: Symbols, mut path: classpath.ClassPath, decl: ClassDecl, base: Supertype)
+@derive(Copy)
+priv enum Completion { Imports(u64), Hierarchy(u64), Finish(u64) }
+
+// TypeEnter.HierarchyPhase strips type arguments. Check.CycleChecker
+// visits every qualifier of a selected type, including inherited types.
+priv fn hierarchy_target(mut symbols: Symbols, mut path: classpath.ClassPath, decl: ClassDecl, base: Supertype, mut qualifiers: Vec<u64>)
     -> Option<Name> needs { std.sys.Fs } fails { classpath.Error } {
     if base.ty.base is .BoundClass(binary) { return .Some(binary) }
     let .Class(name) = base.ty.base else { return .None }
@@ -413,56 +415,105 @@ priv fn hierarchy_target(mut symbols: Symbols, mut path: classpath.ClassPath, de
     let scope = header_scope(symbols.nests, decl)
     // Header attribution below issues diagnostics with the full types.
     let pending = Diagnostics {}
-    if find_class(mut symbols, mut path, mut pending, scope, decl.package, name, base.pos)? is .Some((binary, _)) {
-        return .Some(binary)
-    }
-    let text = symbols.names.text(name).to_owned()
-    let .Some(end) = (try text.rfind("/")).ok() else { return .None }
-    let prefix = symbols.names.intern(text[0..end])
-    if find_class(mut symbols, mut path, mut pending, scope, decl.package, prefix, base.pos)? is .Some((owner, _)) {
-        return .Some(owner)
-    }
-    .None
+    let target = if symbols.names.text(name).contains("/") {
+        qualified_type(mut symbols, mut path, mut pending, name, base.pos, scope, decl.package, mut qualifiers)?
+    } else { find_class(mut symbols, mut path, mut pending, scope, decl.package, name, base.pos)? }
+    if target is .Some((binary, _)) { .Some(binary) } else { .None }
 }
 
-priv fn enter_hierarchy(mut ctx: Context, mut path: classpath.ClassPath) needs { std.sys.Fs } fails { classpath.Error } {
-    let indices: Map<Name, u64> = Map.new()
-    for i in ctx.order { indices.insert(ctx.classes[i].binary, i) }
+// ImportsPhase completes the origins of static imports, whose inherited
+// types can occur in a base clause. Import cycles are legal. Only actual
+// inheritance and enclosing-class dependencies enter the cycle checker.
+priv fn enter_hierarchy(mut ctx: Context, mut path: classpath.ClassPath) -> Vec<NamedImport> needs { std.sys.Fs } fails { classpath.Error } {
+    let named: Vec<NamedImport> = []
     let dependencies: Vec<Vec<u64>> = []
-    for decl in ctx.classes {
-        let targets: Vec<u64> = []
-        for base in decl.bases {
-            if hierarchy_target(mut ctx.symbols, mut path, decl, base)? is .Some(name) &&
-                indices.lookup(name) is .Some(index) { targets.push(index) }
-        }
-        dependencies.push(move targets)
-    }
-    // Use an explicit completion stack for long chains of source files.
+    for _ in ctx.classes { dependencies.push([]) }
     let order: Vec<u64> = []
-    let pending: Vec<(u64, bool)> = []
+    let pending: Vec<Completion> = []
     let visited = Vec.filled<bool>(ctx.classes.len(), false)
     for root in ctx.order {
-        pending.push((root, false))
-        while (try pending.pop()).ok() is .Some((i, ready)) {
-            if ready { order.push(i); continue }
-            if visited[i] { continue }
-            visited[i] = true
-            pending.push((i, true))
-            let targets = dependencies[i]
-            for j in 0..targets.len() { pending.push((targets[targets.len() - 1 - j], false)) }
+        pending.push(.Imports(root))
+        while (try pending.pop()).ok() is .Some(step) {
+            match step {
+                .Imports(i) => {
+                    if visited[i] { continue }
+                    visited[i] = true
+                    pending.push(.Hierarchy(i))
+                    let file = ctx.classes[i].pos.file.to_u64()
+                    if !ctx.symbols.imports[file].on_demand.is_empty() { continue }
+                    enter_imports(mut ctx.symbols, mut path, mut ctx.log, ctx.trees.module, file, mut named)?
+                    let imports = ctx.symbols.imports[file].statics
+                    for j in 0..imports.len() {
+                        let owner = imports[imports.len() - 1 - j].owner
+                        if ctx.symbols.classes.get_view(owner) is .Some(origin) && origin.source_decl is .Some(index) {
+                            pending.push(.Imports(index))
+                        }
+                    }
+                }
+                .Hierarchy(i) => {
+                    let decl = ctx.classes[i]
+                    let .Some(index) = ctx.symbols.classes.index_of_opt(decl.binary) else { continue }
+                    pending.push(.Finish(i))
+                    let prerequisites: Vec<u64> = []
+                    let edges: Vec<u64> = []
+                    for base in decl.bases {
+                        let start = edges.len()
+                        let .Some(name) = hierarchy_target(mut ctx.symbols, mut path, decl, base, mut edges)? else {
+                            // An inherited type may require completing its
+                            // qualifier before the header can resolve it.
+                            if edges.len() > start { prerequisites.push(edges[edges.len() - 1]) }
+                            continue
+                        }
+                        if ctx.symbols.classes.get_view(name) is .Some(symbol) && symbol.source_decl is .Some(parent) {
+                            edges.push(parent)
+                            prerequisites.push(parent)
+                        }
+                        let classes = ctx.symbols.classes.values_view_mut()
+                        if base.interface { classes[index].interfaces.push(name) }
+                        else { classes[index].parent = .Some(name) }
+                    }
+                    dependencies[i] = move edges
+                    for j in 0..prerequisites.len() { pending.push(.Imports(prerequisites[prerequisites.len() - 1 - j])) }
+                }
+                .Finish(i) => order.push(i)
+            }
+        }
+    }
+    // TypeEnter.ensureImportsChecked also visits units without a class.
+    for file in 0..ctx.symbols.imports.len() {
+        if ctx.symbols.imports[file].on_demand.is_empty() {
+            enter_imports(mut ctx.symbols, mut path, mut ctx.log, ctx.trees.module, file, mut named)?
         }
     }
     // CycleChecker scans enclosing classes too. These edges participate
     // in cycle detection without forcing completion of the owner.
     for i in ctx.order {
-        if ctx.symbols.nests.inner.lookup(ctx.classes[i].binary) is .Some(inner) && !inner.local &&
-            indices.lookup(inner.owner) is .Some(parent) { dependencies[i].push(parent) }
+        let name = ctx.classes[i].binary
+        if ctx.symbols.nests.inner.lookup(name) is .Some(inner) && !inner.local &&
+            ctx.symbols.classes.get_view(inner.owner) is .Some(owner) && owner.source_decl is .Some(parent) {
+            dependencies[i].push(parent)
+        }
     }
     let headers = check_cycles(mut ctx.log, ctx.symbols, ctx.classes, order, dependencies)
+    // Break cycles before following any links. Keep the remaining raw
+    // supertypes visible to other headers until each is attributed.
+    let object = ctx.symbols.names.intern("java/lang/Object")
+    for i in order {
+        if !(headers[i] is .Done) { reset_bases(mut ctx.symbols, ctx.classes[i].binary, object) }
+    }
     for i in order {
         if !(headers[i] is .Done) { continue }
+        reset_bases(mut ctx.symbols, ctx.classes[i].binary, object)
         enter_bases(mut ctx.symbols, mut path, mut ctx.log, mut ctx.trees.annotations, ctx.classes[i])?
     }
+    move named
+}
+
+priv fn reset_bases(mut symbols: Symbols, name: Name, object: Name) {
+    let .Some(index) = symbols.classes.index_of_opt(name) else { return }
+    let classes = symbols.classes.values_view_mut()
+    classes[index].parent = .Some(object)
+    classes[index].interfaces.clear()
 }
 
 priv fn enter_bases(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, mut annotations: Annotations, decl: ClassDecl)
