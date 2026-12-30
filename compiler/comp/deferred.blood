@@ -277,6 +277,38 @@ priv fn default_inference(mut symbols: Symbols, mut path: classpath.ClassPath, m
     bindings.values.insert(index, value)
 }
 
+// DeferredAttrContext.pickDeferredNode. Follow dependencies from the
+// first stuck body to the first strongly connected component in Tarjan
+// order. A singleton runs first. For a cycle javac uses argument order.
+// We stop at the first component, so every visited node is still active.
+priv fn first_dependency(items: [Deferred], bindings: Bindings) -> u64 {
+    let indices = Vec.filled<u64>(items.len(), 0)
+    let low = Vec.filled<u64>(items.len(), 0)
+    let stack: Vec<(u64, u64)> = [(0, 0)]
+    let count = 0u64
+    while (try stack.pop()).ok() is .Some((i, start)) {
+        if start == 0 {
+            count += 1
+            indices[i] = count
+            low[i] = count
+        } else { low[i] = std.num.min(low[i], low[start - 1]) }
+        let child: Option<u64> = for j in start..items.len() {
+            if i == j { continue }
+            let depends = items[i].inputs.any { v => !bindings.values.contains(v) && items[j].outputs.contains(v) }
+            if !depends { continue }
+            if indices[j] == 0 { break .Some(j) }
+            low[i] = std.num.min(low[i], indices[j])
+        } else { .None }
+        if child is .Some(j) {
+            stack.push((i, j + 1))
+            stack.push((j, 0))
+        } else if low[i] == indices[i] {
+            return if indices[i] == count { i } else { 0 }
+        }
+    }
+    0
+}
+
 priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env,
     pos: Position, args: Arguments, call: CallSite, actual: [Type], kinds: [ArgumentKind], mut chosen: Candidate, expanded: bool) needs { std.sys.Fs } fails { classpath.Error } {
     let params = if chosen.diamond { symbols.classes.values_view()[chosen.id.class].type_params }
@@ -348,14 +380,34 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
                 constrain_argument(mut context, mut symbols.names, symbols.types, item.formal, ty, mut bindings)
             }
         }
-        solve_bounds(mut context, mut symbols, mut path, mut bindings)?
-        if next.len() == count { break }
+        if next.len() == count {
+            // Solve only the chosen inputs. Other variables can still
+            // receive lower bounds from the body this makes ready.
+            let node = first_dependency(next, bindings)
+            for index in next[node].inputs {
+                if bindings.values.contains(index) { continue }
+                if initial.values.lookup(index) is .Some(value) { bindings.values.insert(index, value) }
+                else if context.upper.lookup(index) is .Some(upper) { bindings.values.insert(index, upper) }
+                else { default_inference(mut symbols, mut path, mut bindings, index)? }
+            }
+        } else { solve_bounds(mut context, mut symbols, mut path, mut bindings)? }
         pending = move next
     }
     infer_type(mut symbols.names, symbols.types, params, open.result, call.expected, mut bindings)
     for index in params.start..params.end {
         if call.argument && !outputs.contains(index) && !symbols.types.variables[index.to_u64()].throws { continue }
         default_inference(mut symbols, mut path, mut bindings, index)?
+    }
+    // A descriptor input constrained by an exact reference must satisfy
+    // its inferred upper bound, even if another argument fixed it first.
+    for i in 0..context.upper.len() {
+        let index = context.upper.keys_view()[i]
+        let upper = context.upper.values_view()[i]
+        let .Some(actual) = bindings.values.lookup(index) else { continue }
+        if !convertible(mut symbols, mut path, actual, upper)? {
+            chosen.failure = .IncompatibleBounds(index, upper, actual)
+            return
+        }
     }
     if unchecked_bound(mut symbols, mut path, bindings, params)? { note_unchecked(mut log, pos) }
     chosen.ty = instantiate(mut symbols.types, method_at(symbols.classes.values_view(), chosen.id), bindings)
@@ -384,12 +436,15 @@ priv fn check_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut
             continue
         }
         let expr = expression(trees, arg)
-        let .Lambda(index) = expr.kind else {
-            attr_init(mut symbols, mut path, mut trees, mut log, mut env, arg, formal)?
-            continue
+        let problem: Option<FunctionFailure> = .None
+        let value = match expr.kind {
+            .Lambda(index) => attr_lambda(mut symbols, mut path, mut trees, mut log, mut env, index, expr.pos, formal, mut problem, recovery)?
+            .MethodReference(receiver, name) => attr_reference(mut symbols, mut path, mut trees, mut log, mut env, arg, receiver, name, expr.pos, formal, mut problem)?
+            _ => {
+                attr_init(mut symbols, mut path, mut trees, mut log, mut env, arg, formal)?
+                continue
+            }
         }
-        let problem: Option<LambdaFailure> = .None
-        let value = attr_lambda(mut symbols, mut path, mut trees, mut log, mut env, index, expr.pos, formal, mut problem, recovery)?
         let .Some(failure) = problem else {
             trees.expressions[arg.index.to_u64()] = Expr { pos: value.pos, start: expr.start, kind: value.kind, ty: value.ty }
             continue
@@ -398,10 +453,10 @@ priv fn check_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut
         let params = method.type_params
         let generic_method = params.start != params.end
         let infer = generic_method && call.explicit.is_empty() && !candidate.raw
-        let lambda = trees.lambdas[index.to_u64()]
-        let deferred = !(failure.kind is .Parameters | .Missing(_)) && !lambda.params.is_empty() && lambda.params[0].inferred
+        let deferred = failure.kind is .Bound(_) || failure.kind is .Result(_, _) && expr.kind is .Lambda(index) &&
+            trees.lambdas[index.to_u64()].params.get_view(0) is .Some(param) && param.inferred
         let at = if deferred { Position { file: pos.file, offset: open ?? pos.offset } } else { pos }
-        let why = lambda_reason(symbols, failure)
+        let why = function_reason(symbols, failure)
         let vars = if infer { type_parameter_list(symbols, params) } else { "" }
         let reason = assignment_reason(vars, why, expanded)
         if infer && deferred {

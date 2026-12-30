@@ -41,6 +41,18 @@ class Specificity {
     return -1;
   }
 
+  static <T, R> R cycle(java.util.function.Function<T, R> f, java.util.function.Function<R, T> g, R value) {
+    return f.apply(g.apply(value));
+  }
+
+  static int pick(java.util.function.IntSupplier f) {
+    return f.getAsInt();
+  }
+
+  static int pick(java.util.function.Supplier<Integer> f) {
+    return -1;
+  }
+
   static void check(boolean flag) {
     double result = value(() -> {
       if (flag) {
@@ -53,5 +65,7 @@ class Specificity {
     assert result == 1.5;
     assert value(() -> 42) == 42;
     assert length(String::length) == 4;
+    assert pick(flag ? "abc"::length : () -> 7) == 7;
+    assert cycle(x -> x, x -> x, "cycle").equals("cycle");
   }
 }

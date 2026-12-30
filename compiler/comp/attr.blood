@@ -51,7 +51,7 @@ priv struct Env {
     priv lambda: bool = false
     priv returns: Vec<ExprId> = []
     priv pending_returns: Vec<DeferredReturn> = []
-    priv rejected: Option<LambdaFailure> = .None
+    priv rejected: Option<FunctionFailure> = .None
     priv uses_this: bool = false
     priv free: Map<FreeVariable, u16> = Map.new()
     priv free_width: u16 = 0
@@ -116,13 +116,17 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             }
         }
         .MethodReference(receiver, name) => {
-            expr = attr_reference(mut symbols, mut path, mut trees, mut log, mut env, id, receiver, name, expr.pos, expected)?
+            let problem: Option<FunctionFailure> = .None
+            expr = attr_reference(mut symbols, mut path, mut trees, mut log, mut env, id, receiver, name, expr.pos, expected, mut problem)?
+            if problem is .Some(failure) {
+                log.error(failure.pos, "prob.found.req", "incompatible method reference", function_reason(symbols, failure))
+            }
         }
         .Lambda(index) => {
-            let problem: Option<LambdaFailure> = .None
+            let problem: Option<FunctionFailure> = .None
             expr = attr_lambda(mut symbols, mut path, mut trees, mut log, mut env, index, expr.pos, expected, mut problem)?
             if problem is .Some(failure) {
-                log.error(failure.pos, "prob.found.req", "incompatible lambda expression", lambda_reason(symbols, failure))
+                log.error(failure.pos, "prob.found.req", "incompatible lambda expression", function_reason(symbols, failure))
             }
         }
         .Closure(_, _) | .ReadTarget(_) | .Let(_, _, _) | .Temp(_) => return expr.ty

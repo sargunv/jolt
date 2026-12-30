@@ -449,24 +449,40 @@ priv fn constrain_result(mut symbols: Symbols, mut path: classpath.ClassPath, pa
     }
 }
 
-priv fn check_diamond(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, pos: Position,
-    id: MethodId, result: Type) needs { std.sys.Fs } fails { classpath.Error } {
+@derive(Copy)
+priv struct BoundConflict {
+    priv variable: Name
+    priv value: Type
+    priv limit: Type
+}
+
+// Both new C<>() and a raw C::new infer the class arguments. Check
+// the resulting parameterization after projecting the target type.
+priv fn diamond_conflict(mut symbols: Symbols, mut path: classpath.ClassPath, id: MethodId, result: Type)
+    -> Option<BoundConflict> needs { std.sys.Fs } fails { classpath.Error } {
     let params = symbols.classes.values_view()[id.class].type_params
-    let .Some(args) = type_arguments(symbols.types, result) else { return }
+    let .Some(args) = type_arguments(symbols.types, result) else { return .None }
     let bindings = Bindings {}
     bind_arguments(mut bindings, params, args)
     for index in params.start..params.end {
         let .Some(value) = bindings.values.lookup(index) else { continue }
         if violated_bound(mut symbols, mut path, bindings, index, value)? is .Some(limit) {
-            let where = class_text(symbols, id.site)
-            let variable = symbols.names.text(symbols.types.variables[index.to_u64()].name)
-            let lower = type_text(symbols, value)
-            let upper = type_text(symbols, limit)
-            log.error(pos, "cant.apply.diamond.1", "cannot infer type arguments for $where<>",
-                "(compiler.misc.diamond: $where), (compiler.misc.incompatible.bounds: $variable, (compiler.misc.upper.bounds: $upper), (compiler.misc.lower.bounds: $lower))")
-            return
+            let variable = symbols.types.variables[index.to_u64()].name
+            return .Some(BoundConflict { variable, value, limit })
         }
     }
+    .None
+}
+
+priv fn check_diamond(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, pos: Position,
+    id: MethodId, result: Type) needs { std.sys.Fs } fails { classpath.Error } {
+    let .Some(problem) = diamond_conflict(mut symbols, mut path, id, result)? else { return }
+    let where = class_text(symbols, id.site)
+    let variable = symbols.names.text(problem.variable)
+    let lower = type_text(symbols, problem.value)
+    let upper = type_text(symbols, problem.limit)
+    log.error(pos, "cant.apply.diamond.1", "cannot infer type arguments for $where<>",
+        "(compiler.misc.diamond: $where), (compiler.misc.incompatible.bounds: $variable, (compiler.misc.upper.bounds: $upper), (compiler.misc.lower.bounds: $lower))")
 }
 
 // Unchecked subtyping can satisfy inference, but cannot establish a

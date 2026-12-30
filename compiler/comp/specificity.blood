@@ -54,6 +54,9 @@ namespace jolt_compiler
 // references give us result types independent of the overload. Keep
 // the original result expressions until the winner supplies conversions.
 priv struct FunctionArgument {
+    priv branches: Vec<FunctionArgument> = []
+    priv nested: Vec<FunctionArgument> = []
+    priv selection: bool = false
     priv exact: bool = false
     priv method: bool = false
     priv inputs: Vec<Type> = []
@@ -91,18 +94,51 @@ priv fn block_results(trees: Trees, body: Block, mut values: Vec<ExprId>) -> boo
 }
 
 priv fn function_argument(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut env: Env, arg: ExprId) -> FunctionArgument needs { std.sys.Fs } fails { classpath.Error } {
+    mut env: Env, arg: ExprId, nested: bool = false) -> FunctionArgument needs { std.sys.Fs } fails { classpath.Error } {
     let expr = expression(trees, arg)
     let info = FunctionArgument {}
+    // A conditional must satisfy both alternatives. A switch also
+    // contributes every yield to applicability, but javac's most-specific
+    // return scanner only descends through conditional expressions.
+    if expr.kind is .Conditional(_, yes, no, _, _) {
+        for id in [yes, no] {
+            info.branches.push(function_argument(mut symbols, mut path, mut trees, mut log, mut env, id, nested)?)
+        }
+        return info
+    }
+    if expr.kind is .Switch(index) {
+        info.selection = true
+        let values: Vec<ExprId> = []
+        for arm in trees.switches[index.to_u64()].cases {
+            for i in arm.body.start..arm.body.limit {
+                if trees.statements[i.to_u64()].kind is .Yield(value) { values.push(value) }
+            }
+        }
+        // A yield may depend on declarations local to its arm. Leave
+        // attribution to the switch, which owns that scope.
+        for id in values { info.branches.push(function_argument(mut symbols, mut path, mut trees, mut log, mut env, id, true)?) }
+        return info
+    }
     if expr.kind is .MethodReference(receiver, name) {
         let qualifier = expression(trees, receiver)
         let site = qualifier.ty
+        let unbound = qualifier.kind is .Type(_)
+        if nested && qualifier.kind is .Ident(simple) {
+            let speculative = Diagnostics {}
+            if find_class(mut symbols, mut path, mut speculative, env.owner, env.package, simple, qualifier.pos)? is .Some((owner, _)) {
+                site = Type { base: .Class(owner) }
+                unbound = true
+            }
+        } else if !nested && qualifier.kind is .Ident(_) | .Select(_, _) | .Constructor(_, _) | .Call(_, _, _, _) {
+            site = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
+            unbound = expression(trees, receiver).kind is .Type(_)
+        }
         let .Some(id) = exact_reference(mut symbols, mut path, site, name)? else { return info }
         let owner = symbols.classes.keys_view()[id.class]
         let bindings = member_bindings(mut symbols, mut path, site, owner)?
         let method = method_at(symbols.classes.values_view(), id)
         let constructor = symbols.names.text(name) == "<init>"
-        if !constructor && method.flags & STATIC == 0 && qualifier.kind is .Type(_) { info.inputs.push(site) }
+        if !constructor && method.flags & STATIC == 0 && unbound { info.inputs.push(site) }
         let ty = instantiate(mut symbols.types, method, bindings)
         for input in ty.params { info.inputs.push(input) }
         info.exact = true
@@ -117,8 +153,7 @@ priv fn function_argument(mut symbols: Symbols, mut path: classpath.ClassPath, m
         .Block(block) => {
             let empty = block_results(trees, block, mut info.results)
             info.accepts_void = info.results.is_empty()
-            info.accepts_value = !empty && (!info.results.is_empty() ||
-                (block.start < block.limit && trees.statements[block.limit.to_u64() - 1].kind is .Throw(_)))
+            info.accepts_value = !empty
         }
         .Expression(value, _) => {
             info.accepts_void = expression(trees, value).kind is .Call(_, _, _, _) | .Assign(_, _, _) | .Update(_, _, _) | .Constructor(_, _)
@@ -130,10 +165,20 @@ priv fn function_argument(mut symbols: Symbols, mut path: classpath.ClassPath, m
         info.inputs.push(resolve_type(mut symbols, mut path, mut log, env.owner, env.package, param.ty, param.pos)?)
     }
     info.exact = true
-    if info.results.is_empty() || info.results.any({ id => functional_argument(trees, id) }) { return info }
+    if info.results.any({ id => functional_argument(trees, id) }) {
+        for id in info.results {
+            info.nested.push(function_argument(mut symbols, mut path, mut trees, mut log, mut env, id, true)?)
+        }
+        return info
+    }
+    if nested || !info.accepts_value { return info }
     // A standalone result can be attributed once in the actual lexical
     // scope. Reuse the checked body for inference and final conversion.
     let checked = check_lambda_body(mut symbols, mut path, mut trees, mut log, mut env, index, expr.pos, info.inputs, ERROR)?
+    if checked.problem is .Some(issue) && issue.kind is .Missing(_) {
+        info.accepts_value = false
+        if info.accepts_void { checked.problem = .None }
+    }
     for id in checked.returns {
         if expression(trees, id).ty == VOID { info.accepts_value = false }
     }
@@ -143,6 +188,9 @@ priv fn function_argument(mut symbols: Symbols, mut path: classpath.ClassPath, m
 
 priv fn function_applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees,
     info: FunctionArgument, descriptor: FunctionDescriptor, variables: Parameters) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    for branch in info.branches {
+        if !function_applicable(mut symbols, mut path, trees, branch, descriptor, variables)? { return false }
+    }
     let function = descriptor.ty
     if function.result == VOID && !info.accepts_void || function.result != VOID && !info.accepts_value { return false }
     if !info.exact { return true }
@@ -169,6 +217,11 @@ priv fn function_applicable(mut symbols: Symbols, mut path: classpath.ClassPath,
         free_variables(symbols.types, variables, result, mut free)
         if !free.is_empty() { return true }
     }
+    for returned in info.nested {
+        if !returned.exact { continue }
+        let .Some(target) = function_descriptor(mut symbols, mut path, result)? else { return false }
+        if !function_applicable(mut symbols, mut path, trees, returned, target, variables)? { return false }
+    }
     if info.method {
         return convertible(mut symbols, mut path, info.referent, result)? || boxing_conversion(mut symbols, mut path, info.referent, result)?
     }
@@ -183,7 +236,14 @@ priv fn function_applicable(mut symbols: Symbols, mut path: classpath.ClassPath,
 }
 
 priv fn function_more_specific(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees,
-    info: FunctionArgument, left: Type, right: Type) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    info: FunctionArgument, left: Type, right: Type, variables: Parameters) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    if info.selection { return false }
+    if !info.branches.is_empty() {
+        for branch in info.branches {
+            if !function_more_specific(mut symbols, mut path, trees, branch, left, right, variables)? { return false }
+        }
+        return true
+    }
     if !info.exact || left.base == right.base { return false }
     if convertible(mut symbols, mut path, right, left)? { return false }
     let .Some(a) = function_descriptor(mut symbols, mut path, left)? else { return false }
@@ -196,20 +256,8 @@ priv fn function_more_specific(mut symbols: Symbols, mut path: classpath.ClassPa
             if !convertible(mut symbols, mut path, b.ty.params[i], signature.params[i])? { return false }
         }
     }
-    let first = method_at(symbols.classes.values_view(), a.id).type_params
-    let second = method_at(symbols.classes.values_view(), b.id).type_params
-    if first.end - first.start != second.end - second.start || a.ty.params.len() != b.ty.params.len() { return false }
-    for i in 0..first.end - first.start {
-        let x = declared_bound(mut symbols.types, first.start + i)
-        let y = declared_bound(mut symbols.types, second.start + i)
-        if !same_parameter(symbols.types, x, first, y, second) { return false }
-    }
-    for i in 0..a.ty.params.len() {
-        if !same_parameter(symbols.types, a.ty.params[i], first, b.ty.params[i], second) { return false }
-    }
-    align_method(mut symbols, b.id, a.id, mut b.ty)
+    let .Some(y) = adapted_result(mut symbols, mut path, a, b, variables)? else { return false }
     let x = a.ty.result
-    let y = b.ty.result
     if y == VOID { return true }
     if x == VOID { return false }
     if reference(x) != reference(y) {
@@ -220,5 +268,65 @@ priv fn function_more_specific(mut symbols: Symbols, mut path: classpath.ClassPa
         }
         return !info.results.is_empty()
     }
-    convertible(mut symbols, mut path, x, y)?
+    if convertible(mut symbols, mut path, x, y)? { return true }
+    for returned in info.nested {
+        if !function_more_specific(mut symbols, mut path, trees, returned, x, y, variables)? { return false }
+    }
+    !info.nested.is_empty()
+}
+
+// Resolve.MostSpecificCheck. Adapt the descriptor variables by position,
+// then use input equalities to constrain only the second overload's
+// inference variables. Descriptor variables are local to this comparison.
+priv fn adapted_result(mut symbols: Symbols, mut path: classpath.ClassPath, a: FunctionDescriptor, b: FunctionDescriptor,
+    variables: Parameters) -> Option<Type> needs { std.sys.Fs } fails { classpath.Error } {
+    let first = method_at(symbols.classes.values_view(), a.id).type_params
+    let second = method_at(symbols.classes.values_view(), b.id).type_params
+    if first.end - first.start != second.end - second.start || a.ty.params.len() != b.ty.params.len() { return .None }
+    let rename = Bindings {}
+    for i in 0..first.end - first.start {
+        // An F-bound may mention its own variable before its erasure
+        // is known. Normalize both occurrences to the completed type.
+        let canonical = variable_type(mut symbols.types, first.start + i)
+        rename.values.insert(first.start + i, canonical)
+        rename.values.insert(second.start + i, canonical)
+    }
+    let inferred = Bindings {}
+    for i in 0..a.ty.params.len() {
+        let expected = substitute(mut symbols.types, rename, b.ty.params[i])
+        let actual = substitute(mut symbols.types, rename, a.ty.params[i])
+        infer_arguments(symbols.types, variables, expected, actual, mut inferred)
+        if substitute(mut symbols.types, inferred, expected) != actual { return .None }
+    }
+    let escaped: Vec<u32> = []
+    for i in 0..inferred.values.len() {
+        let ty = inferred.values.values_view()[i]
+        let index = inferred.values.keys_view()[i]
+        free_variables(symbols.types, first, ty, mut escaped)
+        if !escaped.is_empty() || !reference(ty) || violated_bound(mut symbols, mut path, inferred, index, ty)?.is_some() { return .None }
+    }
+    if first.start != first.end {
+        let left = member_bindings(mut symbols, mut path, a.target, a.id.site)?
+        let right = member_bindings(mut symbols, mut path, b.target, b.id.site)?
+        for i in 0..first.end - first.start {
+            let x = descriptor_bounds(mut symbols.types, first.start + i, left, rename, inferred)
+            let y = descriptor_bounds(mut symbols.types, second.start + i, right, rename, inferred)
+            if x.len() != y.len() || !x.items_view().all({ bound => y.contains(bound) }) { return .None }
+        }
+    }
+    let result = substitute(mut symbols.types, rename, b.ty.result)
+    .Some(substitute(mut symbols.types, inferred, result))
+}
+
+// The order of interface bounds affects erasure but not equality (JLS 4.9).
+priv fn descriptor_bounds(mut types: Types, index: u32, site: Bindings, rename: Bindings, inferred: Bindings) -> Set<Type> {
+    let result: Set<Type> = Set.new()
+    let n = types.variables[index.to_u64()].bounds.len()
+    for i in 0..std.num.max(1u64, n) {
+        let ty = if n == 0 { declared_bound(mut types, index) } else { types.variables[index.to_u64()].bounds[i] }
+        ty = substitute(mut types, site, ty)
+        ty = substitute(mut types, rename, ty)
+        let _ = result.insert(substitute(mut types, inferred, ty))
+    }
+    result
 }

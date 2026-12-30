@@ -60,7 +60,7 @@ priv struct CheckedLambda {
     priv thrown: Vec<Thrown>
     priv free: Map<FreeVariable, u16>
     priv instance: bool
-    priv problem: Option<LambdaFailure>
+    priv problem: Option<FunctionFailure>
 }
 
 priv fn lambda_env(enclosing: Env, result: Type) -> Env {
@@ -84,7 +84,7 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
     mut enclosing: Env, index: u32, pos: Position, inputs: [Type], result: Type, formal: Type = ERROR, variables: Parameters = Parameters {}, provisional: Type = ERROR) -> CheckedLambda
     needs { std.sys.Fs } fails { classpath.Error } {
     let owner = enclosing.owner
-    let problem: Option<LambdaFailure> = .None
+    let problem: Option<FunctionFailure> = .None
     let lambda = trees.lambdas[index.to_u64()]
     enter_capture_scope(mut symbols.nests, mut enclosing, true)
     let env = lambda_env(enclosing, result)
@@ -93,7 +93,7 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
         let param = lambda.params[i]
         let ty = inputs[i]
         if !param.inferred && resolve_type(mut symbols, mut path, mut log, owner, env.package, param.ty, param.pos)? != ty {
-            problem = .Some(LambdaFailure { pos, kind: .Parameters })
+            problem = .Some(FunctionFailure { pos, kind: .Parameters })
         }
         param.ty = ty
         if duplicate_local(symbols.nests, env, param.name) { duplicate_variable(mut log, symbols, env, param) }
@@ -105,7 +105,7 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
     let body = match form {
         .Block(block) => {
             let returns = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
-            if result != VOID && !returns { problem = .Some(LambdaFailure { pos, kind: .Missing(result) }) }
+            if result != VOID && !returns { problem = .Some(FunctionFailure { pos, kind: .Missing(result) }) }
             block
         }
         .Expression(id, at) => {
@@ -130,7 +130,7 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
 }
 
 priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut enclosing: Env, index: u32, pos: Position, target: Type, mut problem: Option<LambdaFailure>, recovery: bool = false) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
+    mut enclosing: Env, index: u32, pos: Position, target: Type, mut problem: Option<FunctionFailure>, recovery: bool = false) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
     let error = Expr { pos, kind: .Error }
     let explicit: Vec<Type> = []
     if wildcard_target(symbols.types, target) {
@@ -161,7 +161,7 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let result = method.result
     let lambda = trees.lambdas[index.to_u64()]
     if lambda.params.len() != method.params.len() {
-        problem = .Some(LambdaFailure { pos, kind: .Parameters })
+        problem = .Some(FunctionFailure { pos, kind: .Parameters })
         return error
     }
     let checked = if trees.checked_lambdas.remove(index) is .Some(saved) { move saved } else {
@@ -174,7 +174,7 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     }
     for id in checked.returns {
         if assignment(mut trees, mut log, mut symbols, mut path, id, result)? is .Some(failure) && problem.is_none() {
-            problem = .Some(LambdaFailure { pos: failure.pos, kind: .Result(.Return, failure) })
+            problem = .Some(FunctionFailure { pos: failure.pos, kind: .Result(.Return, failure) })
         }
     }
     if !recovery { check_thrown(mut symbols, mut path, mut log, [], checked.thrown, false, method.thrown)? }
@@ -328,16 +328,17 @@ priv fn lower_lambdas(mut symbols: Symbols, mut trees: Trees, mut decl: ClassDec
 priv enum ResultContext { Return, Conditional, Switch }
 
 @derive(Copy)
-priv enum LambdaFailureKind {
+priv enum FunctionFailureKind {
     Parameters
     Missing(Type)
+    Bound(BoundConflict)
     Result(ResultContext, ConversionFailure)
 }
 
 @derive(Copy)
-priv struct LambdaFailure {
+priv struct FunctionFailure {
     priv pos: Position
-    priv kind: LambdaFailureKind
+    priv kind: FunctionFailureKind
 }
 
 priv fn assign_result(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols, mut path: classpath.ClassPath,
@@ -350,12 +351,18 @@ priv fn assign_result(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbo
     if !env.lambda || env.result != target {
         report_conversion(mut log, symbols, problem)
     } else if env.rejected.is_none() {
-        env.rejected = .Some(LambdaFailure { pos: problem.pos, kind: .Result(context, problem) })
+        env.rejected = .Some(FunctionFailure { pos: problem.pos, kind: .Result(context, problem) })
     }
 }
 
-priv fn lambda_reason(symbols: Symbols, failure: LambdaFailure) -> str {
+priv fn function_reason(symbols: Symbols, failure: FunctionFailure) -> str {
     let reason = match failure.kind {
+        .Bound(conflict) => {
+            let name = symbols.names.text(conflict.variable)
+            let value = type_text(symbols, conflict.value)
+            let upper = type_text(symbols, conflict.limit)
+            "(compiler.misc.incompatible.bounds: $name, (compiler.misc.eq.bounds: $value), (compiler.misc.upper.bounds: $upper))"
+        }
         .Parameters => return "(compiler.misc.incompatible.arg.types.in.lambda)"
         .Missing(ty) => "(compiler.misc.missing.ret.val: ${type_text(symbols, ty)})"
         .Result(context, problem) => {

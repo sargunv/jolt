@@ -25,3 +25,24 @@ class Invocation {
     owner.<String>send(owner.get());
   }
 }
+
+class InferredBounds {
+  static class Base<T> {}
+
+  static class Box<T extends Number> extends Base<T> {}
+
+  interface Factory {
+    Base<String> make();
+  }
+
+  void make(Factory f) {}
+
+  static void print(long number) {}
+
+  <T> void send(java.util.function.Consumer<T> f, T t) {}
+
+  void test() {
+    send(InferredBounds::print, 1);
+    make(Box::new);
+  }
+}

@@ -77,6 +77,12 @@ priv fn assignment_reason(vars: str, detail: str, variable: bool) -> str {
 priv fn applicability_reason(symbols: Symbols, method: MethodSymbol, failure: Applicability, infer: bool, mut captures: Map<u32, u64>) -> str {
     let vars = if infer { type_parameter_list(symbols, method.type_params) } else { "" }
     match failure {
+        .IncompatibleBounds(index, upper, lower) => {
+            let variable = symbols.types.variables[index.to_u64()]
+            let name = symbols.names.text(variable.name)
+            let bounds = if variable.bounds.is_empty() { "java.lang.Object" } else { type_list(symbols, variable.bounds) }
+            "(compiler.misc.incompatible.bounds: $name, (compiler.misc.upper.bounds: ${type_text(symbols, upper)},$bounds), (compiler.misc.lower.bounds: ${type_text(symbols, lower)}))"
+        }
         .TypeArity => "(compiler.misc.wrong.number.type.args: ${method.type_params.end - method.type_params.start})"
         .Bound(value, limit) => "(compiler.misc.explicit.param.do.not.conform.to.bounds: ${type_text(symbols, value)}, ${type_text(symbols, limit)})"
         .Arity => if vars.is_empty() { "(compiler.misc.arg.length.mismatch)" } else { "(compiler.misc.infer.arg.length.mismatch: $vars)" }

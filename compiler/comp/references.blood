@@ -136,7 +136,7 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, tr
 }
 
 priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env,
-    id: ExprId, receiver: ExprId, name: Name, pos: Position, target: Type) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
+    id: ExprId, receiver: ExprId, name: Name, pos: Position, target: Type, mut problem: Option<FunctionFailure>) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
     let error = Expr { pos, kind: .Error }
     let .Some(sam) = function_descriptor(mut symbols, mut path, target)? else {
         log.error(pos, "unexpected.mref", "method reference requires a functional interface")
@@ -185,6 +185,11 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         return error
     }
     let result = selected.ty.result
+    if constructor && site.form == 0 && selected.id is .Some(chosen) &&
+        diamond_conflict(mut symbols, mut path, chosen, result)? is .Some(conflict) {
+        problem = .Some(FunctionFailure { pos, kind: .Bound(conflict) })
+        return error
+    }
     let required = function_type.result
     if required != VOID && !convertible(mut symbols, mut path, result, required)? && !boxing_conversion(mut symbols, mut path, result, required)? {
         let reason = conversion_reason(symbols, ConversionFailure { pos, source: result, target: required })
