@@ -52,14 +52,16 @@ test "source compilation matches javac and passes JVM verification" {
 // class and no enclosing method or constructor.
 // JVMS 4.7.20.2. A constructor type argument's path starts at
 // the argument type, independently of the class being instantiated.
-test "class files preserve type annotations and local class ownership" {
+// JLS 14.11.3. A colon group's statements can also be reached without
+// matching its label. The compiler shares their bytecode on both paths.
+test "generated classes preserve reflection metadata and switch fallthrough" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = classpath.ClassPath.open(std.os.env("JAVA_HOME")?, [], [])?
         defer classpath.ClassPath.close(move path)
         let sources: Vec<Source> = []
-        let classes = ["RecordMetadata", "LocalMetadata", "ConstructorMetadata"]
+        let classes = ["RecordMetadata", "LocalMetadata", "ConstructorMetadata", "GuardFallthrough"]
         for name in classes {
             let source = "tests/compiler/runtime/$name.java"
             sources.push(Source { path: source, text: std.sys.Fs.read_text(source)? })

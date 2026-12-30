@@ -22,7 +22,31 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: jvm/Gen.java
+// /*
+//  * Copyright (c) 2017, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: jvm/Gen.java, comp/TransPatterns.java
 
 namespace jolt_compiler
 
@@ -177,6 +201,10 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
     for i in 0..tree.cases.len() {
         let arm = tree.cases[i]
         if arm.fallback.is_some() { fallback = i }
+        // TransPatterns.patchCompletingNormallyCases. Fallthrough enters
+        // the statements directly, bypassing both record deconstruction
+        // and user guards. Share the body so long chains stay linear.
+        let bypass: Vec<u64> = if !abrupt && !arm.rule && arm.guard.is_some() { forward(mut code)? } else { [] }
         offsets.push((code.instructions.len() - table.pc).to_u32())
         if shared.skipped.contains(i) { continue }
         for j in 0..entry.len() { code.locals[j] = entry[j] }
@@ -208,6 +236,12 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
                 }
                 if emit_case_test(mut code, mut pool, mut names, trees, arm, ty, base.to_u16(), restart, ordinal)? { retried = true }
             }
+        }
+        if !bypass.is_empty() {
+            // Only the dispatch path initialized the pattern temporaries.
+            merge_locals(mut code, entry)
+            for j in scope..code.locals.len() { code.locals[j] = ERROR }
+            bind(mut code, bypass)
         }
         let locals: LocalScope = if arm.rule { .Block } else { .SwitchGroup }
         abrupt = emit_block(mut code, mut pool, mut names, trees, result, arm.body, locals)?
