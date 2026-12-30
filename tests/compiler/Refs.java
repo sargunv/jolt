@@ -41,3 +41,26 @@ class Adapter extends Refs {
         }
     }
 }
+
+class Compound {
+    interface Label { String text(); }
+    interface Marker {}
+    static class First extends RuntimeException implements Marker, Label {
+        public String text() { return "first"; }
+    }
+    static class Second extends RuntimeException implements Marker, Label {
+        public String text() { return "second"; }
+    }
+    static <T> String show(Function<T, String> label, T item) {
+        return label.apply(item);
+    }
+    static String read(boolean first) {
+        try {
+            if (first) throw new First();
+            throw new Second();
+        } catch (First | Second e) {
+            Supplier<String> bound = ((Marker & Label) e)::text;
+            return show(Label::text, e) + e.text() + bound.get();
+        }
+    }
+}

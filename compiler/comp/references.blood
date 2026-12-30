@@ -225,10 +225,26 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             return error
         }
     }
-    let arg: Option<ExprId> = if !bound || super_call { .None }
-        else if nonnull { .Some(receiver) }
-        else { .Some(add_expr(mut trees, Expr { pos, kind: .RequireNonNull(receiver), ty: site })) }
-    if super_call || needs_adapter(symbols, env.owner, selected, function_type.params, constructor) {
+    let adapter = super_call || needs_adapter(symbols, env.owner, selected, function_type.params, constructor)
+    let arg: Option<ExprId> = .None
+    if bound && !super_call {
+        // For a compound receiver a direct handle must accept the
+        // declaring class. An adapter captures the first bound and
+        // converts to the declaring class inside the synthetic method.
+        let ty = site
+        let value = receiver
+        if compound_bounds(symbols.types, site).is_some() && selected.id is .Some(chosen) {
+            if adapter && site.base is .Class(first) {
+                value = add_expr(mut trees, Expr { pos, kind: .CheckCast(receiver, first), ty })
+            } else {
+                ty = Type { base: .Class(symbols.classes.keys_view()[chosen.class]) }
+                convert_reference(mut symbols, mut path, mut trees, receiver, ty)?
+            }
+        }
+        if !nonnull { value = add_expr(mut trees, Expr { pos, kind: .RequireNonNull(value), ty }) }
+        arg = .Some(value)
+    }
+    if adapter {
         return reference_adapter(mut symbols, mut path, mut trees, mut log, mut env, pos, target, sam,
             function_type, selected, receiver, arg, name, constructor)?
     }
@@ -237,7 +253,7 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let captured: Vec<Type> = []
     if arg is .Some(value) {
         trees.arguments.push(value)
-        captured.push(site)
+        captured.push(expression(trees, value).ty)
     }
     let args = Arguments { start, end: trees.arguments.len().to_u32() }
     let descriptor = method_descriptor(mut symbols.names, captured, target)

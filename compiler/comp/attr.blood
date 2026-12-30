@@ -181,7 +181,9 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let target_type = if deferred(expression(trees, operand).kind) { to } else { ERROR }
             let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand, .Value, target_type)?
             if source == ERROR || to == ERROR { return ERROR }
-            if reference(source) && reference(to) && source != to {
+            if to.form != 0 && generic(symbols.types, to) is .Intersection(_) {
+                expr = intersection_cast(mut symbols, mut path, mut trees, mut log, operand, to, expected, expr.pos)?
+            } else if reference(source) && reference(to) && source != to {
                 if !possible_cast(mut symbols, mut path, source, to)? {
                     report_conversion(mut log, symbols, ConversionFailure { pos: expression(trees, operand).pos, source, target: to })
                     return ERROR

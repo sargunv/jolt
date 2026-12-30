@@ -66,19 +66,7 @@ priv fn needs_adapter(symbols: Symbols, caller: Name, selected: ReferenceTarget,
             scope = inner.owner
         }
     }
-    for input in inputs {
-        let ty = upper_bound(symbols.types, input)
-        for _ in 0..symbols.types.variables.len() + 1 {
-            if ty.rank != 0 || ty.form == 0 { break }
-            if generic(symbols.types, ty) is .Intersection(_) { return true }
-            let .Some(index) = type_variable(symbols.types, ty) else { break }
-            let bounds = symbols.types.variables[index.to_u64()].bounds
-            if bounds.len() > 1 { return true }
-            if bounds.is_empty() { break }
-            ty = bounds[0]
-        }
-    }
-    false
+    inputs.any({ ty => compound_bounds(symbols.types, ty).is_some() })
 }
 
 priv fn adapter_parameter(mut trees: Trees, mut env: Env, mut params: Vec<Parameter>, name: Name, pos: Position, ty: Type) -> ExprId {

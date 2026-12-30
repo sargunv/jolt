@@ -270,9 +270,9 @@ priv fn more_specific(mut symbols: Symbols, mut path: classpath.ClassPath, a: Ca
 priv fn site_methods(mut symbols: Symbols, mut path: classpath.ClassPath, owner: Name, name: Name, receiver: Type) -> Vec<MethodId>
     needs { std.sys.Fs } fails { classpath.Error } {
     let ids = methods_named(mut symbols, mut path, owner, name)?
-    if type_variable(symbols.types, receiver) is .Some(index) {
-        let n = symbols.types.variables[index.to_u64()].bounds.len()
-        if n > 1 && symbols.classes.get_view(owner) is .Some(class) && class.flags & INTERFACE != 0 {
+    if compound_bounds(symbols.types, receiver) is .Some(bounds) {
+        let n = bounds.len()
+        if symbols.classes.get_view(owner) is .Some(class) && class.flags & INTERFACE != 0 {
             // An intersection of interfaces has Object as its superclass.
             let object = symbols.names.intern("java/lang/Object")
             for id in methods_named(mut symbols, mut path, object, name)? {
@@ -283,7 +283,8 @@ priv fn site_methods(mut symbols: Symbols, mut path: classpath.ClassPath, owner:
             }
         }
         for i in 1..n {
-            let bound = symbols.types.variables[index.to_u64()].bounds[i]
+            let .Some(parts) = compound_bounds(symbols.types, receiver) else { break }
+            let bound = parts[i]
             let .Class(base) = bound.base else { continue }
             for id in methods_named(mut symbols, mut path, base, name)? {
                 let signature = method_at(symbols.classes.values_view(), id).parameter_key

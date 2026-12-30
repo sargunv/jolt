@@ -155,7 +155,7 @@ priv fn convert(mut trees: Trees, id: ExprId, to: Type, target_context: bool = f
 priv fn convert_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, id: ExprId, to: Type)
     needs { std.sys.Fs } fails { classpath.Error } {
     let expr = expression(trees, id)
-    if reference(to) && expr.ty.base != to.base && type_variable(symbols.types, expr.ty).is_some() &&
+    if reference(to) && expr.ty.base != to.base && compound_bounds(symbols.types, expr.ty).is_some() &&
         !convertible(mut symbols, mut path, Type { base: expr.ty.base, rank: expr.ty.rank }, Type { base: to.base, rank: to.rank })? {
         let value = expr
         value.ty = to
@@ -174,6 +174,24 @@ priv fn convert_reference(mut symbols: Symbols, mut path: classpath.ClassPath, m
                 trees.switches[i].result = to
             }
             .ErasedRead(_) => {}
+            .CheckCast(_, _) => {
+                // The use of an intersection can supply the target
+                // after attribution, e.g. a method reference receiver.
+                // Keep explicit nested casts at their own source sites.
+                let base = add_expr(mut trees, expr)
+                let current = base
+                while expression(trees, current).kind is .CheckCast(inner, name) {
+                    let part = expression(trees, inner)
+                    if part.pos != expr.pos { break }
+                    let .CheckCast(next, bound) = part.kind else { break }
+                    if to.base == .Class(bound) {
+                        trees.expressions[current.index.to_u64()].kind = .CheckCast(next, name)
+                        break
+                    }
+                    current = inner
+                }
+                value.kind = .ErasedRead(base)
+            }
             _ => value.kind = .ErasedRead(add_expr(mut trees, expr))
         }
         trees.expressions[id.index.to_u64()] = value

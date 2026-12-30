@@ -46,7 +46,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Check.java, comp/Attr.java, code/Types.java
+// OpenJDK 25.0.3: comp/Check.java, comp/Attr.java, code/Types.java, comp/TransTypes.java
 
 namespace jolt_compiler
 
@@ -128,4 +128,38 @@ priv fn check_instanceof(mut symbols: Symbols, mut path: classpath.ClassPath, mu
         let b = type_text(symbols, target)
         log.error(pos, "instanceof.reifiable.not.safe", "$a cannot be safely cast to $b", "$a, $b")
     }
+}
+
+// TransTypes.visitTypeCast checks every explicit component before
+// yielding the erasure of the first. The surrounding conversion can
+// supply the check for its own target.
+priv fn intersection_cast(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    operand: ExprId, target: Type, expected: Type, pos: Position) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
+    if !reference(expression(trees, operand).ty) { box_value(mut trees, mut symbols.names, operand) }
+    let source = expression(trees, operand).ty
+    let error = Expr { pos, kind: .Error }
+    let .Intersection(bounds) = generic(symbols.types, target) else { return error }
+    let n = bounds.len()
+    let value = erased_operand(trees, operand)
+    for i in 0..n {
+        let .Intersection(parts) = generic(symbols.types, target) else { return error }
+        let bound = parts[(i + 1) % n]
+        let .Class(name) = bound.base else { return error }
+        if !possible_cast(mut symbols, mut path, source, bound)? {
+            report_conversion(mut log, symbols, ConversionFailure { pos: expression(trees, operand).pos, source, target: bound })
+            return error
+        }
+        if source.base != .Null && !convertible(mut symbols, mut path, source, bound)? &&
+            !checked_test(mut symbols, mut path, source, bound)? { note_unchecked(mut log, pos) }
+        let primary = i + 1 == n
+        if !primary && bound.base == expected.base && expected.rank == 0 { continue }
+        let current = expression(trees, value).ty
+        let erased = Type { base: current.base, rank: current.rank }
+        let kind: ExprKind = if (!primary || current.base != .Null) && convertible(mut symbols, mut path, erased, Type { base: bound.base })? {
+            .Convert(value)
+        } else { .CheckCast(value, name) }
+        if primary { return Expr { pos, ty: target, kind } }
+        if kind is .CheckCast(_, _) { value = add_expr(mut trees, Expr { pos, ty: bound, kind }) }
+    }
+    error
 }

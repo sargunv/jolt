@@ -422,6 +422,18 @@ priv fn Parser.ty(p: Parser, mut ctx: Context, item: jolt.Element, at: Option<Po
             }
             return p.named_type(mut ctx, item, text, form)
         }
+        .IntersectionType => {
+            let site = ArgumentSite { open: p.position(item) }
+            let bounds: Vec<Type> = []
+            for part in p.bounds(item) {
+                site.offsets.push(p.type_position(part).offset)
+                bounds.push(p.ty(mut ctx, part))
+            }
+            let base = bounds[0].base
+            let form = intern_form(mut ctx.symbols.types, .Intersection(move bounds))
+            ctx.symbols.types.sites.insert((at ?? p.position(item), form), move site)
+            return Type { base, form }
+        }
         .ArrayType => {
             let element = p.ty(mut ctx, t.child(item, .ElementType), at)
             return p.dimensions(mut ctx.log, element, item)
@@ -1188,6 +1200,20 @@ priv fn Parser.try_tree(p: Parser, mut ctx: Context, item: jolt.Element) -> u32 
 
 // All parameters in the list are in scope in all their bounds, including
 // self-references such as Comparable<T>.
+priv fn Parser.bounds(p: Parser, bound: jolt.Element) -> Vec<jolt.Element> {
+    let t = p.tree
+    let parts: Vec<jolt.Element> = []
+    if t.kind(bound) == .IntersectionType {
+        parts.push(t.child(bound, .FirstType))
+        let (first, last) = t.bounds(t.child(bound, .RemainingTypes))
+        for j in first..last {
+            let next = t.slots[j].child
+            if next is .Node(_) { parts.push(next) }
+        }
+    } else { parts.push(bound) }
+    parts
+}
+
 priv fn Parser.type_parameters(p: Parser, mut ctx: Context, item: jolt.Element) -> Parameters {
     let t = p.tree
     let list = t.child(item, .TypeParameters)
@@ -1208,15 +1234,7 @@ priv fn Parser.type_parameters(p: Parser, mut ctx: Context, item: jolt.Element) 
     for i in 0..params.len() {
         let bound = t.child(t.child(params[i], .Bounds), .Bounds)
         if bound == .Empty { continue }
-        let parts: Vec<jolt.Element> = []
-        if t.kind(bound) == .IntersectionType {
-            parts.push(t.child(bound, .FirstType))
-            let (first, last) = t.bounds(t.child(bound, .RemainingTypes))
-            for j in first..last {
-                let next = t.slots[j].child
-                if next is .Node(_) { parts.push(next) }
-            }
-        } else { parts.push(bound) }
+        let parts = p.bounds(bound)
         let index = start.to_u64() + i
         for part in parts {
             let ty = p.ty(mut ctx, part)

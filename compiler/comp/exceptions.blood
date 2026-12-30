@@ -86,21 +86,6 @@ priv fn covered(mut symbols: Symbols, mut path: classpath.ClassPath, ty: Type, t
     false
 }
 
-priv fn catch_type(mut symbols: Symbols, mut path: classpath.ClassPath, a: Type, b: Type) -> Type
-    needs { std.sys.Fs } fails { classpath.Error } {
-    if a == ERROR { return b }
-    let current = a
-    let seen: Set<Name> = Set.new()
-    while current.base is .Class(name) && seen.insert(name) {
-        if convertible(mut symbols, mut path, b, current)? { return current }
-        if !complete(mut symbols, mut path, name)? { break }
-        let .Some(class) = symbols.classes.get_view(name) else { break }
-        let .Some(parent) = class.parent else { break }
-        current = Type { base: .Class(parent) }
-    }
-    Type { base: .Class(symbols.names.intern("java/lang/Throwable")) }
-}
-
 priv fn check_catch(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, clause: Position,
     caught: Thrown, previous: [Type], raised: [Thrown], mut precise: Vec<Type>) needs { std.sys.Fs } fails { classpath.Error } {
     let ty = caught.ty
@@ -175,13 +160,11 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
         let param = trees.tries[i].catches[j].parameter
         let precise: Vec<Type> = []
         let alternatives: Vec<Type> = []
-        let common = ERROR
         for k in 0..trees.tries[i].catches[j].alternatives.len() {
             let item = trees.tries[i].catches[j].alternatives[k]
             let ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, item.ty, item.pos)?
             if ty == ERROR { continue }
             trees.tries[i].catches[j].alternatives[k].ty = ty
-            common = catch_type(mut symbols, mut path, common, ty)?
             for previous in alternatives {
                 let below = convertible(mut symbols, mut path, ty, previous)?
                 if below || convertible(mut symbols, mut path, previous, ty)? {
@@ -193,6 +176,9 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
             check_catch(mut symbols, mut path, mut log, pos, Thrown { pos: item.pos, ty }, caught, raised, mut precise)?
             alternatives.push(ty)
         }
+        // JLS 14.20. A multi-catch parameter has the least upper
+        // bound of all alternatives, including shared interfaces.
+        let common = least_upper_bound(mut symbols, mut path, alternatives)?
         let alternatives_count = alternatives.len()
         caught.append_move(move alternatives)
         trees.tries[i].catches[j].parameter.ty = common

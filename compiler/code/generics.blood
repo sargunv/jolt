@@ -112,6 +112,26 @@ priv fn variable_type(mut types: Types, index: u32) -> Type {
     Type { base: .Class(name), form: intern_form(mut types, .Variable(index)) }
 }
 
+// A variable can inherit an intersection through another variable.
+// Bound the walk by the declaration count for erroneous cyclic bounds.
+priv fn compound_bounds(types: Types, input: Type) -> Option<[Type]> from { types } {
+    let ty = upper_bound(types, input)
+    for _ in 0..types.variables.len() + 1 {
+        if ty.rank != 0 || ty.form == 0 { break }
+        match generic(types, ty) {
+            .Intersection(bounds) => return .Some(bounds.view_of())
+            .Variable(index) => {
+                let bounds = types.variables[index.to_u64()].bounds
+                if bounds.is_empty() { break }
+                if bounds.len() > 1 { return .Some(bounds.view_of()) }
+                ty = bounds[0]
+            }
+            _ => break
+        }
+    }
+    .None
+}
+
 priv fn type_variable(types: Types, ty: Type) -> Option<u32> {
     if ty.form != 0 && generic(types, ty) is .Variable(index) { return .Some(index) }
     .None

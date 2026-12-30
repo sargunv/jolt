@@ -68,10 +68,29 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
     needs { std.sys.Fs } fails { classpath.Error } {
     let .Class(name) = ty.base else { return ty }
     let form = ty.form
-    let site: Option<ArgumentSite> = if form != 0 && generic(symbols.types, ty) is .Applied(_, _) { symbols.types.sites.remove((pos, form)) } else { .None }
+    let site: Option<ArgumentSite> = if form != 0 { symbols.types.sites.remove((pos, form)) } else { .None }
     if form != 0 {
         match generic(symbols.types, ty) {
-            .Capture(_, _, _) | .Intersection(_) => return ty
+            .Capture(_, _, _) => return ty
+            .Intersection(_) => {
+                let .Some(loc) = site else { return ty }
+                let bounds: Vec<Type> = []
+                let seen: Set<Name> = Set.new()
+                for i in 0..loc.offsets.len() {
+                    let at = Position { file: pos.file, offset: loc.offsets[i] }
+                    let .Intersection(parts) = generic(symbols.types, ty) else { return ERROR }
+                    let part = parts[i]
+                    let bound = resolve_type(mut symbols, mut path, mut log, owner, package, part, at)?
+                    if bound.base is .Class(name) {
+                        if i > 0 && symbols.classes.get_view(name) is .Some(class) && class.flags & INTERFACE == 0 {
+                            log.error(at, "intf.expected.here", "interface expected here")
+                        } else if !seen.insert(name) { log.error(at, "repeated.interface", "repeated interface") }
+                    }
+                    bounds.push(bound)
+                }
+                let base = bounds[0].base
+                return Type { base, form: intern_form(mut symbols.types, .Intersection(move bounds)) }
+            }
             .Variable(index) => {
                 let erasure = symbols.types.variables[index.to_u64()].erasure
                 return Type { base: .Class(erasure), rank: ty.rank, form }
