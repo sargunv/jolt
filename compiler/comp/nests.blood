@@ -22,7 +22,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Enter.java, comp/Lower.java, comp/Resolve.java
+// OpenJDK 25.0.3: comp/Enter.java, comp/Lower.java, comp/Resolve.java, comp/Check.java
 
 namespace jolt_compiler
 
@@ -42,7 +42,7 @@ priv fn numbered_class(mut symbols: Symbols, owner: Name, simple: Name) -> Name 
         number += 1
         let text = "${symbols.names.text(owner)}\u{24}$number${symbols.names.text(simple)}"
         let name = symbols.names.intern(text)
-        if symbols.classes.contains(name) { continue }
+        if symbols.classes.contains(name) || symbols.nests.reserved.contains(name) || symbols.nests.inner.contains(name) { continue }
         symbols.nests.numbering.insert((owner, simple), number)
         return name
     }

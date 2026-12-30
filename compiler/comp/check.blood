@@ -427,29 +427,19 @@ priv fn duplicate_class_name(mut log: Diagnostics, symbols: Symbols, pos: Positi
     log.error(pos, "already.defined", "$kind $name is already defined in $tag $owner", "kindname.$kind, $name, kindname.$tag, $owner")
 }
 
-// A duplicate member cannot enter the same scope twice. An enclosing
-// name is also illegal, but the two declarations have distinct symbols.
-priv fn unique_class_name(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl) -> bool {
-    let .Some(inner) = symbols.nests.inner.lookup(decl.binary) else { return true }
-    if symbols.names.text(decl.simple).is_empty() { return true }
-    if !inner.local && symbols.classes.contains(decl.binary) {
-        duplicate_class_name(mut log, symbols, decl.pos, decl.binary)
-        return false
-    }
-    let owner = inner.owner
-    loop {
-        if symbols.nests.inner.lookup(owner) is .Some(parent) {
-            if parent.simple != decl.simple {
-                owner = parent.owner
-                continue
-            }
-        } else {
-            let text = symbols.names.text(owner)
-            let start = if (try text.rfind("/")).ok() is .Some(i) { i + 1 } else { 0 }
-            if text[start..text.len()] != symbols.names.text(decl.simple) { return true }
+// Check.checkUniqueClassName excludes an implicit enclosing class.
+priv fn check_enclosing_name(mut log: Diagnostics, symbols: Symbols, classes: [ClassDecl], decl: ClassDecl) {
+    if symbols.names.text(decl.simple).is_empty() { return }
+    let outer = decl.outer
+    while outer is .Some(owner) {
+        let .Some(symbol) = symbols.classes.get_view(owner) else { return }
+        let .Some(index) = symbol.source_decl else { return }
+        let parent = classes[index]
+        if parent.simple == decl.simple && !symbols.implicit.contains(owner) {
+            duplicate_class_name(mut log, symbols, decl.pos, owner)
+            return
         }
-        duplicate_class_name(mut log, symbols, decl.pos, owner)
-        return true
+        outer = parent.outer
     }
 }
 

@@ -22,7 +22,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: main/JavaCompiler.java, comp/TransTypes.java
+// OpenJDK 25.0.3: main/JavaCompiler.java, comp/TransTypes.java, comp/Enter.java
 
 namespace jolt_compiler
 
@@ -53,19 +53,26 @@ priv struct Context {
 priv fn enter(mut ctx: Context) {
     for i in ctx.order {
         let decl = ctx.classes[i]
-        if decl.flags & PUBLIC != 0 && !ctx.symbols.nests.inner.contains(decl.binary) {
+        if decl.flags & PUBLIC != 0 && decl.outer.is_none() {
             let simple = ctx.symbols.names.text(decl.simple)
             if ctx.symbols.names.text(decl.source) != "$simple.java" {
-                let kind = if decl.flags & INTERFACE != 0 { "interface" } else { "class" }
+                let kind = if decl.flags & ENUM != 0 { "enum" } else if decl.flags & INTERFACE != 0 { "interface" } else { "class" }
                 ctx.log.error(decl.pos, "class.public.should.be.in.file",
                     "$kind $simple is public, should be declared in a file named $simple.java", "kindname.$kind, $simple")
             }
         }
-        if !unique_class_name(mut ctx.log, ctx.symbols, decl) { continue }
-        if ctx.symbols.classes.contains(decl.binary) {
-            let name = ctx.symbols.names.text(decl.binary).to_owned().replace("/", ".")
-            ctx.log.error(decl.pos, "duplicate.class", "duplicate class: $name", move name)
+        if ctx.symbols.classes.get_view(decl.binary) is .Some(existing) && existing.source_decl is .Some(first) {
+            let previous = ctx.classes[first]
+            if decl.outer.is_none() {
+                let name = class_text(ctx.symbols, decl.binary)
+                ctx.log.error(decl.pos, "duplicate.class", "duplicate class: $name", move name)
+            } else if previous.simple != decl.simple {
+                let a = ctx.symbols.names.text(previous.simple)
+                let b = ctx.symbols.names.text(decl.simple)
+                ctx.log.error(decl.pos, "same.binary.name", "$a and $b have the same binary name", "$a, $b")
+            } else { duplicate_class_name(mut ctx.log, ctx.symbols, decl.pos, decl.binary) }
         } else {
+            check_enclosing_name(mut ctx.log, ctx.symbols, ctx.classes, decl)
             let parent = ctx.symbols.names.intern("java/lang/Object")
             let components: Option<Vec<u64>> = .None
             if decl.components is .Some(count) {
@@ -99,13 +106,7 @@ priv fn report_limit(mut log: Diagnostics, pos: Position, limit: Limit) {
 pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation needs { std.sys.Fs } fails { classpath.Error } {
     path.unnamed()
     let ctx = Context {}
-    for i in 0..sources.len() {
-        if sources[i].text.len() > std.u32.MAX.to_u64() {
-            fail classpath.Error { message: "source file too large: ${sources[i].path}" }
-        }
-        ctx.trees.lines.push(Lines.of(sources[i].text))
-        parse_unit(mut ctx, i.to_u32(), sources[i])
-    }
+    parse_sources(mut ctx, sources)?
     if ctx.log.errors == 0 { init_module(mut ctx.symbols, mut ctx.trees, mut path, mut ctx.log)? }
     if ctx.log.errors == 0 { enter_packages(mut ctx, mut path)? }
     if ctx.log.errors == 0 { enter(mut ctx) }

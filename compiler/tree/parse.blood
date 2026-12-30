@@ -22,7 +22,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: parser/JavacParser.java
+// OpenJDK 25.0.3: parser/JavacParser.java, comp/Enter.java
 
 namespace jolt_compiler
 
@@ -166,10 +166,7 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
     let simple = parser.identifier(t.child(item, .Name), mut ctx.symbols.names)
     let binary = if outer is .Some(owner) {
         if local { numbered_class(mut ctx.symbols, owner, simple) }
-        else {
-            let spelling = "${ctx.symbols.names.text(owner)}\u{24}${ctx.symbols.names.text(simple)}"
-            ctx.symbols.names.intern(spelling)
-        }
+        else { member_name(mut ctx.symbols.names, owner, simple) }
     } else { qualified(mut ctx.symbols.names, package, simple) }
     let annotation = t.kind(item) == .AnnotationInterfaceDeclaration
     let interface = annotation || t.kind(item) == .InterfaceDeclaration
@@ -208,7 +205,7 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
     p.enclosing = .Some((binary, package, source))
     p.classes += 1
     if local { p.locals += 1 }
-    let decl = ClassDecl { start: parser.position(item), pos, simple, binary, package, flags, source, type_params, annotations }
+    let decl = ClassDecl { outer, start: parser.position(item), pos, simple, binary, package, flags, source, type_params, annotations }
     decl.target |= ON_TYPE_USE
     if annotation { decl.target |= ON_ANNOTATION }
     if t.kind(item) is .ClassDeclaration | .InterfaceDeclaration { p.sealing(mut ctx, mut decl, item) }
@@ -336,7 +333,7 @@ priv fn Parser.anonymous_class(p: Parser, mut ctx: Context, body: jolt.Element, 
     let binary = numbered_class(mut ctx.symbols, owner, simple)
     let host = nest_host(ctx.symbols.nests, owner)
     register_inner(mut ctx.symbols.nests, binary, Inner { owner, host, simple, flags, local: true })
-    let decl = ClassDecl { start: pos, pos, simple, binary, package, flags, source }
+    let decl = ClassDecl { outer: .Some(owner), start: pos, pos, simple, binary, package, flags, source }
     if constant.is_some() {
         decl.bases.push(Supertype { pos, ty: Type { base: .BoundClass(owner) }, interface: false })
     }
@@ -354,18 +351,110 @@ priv fn Parser.anonymous_class(p: Parser, mut ctx: Context, body: jolt.Element, 
     ctx.classes.push(move decl)
 }
 
-priv fn parse_unit(mut ctx: Context, file: u32, source: Source) {
-    ctx.symbols.imports.push(Imports {})
+priv fn member_name(mut names: Names, owner: Name, simple: Name) -> Name {
+    let spelling = "${names.text(owner)}\u{24}${names.text(simple)}"
+    names.intern(spelling)
+}
+
+priv struct Unit {
+    priv tree: jolt.Tree
+    priv filename: str
+    priv implicit_end: Option<u64>
+}
+
+priv fn read_unit(source: Source, file: u32) -> Unit from { source } {
     let tree = jolt.parse(source.text, .Compiler)
+    let filename = std.path.file_name_in(std.path.host_flavor(), source.path) ?? source.path.clone()
+    let p = Parser { tree, file }
+    let (start, end) = tree.bounds(tree.field(tree.root(), .Items))
+    // JLS 7.3. A top-level method or field makes all declarations
+    // members of the implicit class, including types that precede it.
+    let implicit_end: Option<u64> = if p.has_entry(start, end, .MethodDeclaration) || p.has_entry(start, end, .FieldDeclaration) {
+        let limit = if filename.ends_with(".java") { filename.len() - 5 } else { filename.len() }
+        .Some(limit)
+    } else { .None }
+    Unit { tree: move tree, filename, implicit_end }
+}
+
+// Enter installs top-level and member classes before numbering any
+// local classes. Only identifiers spelling '$' (possibly escaped) can
+// claim a generated name. Keep those units for the source-order walk
+// and release each other syntax tree as soon as it has been lowered.
+priv fn parse_sources(mut ctx: Context, sources: [Source]) fails { classpath.Error } {
+    let early: Vec<Option<Unit>> = []
+    for i in 0..sources.len() {
+        let source = sources[i]
+        if source.text.len() > std.u32.MAX.to_u64() {
+            fail classpath.Error { message: "source file too large: ${source.path}" }
+        }
+        if !source.text.contains("\u{24}") && !source.text.contains("\\u") && !source.path.contains("\u{24}") {
+            early.push(.None)
+            continue
+        }
+        let unit = read_unit(sources[i], i.to_u32())
+        if unit.tree.diagnostics.is_empty() {
+            let p = Parser { tree: unit.tree, file: i.to_u32() }
+            let outer: Option<Name> = .None
+            if unit.implicit_end is .Some(limit) {
+                let spelling: view str = unit.filename[0..limit]
+                let name = ctx.symbols.names.intern(spelling)
+                let _ = ctx.symbols.nests.reserved.insert(name)
+                outer = .Some(name)
+            }
+            let empty = ctx.symbols.names.intern("")
+            p.reserve_classes(mut ctx.symbols, unit.tree.field(unit.tree.root(), .Items), outer, empty)
+        }
+        early.push(.Some(move unit))
+    }
+    let file = 0u32
+    for entry in move early {
+        let source = sources[file.to_u64()]
+        ctx.trees.lines.push(Lines.of(source.text))
+        let unit = match entry {
+            .Some(saved) => move saved
+            .None => read_unit(sources[file.to_u64()], file)
+        }
+        parse_unit(mut ctx, file, unit)
+        file += 1
+    }
+    ctx.symbols.nests.reserved.clear()
+}
+
+priv fn Parser.reserve_classes(p: Parser, mut symbols: Symbols, items: jolt.Element, outer: Option<Name>, package: Name) {
+    let tree = p.tree
+    let (start, end) = tree.bounds(items)
+    let pkg = package
+    for i in start..end {
+        let item = tree.slots[i].child
+        match tree.kind(item) {
+            .PackageDeclaration => pkg = p.qualified_name(tree.child(item, .Name), mut symbols.names)
+            .ClassDeclaration | .InterfaceDeclaration | .AnnotationInterfaceDeclaration | .RecordDeclaration | .EnumDeclaration => {
+                let simple = p.identifier(tree.child(item, .Name), mut symbols.names)
+                let binary = if outer is .Some(owner) { member_name(mut symbols.names, owner, simple) }
+                    else { qualified(mut symbols.names, pkg, simple) }
+                let _ = symbols.nests.reserved.insert(binary)
+                if p.classes < 32 {
+                    let nested = p
+                    nested.classes += 1
+                    nested.reserve_classes(mut symbols, tree.child(tree.child(item, .Body), .Members), .Some(binary), pkg)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn parse_unit(mut ctx: Context, file: u32, unit: Unit) {
+    let tree = unit.tree
+    ctx.symbols.imports.push(Imports {})
     let p = Parser { tree, file }
     for d in tree.diagnostics { p.syntax_error(mut ctx.log, d) }
     if !tree.diagnostics.is_empty() { return }
-    let filename = std.path.file_name_in(std.path.host_flavor(), source.path) ?? source.path.clone()
-    let name = ctx.symbols.names.intern(filename)
+    let name = ctx.symbols.names.intern(unit.filename)
     let package = ctx.symbols.names.intern("")
     let items = tree.field(tree.root(), .Items)
     let (start, end) = tree.bounds(items)
-    let compact = p.has_entry(start, end, .MethodDeclaration) || p.has_entry(start, end, .FieldDeclaration)
+    let compact = unit.implicit_end.is_some()
     let first: Option<Position> = .None
     for i in start..end {
         let item = tree.slots[i].child
@@ -379,7 +468,7 @@ priv fn parse_unit(mut ctx: Context, file: u32, source: Source) {
                     package = p.qualified_name(node, mut ctx.symbols.names)
                     let at = p.position(tree.child(item, .PackageKeyword))
                     let annotations = p.annotations(mut ctx, item)
-                    let info = filename == "package-info.java"
+                    let info = unit.filename == "package-info.java"
                     ctx.symbols.imports[file.to_u64()].package = .Some(PackageDecl {
                         name: package, pos: at, name_pos: p.name_position(node), info, annotated: annotations != 0
                     })
@@ -430,11 +519,8 @@ priv fn parse_unit(mut ctx: Context, file: u32, source: Source) {
             _ => p.unsupported(mut ctx.log, item)
         }
     }
-    // JLS 7.3. A top-level method or field makes *all* declarations
-    // members of the implicit class, including types that precede it.
-    if compact && first is .Some(pos) {
-        let limit = if filename.ends_with(".java") { filename.len() - 5 } else { filename.len() }
-        let spelling: view str = filename[0..limit]
+    if unit.implicit_end is .Some(limit) && first is .Some(pos) {
+        let spelling: view str = unit.filename[0..limit]
         if !jolt.is_identifier(spelling) {
             ctx.log.error(pos, "bad.file.name", "bad file name for compact source file: $spelling", spelling.to_owned())
             return

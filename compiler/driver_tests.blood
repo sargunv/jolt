@@ -84,7 +84,17 @@ test "package descriptors use the package import scope and emit only annotated p
 test "compact sources import java.base and the transitive exports of explicit module imports" {
     provide { std.sys.Host } {
         check_diagnostics(["tests/compiler/compact/Launch.java"], true)?
+        check_diagnostics(["tests/compiler/compact/Same.java"], true)?
         check_diagnostics(["tests/compiler/compact/NoEntry.java"], false)?
+    }
+}
+
+test "explicit binary names take precedence over generated names across compilation units" {
+    provide { std.sys.Host } {
+        let dir = "tests/compiler/entry"
+        check_diagnostics(["$dir/Numbered.java", "$dir/Explicit.java"], true)?
+        check_diagnostics(["$dir/Explicit.java", "$dir/Numbered.java"], true)?
+        check_diagnostics(["$dir/Conflicts.java"], false)?
     }
 }
 
