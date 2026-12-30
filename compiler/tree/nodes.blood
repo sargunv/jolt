@@ -93,7 +93,7 @@ priv struct VarDecl {
 }
 
 @derive(Copy)
-priv enum ThrowOrigin { Expression, Close(Name), Variable(Position), Try(u32) }
+priv enum ThrowOrigin { Expression, Close(Name), Variable(Position), Try(u32), Initializers(Name), Anonymous(Name) }
 
 @derive(Copy)
 priv struct Thrown {
@@ -432,6 +432,7 @@ priv struct Trees {
     priv capture_sequence: u64 = 0
     priv pending_calls: Vec<CaptureCall> = []
     priv pending_lambdas: Vec<Option<PendingLambda>> = []
+    priv initializer_sites: Map<Name, InitializerSites> = Map.new()
     priv exception_regions: Vec<ExceptionRegion> = []
     priv exceptions: Vec<ExceptionCheck> = []
     priv liveness: Diagnostics = Diagnostics {}

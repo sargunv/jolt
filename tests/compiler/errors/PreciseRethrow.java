@@ -5,6 +5,30 @@ class PreciseRethrow {
   void broad() throws IOException {}
   void other() throws InterruptedException {}
 
+  Object anonymous() {
+    broad();
+    return new Object() {
+      int value = readValue();
+    };
+  }
+
+  static int readValue() throws InterruptedException {
+    return 0;
+  }
+
+  static class Construction {
+    int value = readValue();
+
+    Construction() {
+      this(0);
+    }
+
+    Construction(int i) throws IOException {
+      readValue();
+      super();
+    }
+  }
+
   void subsumed() {
     try {
       narrow();

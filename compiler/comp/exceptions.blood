@@ -44,36 +44,15 @@ priv fn record_throws(mut env: Env, thrown: [Type], pos: Position) {
     for ty in thrown { env.thrown.push(Thrown { pos, ty }) }
 }
 
-// An instance initializer may throw a checked exception only when
-// every constructor declares it. Static initializers have no such target.
-priv fn declared_by_all(mut symbols: Symbols, mut path: classpath.ClassPath, ty: Type, methods: [MethodId]) -> bool
-    needs { std.sys.Fs } fails { classpath.Error } {
-    for id in methods {
-        let handled = for i in 0..method_at(symbols.classes.values_view(), id).exceptions.len() {
-            let method = method_at(symbols.classes.values_view(), id)
-            let target = if i < method.thrown.len() { method.thrown[i] } else { Type { base: .Class(method.exceptions[i]) } }
-            if convertible(mut symbols, mut path, ty, target)? { break true }
-        } else { false }
-        if !handled { return false }
-    }
-    !methods.is_empty()
-}
-
-priv fn check_thrown(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
-    methods: [MethodId], thrown: [Thrown], implicit: bool = false, allowed: [Type] = []) needs { std.sys.Fs } fails { classpath.Error } {
+priv fn report_uncaught(mut log: Diagnostics, symbols: Symbols, thrown: [Thrown], implicit: Option<Position> = .None) {
     for site in thrown {
-        if unchecked(mut symbols, mut path, site.ty)? || declared_by_all(mut symbols, mut path, site.ty, methods)? { continue }
         let text = type_text(symbols, site.ty)
-        let handled = for target in allowed {
-            if convertible(mut symbols, mut path, site.ty, target)? { break true }
-        } else { false }
-        if handled { continue }
         if site.origin is .Close(resource) {
             let name = symbols.names.text(resource)
             log.error(site.pos, "unreported.exception.implicit.close", "unreported exception $text from closing $name", "$text, $name")
             continue
         }
-        let key = if implicit { "unreported.exception.default.constructor" } else { "unreported.exception.need.to.catch.or.throw" }
+        let key = if implicit == .Some(site.pos) { "unreported.exception.default.constructor" } else { "unreported.exception.need.to.catch.or.throw" }
         log.error(site.pos, key, "unreported exception $text must be caught or declared to be thrown", move text)
     }
 }
@@ -271,19 +250,26 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
 // in the list of exception sites. Scan each range once in source order.
 priv struct ExceptionCheck {
     priv sites: Vec<Thrown>
-    priv methods: Vec<MethodId> = []
+    priv method: Option<MethodId> = .None
     priv allowed: Vec<Type> = []
-    priv implicit: bool = false
+    priv implicit: Option<Position> = .None
 }
 
 priv fn check_exceptions(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
-    tries: [TryTree], regions: [ExceptionRegion], reassigned: Set<Position>, mut precise: Map<Position, Vec<Type>>,
+    trees: Trees, reassigned: Set<Position>, mut precise: Map<Position, Vec<Type>>,
     checks: [ExceptionCheck]) needs { std.sys.Fs } fails { classpath.Error } {
     for check in checks {
-        let flow = ExceptionFlow { tries, regions, reassigned, sites: check.sites.view_of(), precise: std.mem.replace(mut precise, Map.new()) }
+        let flow = ExceptionFlow { trees, reassigned, sites: check.sites.view_of(), precise: std.mem.replace(mut precise, Map.new()) }
+        if check.method is .Some(id) {
+            let method = method_at(symbols.classes.values_view(), id)
+            for i in 0..method.exceptions.len() {
+                flow.caught.push(if i < method.thrown.len() { method.thrown[i] } else { Type { base: .Class(method.exceptions[i]) } })
+            }
+        }
+        for ty in check.allowed { flow.caught.push(ty) }
         let pending = flow.scan(mut symbols, mut path, mut log, 0, check.sites.len())?
         precise = move flow.precise
-        check_thrown(mut symbols, mut path, mut log, check.methods, pending, check.implicit, check.allowed)?
+        report_uncaught(mut log, symbols, pending, check.implicit)
     }
 }
 
@@ -294,7 +280,7 @@ priv fn collect_thrown(mut symbols: Symbols, mut path: classpath.ClassPath, tree
     if sites.is_empty() { return }
     let speculative = Diagnostics {}
     let reassigned: Set<Position> = Set.new()
-    let flow = ExceptionFlow { tries: trees.tries.view_of(), regions: trees.exception_regions.view_of(), reassigned, sites }
+    let flow = ExceptionFlow { trees, reassigned, sites, speculative: true }
     let pending = flow.scan(mut symbols, mut path, mut speculative, 0, sites.len())?
     for site in pending { raised.push(site.ty) }
 }
@@ -307,9 +293,15 @@ priv struct ExceptionRegion {
     priv end: u64 = 0
 }
 
+priv struct InitializerSites {
+    priv shared: Vec<Vec<Thrown>> = []
+    priv instance: Vec<Vec<Thrown>> = []
+}
+
 priv struct ExceptionFlow {
-    priv tries: [TryTree]
-    priv regions: [ExceptionRegion]
+    priv trees: view Trees
+    priv speculative: bool = false
+    priv caught: Vec<Type> = []
     priv sites: [Thrown]
     priv reassigned: view Set<Position>
     priv precise: Map<Position, Vec<Type>> = Map.new()
@@ -326,76 +318,152 @@ priv fn ExceptionFlow.scan(mut f: ExceptionFlow, mut symbols: Symbols, mut path:
         let site = f.sites[cursor]
         cursor += 1
         if site.origin is .Try(index) {
-            let section = index.to_u64()
-            let limit = f.regions[section].end
-            let body = f.regions[section].body
-            let previous = std.mem.take(mut f.types)
-            let sites = f.scan(mut symbols, mut path, mut log, cursor, body)?
-            let raised = std.mem.replace(mut f.types, move previous)
-            raised.reverse()
-            let overrides = f.regions[section].overrides
-            let saved = if overrides { std.mem.take(mut f.types) } else { [] }
-            let caught: Vec<Type> = []
-            let pending: Vec<Thrown> = []
-            cursor = body
-            let i = f.regions[section].tree
-            for j in 0..f.regions[section].handlers.len() {
-                let next = f.regions[section].handlers[j].0
-                let arm = f.tries[i].catches[j]
-                let param = arm.parameter.pos
-                let assigned = f.reassigned.contains(param)
-                let start = caught.len()
-                for item in arm.alternatives {
-                    if item.ty == ERROR { continue }
-                    check_catch(mut symbols, mut path, mut log, item, caught, raised)?
-                    caught.push(item.ty)
-                }
-                if !assigned {
-                    let remaining: Vec<Type> = []
-                    for ty in raised {
-                        if !covered(mut symbols, mut path, ty, caught[0..start])? { remaining.push(ty) }
-                    }
-                    let precise = intersect_thrown(mut symbols, mut path, caught[start..caught.len()], remaining)?
-                    f.precise.insert(param, move precise)
-                }
-                // Captured catch parameters retain their precise types
-                // inside methods and lambdas declared in this handler.
-                if !f.regions[section].handlers[j].1.is_empty() {
-                    let precise = std.mem.replace(mut f.precise, Map.new())
-                    check_exceptions(mut symbols, mut path, mut log, f.tries, f.regions, f.reassigned, mut precise, f.regions[section].handlers[j].1)?
-                    f.precise = move precise
-                }
-                pending.append_move(f.scan(mut symbols, mut path, mut log, cursor, next)?)
-                if !assigned { let _ = f.precise.remove(param) }
-                cursor = next
-            }
-            let cleanup = f.tries[i].cleanup.is_some()
-            if cleanup {
-                if !overrides { saved = std.mem.take(mut f.types) } else { f.types.clear() }
-                result.append_move(f.scan(mut symbols, mut path, mut log, cursor, limit)?)
-            }
-            if !overrides {
-                for ty in raised {
-                    if !covered(mut symbols, mut path, ty, caught)? { include_thrown(mut symbols, mut path, mut f.types, ty)? }
-                }
-                for thrown in sites {
-                    if !covered(mut symbols, mut path, thrown.ty, caught)? { result.push(thrown) }
-                }
-                result.append_move(move pending)
-            }
-            saved.reverse()
-            for ty in saved { include_thrown(mut symbols, mut path, mut f.types, ty)? }
-            cursor = limit
+            cursor = f.scan_try(mut symbols, mut path, mut log, index.to_u64(), cursor, mut result)?
+        } else if site.origin is .Initializers(owner) {
+            result.append_move(f.initializers(mut symbols, mut path, mut log, owner, false)?)
+        } else if site.origin is .Anonymous(owner) {
+            // LambdaFlowAnalyzer skips class bodies. The constructor's
+            // invocation exceptions have their own sites in both passes.
+            if !f.speculative { let _ = f.initializers(mut symbols, mut path, mut log, owner, true)? }
         } else if site.origin is .Variable(pos) && f.precise.index_of_opt(pos) is .Some(index) {
             for j in 0..f.precise.values_view()[index].len() {
                 let ty = f.precise.values_view()[index][j]
+                if unchecked(mut symbols, mut path, ty)? { continue }
                 include_thrown(mut symbols, mut path, mut f.types, ty)?
-                result.push(Thrown { pos: site.pos, ty })
+                if !covered(mut symbols, mut path, ty, f.caught)? { result.push(Thrown { pos: site.pos, ty }) }
             }
         } else if !unchecked(mut symbols, mut path, site.ty)? {
             include_thrown(mut symbols, mut path, mut f.types, site.ty)?
-            result.push(site)
+            if !covered(mut symbols, mut path, site.ty, f.caught)? { result.push(site) }
         }
     }
+    result
+}
+
+priv fn ExceptionFlow.scan_try(mut f: ExceptionFlow, mut symbols: Symbols, mut path: classpath.ClassPath,
+    mut log: Diagnostics, section: u64, start: u64, mut result: Vec<Thrown>) -> u64 needs { std.sys.Fs } fails { classpath.Error } {
+    let limit = f.trees.exception_regions[section].end
+    let body = f.trees.exception_regions[section].body
+    let previous = std.mem.take(mut f.types)
+    let i = f.trees.exception_regions[section].tree
+    let scope = f.caught.len()
+    for j in 0..f.trees.tries[i].catches.len() {
+        for k in 0..f.trees.tries[i].catches[j].alternatives.len() {
+            let ty = f.trees.tries[i].catches[j].alternatives[k].ty
+            if ty != ERROR { f.caught.push(ty) }
+        }
+    }
+    let sites = f.scan(mut symbols, mut path, mut log, start, body)?
+    f.caught.truncate(scope)
+    let raised = std.mem.replace(mut f.types, move previous)
+    // Catch analysis includes unchecked types. They may appear
+    // in the Exceptions attribute of an anonymous constructor.
+    for binary in ["java/lang/RuntimeException", "java/lang/Error"] {
+        let ty = Type { base: .Class(symbols.names.intern(binary)) }
+        include_thrown(mut symbols, mut path, mut raised, ty)?
+    }
+    raised.reverse()
+    let overrides = f.trees.exception_regions[section].overrides
+    let saved = if overrides { std.mem.take(mut f.types) } else { [] }
+    let caught: Vec<Type> = []
+    let pending: Vec<Thrown> = []
+    let cursor = body
+    for j in 0..f.trees.exception_regions[section].handlers.len() {
+        let next = f.trees.exception_regions[section].handlers[j].0
+        let arm = f.trees.tries[i].catches[j]
+        let param = arm.parameter.pos
+        let assigned = f.reassigned.contains(param)
+        let start = caught.len()
+        for item in arm.alternatives {
+            if item.ty == ERROR { continue }
+            check_catch(mut symbols, mut path, mut log, item, caught, raised)?
+            caught.push(item.ty)
+        }
+        if !assigned {
+            let remaining: Vec<Type> = []
+            for ty in raised {
+                if !covered(mut symbols, mut path, ty, caught[0..start])? { remaining.push(ty) }
+            }
+            let precise = intersect_thrown(mut symbols, mut path, caught[start..caught.len()], remaining)?
+            f.precise.insert(param, move precise)
+        }
+        // Captured catch parameters retain their precise types
+        // inside methods and lambdas declared in this handler.
+        if !f.speculative && !f.trees.exception_regions[section].handlers[j].1.is_empty() {
+            let precise = std.mem.replace(mut f.precise, Map.new())
+            check_exceptions(mut symbols, mut path, mut log, f.trees, f.reassigned, mut precise, f.trees.exception_regions[section].handlers[j].1)?
+            f.precise = move precise
+        }
+        pending.append_move(f.scan(mut symbols, mut path, mut log, cursor, next)?)
+        if !assigned { let _ = f.precise.remove(param) }
+        cursor = next
+    }
+    let cleanup = f.trees.tries[i].cleanup.is_some()
+    if cleanup {
+        if !overrides { saved = std.mem.take(mut f.types) } else { f.types.clear() }
+        result.append_move(f.scan(mut symbols, mut path, mut log, cursor, limit)?)
+    }
+    if !overrides {
+        for ty in raised {
+            if !covered(mut symbols, mut path, ty, caught)? { include_thrown(mut symbols, mut path, mut f.types, ty)? }
+        }
+        result.append_move(move sites)
+        result.append_move(move pending)
+    }
+    saved.reverse()
+    for ty in saved { include_thrown(mut symbols, mut path, mut f.types, ty)? }
+    limit
+}
+
+// A new class has its own pending diagnostics, but inherits the
+// surrounding catches. Its constructor can be visited through several
+// enclosing constructors. Always start from the selected super throws,
+// never from a previous visit's inferred Exceptions attribute.
+priv fn ExceptionFlow.initializers(mut f: ExceptionFlow, mut symbols: Symbols, mut path: classpath.ClassPath,
+    mut log: Diagnostics, owner: Name, anonymous: bool) -> Vec<Thrown> needs { std.sys.Fs } fails { classpath.Error } {
+    let result: Vec<Thrown> = []
+    let .Some(class) = symbols.classes.index_of_opt(owner) else { return move result }
+    let scope = f.caught.len()
+    if anonymous {
+        for ty in symbols.classes.values_view()[class].methods[0].thrown { f.caught.push(ty) }
+    }
+    let types: Vec<Type> = []
+    let precise = std.mem.replace(mut f.precise, Map.new())
+    let caught = std.mem.take(mut f.caught)
+    // FlowAnalyzer.visitClassDef scans static initializers, the
+    // synthetic super call, then the instance initializers.
+    for shared in [true, false] {
+        if shared && !anonymous { continue }
+        if anonymous && !shared {
+            for i in scope..caught.len() {
+                include_thrown(mut symbols, mut path, mut types, caught[i])?
+            }
+        }
+        let .Some(bodies) = f.trees.initializer_sites.get_view(owner) else { continue }
+        let groups = if shared { bodies.shared.view_of() } else { bodies.instance.view_of() }
+        for sites in groups {
+            let nested = ExceptionFlow { trees: f.trees, sites: sites.view_of(), reassigned: f.reassigned,
+                precise: move precise, caught: move caught, types: move types }
+            let pending = nested.scan(mut symbols, mut path, mut log, 0, sites.len())?
+            if anonymous { report_uncaught(mut log, symbols, pending) }
+            else { result.append_move(move pending) }
+            precise = move nested.precise
+            caught = move nested.caught
+            types = move nested.types
+        }
+    }
+    caught.truncate(scope)
+    f.caught = move caught
+    f.precise = move precise
+    if anonymous {
+        let names: Vec<Name> = []
+        types.reverse()
+        for ty in types {
+            if ty.base is .Class(name) { names.push(name) }
+        }
+        let classes = symbols.classes.values_view_mut()
+        classes[class].methods[0].exceptions = move names
+    }
+    for ty in types { include_thrown(mut symbols, mut path, mut f.types, ty)? }
     result
 }

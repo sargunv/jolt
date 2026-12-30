@@ -857,7 +857,10 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let pos = if target is .New(_, _, _) { expr.pos } else { expression_start(expr) }
     let argument = call.argument
     if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, pos, params, mut call, false, diamond_open)? is .Some(method) {
-        if anonymous.is_none() { record_throws(mut env, method.thrown, expr.pos) }
+        record_throws(mut env, method.thrown, expr.pos)
+        if target is .Super(_) {
+            env.thrown.push(Thrown { origin: .Initializers(env.owner), pos: expr.pos, ty: ERROR })
+        }
         let actual = method.args
         let descriptor = method.descriptor
         if !(anonymous.is_some() && target is .New(_, .None, _)) && enclosing_type(symbols.nests, owner) is .Some(outer) {
@@ -1069,7 +1072,6 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             }
         }
     }
-    let constructors: Vec<MethodId> = []
     let initializers: Vec<(bool, Vec<Thrown>)> = []
     let stopped: Set<Position> = Set.new()
     let methods: Vec<(MethodId, Vec<Thrown>)> = []
@@ -1200,21 +1202,26 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         env.slot = slot
         let end = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
         let id = MethodId { site: decl.binary, class: class_index, index: i }
-        if env.constructor { constructors.push(id) }
         if !env.thrown.is_empty() { methods.push((id, move env.thrown)) }
         if end == .Alive && env.result != VOID { trees.liveness.error(body.end, "missing.ret.stmt", "missing return statement") }
     }
     if !stopped.is_empty() { check_initializers(mut trees.liveness, decl, stopped) }
-    for shared in [true, false] {
-        for i in 0..initializers.len() {
-            if initializers[i].0 != shared { continue }
-            let sites = std.mem.take(mut initializers[i].1)
-            let declared = if shared { [] } else { constructors.clone() }
-            trees.exceptions.push(ExceptionCheck { sites: move sites, methods: move declared })
-        }
+    // A delegating constructor runs no initializers of its own. Keep
+    // their exception sites at the actual super call in every other
+    // constructor, including calls after a constructor prologue.
+    let bodies = InitializerSites {}
+    let anonymous = !decl.methods.is_empty() && decl.methods[0].role == .Anonymous
+    for (shared, sites) in move initializers {
+        if !shared { bodies.instance.push(move sites) }
+        else if anonymous { bodies.shared.push(move sites) }
+        else { trees.exceptions.push(ExceptionCheck { sites: move sites }) }
     }
+    let initialized = !bodies.instance.is_empty() || !bodies.shared.is_empty()
+    if initialized { trees.initializer_sites.insert(decl.binary, move bodies) }
     for (id, thrown) in move methods {
-        trees.exceptions.push(ExceptionCheck { sites: move thrown, methods: [id], implicit: decl.methods[id.index].pos == decl.pos })
+        if !initialized && thrown.len() == 1 && thrown[0].origin is .Initializers(owner) && owner == decl.binary { continue }
+        let implicit: Option<Position> = if decl.methods[id.index].pos == decl.pos { .Some(decl.pos) } else { .None }
+        trees.exceptions.push(ExceptionCheck { sites: move thrown, method: .Some(id), implicit })
     }
     check_constructors(mut log, symbols, trees, decl)
     if decl.flags & ANNOTATION != 0 { check_annotation_cycle(mut symbols, mut log, decl) }

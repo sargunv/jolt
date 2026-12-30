@@ -17,6 +17,50 @@ class Resources implements AutoCloseable {
   }
 }
 
+class InitializerThrows {
+  static class Parent {
+    <X extends Exception> Parent(X failure) throws X {}
+  }
+
+  static int read() throws IOException {
+    return 1;
+  }
+
+  static int waitForValue() throws InterruptedException {
+    return 2;
+  }
+
+  Object value = new Object() {
+    int first = read();
+    int second = waitForValue();
+  };
+
+  InitializerThrows() throws IOException, InterruptedException {
+    this(0);
+  }
+
+  InitializerThrows(int i) throws IOException, InterruptedException {}
+
+  InitializerThrows(long i) throws Exception {}
+
+  Object create() throws IOException {
+    return new Parent(new IOException()) {};
+  }
+
+  Object capture() throws IOException {
+    try {
+      read();
+      return null;
+    } catch (Exception failure) {
+      return new Object() {
+        {
+          if (read() == 0) throw failure;
+        }
+      };
+    }
+  }
+}
+
 class Bounded {
   static <T extends CharSequence & java.io.Closeable> int length(T text) throws IOException {
     try (text) {

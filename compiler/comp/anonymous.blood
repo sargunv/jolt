@@ -46,7 +46,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Attr.java, comp/TypeEnter.java, comp/Lower.java, comp/Check.java
+// OpenJDK 25.0.3: comp/Attr.java, comp/TypeEnter.java, comp/Lower.java, comp/Check.java, comp/Flow.java
 
 namespace jolt_compiler
 
@@ -154,15 +154,19 @@ priv fn attr_anonymous(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let .Exec(call) = trees.statements[body.start.to_u64()].kind else { return }
     let outer = enclosing_type(symbols.nests, binary)
     let bindings = member_bindings(mut symbols, mut path, expr.ty, parent.owner)?
-    let exceptions: Vec<Name> = []
+    // The invocation uses its inferred throws. The forwarding constructor
+    // uses the superclass member type, including its own type variables.
+    let inherited_throws: Vec<Type> = []
     let count = method_at(symbols.classes.values_view(), selected).exceptions.len()
     for i in 0..count {
         let method = method_at(symbols.classes.values_view(), selected)
         let thrown = if method.thrown.get_view(i) is .Some(ty) { substitute(mut symbols.types, bindings, ty) }
             else { Type { base: .Class(method.exceptions[i]) } }
         if unchecked(mut symbols, mut path, thrown)? { continue }
-        env.thrown.push(Thrown { pos: expr.pos, ty: thrown })
-        if thrown.base is .Class(name) { exceptions.push(name) }
+        inherited_throws.push(thrown)
+    }
+    if !inherited_throws.is_empty() || trees.initializer_sites.contains(binary) {
+        env.thrown.push(Thrown { pos: expr.pos, ty: ERROR, origin: .Anonymous(binary) })
     }
     let method = method_at(symbols.classes.values_view(), selected)
     let params: Vec<Type> = []
@@ -196,7 +200,7 @@ priv fn attr_anonymous(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     if constant { enum_call(mut trees, mut symbols.names, call, .None) }
     let flags = (parent.flags & VARARGS) | (if constant { PRIVATE } else { 0 })
     let ctor = MethodSymbol { name: parent.name, flags, descriptor, parameter_key: descriptor,
-        params: move params, result: VOID, exceptions: move exceptions }
+        params: move params, result: VOID, thrown: move inherited_throws }
     let classes = symbols.classes.values_view_mut()
     classes[index].methods[0] = move ctor
     if outer is .Some(owner) {

@@ -241,7 +241,7 @@ priv fn analyze(mut ctx: Context, mut path: classpath.ClassPath, nest: Nest, mut
     }
     flow(mut ctx.log, mut facts, ctx.symbols, ctx.trees, ctx.classes, root, [])
     let precise: Map<Position, Vec<Type>> = Map.new()
-    check_exceptions(mut ctx.symbols, mut path, mut ctx.log, ctx.trees.tries, ctx.trees.exception_regions, facts.reassigned, mut precise, exceptions)?
+    check_exceptions(mut ctx.symbols, mut path, mut ctx.log, ctx.trees, facts.reassigned, mut precise, exceptions)?
     check_captures(mut ctx.log, ctx.symbols.names, ctx.trees.captures, facts.reassigned)
     // A flow error anywhere in a nest suppresses every class file
     // for that top-level declaration.
