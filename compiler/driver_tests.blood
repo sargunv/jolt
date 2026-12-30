@@ -50,14 +50,16 @@ test "source compilation matches javac and passes JVM verification" {
 // JLS 10.2. Each declarator contributes its own array dimensions.
 // JVMS 4.7.7. A local class in a field initializer has an enclosing
 // class and no enclosing method or constructor.
-test "reflection preserves type annotations and local class ownership" {
+// JVMS 4.7.20.2. A constructor type argument's path starts at
+// the argument type, independently of the class being instantiated.
+test "class files preserve type annotations and local class ownership" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = classpath.ClassPath.open(std.os.env("JAVA_HOME")?, [], [])?
         defer classpath.ClassPath.close(move path)
         let sources: Vec<Source> = []
-        let classes = ["RecordMetadata", "LocalMetadata"]
+        let classes = ["RecordMetadata", "LocalMetadata", "ConstructorMetadata"]
         for name in classes {
             let source = "tests/compiler/runtime/$name.java"
             sources.push(Source { path: source, text: std.sys.Fs.read_text(source)? })
