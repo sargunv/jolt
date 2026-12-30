@@ -97,7 +97,7 @@ priv struct ClassSymbol {
     priv signature: Option<Name> = .None
     priv accessors: Vec<AccessMethod> = []
     priv lambdas: Vec<LambdaMethod> = []
-    priv pruned: Vec<ExprId> = []
+    priv pruned: Vec<Reference> = []
     priv captures: Vec<Capture> = []
     priv flags: u16
     priv name: Name

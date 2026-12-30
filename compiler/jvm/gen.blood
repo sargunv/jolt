@@ -182,7 +182,7 @@ priv fn coerce(mut code: Code, source: Type, target: Type) fails { Limit } {
 priv fn emit_as(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId, target: Type) fails { Limit, Abrupt } {
     let expr = expression(trees, id)
     if expr.kind is .Literal(value) {
-        constant_refs(mut pool, names, trees, id)?
+        constant_refs(mut pool, names, trees, trees.constant_refs.lookup(id))?
         load_constant(mut code, mut pool, names, convert_constant(value, target.base), target)?
     } else {
         emit_expr(mut code, mut pool, mut names, trees, id)?
@@ -222,7 +222,7 @@ priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
         .Concat(_, _) => emit_concat(mut code, mut pool, mut names, trees, id, expr.ty)?
         .Array(form, args, name) => emit_array(mut code, mut pool, mut names, trees, expr.ty, form, args, name)?
         .Literal(value) => {
-            constant_refs(mut pool, names, trees, id)?
+            constant_refs(mut pool, names, trees, trees.constant_refs.lookup(id))?
             load_constant(mut code, mut pool, names, value, expr.ty)?
         }
         .Match(_, _) | .Unary(.Bang, _) => boolean_value(mut code, mut pool, mut names, trees, id)?
@@ -884,7 +884,7 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
     for i in 0..class.fields.len() {
         let field = class.fields[i]
         if field.flags & STATIC != 0 && field.constant.is_some() && decl.fields[i].init is .Some(id) {
-            constant_refs(mut pool, names, trees, id)?
+            constant_refs(mut pool, names, trees, trees.constant_refs.lookup(id))?
         }
         signature_classes(mut info.declared_types, types, field.ty)
         let signature: Option<Name> = if field.ty.form != 0 {
@@ -903,7 +903,7 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
     // Lower prepends each pruned tree. Visit the list after field
     // constants and before any method bodies.
     for i in 0..class.pruned.len() {
-        constant_refs(mut pool, names, trees, class.pruned[class.pruned.len() - 1 - i])?
+        constant_refs(mut pool, names, trees, .Some(class.pruned[class.pruned.len() - 1 - i]))?
     }
     for capture in class.captures {
         let field = capture.field
@@ -1199,8 +1199,8 @@ priv fn branch_pair(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
     move taken
 }
 
-priv fn constant_refs(mut pool: Pool, names: Names, trees: Trees, id: ExprId) fails { Limit } {
-    let .Some(root) = trees.constant_refs.lookup(id) else { return }
+priv fn constant_refs(mut pool: Pool, names: Names, trees: Trees, refs: Option<Reference>) fails { Limit } {
+    let .Some(root) = refs else { return }
     if root is .Owner(name) {
         let _ = pool.put(names, .Class(name))?
         return
@@ -1209,10 +1209,9 @@ priv fn constant_refs(mut pool: Pool, names: Names, trees: Trees, id: ExprId) fa
     while (try pending.pop()).ok() is .Some(refs) {
         match refs {
             .Owner(name) => { let _ = pool.put(names, .Class(name))? }
-            .Operands(a, b) | .Conditional(_, a, b) => {
+            .Operands(a, b) => {
                 if trees.constant_refs.lookup(b) is .Some(right) { pending.push(right) }
                 if trees.constant_refs.lookup(a) is .Some(left) { pending.push(left) }
-                if refs is .Conditional(cond, _, _) && trees.constant_refs.lookup(cond) is .Some(condition) { pending.push(condition) }
             }
         }
     }

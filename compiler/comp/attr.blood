@@ -462,7 +462,7 @@ priv fn attr_conditional(mut symbols: Symbols, mut path: classpath.ClassPath, mu
     let b = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, no, arm_use, expected)?
     leave_locals(mut env, base)
     env.discarded = discarded
-    if truth.is_some() { record_pruned(mut symbols, trees, env, cond) }
+    if truth.is_some() { record_pruned(mut symbols, env, trees.constant_refs.lookup(cond)) }
     env.binding_base = outer
     if !env.patterns.is_empty() { check_conditional_bindings(mut trees, mut log, id, cond, yes, no) }
     let pending = a == ERROR || b == ERROR
@@ -680,7 +680,7 @@ priv fn attr_ident(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
         expr = value
     } else if imported_field(mut symbols, mut path, mut log, name, expr.pos)? is .Some((owner, field)) {
         check_deprecated(mut log, symbols, expr.pos, .Some(env.owner), field.owner, field.deprecation, .Field(field.name))
-        expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, owner, field, .None, write)?
+        expr.kind = field_access(mut symbols, mut path, mut trees, mut log, env, id, owner, field, .None, write)?
         expr.ty = field.ty
     } else if member is .Some((_, hidden)) {
         field_access_error(mut log, symbols, hidden.field, expr.pos)
@@ -1354,7 +1354,7 @@ priv fn attr_if(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: 
     while (try frames.pop()).ok() is .Some((condition, locals, discarded, exits)) {
         leave_locals(mut env, locals)
         env.discarded = discarded
-        if prunable_condition(trees, condition).is_some() { record_pruned(mut symbols, trees, env, condition) }
+        if prunable_condition(trees, condition).is_some() { record_pruned(mut symbols, env, trees.constant_refs.lookup(condition)) }
         if (exits == .Dead) != (end == .Dead) && (condition != first || !crossed_label(env, labels)) {
             preserve_patterns(mut env, mut trees, condition, end == .Dead)
         }
@@ -1826,7 +1826,7 @@ priv fn attr_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     if binary != owner && field.flags & STATIC == 0 && receiver is .Some(value) {
         convert_reference(mut symbols, mut path, mut trees, value, Type { base: .Class(binary) })?
     }
-    expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, binary, field, receiver, writing)?
+    expr.kind = field_access(mut symbols, mut path, mut trees, mut log, env, id, binary, field, receiver, writing)?
     check_field_init(mut log, symbols, env, field, expr, receiver.is_some(), usage == .Store)
     expr.ty = field.ty
     if access is .Some(plan) && expr.kind is .Field(_, _) {
@@ -1845,7 +1845,6 @@ priv fn attr_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
             expr = specialized_read(mut trees, expr, ty)
         }
     }
-    if expr.kind is .Literal(_) && owner != env.owner && expression(trees, id).kind is .Ident(_) { record_pruned(mut symbols, trees, env, id) }
     trees.expressions[id.index.to_u64()] = expr
     ty
 }

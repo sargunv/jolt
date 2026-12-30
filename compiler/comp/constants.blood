@@ -22,17 +22,18 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Attr.java
+// OpenJDK 25.0.3: comp/Attr.java, comp/Lower.java, jvm/Gen.java
 
 namespace jolt_compiler
 
-// A folded condition no longer emits instructions, but its class
-// references are still part of the enclosing class's constant pool.
-priv fn record_pruned(mut symbols: Symbols, trees: Trees, env: Env, id: ExprId) {
-    if env.discarded || !trees.constant_refs.contains(id) { return }
+// Lower.addPrunedInfo retains class references in folded conditions
+// and inlined constants for the enclosing class's constant pool.
+priv fn record_pruned(mut symbols: Symbols, env: Env, refs: Option<Reference>) {
+    let .Some(root) = refs else { return }
+    if env.discarded { return }
     if symbols.classes.index_of_opt(env.owner) is .Some(index) {
         let classes = symbols.classes.values_view_mut()
-        classes[index].pruned.push(id)
+        classes[index].pruned.push(root)
     }
 }
 
@@ -63,7 +64,7 @@ priv fn field_constant(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
 }
 
 priv fn field_access(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    id: ExprId, owner: Name, field: FieldSymbol, target: Option<ExprId>, write: bool) -> ExprKind needs { std.sys.Fs } fails { classpath.Error } {
+    env: Env, id: ExprId, owner: Name, field: FieldSymbol, target: Option<ExprId>, write: bool) -> ExprKind needs { std.sys.Fs } fails { classpath.Error } {
     if !write && field.flags & FINAL != 0 && field_constant(mut symbols, mut path, mut trees, mut log, field)? is .Some(value) {
         if target is .Some(receiver) {
             let kind = expression(trees, receiver).kind
@@ -71,6 +72,10 @@ priv fn field_access(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
                 return .QualifiedConstant(receiver, field.flags & STATIC != 0, value)
             }
             trees.constant_refs.insert(id, .Owner(owner))
+        } else if owner != env.owner {
+            // Lower.access replaces an unqualified constant from an
+            // enclosing class or static import before code generation.
+            record_pruned(mut symbols, env, .Some(.Owner(field.owner)))
         } else { trees.constant_refs.insert(id, .Owner(field.owner)) }
         return .Literal(value)
     }
@@ -87,8 +92,11 @@ priv fn folded_references(mut trees: Trees, id: ExprId) {
         }
         .Binary(_, a, b) => merge_refs(mut trees, id, a, b)
         .Conditional(cond, a, b, _, _) => {
-            if trees.constant_refs.contains(cond) || trees.constant_refs.contains(a) || trees.constant_refs.contains(b) {
-                trees.constant_refs.insert(id, .Conditional(cond, a, b))
+            // Lower.visitConditional records the condition separately
+            // and translates only the selected arm.
+            if constant_condition(trees, cond) is .Some(truth) &&
+                trees.constant_refs.lookup(if truth { a } else { b }) is .Some(refs) {
+                trees.constant_refs.insert(id, refs)
             }
         }
         _ => {}

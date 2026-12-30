@@ -350,7 +350,6 @@ priv struct TryTree {
 priv enum Reference {
     Owner(Name)
     Operands(ExprId, ExprId)
-    Conditional(ExprId, ExprId, ExprId)
 }
 
 priv struct Lambda {
