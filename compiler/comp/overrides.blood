@@ -215,6 +215,44 @@ priv fn check_override(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     }
 }
 
+// A package-private abstract method can only be overridden in its
+// package. Check the signature at the intervening declaration, before
+// any substitution made by the foreign subclass (JLS 8.4.8.1).
+priv fn hidden_implementation(mut symbols: Symbols, mut path: classpath.ClassPath, order: [u64], member: SuperMethod) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let name = method_at(symbols.classes.values_view(), member.id).name
+    for i in 1..member.level {
+        let class = symbols.classes.values_view()[order[i]]
+        let owner = class.name
+        let count = class.methods.len()
+        if class.flags & INTERFACE != 0 || !accessible(symbols, owner, member.id.site, 0) { continue }
+        if !class.methods.any({ method => method.name == name }) { continue }
+        let site = self_type(mut symbols, owner)
+        let bindings = member_bindings(mut symbols, mut path, site, member.id.site)?
+        let base = method_at(symbols.classes.values_view(), member.id)
+        let params = override_key(mut symbols.types, mut symbols.names, base, bindings)
+        for j in 0..count {
+            let method = symbols.classes.values_view()[order[i]].methods[j]
+            if method.flags & (SYNTHETIC | STATIC | PRIVATE) != 0 || method.name != name { continue }
+            // A redeclaration (including an abstract one) takes over
+            // the obligation and is itself checked in the member pass.
+            if method.parameter_key == params { return true }
+        }
+    }
+    false
+}
+
+priv fn missing_implementation(mut symbols: Symbols, mut log: Diagnostics, decl: ClassDecl, member: SuperMethod, site: Bindings) {
+    let method = method_at(symbols.classes.values_view(), member.id)
+    let ty = instantiate(mut symbols.types, method, site)
+    let captures: Map<u32, u64> = Map.new()
+    let signature = display_method(symbols, method, ty.params, mut captures)
+    let text = class_text(symbols, decl.binary)
+    let parent = class_text(symbols, member.id.site)
+    log.error(decl.pos, "does.not.override.abstract", "$text does not implement $signature in $parent",
+        "$text, $signature, $parent")
+}
+
 priv struct Overrides {
     priv methods: Set<u64> = Set.new()
     priv contracts: Map<u64, Vec<SuperMethod>> = Map.new()
@@ -241,6 +279,7 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
     let raw = raw_contracts(mut symbols, order, substitutions)
     let classes = symbols.classes.values_view()
     let owner = classes[order[0]]
+    let hidden: Vec<SuperMethod> = []
     let checks: Vec<(MethodId, SuperMethod)> = []
     let levels: Map<u64, u64> = Map.new()
     let declared: Map<(Name, Name), MethodId> = Map.new()
@@ -268,13 +307,13 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
             let key = (method.name, override_key(mut symbols.types, mut symbols.names, method, substitutions[j]))
             if j != 0 {
                 let member = SuperMethod { id, level: j, params: key.1 }
+                if method.flags & ACCESS == 0 && !accessible(symbols, owner.name, class.name, method.flags) {
+                    if method.flags & ABSTRACT != 0 { hidden.push(member) }
+                    continue
+                }
                 if declared.lookup(key) is .Some(local) {
                     let flags = method_at(classes, local).flags
-                    if flags & (STATIC | PRIVATE) != 0 || method.flags & STATIC != 0 {
-                        if method.flags & PROTECTED != 0 || accessible(symbols, owner.name, class.name, method.flags) {
-                            checks.push((local, member))
-                        }
-                    }
+                    if flags & (STATIC | PRIVATE) != 0 || method.flags & STATIC != 0 { checks.push((local, member)) }
                 }
                 if method.flags & STATIC != 0 { continue }
                 inherited_methods.push(member)
@@ -304,6 +343,7 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
     let inherited: Set<(Name, Name)> = Set.new()
     let deprecated: Vec<(u64, MethodId)> = []
     let concrete = decl.flags & (ABSTRACT | INTERFACE) == 0
+    let missing: Option<SuperMethod> = .None
     let enumeration = decl.flags & ENUM != 0 && decl.sealing == .Sealed
     let clashes: Set<u64> = Set.new()
     for member in inherited_methods {
@@ -342,12 +382,7 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
         }
         if concrete && method.flags & ABSTRACT != 0 && !(selected.is_none() && defaults.contains(key)) &&
             !(selected is .Some(impl_id) && method_at(classes, impl_id).flags & ABSTRACT == 0) {
-            if enumeration { concrete = false; continue }
-            let text = class_text(symbols, owner.name)
-            let parent = class_text(symbols, class.name)
-            let signature = method_text(symbols, method)
-            log.error(decl.pos, "does.not.override.abstract", "$text does not implement $signature in $parent",
-                "$text, $signature, $parent")
+            missing = .Some(member)
             concrete = false
         }
         let .Some(id) = selected else { continue }
@@ -419,6 +454,18 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
             items[slot].push(id)
         } else { deferred.deprecated.insert(i, [id]) }
     }
+    if decl.flags & (ABSTRACT | INTERFACE) == 0 {
+        for member in hidden {
+            if missing is .Some(first) && first.level <= member.level { break }
+            if !hidden_implementation(mut symbols, mut path, order, member)? {
+                missing = .Some(member)
+                break
+            }
+        }
+        if !enumeration && missing is .Some(member) {
+            missing_implementation(mut symbols, mut log, decl, member, substitutions[member.level])
+        }
+    }
     // Check.checkImplementations visits inherited implementations at
     // the class. Direct overrides belong to Attr.visitMethodDef.
     for (id, member) in checks {
@@ -433,7 +480,7 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
     if !deferred.contracts.is_empty() { deferred.sites = move substitutions }
     let entries = symbols.classes.values_view_mut()
     entries[order[0]].bridges = move bridges
-    if enumeration && !concrete { entries[order[0]].flags |= ABSTRACT }
+    if enumeration && (!concrete || missing.is_some()) { entries[order[0]].flags |= ABSTRACT }
     deferred
 }
 
