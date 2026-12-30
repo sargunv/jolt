@@ -85,12 +85,15 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
     needs { std.sys.Fs } fails { classpath.Error } {
     let owner = enclosing.owner
     let problem: Option<FunctionFailure> = .None
-    let lambda = trees.lambdas[index.to_u64()]
+    let form = trees.lambdas[index.to_u64()].body
     enter_capture_scope(mut symbols.nests, mut enclosing)
     let env = lambda_env(enclosing, result)
     let params: Vec<Parameter> = []
-    for i in 0..lambda.params.len() {
-        let param = lambda.params[i]
+    for i in 0..trees.lambdas[index.to_u64()].params.len() {
+        let param = trees.lambdas[index.to_u64()].params[i]
+        let allowed = if param.inferred { ON_PARAMETER } else { ON_PARAMETER | ON_TYPE_USE }
+        attribute_annotations(mut symbols, mut path, mut trees, mut log, mut env, param.annotations, allowed)?
+        check_locations(mut symbols, mut path, mut trees, mut log, mut env, param.pos)?
         let ty = inputs[i]
         if !param.inferred && resolve_type(mut symbols, mut path, mut log, owner, env.package, param.ty, param.pos)? != ty {
             problem = .Some(FunctionFailure { pos, kind: .Parameters })
@@ -101,7 +104,6 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
         enter_local(mut env, symbols.names, param.name, Local { pos: param.pos, ty, index: env.slot, finality: finality(param, .Parameter) })
         env.slot += slots(ty)
     }
-    let form = lambda.body
     let body = match form {
         .Block(block) => {
             let returns = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?

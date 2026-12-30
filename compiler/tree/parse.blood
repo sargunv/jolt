@@ -598,17 +598,7 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             for i in start..end {
                 let param = t.slots[i].child
                 if t.kind(param) != .LambdaParameter { continue }
-                let id = t.child(param, .Name)
-                let ty = t.child(param, .Type)
-                let inferred = ty == .Empty
-                lambda.params.push(Parameter {
-                    pos: p.position(id)
-                    type_offset: p.position(ty).offset
-                    name: p.identifier(id, mut ctx.symbols.names)
-                    flags: p.modifiers(mut ctx.log, param)
-                    inferred
-                    ty: if inferred { ERROR } else { p.ty(mut ctx, ty) }
-                })
+                lambda.params.push(p.parameter(mut ctx, param, i + 1 == end))
             }
             let index = ctx.trees.lambdas.len().to_u32()
             ctx.trees.lambdas.push(move lambda)
@@ -968,11 +958,27 @@ priv fn Parser.pattern(p: Parser, mut ctx: Context, item: jolt.Element) -> TypeP
 priv fn Parser.parameter(p: Parser, mut ctx: Context, param: jolt.Element, last: bool) -> Parameter {
     let t = p.tree
     let id = t.child(param, .Name)
-    if t.kind(id) == .UnderscoreKw && t.kind(param) != .TypePattern {
-        ctx.log.error(p.position(id), "use.of.underscore.not.allowed.non.variable", "unnamed parameters are only allowed in lambdas and catch clauses")
+    let pos = p.position(id)
+    let node = t.child(param, .Type)
+    let inferred = t.kind(param) == .LambdaParameter && node == .Empty
+    let dims = t.child(param, .Dimensions)
+    if t.kind(id) == .UnderscoreKw {
+        if !(t.kind(param) is .TypePattern | .LambdaParameter) {
+            ctx.log.error(pos, "use.of.underscore.not.allowed.non.variable", "unnamed parameters are only allowed in lambdas and catch clauses")
+        } else if dims != .Empty {
+            ctx.log.error(pos, "use.of.underscore.not.allowed.with.brackets", "an unnamed variable cannot have trailing brackets")
+        }
     }
-    let ty = p.ty(mut ctx, t.child(param, .Type))
-    type_locations(p, mut ctx, p.position(id), t.child(param, .Type), param)
+    if dims != .Empty {
+        if inferred { ctx.log.error(pos, "var.not.allowed.array", "var cannot be the element type of an array") }
+        if t.child(param, .Ellipsis) != .Empty {
+            ctx.log.error(p.position(dims), "varargs.and.old.array.syntax", "a variable-arity parameter cannot have trailing brackets")
+        } else if t.kind(param) == .RecordComponent {
+            ctx.log.error(p.position(dims), "record.component.and.old.array.syntax", "a record component cannot have trailing brackets")
+        }
+    }
+    let ty = if inferred { ERROR } else { p.ty(mut ctx, node) }
+    if !inferred { type_locations(p, mut ctx, pos, node, param) }
     if t.child(param, .Ellipsis) != .Empty {
         if !last { ctx.log.error(p.position(id), "varargs.must.be.last", "varargs parameter must be last") }
         if ty.rank == 255 { ctx.log.error(p.position(id), "limit.dimensions", "array type has too many dimensions") }
@@ -980,8 +986,9 @@ priv fn Parser.parameter(p: Parser, mut ctx: Context, param: jolt.Element, last:
     }
     Parameter {
         annotations: p.annotations(mut ctx, param)
-        type_offset: p.type_position(t.child(param, .Type)).offset
-        pos: p.position(id)
+        type_offset: if inferred { pos.offset } else { p.type_position(node).offset }
+        pos
+        inferred
         name: p.identifier(id, mut ctx.symbols.names)
         flags: p.modifiers(mut ctx.log, param)
         ty: p.dimensions(mut ctx.log, ty, param)
@@ -1348,6 +1355,7 @@ priv fn Parser.try_tree(p: Parser, mut ctx: Context, item: jolt.Element) -> u32 
         let first = if multi { t.child(types, .FirstType) } else { types }
         let token = t.child(param, .Name)
         let parameter = Parameter {
+            annotations: p.annotations(mut ctx, param)
             name: p.identifier(token, mut ctx.symbols.names)
             pos: p.position(token)
             flags: p.modifiers(mut ctx.log, param) | if multi { FINAL } else { 0 }
