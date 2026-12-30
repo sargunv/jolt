@@ -170,8 +170,9 @@ priv fn match_error(mut code: Code, mut pool: Pool, mut names: Names, cause: Opt
 // the next label without evaluating the selector again.
 priv fn emit_case_test(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, arm: Case,
     ty: Type, input: u16, restart: u64, ordinal: u32) -> bool fails { Limit, Abrupt } {
-    let success: Vec<u64> = []
-    if arm.patterns.len() == 1 {
+    if arm.test_input is .Some(slot) {
+        map_slot(mut code, slot, input)
+    } else {
         let p = arm.patterns[0]
         if !p.unnamed {
             load_pattern(mut code, mut pool, mut names, p, ty, input)?
@@ -180,17 +181,9 @@ priv fn emit_case_test(mut code: Code, mut pool: Pool, mut names: Names, trees: 
             map_slot(mut code, p.slot, slot)
         }
         if arm.guard.is_none() { return false }
-    } else {
-        for j in 0..arm.patterns.len() {
-            local_access(mut code, ty, input, false)?
-            let _ = emit_test(mut code, mut pool, mut names, arm.patterns[j].variable.ty)?
-            let miss = jump(mut code, 0x99, 1)?
-            if j + 1 < arm.patterns.len() || arm.guard.is_none() { success.push(jump(mut code, 0xa7, 0)?) }
-            code.pending.push(miss)
-        }
     }
     let retry = Retry { state: input + 1, restart, ordinal, line: line_number(trees, arm.pos) }
-    emit_guard(mut code, mut pool, mut names, trees, arm.guard, retry, true, move success)?
+    emit_guard(mut code, mut pool, mut names, trees, arm.guard, retry, true)?
 }
 
 priv fn load_pattern(mut code: Code, mut pool: Pool, mut names: Names, p: TypePattern, ty: Type, input: u16) fails { Limit } {
@@ -223,15 +216,12 @@ priv fn retry_case(mut code: Code, mut pool: Pool, names: Names, retry: Retry) f
 }
 
 priv fn emit_guard(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, condition: Option<ExprId>,
-    retry: Retry, reserve: bool, move success: Vec<u64>) -> bool fails { Limit, Abrupt } {
+    retry: Retry, reserve: bool) -> bool fails { Limit, Abrupt } {
     let matched: Vec<Type> = []
+    let success: Vec<u64> = []
     if condition is .Some(guard) {
-        let misses = std.mem.take(mut code.pending)
-        bind(mut code, success)
-        success.clear()
         if reserve && trees.pattern_scopes.get_view(guard) is .Some(scope) { let _ = reserve_patterns(mut code, trees, scope)? }
         matched = branch_if(mut code, mut pool, mut names, trees, guard, true, mut success)?
-        bind(mut code, misses)
         if !code.falls && code.pending.is_empty() {
             if !matched.is_empty() { code.locals = move matched }
             join_here(mut code, success)

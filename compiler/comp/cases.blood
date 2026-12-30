@@ -69,6 +69,29 @@ priv fn dominated(mut symbols: Symbols, mut path: classpath.ClassPath, covered: 
     false
 }
 
+// TransPatterns.handleSwitch combines each label with its own accessor
+// tests. The bootstrap proves the outer type only if every label agrees.
+// Evaluate the user guard once, after any one alternative matched.
+priv fn alternative_guard(mut trees: Trees, alternatives: [(u32, Option<ExprId>)], pos: Position, input: u16, source: Type) -> ExprId {
+    let selector = add_expr(mut trees, Expr { pos, ty: source, kind: .Local(input) })
+    let first = trees.patterns[alternatives[0].0.to_u64()].variable.ty
+    let same = alternatives.all { entry =>
+        let ty = trees.patterns[entry.0.to_u64()].variable.ty
+        ty.base == first.base && ty.rank == first.rank
+    }
+    let result = selector
+    for k in 0..alternatives.len() {
+        let (index, components) = alternatives[k]
+        trees.patterns[index.to_u64()].allow_null = same
+        let condition = add_expr(mut trees, Expr { pos, ty: BOOLEAN, kind: .Match(selector, index) })
+        if components is .Some(rest) {
+            condition = add_expr(mut trees, Expr { pos, ty: BOOLEAN, kind: .Binary(.AndAnd, condition, rest) })
+        }
+        result = if k == 0 { condition } else { add_expr(mut trees, Expr { pos, ty: BOOLEAN, kind: .Binary(.OrOr, result, condition) }) }
+    }
+    result
+}
+
 priv fn attr_case(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
     mut env: Env, i: u64, j: u64, source: Type, mut covered: Set<Type>, fallback: bool, falls: bool, mut records: RecordCoverage) -> bool
     needs { std.sys.Fs } fails { classpath.Error } {
@@ -77,6 +100,14 @@ priv fn attr_case(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     let start = env.patterns.len()
     let outer = (env.collecting, env.guard_slot)
     let components: Vec<ExprId> = []
+    let alternatives: Vec<(u32, Option<ExprId>)> = []
+    let input = env.slot
+    if count > 1 {
+        if input == std.u16.MAX { log.error(trees.switches[i].cases[j].pos, "limit.locals", "too many local variables"); return false }
+        env.slot += 1
+        trees.switches[i].cases[j].test_input = .Some(input)
+    }
+    let bound = false
     for k in 0..count {
         let p = trees.switches[i].cases[j].patterns[k]
         let v = p.variable
@@ -84,32 +115,49 @@ priv fn attr_case(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         let ty = pattern_type(mut symbols, mut path, mut log, env, p, source)?
         check_instanceof(mut symbols, mut path, mut log, pos, source, ty)?
         let target = Type { base: ty.base, rank: ty.rank }
-        if k > 0 && (!p.unnamed || !trees.switches[i].cases[j].patterns[0].unnamed) {
-            log.error(pos, "flows.through.from.pattern", "a pattern binding cannot be shared between alternatives")
-        } else if falls && !p.unnamed {
-            log.error(pos, "flows.through.to.pattern", "cannot fall through to a pattern binding")
-        } else if fallback || dominated(mut symbols, mut path, covered, target)? {
+        if fallback || dominated(mut symbols, mut path, covered, target)? {
             log.error(pos, "pattern.dominated", "case label is dominated by a preceding case")
         }
         p.variable.ty = ty
         p.cast = !convertible(mut symbols, mut path, Type { base: source.base, rank: source.rank }, target)?
         if !p.cast && p.record.is_none() { total = true }
         if source.base == .Null { p.cast = true }
+        let binds = !p.unnamed && p.record.is_none()
+        let index = trees.patterns.len().to_u32()
+        if count > 1 { trees.patterns.push(p) }
         if !p.unnamed {
             if env.slot == std.u16.MAX { log.error(pos, "limit.locals", "too many local variables"); return false }
             p.slot = env.slot
             env.slot += 1
+            if count > 1 { env.patterns.push(index) }
             if p.record.is_some() {
                 let names: Set<Name> = Set.new()
                 unroll_record(mut symbols, mut path, mut trees, mut log, mut env, p, mut names, mut components)?
-                for id in components { expose_patterns(mut env, trees, id, true) }
+                binds = !names.is_empty()
+                if binds { for id in components { expose_patterns(mut env, trees, id, true) } }
                 if p.record is .Some(record) && covered_record(mut records, mut symbols, mut path, trees, target, record)? {
                     log.error(pos, "pattern.dominated", "case label is dominated by a preceding case")
                 }
             } else if duplicate_local(symbols.nests, env, v.name) { duplicate_variable(mut log, symbols, env, v) }
             else { env.locals.insert(v.name, Local { pos: v.pos, ty, index: p.slot, finality: finality(v) }) }
         }
+        if k > 0 && (bound || binds) {
+            log.error(pos, "flows.through.from.pattern", "a pattern binding cannot be shared between alternatives")
+        } else if falls && binds {
+            log.error(pos, "flows.through.to.pattern", "cannot fall through to a pattern binding")
+        }
+        bound = bound || binds
         trees.switches[i].cases[j].patterns[k] = p
+        if count > 1 {
+            trees.patterns[index.to_u64()] = p
+            let condition = component_guard(mut trees, components, .None)
+            alternatives.push((index, condition))
+            components.clear()
+        }
+    }
+    if count > 1 {
+        let pos = trees.switches[i].cases[j].pos
+        components.push(alternative_guard(mut trees, alternatives, pos, input, source))
     }
     let user = trees.switches[i].cases[j].guard
     if user is .Some(guard) {

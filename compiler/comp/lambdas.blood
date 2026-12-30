@@ -98,7 +98,7 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
         param.ty = ty
         if duplicate_local(symbols.nests, env, param.name) { duplicate_variable(mut log, symbols, env, param) }
         params.push(param)
-        env.locals.insert(param.name, Local { pos: param.pos, ty, index: env.slot, finality: finality(param, .Parameter) })
+        enter_local(mut env, symbols.names, param.name, Local { pos: param.pos, ty, index: env.slot, finality: finality(param, .Parameter) })
         env.slot += slots(ty)
     }
     let form = lambda.body

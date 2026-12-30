@@ -66,7 +66,7 @@ priv fn reserve_patterns(mut code: Code, trees: Trees, scope: PatternScope) -> P
         let pattern = trees.patterns[index.to_u64()]
         if code.locals.len() + slots(pattern.variable.ty).to_u64() > 65535 { fail .Code }
         let slot = code.locals.len().to_u16()
-        map_slot(mut code, pattern.slot, slot)
+        if !pattern.unnamed { map_slot(mut code, pattern.slot, slot) }
         reserve_local(mut code, pattern.variable.ty, false)
         if pattern.preserved {
             end.locals += slots(pattern.variable.ty).to_u64()
@@ -104,7 +104,7 @@ priv fn branch_match(mut code: Code, mut pool: Pool, mut names: Names, trees: Tr
     let local = value.kind is .Local(_) | .CaptureParam(_) ||
         value.kind is .Field(.None, field) && field.flags & (FINAL | SYNTHETIC) == (FINAL | SYNTHETIC)
     if !local { mark_line(mut code, line) }
-    emit_expr(mut code, mut pool, mut names, trees, operand)?
+    if !local || !pattern.allow_null { emit_expr(mut code, mut pool, mut names, trees, operand)? }
     let temp: Option<u16> = if local { .None } else { .Some(store_temp(mut code, value.ty)?) }
     let class = 0u16
     let miss: Option<u64> = .None
@@ -125,6 +125,10 @@ priv fn branch_match(mut code: Code, mut pool: Pool, mut names: Names, trees: Tr
         if temp is .Some(source) { local_access(mut code, value.ty, source, false)? }
         else { emit_expr(mut code, mut pool, mut names, trees, operand)? }
         if pattern.cast {
+            if class == 0 {
+                let key = pattern_constant(mut pool, mut names, target)?
+                class = pool.put(names, key)?
+            }
             emit(mut code, 0xc0, 1, target)?
             code.instructions.push_u16_be(class)
         }
@@ -146,6 +150,7 @@ priv fn branch_match(mut code: Code, mut pool: Pool, mut names: Names, trees: Tr
     if miss is .Some(branch) {
         if on_true { code.pending.push(branch) } else { exits.push(branch) }
     }
+    if !on_true && miss.is_none() { return [] }
     move alternative
 }
 

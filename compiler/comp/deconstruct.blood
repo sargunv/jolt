@@ -185,8 +185,10 @@ priv fn unroll_record(mut symbols: Symbols, mut path: classpath.ClassPath, mut t
             if env.slot > std.u16.MAX - slots(target) { log.error(at, "limit.locals", "too many local variables"); return }
             child.slot = env.slot
             env.slot += slots(target)
-            env.patterns.push(index)
         }
+        // A typed underscore is a binding pattern. A bare underscore
+        // is an any pattern and has no binding to hoist.
+        if !child.unnamed || v.flags & SYNTHETIC == 0 { env.patterns.push(index) }
         trees.patterns[index.to_u64()] = child
         let value = component_value(mut symbols.names, mut trees, receiver, fields[i], source, pos, env.pattern_region)
         let guard_expr = add_expr(mut trees, Expr { pos, ty: BOOLEAN, kind: .Match(value, index) })

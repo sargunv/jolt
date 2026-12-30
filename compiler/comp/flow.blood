@@ -161,6 +161,7 @@ priv fn Flow.bind_patterns(mut f: Flow, id: ExprId) -> u64 {
     for i in 0..f.trees.pattern_scopes.values_view()[scope].indices.len() {
         let index = f.trees.pattern_scopes.values_view()[scope].indices[i]
         let p = f.trees.patterns[index.to_u64()]
+        if p.unnamed { continue }
         f.bind_local(p.slot, p.variable, true)
         if p.preserved { base += 1 }
     }
@@ -533,8 +534,8 @@ priv fn Flow.switch_flow(mut f: Flow, mut log: Diagnostics, index: u32, value: b
             if f.state[k] == .Assigned { f.state[k] = .Maybe }
         }
         let base = f.variables.len()
-        for k in 0..f.trees.switches[i].cases[j].patterns.len() {
-            let p = f.trees.switches[i].cases[j].patterns[k]
+        if f.trees.switches[i].cases[j].patterns.len() == 1 {
+            let p = f.trees.switches[i].cases[j].patterns[0]
             if !p.unnamed { f.bind_local(p.slot, p.variable, true) }
         }
         if f.trees.switches[i].cases[j].guard is .Some(guard) {

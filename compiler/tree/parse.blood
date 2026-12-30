@@ -640,7 +640,16 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             return add_expr(mut ctx.trees, Expr { pos: p.position(t.child(item, .Dot)), kind: .Select(receiver, name) })
         }
         .ArrayAccessExpression => {
-            let array = p.expr(mut ctx, t.child(item, .Array))
+            let source = t.child(item, .Array)
+            // A sized dimension following an empty one parses as a
+            // subscript. Only a parenthesized creation or an initializer
+            // can be the primary of an array access (JLS 15.10.3).
+            if t.kind(source) == .ArrayCreationExpression && t.child(source, .Initializer) == .Empty &&
+                t.first(t.child(item, .OpenBracket)) is .Some(open) {
+                let end = Position { file: p.file, offset: t.token(open).span.end.to_u32() }
+                ctx.log.error(end, "expected", "']' expected", "']'")
+            }
+            let array = p.expr(mut ctx, source)
             let index = p.expr(mut ctx, t.child(item, .Index))
             let at = p.position(t.child(item, .OpenBracket))
             return add_expr(mut ctx.trees, Expr { pos: at, kind: .Index(array, index) })
@@ -875,6 +884,9 @@ priv fn Parser.pattern(p: Parser, mut ctx: Context, item: jolt.Element) -> TypeP
 priv fn Parser.parameter(p: Parser, mut ctx: Context, param: jolt.Element, last: bool) -> Parameter {
     let t = p.tree
     let id = t.child(param, .Name)
+    if t.kind(id) == .UnderscoreKw && t.kind(param) != .TypePattern {
+        ctx.log.error(p.position(id), "use.of.underscore.not.allowed.non.variable", "unnamed parameters are only allowed in lambdas and catch clauses")
+    }
     let ty = p.ty(mut ctx, t.child(param, .Type))
     if t.child(param, .Ellipsis) != .Empty {
         if !last { ctx.log.error(p.position(id), "varargs.must.be.last", "varargs parameter must be last") }
@@ -965,6 +977,17 @@ priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut va
         let var = t.slots[i].child
         if t.kind(var) != .VariableDeclarator { continue }
         let token = t.child(var, .Name)
+        if t.kind(token) == .UnderscoreKw {
+            let pos = p.position(token)
+            if t.kind(item) != .LocalVariableDeclaration {
+                ctx.log.error(pos, "use.of.underscore.not.allowed", "'_' cannot be used as an identifier")
+            } else if t.child(var, .Dimensions) != .Empty {
+                ctx.log.error(pos, "use.of.underscore.not.allowed.with.brackets", "an unnamed variable cannot have trailing brackets")
+            } else if t.child(var, .Initializer) == .Empty && t.first(token) is .Some(index) {
+                let next = t.token(index + 1)
+                ctx.log.error(Position { file: p.file, offset: next.span.start.to_u32() }, "expected", "'=' expected", "=")
+            }
+        }
         let variable = Parameter {
             annotations
             inferred

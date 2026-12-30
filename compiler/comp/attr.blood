@@ -86,6 +86,12 @@ priv struct Env {
     priv is_static: bool
 }
 
+// Unnamed variables have initializers and slots, but introduce no
+// name in the enclosing scope (JLS 6.3).
+priv fn enter_local(mut env: Env, names: Names, name: Name, local: Local) {
+    if names.text(name) != "_" { env.locals.insert(name, local) }
+}
+
 priv fn missing_member(mut log: Diagnostics, names: Names, pos: Position, kind: str, name: Name, owner: Name) {
     let what = names.text(name)
     let where = names.text(owner).to_owned().replace("/", ".").replace("\u{24}", ".")
@@ -148,6 +154,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 log.error(expr.pos, "illegal.initializer.for.type", "array initializer requires an array type")
                 return ERROR
             }
+            if !reifiable(symbols, expr.ty) { log.error(expr.pos, "generic.array.creation", "generic array creation") }
             let component = component_type(expr.ty)
             let target = if form == .Dimensions { INT } else { component }
             for i in args.start..args.end {
@@ -931,7 +938,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                     finality: finality(v, if var.init.is_some() { .Initialized } else { .Blank })
                     inferring: v.inferred
                 }
-                env.locals.insert(v.name, local)
+                enter_local(mut env, symbols.names, v.name, local)
                 let lint = log.suppressed
                 log.suppressed |= suppressions(symbols.names, trees.annotations, v.annotations)
                 let pending = env.pending_var
@@ -950,7 +957,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                     check_string_limit(mut log, symbols.names, expression(trees, init).pos, value)
                     local.value = .Some(value)
                 }
-                env.locals.insert(v.name, local)
+                enter_local(mut env, symbols.names, v.name, local)
                 if local.value.is_some() {
                     // All reads are substituted, so this declaration has no JVM slot.
                     trees.statements[i].kind = .Empty

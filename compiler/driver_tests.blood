@@ -28,7 +28,7 @@ test "source compilation matches javac and passes JVM verification" {
         let sources: Vec<Source> = []
         let cmd = std.sys.command("javac")
         cmd.args = ["-proc:none", "-d", dir.path()]
-        for file in ["Example.java", "Main.java", "Operators.java", "Control.java", "Counter.java", "Initializers.java", "Blank.java", "Overloads.java", "Arrays.java", "Strings.java", "Parent.java", "Child.java", "Numeric.java", "Exposure.java", "Bindings.java", "Switches.java", "Stream.java", "Cleanup.java", "ProtectedYield.java", "Constants.java", "Resources.java", "Qualified.java", "Locals.java", "Closures.java", "Updates.java", "Refs.java", "Boxing.java", "Varargs.java", "Generics.java", "Uses.java", "Labels.java", "Records.java", "Enums.java", "Iteration.java", "Operands.java", "Patterns.java", "Shapes.java", "Assertions.java", "Anonymous.java"] {
+        for file in ["Example.java", "Main.java", "Operators.java", "Control.java", "Counter.java", "Initializers.java", "Blank.java", "Overloads.java", "Arrays.java", "Strings.java", "Parent.java", "Child.java", "Numeric.java", "Exposure.java", "Bindings.java", "Switches.java", "Stream.java", "Cleanup.java", "ProtectedYield.java", "Constants.java", "Resources.java", "Qualified.java", "Locals.java", "Closures.java", "Updates.java", "Refs.java", "Boxing.java", "Varargs.java", "Generics.java", "Uses.java", "Labels.java", "Records.java", "Enums.java", "Iteration.java", "Operands.java", "Patterns.java", "Unnamed.java", "Shapes.java", "Assertions.java", "Anonymous.java"] {
             let path = "tests/compiler/$file"
             cmd.args.push(path.clone())
             sources.push(Source { path, text: std.sys.Fs.read_text(path)? })
@@ -62,7 +62,7 @@ priv fn check_diagnostics(file: str, valid: bool) needs { std.sys.Fs, std.sys.Pr
 
 test "invalid programs match javac diagnostics in order and location" {
     provide { std.sys.Host } {
-        for fixture in ["Assignment", "Boxed", "Inference", "Invocation", "Exceptions", "InitializerFailure", "Capture", "Ambiguous", "Erasure", "Wildcards", "References", "Deferred", "Annotations", "Records", "Conditional", "Component", "Header", "Unrelated", "EnumClashes", "Iteration", "Bounds", "MemberTypes", "Contracts", "Recursive", "UnsafeTest", "Overlapping", "Dominated", "Disjoint"] { check_diagnostics("tests/compiler/errors/$fixture.java", false)? }
+        for fixture in ["Assignment", "Boxed", "Inference", "Invocation", "Exceptions", "InitializerFailure", "Capture", "CaptureFlow", "Ambiguous", "Erasure", "Wildcards", "References", "Deferred", "Annotations", "Records", "Conditional", "Component", "Header", "Unrelated", "EnumClashes", "Iteration", "Bounds", "MemberTypes", "Contracts", "Recursive", "UnsafeTest", "Overlapping", "Dominated", "Disjoint"] { check_diagnostics("tests/compiler/errors/$fixture.java", false)? }
     }
 }
 

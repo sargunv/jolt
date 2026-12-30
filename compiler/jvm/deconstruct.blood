@@ -247,7 +247,7 @@ priv fn component_switch(mut code: Code, mut pool: Pool, mut names: Names, trees
             continue
         }
         if item.guard.is_some() {
-            let _ = emit_guard(mut code, mut pool, mut names, trees, item.guard, retry, false, [])?
+            let _ = emit_guard(mut code, mut pool, mut names, trees, item.guard, retry, false)?
         }
         if !emit_block(mut code, mut pool, mut names, trees, result, arm.body)? {
             let exits = forward(mut code)?

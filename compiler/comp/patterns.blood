@@ -163,7 +163,9 @@ priv fn finish_patterns(mut env: Env, mut trees: Trees, start: u64, saved: u16, 
         for i in start..env.patterns.len() {
             let index = env.patterns[i]
             let pattern = trees.patterns[index.to_u64()]
-            if pattern.preserved != kept { continue }
+            // TransPatterns.decorateExpression wraps all typed bindings,
+            // while bindingVars omits unnamed declarations in statements.
+            if pattern.preserved != kept || statement && pattern.unnamed { continue }
             if kept { env.slot = std.num.max(env.slot, pattern.slot + slots(pattern.variable.ty)) }
             indices.push(index)
         }

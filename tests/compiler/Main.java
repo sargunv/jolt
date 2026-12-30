@@ -87,6 +87,9 @@ public class Main {
     System.out.println(Switches.guarded(7, "x") + Switches.guarded(null, null));
     System.out.println(Switches.nested(1) + Switches.nested(2));
     System.out.println(Shapes.run());
+    System.out.println(Unnamed.pair(new Unnamed.Pair(3, 1.5)));
+    System.out.println(Unnamed.count(new Unnamed.Box(4), "yes"));
+    System.out.println(Unnamed.count(new Unnamed.Box("key"), null));
     System.out.println(Switches.guardedYield(1) + Switches.guardedYield(0));
     System.out.println(Control.fib(Control.sum(9)));
     System.out.println("漢字\0🚀");
