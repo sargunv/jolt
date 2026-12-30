@@ -203,6 +203,7 @@ priv fn read_binary(mut names: Names, mut types: Types, mut nests: Nests, expect
             }
         }
     }
+    index_members(mut symbol)
     read_signatures(mut names, mut types, mut file, mut input, mut symbol, mut nests, signatures, enclosing, binary.internal_annotations)?
     input.end()?
     symbol

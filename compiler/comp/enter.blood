@@ -547,6 +547,7 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
     let entries = symbols.classes.values_view_mut()
     entries[index].fields = move fields
     entries[index].methods = move methods
+    index_members(mut entries[index])
 }
 
 priv fn duplicate_member(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl, pos: Position, kind: str, name: str) {

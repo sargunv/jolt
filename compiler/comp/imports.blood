@@ -298,12 +298,16 @@ priv fn static_import_exists(symbols: Symbols, item: StaticImport, name: Name) -
     while (try pending.pop()).ok() is .Some(owner) {
         if !seen.insert(owner) { continue }
         let .Some(class) = symbols.classes.get_view(owner) else { continue }
-        for field in class.fields {
-            if field.name == name && field.flags & STATIC != 0 && import_accessible(symbols, file, owner, field.flags) { return true }
+        if class.field_indices.lookup(name) is .Some(index) {
+            let flags = class.fields[index].flags
+            if flags & STATIC != 0 && import_accessible(symbols, file, owner, flags) { return true }
         }
         if owner == item.owner || class.flags & INTERFACE == 0 {
-            for method in class.methods {
-                if method.name == name && method.flags & STATIC != 0 && import_accessible(symbols, file, owner, method.flags) { return true }
+            let next = class.method_indices.lookup(name)
+            while next is .Some(index) {
+                let flags = class.methods[index].flags
+                next = class.methods[index].next_overload
+                if flags & STATIC != 0 && import_accessible(symbols, file, owner, flags) { return true }
             }
         }
         if class.parent is .Some(parent) { pending.push(parent) }
@@ -582,15 +586,16 @@ priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
     .None
 }
 
-priv fn static_imports(symbols: Symbols, file: u32, name: Name) -> Vec<Name> {
+priv fn static_imports(symbols: Symbols, file: u32, name: Name, star: bool) -> Vec<Name> {
     let candidates: Vec<Name> = []
     // NamedImportScope appends each import. StarImportScope prepends
     // each distinct scope, so search on-demand imports in reverse order.
     let imports = symbols.imports[file.to_u64()].statics
-    for item in imports {
-        if item.member == .Some(name) { candidates.push(item.owner) }
-    }
-    if candidates.is_empty() {
+    if !star {
+        for item in imports {
+            if item.member == .Some(name) { candidates.push(item.owner) }
+        }
+    } else {
         for i in 0..imports.len() {
             let item = imports[imports.len() - 1 - i]
             if item.member.is_none() { candidates.push(item.owner) }
@@ -602,19 +607,23 @@ priv fn static_imports(symbols: Symbols, file: u32, name: Name) -> Vec<Name> {
 priv fn imported_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, name: Name, pos: Position)
     -> Option<(Name, FieldSymbol)> needs { std.sys.Fs } fails { classpath.Error } {
     let selected: Option<(Name, FieldSymbol)> = .None
-    for owner in static_imports(symbols, pos.file, name) {
-        let .Some(lookup) = find_field(mut symbols, mut path, mut log, owner, name, pos, .None)? else { continue }
-        let field = lookup.field
-        if selected is .Some((_, previous)) {
-            if previous.owner == field.owner { continue }
-            let text = symbols.names.text(name)
-            let a = class_text(symbols, previous.owner)
-            let b = class_text(symbols, field.owner)
-            log.error(pos, "ref.ambiguous", "reference to $text is ambiguous",
-                "$text, kindname.variable, $text, $a, kindname.variable, $text, $b")
-            break
+    // A named import hides only members of the same kind.
+    for star in [false, true] {
+        for owner in static_imports(symbols, pos.file, name, star) {
+            let .Some(lookup) = find_field(mut symbols, mut path, mut log, owner, name, pos, .None)? else { continue }
+            let field = lookup.field
+            if selected is .Some((_, previous)) {
+                if previous.owner == field.owner { continue }
+                let text = symbols.names.text(name)
+                let a = class_text(symbols, previous.owner)
+                let b = class_text(symbols, field.owner)
+                log.error(pos, "ref.ambiguous", "reference to $text is ambiguous",
+                    "$text, kindname.variable, $text, $a, kindname.variable, $text, $b")
+                break
+            }
+            selected = .Some((owner, field))
         }
-        selected = .Some((owner, field))
+        if selected.is_some() { break }
     }
     selected
 }

@@ -173,11 +173,8 @@ priv fn find_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
     while (try pending.pop()).ok() is .Some(current) {
         if !seen.insert(current) || !complete(mut symbols, mut path, current)? { continue }
         let .Some(symbol) = symbols.classes.get_view(current) else { continue }
-        let declared: Option<FieldSymbol> = .None
-        for field in symbol.fields {
-            if field.name == name { declared = .Some(field); break }
-        }
-        if declared is .Some(value) {
+        if symbol.field_indices.lookup(name) is .Some(index) {
+            let value = symbol.fields[index]
             let scope = field_scope(mut symbols, mut path, caller, root, value, pos, site, direct)?
             if scope.is_none() {
                 if caller.is_some() && hidden.is_none() { hidden = .Some(value) }
@@ -334,9 +331,10 @@ priv fn methods_named(mut symbols: Symbols, mut path: classpath.ClassPath, owner
         let symbol = symbols.classes.values_view()[class]
         let interface = symbol.flags & INTERFACE != 0
         if current == root { interface_site = interface }
-        for index in 0..symbol.methods.len() {
+        let next = symbol.method_indices.lookup(name)
+        while next is .Some(index) {
             let method = symbol.methods[index]
-            if method.name != name || method.flags & BRIDGE != 0 { continue }
+            next = method.next_overload
             if current != root {
                 if method.flags & PRIVATE != 0 || interface && method.flags & STATIC != 0 { continue }
                 if method.flags & ACCESS == 0 && !inherits_package_member(symbols, root, current) { continue }
@@ -801,11 +799,17 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     if scope != owner && !ids.is_empty() { call.receiver = self_type(mut symbols, scope) }
     if ids.is_empty() && unqualified {
         let seen: Set<(u64, u64)> = Set.new()
-        for site in static_imports(symbols, pos.file, name) {
-            let imported = methods_named(mut symbols, mut path, site, name)?
-            for id in imported {
-                if method_at(symbols.classes.values_view(), id).flags & STATIC != 0 && seen.insert((id.class, id.index)) { ids.push(id) }
+        for star in [false, true] {
+            for site in static_imports(symbols, pos.file, name, star) {
+                let imported = methods_named(mut symbols, mut path, site, name)?
+                for id in imported {
+                    let class = symbols.classes.values_view()[id.class]
+                    let flags = class.methods[id.index].flags
+                    if flags & STATIC != 0 && import_accessible(symbols, pos.file.to_u64(), class.name, flags) &&
+                        seen.insert((id.class, id.index)) { ids.push(id) }
+                }
             }
+            if !ids.is_empty() { break }
         }
     }
     if functional {

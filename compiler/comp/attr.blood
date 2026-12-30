@@ -682,9 +682,6 @@ priv fn attr_ident(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
         check_deprecated(mut log, symbols, expr.pos, .Some(env.owner), field.owner, field.deprecation, .Field(field.name))
         expr.kind = field_access(mut symbols, mut path, mut trees, mut log, env, id, owner, field, .None, write)?
         expr.ty = field.ty
-    } else if member is .Some((_, hidden)) {
-        field_access_error(mut log, symbols, hidden.field, expr.pos)
-        return ERROR
     } else if usage is .Receiver | .Qualifier && symbols.types.uses.lookup(expr.pos) is .Some(use_site) &&
         use_site.qualifier is .Some(index) && symbols.types.variables[index.to_u64()].name == name {
         let variable = variable_type(mut symbols.types, index)
@@ -697,6 +694,9 @@ priv fn attr_ident(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
         check_type_use(mut log, symbols, expr.pos, env.owner, expr.ty)
     } else if usage == .Qualifier {
         expr.kind = .Package(name)
+    } else if member is .Some((_, hidden)) {
+        field_access_error(mut log, symbols, hidden.field, expr.pos)
+        return ERROR
     } else if env.owner == env.package {
         let text = symbols.names.text(name)
         log.error(expr.pos, "cant.resolve", "cannot find variable $text", "kindname.variable, $text, , ")

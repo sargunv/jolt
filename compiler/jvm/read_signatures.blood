@@ -250,12 +250,10 @@ priv fn read_signatures(mut names: Names, mut types: Types, mut file: classpath.
         }
         if kind == "Record" {
             if symbol.components.is_some() { fail Malformed { at: 0 } }
-            let fields: Map<Name, u64> = Map.new()
-            for i in 0..symbol.fields.len() { fields.insert(symbol.fields[i].name, i) }
             let components: Vec<u64> = []
             for _ in 0..data.u2()?.to_u64() {
                 let name = names.intern(file.text(data.u2()?)?)
-                let .Some(i) = fields.lookup(name) else { fail Malformed { at: 0 } }
+                let .Some(i) = symbol.field_indices.lookup(name) else { fail Malformed { at: 0 } }
                 if file.text(data.u2()?)? != names.text(symbol.fields[i].descriptor) { fail Malformed { at: 0 } }
                 components.push(i)
                 for _ in 0..data.u2()?.to_u64() { let _ = data.attribute()? }
