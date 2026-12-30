@@ -23,6 +23,19 @@ class Locals {
 }
 
 class Forwarded {
+  static int amount = 1;
+
+  static int lexical(int amount) {
+    java.util.function.IntSupplier read = () -> amount;
+    class Local {
+      int amount = 2;
+      class Member {
+        int read() { return amount; }
+      }
+    }
+    return read.getAsInt() + new Local().new Member().read();
+  }
+
   static long recursive(int value, long delta) {
     class Local {
       Local copy() {
@@ -81,6 +94,7 @@ class Forwarded {
 
   static void check(String prefix, double fraction, int count, long id) {
     discarded(count);
+    assert lexical(40) == 42;
     assert shadowed(41) == 42;
     assert recursive(4, 35L) == 42;
     int unused;

@@ -22,7 +22,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Attr.java, comp/Check.java, comp/Flow.java, comp/Lower.java, comp/TransTypes.java
+// OpenJDK 25.0.3: comp/Attr.java, comp/Check.java, comp/Flow.java, comp/Lower.java, comp/TransTypes.java, comp/Resolve.java
 
 namespace jolt_compiler
 
@@ -618,8 +618,8 @@ priv fn attr_ident(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     let write = usage == .Store
     // An inaccessible inherited field cannot hide a local,
     // an enclosing instance field or a static import.
-    let member: Option<FieldLookup> = if expr.ty == ERROR && env.owner != env.package && !env.locals.contains(name) {
-        find_field(mut symbols, mut path, mut log, env.owner, name, expr.pos, .Some(env.owner))?
+    let member: Option<(Name, FieldLookup)> = if expr.ty == ERROR && env.owner != env.package && !env.locals.contains(name) {
+        lexical_field(mut symbols, mut path, mut log, env.owner, name, expr.pos)?
     } else { .None }
     if expr.ty != ERROR {
         expr.ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, expr.ty, expr.pos)?
@@ -637,26 +637,24 @@ priv fn attr_ident(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
         }
         expr.kind = if !write && local.value is .Some(value) { .Literal(value) } else { .Local(local.index) }
         expr.ty = local.ty
-    } else if member is .Some(lookup) && lookup.scope.is_some() {
+    } else if member is .Some((owner, lookup)) && lookup.scope.is_some() {
         let field = lookup.field
-        if field.flags & STATIC == 0 { use_this(mut env) }
-        check_field_access(mut log, symbols.names, env, field, expr.pos, write)
-        let site = if field.ty.form == 0 { Type { base: .Class(env.owner) } } else { self_type(mut symbols, env.owner) }
-        return attr_field(mut symbols, mut path, mut trees, mut log, mut env, id, usage, lookup, site, .None)?
+        let receiver: Option<ExprId> = .None
+        if owner == env.owner {
+            if field.flags & STATIC == 0 { use_this(mut env) }
+            check_field_access(mut log, symbols.names, env, field, expr.pos, write)
+        } else if field.flags & STATIC == 0 {
+            receiver = .Some(enclosing_instance(mut symbols, mut trees, mut log, mut env, owner, expr.pos, .Some(name)))
+        }
+        let site = if field.ty.form == 0 { Type { base: .Class(owner) } } else { self_type(mut symbols, owner) }
+        return attr_field(mut symbols, mut path, mut trees, mut log, mut env, id, usage, lookup, site, receiver)?
     } else if captured_local(mut symbols, mut trees, mut log, mut env, name, expr.pos, .Some(usage)) is .Some(value) {
         expr = value
-    } else if outer_field(mut symbols, mut path, mut log, env.owner, name, expr.pos)? is .Some((outer, lookup)) {
-        let field = lookup.field
-        let receiver: Option<ExprId> = if field.flags & STATIC != 0 { .None } else {
-            .Some(enclosing_instance(mut symbols, mut trees, mut log, mut env, outer, expr.pos, .Some(name)))
-        }
-        let site = self_type(mut symbols, outer)
-        return attr_field(mut symbols, mut path, mut trees, mut log, mut env, id, usage, lookup, site, receiver)?
     } else if imported_field(mut symbols, mut path, mut log, name, expr.pos)? is .Some((owner, field)) {
         check_deprecated(mut log, symbols, expr.pos, .Some(env.owner), field.owner, field.deprecation, .Field(field.name))
         expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, owner, field, .None, write)?
         expr.ty = field.ty
-    } else if member is .Some(hidden) {
+    } else if member is .Some((_, hidden)) {
         field_access_error(mut log, symbols, hidden.field, expr.pos)
         return ERROR
     } else if usage is .Receiver | .Qualifier && symbols.types.uses.lookup(expr.pos) is .Some(use_site) &&

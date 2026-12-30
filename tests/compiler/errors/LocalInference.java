@@ -1,4 +1,10 @@
 class LocalInference {
+  int shadowed;
+
+  void capture() {
+    var shadowed = (Runnable) () -> System.out.println(shadowed);
+  }
+
   void run(boolean pick, int n) throws Exception {
     var target = (Runnable) () -> {};
     var thread = new Thread(() -> {});

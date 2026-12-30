@@ -137,14 +137,26 @@ priv fn enclosing_type(nests: Nests, name: Name) -> Option<Name> {
     .None
 }
 
-priv fn outer_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, name: Name, pos: Position) -> Option<(Name, FieldLookup)>
-    needs { std.sys.Fs } fails { classpath.Error } {
+// Resolve.findVar looks for locals before fields at each enclosing
+// class. A lambda shares its class's local scopes. A local class gets
+// to look up its own members before consulting the enclosing locals.
+priv fn lexical_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    owner: Name, name: Name, pos: Position) -> Option<(Name, FieldLookup)> needs { std.sys.Fs } fails { classpath.Error } {
     let scope = owner
-    while symbols.nests.inner.lookup(scope) is .Some(inner) {
+    let depth = symbols.nests.scopes.len()
+    let hidden: Option<(Name, FieldLookup)> = .None
+    loop {
+        while depth > 0 && symbols.nests.scopes[depth - 1].owner == scope {
+            depth -= 1
+            if symbols.nests.scopes[depth].locals.contains(name) { return .None }
+        }
+        if find_field(mut symbols, mut path, mut log, scope, name, pos, .Some(owner))? is .Some(lookup) {
+            if lookup.scope.is_some() { return .Some((scope, lookup)) }
+            if hidden.is_none() { hidden = .Some((scope, lookup)) }
+        }
+        let .Some(inner) = symbols.nests.inner.lookup(scope) else { return hidden }
         scope = inner.owner
-        if find_field(mut symbols, mut path, mut log, scope, name, pos, .Some(owner))? is .Some(lookup) && lookup.scope.is_some() { return .Some((scope, lookup)) }
     }
-    .None
 }
 
 // Resolve.resolveSelf searches all lexical owners. Passing through a
