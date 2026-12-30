@@ -69,6 +69,9 @@ class Forwarded {
   static void check(String prefix, double fraction, int count, long id) {
     assert shadowed(41) == 42;
     assert recursive(4, 35L) == 42;
+    int unused;
+    java.util.function.IntSupplier constant = () -> false ? unused : 42;
+    assert constant.getAsInt() == 42;
     class Base {
       String name() {
         return prefix + fraction + count;

@@ -245,6 +245,7 @@ priv enum ExprKind {
     Package(Name)
     Type(Name)
     Local(u16)
+    Pruned
     Deferred(ExprId)
     CaptureField(ExprId)
     CaptureParam(u32)
@@ -259,6 +260,7 @@ priv struct Expr {
     // Attr.isBooleanOrNumeric classifies calls before invocation
     // inference and nested conditionals before joining their arms.
     priv poly_operand: bool = false
+    priv capture_argument: bool = false
     priv kind: ExprKind
     priv start: u32 = std.u32.MAX
     priv pos: Position
@@ -421,6 +423,7 @@ priv struct Trees {
     priv witnesses: Map<ExprId, Vec<(Type, TypePosition)>> = Map.new()
     priv enclosing_reads: Map<Name, Vec<(Name, Position)>> = Map.new()
     priv captures: Vec<CaptureUse> = []
+    priv capture_reads: Map<Position, Position> = Map.new()
     priv capture_slots: Vec<CaptureSlot> = []
     priv pending_classes: Map<Name, CaptureState> = Map.new()
     priv capture_sequence: u64 = 0

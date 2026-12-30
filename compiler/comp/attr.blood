@@ -235,7 +235,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         .Length(_) => return INT
         .Concat(_, _) => return expr.ty
-        .Literal(_) | .QualifiedConstant(_, _, _) | .CheckCast(_, _) | .ErasedRead(_) | .RequireNonNull(_) | .Convert(_) | .Null | .Error | .Package(_) | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) | .Deferred(_) | .CaptureField(_) | .CaptureParam(_) | .CapturedTarget(_, _) => return expr.ty
+        .Literal(_) | .QualifiedConstant(_, _, _) | .CheckCast(_, _) | .ErasedRead(_) | .RequireNonNull(_) | .Convert(_) | .Null | .Error | .Package(_) | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) | .Pruned | .Deferred(_) | .CaptureField(_) | .CaptureParam(_) | .CapturedTarget(_, _) => return expr.ty
         .Match(operand, index) => {
             let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
             let guard = attr_pattern(mut symbols, mut path, mut trees, mut log, mut env, operand, source, index)?
@@ -579,7 +579,8 @@ priv fn attr_update(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let stable = stable_address(trees, env, operand)
     expr.ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand, .Update)?
     let access = trees.field_accesses.remove(operand)
-    if reference(expr.ty) && numeric(unboxed(symbols.names, expr.ty)) && expression(trees, operand).kind is .Local(_) | .Field(_, _) | .Index(_, _) {
+    if expr.ty == ERROR || !variable_target(mut log, original, expression(trees, operand)) { return ERROR }
+    if reference(expr.ty) && numeric(unboxed(symbols.names, expr.ty)) {
         let one = add_expr(mut trees, Expr { pos: expr.pos, ty: INT, kind: .Literal(.Integer(1)) })
         let op: jolt.Kind = if delta > 0 { .Plus } else { .Minus }
         expr = boxed_update(mut symbols, mut trees, mut log, mut env, expr, operand, stable, access, op, one)
@@ -592,8 +593,6 @@ priv fn attr_update(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         trees.expressions[id.index.to_u64()] = call
         return call.ty
     }
-    if expr.ty == ERROR { return ERROR }
-    if !variable_target(mut log, original, expression(trees, operand)) { return ERROR }
     if !numeric(expr.ty) {
         let op = if delta > 0 { "++" } else { "--" }
         let arg = type_text(symbols, expr.ty)

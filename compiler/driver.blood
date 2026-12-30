@@ -235,10 +235,12 @@ priv fn analyze(mut ctx: Context, mut path: classpath.ClassPath, nest: Nest, mut
         lower_accessors(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
         lower_lambdas(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
         lower_initializers(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
-        let decl = ctx.classes[i]
-        let .Some(class) = ctx.symbols.classes.get_view(decl.binary) else { continue }
-        flow(mut ctx.log, mut facts, ctx.symbols, ctx.trees, decl, class)
+        if !ctx.classes[i].methods.is_empty() && ctx.classes[i].methods[0].role == .Anonymous {
+            facts.anonymous.insert(ctx.classes[i].binary, i)
+        }
     }
+    let outer: Map<Position, Name> = Map.new()
+    flow(mut ctx.log, mut facts, ctx.symbols, ctx.trees, ctx.classes, root, outer)
     report_flow(mut ctx.log, move exceptions)
     check_captures(mut ctx.log, ctx.symbols.names, ctx.trees.captures, facts.reassigned)
     // A flow error anywhere in a nest suppresses every class file

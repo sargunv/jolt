@@ -177,7 +177,9 @@ priv fn captured_local(mut symbols: Symbols, mut trees: Trees, mut log: Diagnost
         let ty = local.ty
         if direct is .Some(usage) {
             let write = usage is .Store | .Update
-            let site: CaptureSite = if usage == .Resource { .Resource } else if env.lambda { .Lambda } else { .Class }
+            let site: CaptureSite = if usage == .Resource { .Resource } else if env.guard_slot.is_some() { .Guard }
+                else if env.lambda { .Lambda } else { .Class }
+            if usage != .Store { trees.capture_reads.insert(pos, local.pos) }
             let access: CaptureAccess = if write { .Write } else { .Read(local.pos) }
             trees.captures.push(CaptureUse { pos, name, site, access })
             // A captured store is always illegal. It creates no read of the
@@ -189,6 +191,10 @@ priv fn captured_local(mut symbols: Symbols, mut trees: Trees, mut log: Diagnost
         }
         if local.value is .Some(value) { return .Some(Expr { pos, ty, kind: .Literal(value) }) }
         if env.lambda {
+            // Lower prunes constant branches before LambdaToMethod
+            // scans its body. The source use still participates in the
+            // effectively-final check, but needs no factory parameter.
+            if env.discarded && owner == env.owner { return .Some(Expr { pos, ty, kind: .Pruned }) }
             return .Some(lambda_capture(mut trees, mut env, .Local(name, local.pos), pos, ty))
         }
         let .Some(index) = symbols.classes.index_of_opt(env.owner) else { return .None }
@@ -261,10 +267,16 @@ priv fn finish_capture_fields(mut symbols: Symbols, mut trees: Trees, index: u64
 // variable of the class it constructs. Forward the original declaration.
 priv fn load_capture(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env,
     name: Name, declaration: Position, pos: Position) -> Option<Expr> {
-    if env.locals.lookup(name) is .Some(local) && local.pos == declaration {
-        return .Some(Expr { pos, kind: .Local(local.index), ty: local.ty })
+    let value = if env.locals.lookup(name) is .Some(local) && local.pos == declaration {
+        Expr { pos, kind: .Local(local.index), ty: local.ty }
+    } else {
+        let .Some(value) = captured_local(mut symbols, mut trees, mut log, mut env, name, pos, .None, .Some(declaration)) else { return .None }
+        value
     }
-    captured_local(mut symbols, mut trees, mut log, mut env, name, pos, .None, .Some(declaration))
+    // Flow checks the source read inside the captured body. Forwarding
+    // it to a class or another lambda is not a second source read.
+    value.capture_argument = true
+    .Some(value)
 }
 
 priv fn capture_arguments(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env, owner: Name, pos: Position, args: Arguments) -> Arguments {

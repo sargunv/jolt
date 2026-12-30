@@ -1,6 +1,34 @@
 class CaptureFlow {
   AutoCloseable handle;
 
+  void declaredBeforeAssignment() {
+    int value;
+    class Local {
+      int read() { return value + value; }
+      int again() { return value; }
+    }
+    value = 1;
+    new Local().read();
+  }
+
+  void separateBodies() {
+    int value;
+    Runnable first = () -> System.out.println(value);
+    Object second = new Object() {
+      int read() { return value; }
+    };
+    System.out.println(value);
+  }
+
+  void updatesReadFirst() {
+    Integer boxed;
+    int number;
+    Runnable first = () -> boxed++;
+    class Local {
+      void add() { number += 2; }
+    }
+  }
+
   void use(AutoCloseable other) throws Exception {
     try (handle; other) {}
     other = null;
