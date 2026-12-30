@@ -314,7 +314,9 @@ priv fn Parser.anonymous_class(p: Parser, mut ctx: Context, body: jolt.Element, 
     let host = nest_host(ctx.symbols.nests, owner)
     register_inner(mut ctx.symbols.nests, binary, Inner { owner, host, simple, flags, local: true })
     let decl = ClassDecl { start: pos, pos, simple, binary, package, flags, source }
-    if constant.is_some() { decl.bases.push(Supertype { pos, ty: Type { base: .Class(owner) }, interface: false }) }
+    if constant.is_some() {
+        decl.bases.push(Supertype { pos, ty: Type { base: .BoundClass(owner) }, interface: false })
+    }
     let nested = Parser { tree: p.tree, file: p.file, enclosing: .Some((binary, package, source)) }
     nested.class_body(mut ctx, mut decl, p.tree.child(body, .Members), true)
     let at = expression(ctx.trees, id).pos
@@ -567,7 +569,7 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
                 add_expr(mut ctx.trees, Expr { pos: at, kind: .Ident(binary), ty })
             } else if t.kind(qualifier) is .ClassType | .ArrayType {
                 let ty = p.ty(mut ctx, qualifier)
-                let binary = if ty.base is .Class(name) { name } else { field_descriptor(mut ctx.symbols.names, ty) }
+                let binary = if ty.base is .Class(name) | .BoundClass(name) { name } else { field_descriptor(mut ctx.symbols.names, ty) }
                 let at = if ty.rank == 0 { pos } else { p.position(t.child(qualifier, .Dimensions)) }
                 add_expr(mut ctx.trees, Expr { pos: at, kind: .Ident(binary), ty })
             } else { p.expr(mut ctx, qualifier) }
@@ -1533,7 +1535,7 @@ priv fn identifier_use(mut ctx: Context, name: Name, pos: Position) -> ExprKind 
 
 priv fn Parser.named_type(p: Parser, mut ctx: Context, item: jolt.Element, text: str, form: u32) -> Type {
     let name = ctx.symbols.names.intern(text)
-    if local_type(ctx.symbols.nests, name) is .Some(local) { return Type { base: .Class(local), form } }
+    if local_type(ctx.symbols.nests, name) is .Some(local) { return Type { base: .BoundClass(local), form } }
     let first = if (try text.find("/")).ok() is .Some(end) { ctx.symbols.names.intern(text[0..end]) } else { name }
     let qualifier: Option<u32> = .None
     let static_only = ctx.static_boundary != 0
@@ -1560,7 +1562,7 @@ priv fn Parser.named_type(p: Parser, mut ctx: Context, item: jolt.Element, text:
 // ordinary member lookup, including duplicate declaration checks.
 priv fn Parser.enum_header(p: Parser, mut ctx: Context, mut decl: ClassDecl, body: jolt.Element) {
     let pos = decl.pos
-    let ty = Type { base: .Class(decl.binary) }
+    let ty = Type { base: .BoundClass(decl.binary) }
     let parent = ctx.symbols.names.intern("java/lang/Enum")
     let form = intern_form(mut ctx.symbols.types, .Applied(ERROR, [ty]))
     decl.bases.push(Supertype { pos, ty: Type { base: .Class(parent), form }, interface: false })

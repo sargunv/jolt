@@ -40,6 +40,9 @@ priv enum Base {
     Double
     Void
     Class(Name)
+    // The parser already selected a local class or a synthetic self
+    // reference. Entry resolves arguments and produces an ordinary Class.
+    BoundClass(Name)
     Null
     Uninitialized(u16)
     UninitializedThis(Name)
@@ -78,7 +81,7 @@ priv fn descriptor(mut text: str, names: Names, t: Type) {
         .Float => text.push("F")
         .Double => text.push("D")
         .Void => text.push("V")
-        .Class(name) => text.push("L${names.text(name)};")
+        .Class(name) | .BoundClass(name) => text.push("L${names.text(name)};")
         .Null | .Error | .Uninitialized(_) | .UninitializedThis(_) => text.push("Ljava/lang/Object;")
     }
 }
@@ -166,7 +169,7 @@ priv fn erased_text(symbols: Symbols, base: Base) -> str {
         .Boolean => "boolean"
         .Void => "void"
         .Null => "compiler.misc.type.null"
-        .Class(name) => {
+        .Class(name) | .BoundClass(name) => {
             if symbols.nests.inner.lookup(name) is .Some(inner) && symbols.names.text(inner.simple).is_empty() &&
                 symbols.classes.get_view(name) is .Some(class) && !class.bases.is_empty() {
                 return "compiler.misc.anonymous.class: ${type_text(symbols, class.bases[0])}"

@@ -69,6 +69,14 @@ priv fn check_variable_access(mut log: Diagnostics, symbols: Symbols, pos: Posit
     }
 }
 
+// Resolve.findIdentInPackage compares the simple name after completion.
+// A '$' can be part of a top-level identifier, but it cannot select a
+// member or local class by its binary name (JLS 13.1).
+priv fn package_class(mut symbols: Symbols, mut path: classpath.ClassPath, name: Name) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    complete(mut symbols, mut path, name)? && !symbols.nests.inner.contains(name)
+}
+
 // The first segment of a type in a declaration can be a local name.
 // Imports instead start in the unnamed package. After a type prefix,
 // each subsequent segment names a member of that type. Keep the
@@ -77,7 +85,7 @@ priv fn check_variable_access(mut log: Diagnostics, symbols: Symbols, pos: Posit
 priv fn qualified_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
     name: Name, pos: Position, scope: Option<(Name, Name)> = .None) -> Option<(Name, Option<Type>)>
     needs { std.sys.Fs } fails { classpath.Error } {
-    if complete(mut symbols, mut path, name)? {
+    if package_class(mut symbols, mut path, name)? {
         if scope.is_some() && symbols.classes.get_view(name) is .Some(class) && class.hidden {
             let full = symbols.names.text(name)
             let end = full.rfind("/") ?? 0
@@ -108,7 +116,7 @@ priv fn qualified_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             if !prefix.is_empty() { prefix.push("/") }
             prefix.push(part)
             let full = symbols.names.intern(prefix)
-            if complete(mut symbols, mut path, full)? { site = Type { base: .Class(full) } }
+            if package_class(mut symbols, mut path, full)? { site = Type { base: .Class(full) } }
         }
     }
     if site.base is .Class(binary) { .Some((binary, qualifier)) } else { .None }
@@ -277,7 +285,7 @@ priv fn import_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log
         }
     } else {
         let full = qualified(mut symbols.names, item.owner, simple)
-        if complete(mut symbols, mut path, full)? && !symbols.nests.inner.contains(full) { return .Some(full) }
+        if package_class(mut symbols, mut path, full)? { return .Some(full) }
         if !symbols.packages.contains(item.owner) && !path.is_package(symbols.names.text(item.owner))? {
             missing_package(mut log, symbols.names, pos, item.owner)
             return .None
@@ -352,7 +360,6 @@ priv fn class_location(symbols: Symbols, name: Name) -> str {
 
 priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, package: Name, name: Name, pos: Position) -> Option<(Name, Option<Type>)>
     needs { std.sys.Fs } fails { classpath.Error } {
-    if symbols.classes.contains(name) && symbols.nests.inner.contains(name) { return .Some((name, .None)) }
     if local_type(symbols.nests, name) is .Some(binary) { return .Some((binary, .None)) }
     let scope = owner
     loop {
@@ -392,7 +399,9 @@ priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
     }
     if imported is .Some(binary) && complete(mut symbols, mut path, binary)? { return .Some((binary, .None)) }
     let local = qualified(mut symbols.names, package, name)
-    if !symbols.implicit.contains(local) && complete(mut symbols, mut path, local)? { return .Some((local, .None)) }
+    if !symbols.implicit.contains(local) && package_class(mut symbols, mut path, local)? {
+        return .Some((local, .None))
+    }
     let found: Option<Name> = .None
     let count = symbols.imports[file].on_demand.len()
     let total = count + symbols.imports[file].module_packages.len()
@@ -412,7 +421,7 @@ priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
         }
         if !complete(mut symbols, mut path, binary)? { continue }
         if symbols.classes.get_view(binary) is .Some(symbol) {
-            if scope is .Package(_) && symbol.flags & PUBLIC == 0 { continue }
+            if scope is .Package(_) && (symbol.flags & PUBLIC == 0 || symbols.nests.inner.contains(binary)) { continue }
             if symbol.hidden { continue }
         }
         if found is .Some(other) && other != binary {

@@ -154,7 +154,8 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             expr.ty = trees.switches[index.to_u64()].result
         }
         .Array(form, args, _) => {
-            expr.ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, expr.ty, expr.pos)?
+            expr.ty = if expr.ty == ERROR { expected }
+                else { resolve_type(mut symbols, mut path, mut log, env.owner, env.package, expr.ty, expr.pos)? }
             if expr.ty.rank == 0 {
                 log.error(expr.pos, "illegal.initializer.for.type", "array initializer requires an array type")
                 return ERROR
@@ -514,7 +515,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let site = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, if self_write { .Store } else { .Receiver })?
             if expression(trees, receiver).kind is .Package(prefix) {
                 let full = qualified(mut symbols.names, prefix, name)
-                if complete(mut symbols, mut path, full)? {
+                if package_class(mut symbols, mut path, full)? {
                     expr.kind = .Type(full)
                     expr.ty = Type { base: .Class(full) }
                     check_type_use(mut log, symbols, expr.pos, env.owner, expr.ty)
@@ -601,12 +602,9 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     if enclosing_type(symbols.nests, binary).is_none() {
                         log.error(expr.pos, "qualified.new.of.static.class", "qualified new of static class")
                     }
-                    let member = Type { base: .Class(binary), form: ty.form }
-                    site = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, member, expr.pos, .None, .Some(offset))?
-                    if enclosing_type(symbols.nests, binary) is .Some(parent) {
-                        let enclosing = as_super(mut symbols, mut path, qualifier, parent)?
-                        site = with_enclosing(mut symbols.types, site, enclosing)
-                    }
+                    let member = Type { base: .BoundClass(binary), form: ty.form }
+                    site = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, member, expr.pos,
+                        .None, .Some(offset), .Some(qualifier))?
                     if trees.anonymous.contains(id) && type_arguments(symbols.types, qualifier) is .Some(types) &&
                         types.any({ arg => arg.form != 0 && generic(symbols.types, arg) is .Wildcard(_, _) | .Capture(_, _) }) {
                         let captured = capture_type(mut symbols, qualifier)
@@ -1263,10 +1261,6 @@ priv fn attr_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
 
 priv fn attr_init(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, id: ExprId, ty: Type)
     needs { std.sys.Fs } fails { classpath.Error } {
-    let expr = expression(trees, id)
-    if expr.ty == ERROR && expr.kind is .Array(.Elements, _, _) {
-        trees.expressions[id.index.to_u64()].ty = ty
-    }
     let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, .Value, ty)?
     // An intersection-targeted factory returns the descriptor owner.
     // The bootstrap implements the other interfaces as markers.

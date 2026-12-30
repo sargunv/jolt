@@ -64,9 +64,9 @@ priv fn method_descriptor(mut names: Names, params: [Type], result: Type) -> Nam
     names.intern(text)
 }
 
-priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, package: Name, ty: Type, pos: Position, defer_to: Option<Name> = .None, type_offset: Option<u32> = .None) -> Type
+priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, package: Name, ty: Type, pos: Position, defer_to: Option<Name> = .None, type_offset: Option<u32> = .None, receiver: Option<Type> = .None) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
-    let .Class(name) = ty.base else { return ty }
+    let name = match ty.base { .Class(n) | .BoundClass(n) => n, _ => return ty }
     let form = ty.form
     let site: Option<ArgumentSite> = if form != 0 { symbols.types.sites.remove((pos, form)) } else { .None }
     if form != 0 {
@@ -123,9 +123,21 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
         }
     }
     let before = log.errors
-    if find_class(mut symbols, mut path, mut log, owner, package, name, pos)? is .Some((binary, qualifier)) {
+    // A qualified constructor carries the receiver that selected its
+    // member type. Its arguments still use the lexical scope.
+    let resolved: Option<(Name, Option<Type>)> = if ty.base is .BoundClass(_) {
+        if complete(mut symbols, mut path, name)? { .Some((name, receiver)) } else { .None }
+    } else { find_class(mut symbols, mut path, mut log, owner, package, name, pos)? }
+    if resolved is .Some((binary, qualifier)) {
         let result = Type { base: .Class(binary), rank: ty.rank, form }
         if log.errors != before { return result }
+        if !symbols.nests.inner.contains(binary) && symbols.classes.get_view(binary) is .Some(class) &&
+            class.flags & PUBLIC == 0 && !import_accessible(symbols, pos.file.to_u64(), binary, class.flags) {
+            let what = class_text(symbols, binary)
+            let where = class_container(symbols, binary)
+            log.error(pos, "not.def.public.cant.access", "$what is not public in $where", "$what, $where")
+            return ERROR
+        }
         if symbols.nests.inner.lookup(binary) is .Some(member) && !member.local &&
             !accessible(symbols, owner, member.owner, member.flags) {
             let parent = member.owner
@@ -192,6 +204,17 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
             } else { check_type_bounds(mut symbols, mut path, mut log, result, loc)? }
         }
         return result
+    }
+    let full = symbols.names.text(name).to_owned()
+    if (try full.rfind("/")).ok() is .Some(end) {
+        let prefix: view str = full[0..end]
+        if symbols.packages.contains(symbols.names.intern(prefix)) || path.is_package(prefix)? {
+            let simple = full[end + 1..full.len()]
+            let container = prefix.to_owned().replace("/", ".")
+            log.error(pos, "cant.resolve.location", "cannot find class $simple in $container",
+                "kindname.class, $simple, , , (compiler.misc.location: kindname.package, $container, null)")
+            return ERROR
+        }
     }
     if symbols.classes.contains(owner) {
         let site = self_type(mut symbols, owner)
@@ -381,6 +404,7 @@ priv fn header_scope(nests: Nests, decl: ClassDecl) -> Name {
 // member first requires completion of its qualifying class.
 priv fn hierarchy_target(mut symbols: Symbols, mut path: classpath.ClassPath, decl: ClassDecl, base: Supertype)
     -> Option<Name> needs { std.sys.Fs } fails { classpath.Error } {
+    if base.ty.base is .BoundClass(binary) { return .Some(binary) }
     let .Class(name) = base.ty.base else { return .None }
     if type_variable(symbols.types, base.ty).is_some() { return .None }
     let scope = header_scope(symbols.nests, decl)
