@@ -1101,7 +1101,6 @@ priv fn branch_if(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
                 return branch_if(mut code, mut pool, mut names, trees, no, on_true, mut exits)?
             }
             if otherwise.is_empty() { return branch_if(mut code, mut pool, mut names, trees, yes, on_true, mut exits)? }
-            let fall: Vec<u64> = []
             let left_false: Vec<u64> = []
             let when_false = branch_if(mut code, mut pool, mut names, trees, yes, false, mut left_false)?
             let left_true = forward(mut code)?
@@ -1109,17 +1108,14 @@ priv fn branch_if(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
             bind(mut code, otherwise)
             let taken = branch_if(mut code, mut pool, mut names, trees, no, on_true, mut exits)?
             if on_true {
-                merge_branch(mut taken, move when_true)
-                if !left_false.is_empty() { merge_locals(mut code, when_false) }
+                if !left_true.is_empty() { merge_branch(mut taken, move when_true) }
                 exits.append_move(move left_true)
-                fall = move left_false
+                join_condition(mut code, left_false, move when_false)
             } else {
                 if !left_false.is_empty() { merge_branch(mut taken, move when_false) }
-                merge_locals(mut code, when_true)
                 exits.append_move(move left_false)
-                fall = move left_true
+                join_condition(mut code, left_true, move when_true)
             }
-            join_here(mut code, fall)
             return move taken
         }
         .Binary(op, left, right) if comparison(op) => {
@@ -1169,6 +1165,15 @@ priv fn merge_branch(mut target: Vec<Type>, move incoming: Vec<Type>) {
     else { merge_types(mut target, incoming) }
 }
 
+// A constant last operand can leave no fallthrough. Only the earlier
+// branches then reach this outcome, with their own initialized locals.
+priv fn join_condition(mut code: Code, jumps: [u64], move locals: Vec<Type>) {
+    if jumps.is_empty() { return }
+    if !reachable(code) && !locals.is_empty() { code.locals = move locals }
+    else { merge_locals(mut code, locals) }
+    join_here(mut code, jumps)
+}
+
 priv fn branch_pair(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, left: ExprId, right: ExprId, disjunction: bool, on_true: bool, mut exits: Vec<u64>) -> Vec<Type>
     fails { Limit, Abrupt } {
     let operands = short_circuit_prefix(trees, left, disjunction)
@@ -1184,11 +1189,7 @@ priv fn branch_pair(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
     let taken: Vec<Type> = if reachable(code) { branch_if(mut code, mut pool, mut names, trees, right, on_true, mut exits)? } else { [] }
     if on_true == disjunction {
         merge_branch(mut taken, move short)
-    } else {
-        if !reachable(code) && !short.is_empty() { code.locals = move short }
-        else { merge_locals(mut code, short) }
-        join_here(mut code, skip)
-    }
+    } else { join_condition(mut code, skip, move short) }
     move taken
 }
 

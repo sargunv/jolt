@@ -1,4 +1,13 @@
 class Switches {
+  static boolean assignedOnTrue(int n, boolean ready) {
+    int x;
+    return switch (n) {
+      case 1 -> ready ? (x = n) > 0 : false;
+      case 2 -> (x = n) > 0;
+      default -> false;
+    } && x == n;
+  }
+
   static long skippedDeclaration(int n) {
     switch (n) {
       case 0:
