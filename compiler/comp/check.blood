@@ -308,9 +308,16 @@ priv fn check_writable(mut trees: Trees, mut log: Diagnostics, names: Names, env
             trees.captures.push(CaptureUse { pos: dest.pos, name, site: .Guard, access: .Write })
         }
     }
-    if dest.kind is .Ident(name) && env.locals.get_view(name) is .Some(local) && local.finality is .Initialized {
-        let text = names.text(name)
-        log.error(dest.pos, "cant.assign.val.to.var", "cannot assign a value to final variable $text", "final, $text")
+    if dest.kind is .Ident(name) && env.locals.get_view(name) is .Some(local) {
+        check_local_store(mut log, dest.pos, names.text(name), local.finality)
+    }
+}
+
+priv fn check_local_store(mut log: Diagnostics, pos: Position, name: view str, kind: Finality) {
+    match kind {
+        .Resource => log.error(pos, "try.resource.may.not.be.assigned", "resource $name may not be assigned", name.to_owned())
+        .Initialized => log.error(pos, "cant.assign.val.to.var", "cannot assign a value to final variable $name", "final, $name")
+        _ => {}
     }
 }
 

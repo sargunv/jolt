@@ -27,7 +27,7 @@
 namespace jolt_compiler
 
 @derive(Copy)
-priv enum Finality { Mutable, Initialized, Blank, Parameter, MultiCatch }
+priv enum Finality { Mutable, Initialized, Blank, Parameter, MultiCatch, Resource }
 
 priv fn finality(v: Parameter, kind: Finality = .Initialized) -> Finality {
     if v.flags & FINAL == 0 { .Mutable } else { kind }
@@ -1231,6 +1231,50 @@ priv fn attr_if(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: 
     abrupt
 }
 
+// Attr.visitVarDef enters a local before attributing its initializer.
+// A resource declaration has the same scope and inference rules.
+priv fn attr_local(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, var: VarDecl) -> Local needs { std.sys.Fs } fails { classpath.Error } {
+    let v = var.variable
+    check_local_annotations(mut symbols, mut path, mut trees, mut log, mut env, v)?
+    if duplicate_local(symbols.nests, env, v.name) {
+        duplicate_variable(mut log, symbols, env, v)
+        return Local { pos: v.pos, ty: ERROR, index: env.slot }
+    }
+    let ty = if v.inferred { ERROR } else {
+        resolve_type(mut symbols, mut path, mut log, env.owner, env.package, v.ty, Position { file: v.pos.file, offset: v.type_offset })?
+    }
+    place_variable(mut log, symbols, mut trees.annotations, v, ty, ON_LOCAL | ON_TYPE_USE)
+    let local = Local {
+        pos: v.pos
+        ty
+        index: env.slot
+        finality: if var.resource { .Resource } else { finality(v, if var.init.is_some() { .Initialized } else { .Blank }) }
+        inferring: v.inferred
+    }
+    enter_local(mut env, symbols.names, v.name, local)
+    let lint = log.suppressed
+    log.suppressed |= suppressions(symbols.names, trees.annotations, v.annotations)
+    let pending = env.pending_var
+    env.pending_var = .Some(v.name)
+    if v.inferred {
+        ty = infer_local(mut symbols, mut path, mut trees, mut log, mut env, var)?
+        local.inferring = false
+        local.ty = ty
+    } else if var.init is .Some(init) {
+        attr_init(mut symbols, mut path, mut trees, mut log, mut env, init, ty)?
+    }
+    env.pending_var = pending
+    log.suppressed = lint
+    if local.finality is .Initialized && constant_type(symbols.names, ty) && var.init is .Some(init) &&
+        expression(trees, init).kind is .Literal(value) {
+        check_string_limit(mut log, symbols.names, expression(trees, init).pos, value)
+        local.value = .Some(value)
+    }
+    enter_local(mut env, symbols.names, v.name, local)
+    local
+}
+
 // A lexical block owns the tail of the local scope and its JVM slots.
 // Return true when control cannot fall through the end of the block.
 priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, body: Block, shared: bool = false, labels: Option<u64> = .None) -> bool
@@ -1251,50 +1295,16 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 attr_local_class(mut symbols, mut path, mut trees, mut log, mut env, child)?
             }
             .Declare(var, _) => {
-                let v = var.variable
-                check_local_annotations(mut symbols, mut path, mut trees, mut log, mut env, v)?
-                if duplicate_local(symbols.nests, env, v.name) {
-                    duplicate_variable(mut log, symbols, env, v)
-                    continue
-                }
-                let ty = if v.inferred { ERROR } else {
-                    resolve_type(mut symbols, mut path, mut log, env.owner, env.package, v.ty, Position { file: v.pos.file, offset: v.type_offset })?
-                }
-                place_variable(mut log, symbols, mut trees.annotations, v, ty, ON_LOCAL | ON_TYPE_USE)
-                let local = Local {
-                    pos: v.pos
-                    ty
-                    index: env.slot
-                    finality: finality(v, if var.init.is_some() { .Initialized } else { .Blank })
-                    inferring: v.inferred
-                }
-                enter_local(mut env, symbols.names, v.name, local)
-                let lint = log.suppressed
-                log.suppressed |= suppressions(symbols.names, trees.annotations, v.annotations)
-                let pending = env.pending_var
-                env.pending_var = .Some(v.name)
-                if v.inferred {
-                    ty = infer_local(mut symbols, mut path, mut trees, mut log, mut env, var)?
-                    local.inferring = false
-                    local.ty = ty
-                } else if var.init is .Some(init) {
-                    attr_init(mut symbols, mut path, mut trees, mut log, mut env, init, ty)?
-                }
-                env.pending_var = pending
-                log.suppressed = lint
-                if local.finality is .Initialized && constant_type(symbols.names, ty) && var.init is .Some(init) &&
-                    expression(trees, init).kind is .Literal(value) {
-                    check_string_limit(mut log, symbols.names, expression(trees, init).pos, value)
-                    local.value = .Some(value)
-                }
-                enter_local(mut env, symbols.names, v.name, local)
+                let local = attr_local(mut symbols, mut path, mut trees, mut log, mut env, var)?
+                let ty = local.ty
+                if ty == ERROR { continue }
                 if local.value.is_some() {
                     // All reads are substituted, so this declaration has no JVM slot.
                     trees.statements[i].kind = .Empty
                     continue
                 }
                 if env.slot > std.u16.MAX - slots(ty) {
-                    log.error(v.pos, "limit.locals", "too many local variables")
+                    log.error(local.pos, "limit.locals", "too many local variables")
                     break
                 }
                 let decl = var

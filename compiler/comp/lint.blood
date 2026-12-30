@@ -58,6 +58,7 @@ priv const LINT_DEP_ANN: u16 = 16
 priv const LINT_MODULE: u16 = 32
 priv const LINT_OPENS: u16 = 64
 priv const LINT_TRANSITIVE_AUTO: u16 = 128
+priv const LINT_IDENTITY: u16 = 256
 
 // Suppression applies to the declaration and every declaration inside
 // it. The annotation checker has already normalized single values to arrays.
@@ -74,6 +75,7 @@ priv fn suppressions(names: Names, store: Annotations, list: u32) -> u16 {
                 flags |= match names.text(name) {
                     "unchecked" => LINT_UNCHECKED
                     "strictfp" => LINT_STRICTFP
+                    "identity" | "synchronization" => LINT_IDENTITY
                     "deprecation" => LINT_DEPRECATION
                     "removal" => LINT_REMOVAL
                     "dep-ann" => LINT_DEP_ANN

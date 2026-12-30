@@ -124,10 +124,7 @@ priv fn captured_local(mut symbols: Symbols, mut trees: Trees, mut log: Diagnost
             // A captured store is always illegal. It creates no read of the
             // enclosing variable and must never become a synthetic field store.
             if write {
-                if local.finality is .Initialized {
-                    let text = symbols.names.text(name)
-                    log.error(pos, "cant.assign.val.to.var", "cannot assign a value to final variable $text", "final, $text")
-                }
+                check_local_store(mut log, pos, symbols.names.text(name), local.finality)
                 return .Some(Expr { pos, ty, kind: .CapturedTarget(name, local.finality) })
             }
         }

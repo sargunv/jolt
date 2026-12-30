@@ -158,7 +158,7 @@ priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.Clas
         if kind == "Deprecated" {
             if symbol.deprecation == .None { symbol.deprecation = .Tag }
         }
-        if kind == "RuntimeVisibleAnnotations" {
+        if kind == "RuntimeVisibleAnnotations" || kind == "RuntimeInvisibleAnnotations" {
             for _ in 0..data.u2()?.to_u64() {
                 let entry = file.text(data.u2()?)?
                 if entry == "Ljava/lang/Deprecated;" {
@@ -166,6 +166,7 @@ priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.Clas
                     continue
                 }
                 match entry {
+                    "Ljdk/internal/ValueBased;" | "Ljdk/internal/ValueBased+Annotation;" => symbol.value_based = true
                     "Ljava/lang/annotation/Repeatable;" => symbol.repeatability = .Invalid
                     "Ljava/lang/annotation/Documented;" => symbol.documented = true
                     "Ljava/lang/annotation/Inherited;" => symbol.inherited = true

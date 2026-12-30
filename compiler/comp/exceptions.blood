@@ -22,7 +22,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Flow.java
+// OpenJDK 25.0.3: comp/Flow.java, comp/Attr.java, comp/Check.java
 
 namespace jolt_compiler
 
@@ -132,9 +132,16 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
     let body = trees.tries[i].body
     if trees.tries[i].monitor is .Some(monitor) {
         let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, monitor)?
-        if ty != ERROR && !reference(ty) {
+        if ty == VOID { log.error(pos, "illegal.start.of.type", "illegal start of type") }
+        else if ty != ERROR && (!reference(ty) || ty.base == .Null) {
             let text = type_text(symbols, ty)
             log.error(pos, "type.found.req", "synchronized expression must have reference type", "$text, (compiler.misc.type.req.ref)")
+        } else if ty.rank == 0 && ty.base is .Class(name) && type_variable(symbols.types, ty).is_none() &&
+            log.suppressed & LINT_IDENTITY == 0 && complete(mut symbols, mut path, name)? &&
+            symbols.classes.get_view(name) is .Some(class) && class.value_based {
+            log.report(Diagnostic { severity: .Warning, position: .Some(pos),
+                key: "compiler.warn.attempt.to.synchronize.on.instance.of.value.based.class",
+                message: "attempt to synchronize on an instance of a value-based class" })
         }
         if env.slot == std.u16.MAX { log.error(body.end, "limit.locals", "too many local variables"); return false }
         env.slot += 1
@@ -163,6 +170,7 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
         let pos = trees.tries[i].catches[j].pos
         let param = trees.tries[i].catches[j].parameter
         attribute_annotations(mut symbols, mut path, mut trees, mut log, mut env, param.annotations, ON_PARAMETER | ON_TYPE_USE, .Variable(param.name))?
+        let multi = trees.tries[i].catches[j].alternatives.len() > 1
         let alternatives: Vec<Type> = []
         for k in 0..trees.tries[i].catches[j].alternatives.len() {
             let item = trees.tries[i].catches[j].alternatives[k]
@@ -170,6 +178,9 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
             let at = if k == 0 { Position { file: param.pos.file, offset: param.type_offset } } else { item.pos }
             let ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, item.ty, at)?
             if ty == ERROR { continue }
+            // A union's least upper bound includes only well-formed
+            // throwable types. Keep the original alternatives for Flow.
+            let valid = false
             if type_variable(symbols.types, ty).is_some() {
                 let text = type_text(symbols, ty)
                 log.error(at, "type.found.req", "a catch parameter requires a class",
@@ -178,12 +189,13 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
                 let text = type_text(symbols, ty)
                 log.error(at, "prob.found.req", "$text cannot be converted to java.lang.Throwable",
                     "(compiler.misc.inconvertible.types: $text, java.lang.Throwable)")
-            }
+            } else { valid = true }
             place_locations(symbols, mut trees.annotations, item.pos, ty)
             if k == 0 {
                 place_modifiers(mut log, symbols, mut trees.annotations, param.annotations, ON_PARAMETER | ON_TYPE_USE, at, param.ty, ty)
             }
             trees.tries[i].catches[j].alternatives[k].ty = ty
+            if multi && !valid { continue }
             for previous in alternatives {
                 let below = convertible(mut symbols, mut path, ty, previous)?
                 if below || convertible(mut symbols, mut path, previous, ty)? {
@@ -197,22 +209,22 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
         // JLS 14.20. A multi-catch parameter has the least upper
         // bound of all alternatives, including shared interfaces.
         let common = least_upper_bound(mut symbols, mut path, alternatives)?
-        let alternatives_count = alternatives.len()
         trees.tries[i].catches[j].parameter.ty = common
-        if env.locals.contains(param.name) {
-            duplicate_variable(mut log, symbols, env, param)
-            env.regions[section].handlers.push((env.thrown.len(), false))
-            continue
-        }
         if env.slot == std.u16.MAX { log.error(pos, "limit.locals", "too many local variables"); break }
         trees.tries[i].catches[j].slot = env.slot
-        enter_local(mut env, symbols.names, param.name, Local { pos: param.pos, ty: common, index: env.slot, finality: finality(param, if alternatives_count > 1 { .MultiCatch } else { .Parameter }) })
+        let duplicate = duplicate_local(symbols.nests, env, param.name)
+        if duplicate { duplicate_variable(mut log, symbols, env, param) }
+        else {
+            let kind: Finality = if multi { .MultiCatch } else { .Parameter }
+            enter_local(mut env, symbols.names, param.name,
+                Local { pos: param.pos, ty: common, index: env.slot, finality: finality(param, kind) })
+        }
         env.slot += 1
         let handler = trees.tries[i].catches[j].body
         abrupt = attr_block(mut symbols, mut path, mut trees, mut log, mut env, handler)? && abrupt
         env.slot -= 1
         let assigned = env.locals.get_view(param.name) is .Some(local) && local.assigned
-        let _ = env.locals.remove(param.name)
+        if !duplicate { let _ = env.locals.remove(param.name) }
         env.regions[section].handlers.push((env.thrown.len(), assigned))
     }
     if trees.tries[i].cleanup is .Some(cleanup) {

@@ -123,11 +123,13 @@ priv fn enter_annotations(mut ctx: Context, mut path: classpath.ClassPath) needs
                 symbols[index].methods[i].deprecation = deprecated.lookup(decl.methods[i].annotations) ?? .None
             }
         }
-        if decl.flags & ANNOTATION != 0 && decl.annotations != 0 {
+        if decl.annotations != 0 {
             let .Some(index) = ctx.symbols.classes.index_of_opt(decl.binary) else { continue }
             for id in ctx.trees.annotations.lists[decl.annotations.to_u64() - 1] {
                 let ann = ctx.trees.annotations.entries[id.to_u64()]
                 let classes = ctx.symbols.classes.values_view_mut()
+                if ctx.symbols.names.text(ann.name) == "jdk/internal/ValueBased" { classes[index].value_based = true }
+                if decl.flags & ANNOTATION == 0 { continue }
                 match ctx.symbols.names.text(ann.name) {
                     "java/lang/annotation/Repeatable" => classes[index].repeatability = .Invalid
                     "java/lang/annotation/Documented" => classes[index].documented = true
