@@ -435,10 +435,12 @@ priv fn propagate_calls(mut symbols: Symbols, mut path: classpath.ClassPath, tre
     }
 }
 
+// Return whether the enclosing lambda still needs the open signature.
 priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env,
-    open_pos: u32, args: Arguments, call: CallSite, actual: [Type], kinds: [ArgumentKind], mut chosen: Candidate, expanded: bool) needs { std.sys.Fs } fails { classpath.Error } {
+    open_pos: u32, args: Arguments, call: CallSite, actual: [Type], kinds: [ArgumentKind], mut chosen: Candidate, expanded: bool)
+    -> bool needs { std.sys.Fs } fails { classpath.Error } {
     let declared = method_at(symbols.classes.values_view(), chosen.id).type_params
-    if !chosen.diamond && declared.start == declared.end { return }
+    if !chosen.diamond && declared.start == declared.end { return false }
     let site = method_bindings(mut symbols, mut path, call.receiver, chosen.id)?
     let diamond = diamond_owner(symbols, call.receiver)
     let (params, open) = open_method(mut symbols, chosen.id, diamond, mut site, chosen.merged)
@@ -446,7 +448,7 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let context = inference_context(params)
     context.unchecked = chosen.unchecked
     chosen.failure = constrain_inputs(mut context, mut symbols, mut path, open.params, actual, kinds, expanded, call.functions)?
-    if !(chosen.failure is .Applicable) { return }
+    if !(chosen.failure is .Applicable) { return false }
     // For a primitive target, the descriptor body may first supply a
     // wrapper bound that can unbox and widen (JLS 18.5.2.1).
     let primitive = call.expected != ERROR && call.expected != VOID && !reference(call.expected)
@@ -494,6 +496,14 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             complete_deferred(mut symbols, mut path, mut trees, mut log, mut env, bindings, initial, mut item)?
             progress = true
             leave_locals(mut env, base)
+            // Adopt a nested call's variables before reducing throws
+            // constraints that may mention them (Infer.roots).
+            if item.referent is .Some(value) {
+                let ty = substitute(mut symbols.types, bindings, value)
+                constrain_argument(mut context, mut symbols, mut path, item.formal, ty)?
+            } else if expression(trees, item.arg).kind is .Lambda(index) && trees.checked_lambdas.get_view(index) is .Some(checked) {
+                constrain_returns(mut symbols, mut path, trees, checked, item.formal, bindings, mut context, mut next, mut adopted)?
+            }
             // JLS 18.2.5. Only checked exceptions left uncovered by
             // proper throws types constrain the descriptor variables.
             for ty in item.raised {
@@ -505,12 +515,6 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
                 for allowed in item.allowed {
                     constrain_argument(mut context, mut symbols, mut path, allowed, ty)?
                 }
-            }
-            if item.referent is .Some(value) {
-                let ty = substitute(mut symbols.types, bindings, value)
-                constrain_argument(mut context, mut symbols, mut path, item.formal, ty)?
-            } else if expression(trees, item.arg).kind is .Lambda(index) && trees.checked_lambdas.get_view(index) is .Some(checked) {
-                constrain_returns(mut symbols, mut path, trees, checked, item.formal, bindings, mut context, mut next, mut adopted)?
             }
         }
         if !progress {
@@ -537,7 +541,7 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         // nested failure before reporting the enclosing application.
         chosen.ty.result = substitute(mut symbols.types, bindings, open.result)
         chosen.failure = .Inference
-        return
+        return false
     }
     for id in adopted {
         let .Some(slot) = trees.deferred_calls.index_of_opt(id) else { continue }
@@ -554,9 +558,23 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         apply_solution(mut symbols.types, mut calls[slot].chosen.ty, bindings)
     }
     chosen.unchecked = context.unchecked || unchecked_bound(mut symbols, mut path, bindings, params)?
-    if argument { chosen.partial = partial_call(mut symbols, mut path, context, open.result, bindings)? }
+    let suspend = false
+    if argument {
+        // Explicit lambda parameters and exact references can supply
+        // result bounds now. Their exceptions still depend on the
+        // enclosing lambda's inference context.
+        let propagate = env.lambda && env.result == ERROR && open.thrown.any({ ty => inference_target(symbols.types, ty, params) })
+        if propagate { retain_roots(symbols.types, params, open, actual, expanded, mut context.stuck) }
+        chosen.partial = partial_call(mut symbols, mut path, context, open.result, bindings)?
+        suspend = propagate && chosen.partial.is_some()
+        if suspend {
+            chosen.original = open.clone()
+            chosen.variables = params
+        }
+    }
     apply_solution(mut symbols.types, mut open, bindings)
     chosen.ty = move open
+    suspend
 }
 
 priv fn type_parameter_list(symbols: Symbols, params: Parameters) -> str {
@@ -572,6 +590,7 @@ priv fn type_parameter_list(symbols: Symbols, params: Parameters) -> str {
 // applicability (JLS 15.12.2.2). Keep the chosen declaration and
 // argument trees until the enclosing invocation supplies its target.
 priv struct DeferredCall {
+    priv throws_start: Option<u64> = .None
     priv pos: Position
     priv open: Option<u32>
     priv args: Arguments
@@ -618,7 +637,7 @@ priv fn resume_call(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     for (name, local) in inner.locals { env.locals.insert(name, local) }
     if inner.report_at.is_none() {
         inner.call.expected = target
-        infer_deferred(mut symbols, mut path, mut trees, mut log, mut env, inner.open ?? inner.pos.offset, inner.args, inner.call,
+        let _ = infer_deferred(mut symbols, mut path, mut trees, mut log, mut env, inner.open ?? inner.pos.offset, inner.args, inner.call,
             inner.actual, inner.kinds, mut inner.chosen, inner.array.is_some())?
     }
     if inner.chosen.problem.is_none() {
@@ -627,8 +646,13 @@ priv fn resume_call(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         if inner.array is .Some(id) {
             trees.expressions[id.index.to_u64()] = varargs_array(mut symbols.names, inner.pos, inner.chosen.ty, inner.args)
         }
-        let at = Position { file: inner.pos.file, offset: inner.open ?? inner.pos.offset }
-        record_throws(mut env, inner.chosen.ty.thrown, at)
+        if inner.throws_start is .Some(start) {
+            // Preserve the enclosing try region and source position.
+            for i in 0..inner.chosen.ty.thrown.len() { env.thrown[start + i].ty = inner.chosen.ty.thrown[i] }
+        } else {
+            let at = Position { file: inner.pos.file, offset: inner.open ?? inner.pos.offset }
+            record_throws(mut env, inner.chosen.ty.thrown, at)
+        }
     }
     leave_locals(mut env, base)
     (inner.chosen.ty.result, move inner.chosen.problem)

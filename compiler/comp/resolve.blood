@@ -94,7 +94,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Resolve.java, code/Symbol.java, comp/DeferredAttr.java, comp/TransTypes.java, comp/Attr.java, comp/TypeEnter.java, comp/Check.java, code/Types.java
+// OpenJDK 25.0.3: comp/Resolve.java, code/Symbol.java, comp/DeferredAttr.java, comp/TransTypes.java, comp/Attr.java, comp/TypeEnter.java, comp/Check.java, code/Types.java, comp/Flow.java
 
 namespace jolt_compiler
 
@@ -881,7 +881,8 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         // Only Resolve.checkMethod brings in the assignment context,
         // after the overload and the invocation phase are known.
         if (functional || nested) && call.explicit.is_empty() && !suspend {
-            infer_deferred(mut symbols, mut path, mut trees, mut log, mut env, open ?? pos.offset, args, call, actual, kinds, mut candidates[winner], expanded)?
+            suspend = infer_deferred(mut symbols, mut path, mut trees, mut log, mut env, open ?? pos.offset, args,
+                call, actual, kinds, mut candidates[winner], expanded)?
         } else if candidates[winner].merged.is_some() || !candidates[winner].unchecked && call.expected != ERROR && call.expected != VOID && (candidates[winner].diamond || params.start != params.end) {
             let target = if candidates[winner].unchecked { ERROR } else { call.expected }
             candidates[winner] = candidate(mut symbols, mut path, chosen, call, actual, kinds, expanded, target, candidates[winner].merged)?
@@ -950,6 +951,12 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         entry.original.result = inner.result
         let saved = DeferredCall { pos, open, args, array, equivalent: inner.equivalent.clone(), actual: actual.to_vec(), kinds: move kinds,
             call: CallSite { receiver: call.receiver, functions: std.mem.take(mut call.functions) }, chosen: move entry }
+        // LambdaFlowAnalyzer needs the throws variables before the
+        // enclosing invocation has solved the lambda's result type.
+        if env.lambda && env.result == ERROR && !saved.chosen.original.thrown.is_empty() {
+            saved.throws_start = .Some(env.thrown.len())
+            record_throws(mut env, saved.chosen.original.thrown, Position { file: pos.file, offset: open ?? pos.offset })
+        }
         for i in env.argument_base..env.locals.len() {
             saved.locals.push((env.locals.keys_view()[i], env.locals.values_view()[i]))
         }

@@ -151,13 +151,36 @@ class Producers {
 }
 
 class Failures {
+  interface Operation<T, E extends Exception> {
+    T get() throws E;
+  }
+
+  static <T, E extends Exception> T invoke(Operation<T, E> operation) throws E {
+    return operation.get();
+  }
+
   static String read(java.util.Optional<String> value) throws java.io.IOException {
     return value.orElseThrow(java.io.IOException::new);
   }
 
+  static String absent() throws java.io.IOException {
+    return read(java.util.Optional.empty());
+  }
+
+  static List<String> recovered() throws java.io.IOException {
+    return invoke(() -> {
+      try {
+        return List.of(invoke(Failures::absent));
+      } catch (java.io.IOException failure) {
+        return List.of("empty");
+      }
+    });
+  }
+
   static String missing() {
     try {
-      return read(java.util.Optional.empty());
+      assert recovered().getFirst().equals("empty");
+      return invoke(() -> List.of(invoke(() -> read(java.util.Optional.empty())))).getFirst();
     } catch (java.io.IOException failure) {
       return "empty";
     }

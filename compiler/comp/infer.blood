@@ -339,22 +339,24 @@ priv fn infer_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, mut en
     entry.problem = check_inferred(mut symbols, mut path, context, mut bindings)?
     if entry.problem.is_some() { entry.failure = .Inference; return }
     if argument && open.form != 0 {
-        // Infer.roots. A nested body may add bounds after the result is
-        // constrained. Keep its free variables distinct through B2.
-        for i in 0..actual.len() {
-            if actual[i] != ERROR { continue }
-            let formal = invocation_parameter(entry.ty.params, i, expanded)
-            free_variables(symbols.types, params, formal, mut context.stuck)
-        }
-        // Check.checkMethod needs the instantiated array type even
-        // when the invocation has no trailing arguments.
-        if expanded {
-            free_variables(symbols.types, params, entry.ty.params[entry.ty.params.len() - 1], mut context.stuck)
-        }
+        retain_roots(symbols.types, params, entry.ty, actual, expanded, mut context.stuck)
         entry.partial = partial_call(mut symbols, mut path, context, open, bindings)?
     }
     entry.unchecked = context.unchecked
     apply_solution(mut symbols.types, mut entry.ty, bindings)
+}
+
+// Infer.roots. Keep the variables used by deferred arguments and
+// exception flow even when the return type alone cannot reach them.
+priv fn retain_roots(types: Types, params: Parameters, method: MethodType, actual: [Type], expanded: bool, mut roots: Vec<u32>) {
+    for i in 0..actual.len() {
+        if actual[i] != ERROR { continue }
+        let formal = invocation_parameter(method.params, i, expanded)
+        free_variables(types, params, formal, mut roots)
+    }
+    for ty in method.thrown { free_variables(types, params, ty, mut roots) }
+    // Check.checkMethod needs the array type even with no trailing arguments.
+    if expanded { free_variables(types, params, method.params[method.params.len() - 1], mut roots) }
 }
 
 // InferenceContext.ReachabilityVisitor.isEquiv. When two variables
