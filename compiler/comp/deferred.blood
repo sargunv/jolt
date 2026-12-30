@@ -76,7 +76,8 @@ priv fn free_variables(types: Types, params: Parameters, ty: Type, mut found: Ve
             for arg in args { free_variables(types, params, arg, mut found) }
         }
         .Wildcard(_, bound) => free_variables(types, params, bound, mut found)
-        .Capture(_, _, _) | .Intersection(_) => {}
+        .Intersection(bounds) => { for bound in bounds { free_variables(types, params, bound, mut found) } }
+        .Capture(_, _, _) => {}
     }
 }
 
@@ -254,6 +255,12 @@ priv fn default_inference(mut symbols: Symbols, mut path: classpath.ClassPath, m
     if bindings.values.contains(index) { return }
     let variable = symbols.types.variables[index.to_u64()]
     let value = Type { base: .Class(variable.erasure) }
+    if variable.bounds.len() > 1 {
+        let bound = declared_bound(mut symbols.types, index)
+        let dependencies: Vec<u32> = []
+        free_variables(symbols.types, Parameters { start: index, end: index + 1 }, bound, mut dependencies)
+        if dependencies.is_empty() { value = bound }
+    }
     if variable.throws {
         let runtime = Type { base: .Class(symbols.names.intern("java/lang/RuntimeException")) }
         if violated_bound(mut symbols, mut path, bindings, index, runtime)?.is_none() { value = runtime }

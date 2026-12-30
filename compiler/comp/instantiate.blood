@@ -243,11 +243,6 @@ priv fn function_type(mut symbols: Symbols, mut path: classpath.ClassPath, targe
     needs { std.sys.Fs } fails { classpath.Error } {
     let owner = symbols.classes.keys_view()[sam.class]
     let bindings = member_bindings(mut symbols, mut path, target, owner)?
-    let args = bindings.values.values_view_mut()
-    for i in 0..args.len() {
-        let arg = args[i]
-        if arg.form != 0 && generic(symbols.types, arg) is .Wildcard(_, bound) { args[i] = bound }
-    }
     instantiate(mut symbols.types, method_at(symbols.classes.values_view(), sam), bindings)
 }
 
@@ -311,7 +306,9 @@ priv fn violated_bound(mut symbols: Symbols, mut path: classpath.ClassPath, bind
         if value.form != 0 && generic(symbols.types, value) is .Wildcard(variance, arg) {
             if variance == .Any { continue }
             ty = arg
-            if variance == .Extends && convertible(mut symbols, mut path, limit, ty)? { continue }
+            // Check.checkExtends accepts an upper bound if a
+            // capture can satisfy both sides of the intersection.
+            if variance == .Extends && possible_cast(mut symbols, mut path, limit, ty)? { continue }
         }
         if !convertible(mut symbols, mut path, ty, limit)? { return .Some(limit) }
     }

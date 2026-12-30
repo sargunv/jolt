@@ -1149,6 +1149,9 @@ priv fn attr_init(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         trees.expressions[id.index.to_u64()].ty = ty
     }
     let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, .Value, ty)?
+    // An intersection-targeted factory returns the descriptor owner.
+    // The bootstrap implements the other interfaces as markers.
+    if expression(trees, id).kind is .Closure(_, _) && ty.form != 0 && generic(symbols.types, ty) is .Intersection(_) { return }
     assign(mut trees, mut log, mut symbols, mut path, id, ty)?
 }
 

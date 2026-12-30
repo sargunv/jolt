@@ -81,8 +81,11 @@ priv fn align_method(mut symbols: Symbols, from_id: MethodId, to_id: MethodId, m
     for i in 0..ty.thrown.len() { ty.thrown[i] = substitute(mut symbols.types, bindings, ty.thrown[i]) }
 }
 
-priv fn function_descriptor(mut symbols: Symbols, mut path: classpath.ClassPath, target: Type) -> Option<FunctionDescriptor>
+priv fn function_descriptor(mut symbols: Symbols, mut path: classpath.ClassPath, formal: Type, explicit: [Type] = []) -> Option<FunctionDescriptor>
     needs { std.sys.Fs } fails { classpath.Error } {
+    let target = if formal.rank == 0 && type_variable(symbols.types, formal) is .Some(index) {
+        declared_bound(mut symbols.types, index)
+    } else { formal }
     if target.rank != 0 || !(target.base is .Class(_)) { return .None }
     let intersection = target.form != 0 && generic(symbols.types, target) is .Intersection(_)
     let pending: Vec<Type> = []
@@ -164,6 +167,8 @@ priv fn function_descriptor(mut symbols: Symbols, mut path: classpath.ClassPath,
         if valid { break .Some(item.id) }
     } else { .None }
     let .Some(id) = best else { return .None }
+    target = ground_target(mut symbols, mut path, target, id, explicit)?
+    if target == ERROR { return .None }
     let ty = function_type(mut symbols, mut path, target, id)?
     let contracts: Vec<MethodId> = []
     if abstracts.len() > 1 {

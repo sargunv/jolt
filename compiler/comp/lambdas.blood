@@ -131,7 +131,14 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
 priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
     mut enclosing: Env, index: u32, pos: Position, target: Type, mut problem: Option<LambdaFailure>, recovery: bool = false) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
     let error = Expr { pos, kind: .Error }
-    let .Some(sam) = function_descriptor(mut symbols, mut path, target)? else {
+    let explicit: Vec<Type> = []
+    if wildcard_target(symbols.types, target) {
+        for param in trees.lambdas[index.to_u64()].params {
+            if param.inferred { break }
+            explicit.push(resolve_type(mut symbols, mut path, mut log, enclosing.owner, enclosing.package, param.ty, param.pos)?)
+        }
+    }
+    let .Some(sam) = function_descriptor(mut symbols, mut path, target, explicit)? else {
         if target.base is .Class(site) && symbols.classes.get_view(site) is .Some(class) && class.sealed {
             let text = type_text(symbols, target)
             log.error(pos, "prob.found.req", "$text is not a functional interface", "(compiler.misc.not.a.functional.intf: $text)")

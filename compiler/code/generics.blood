@@ -107,6 +107,15 @@ priv fn generic(types: Types, ty: Type) -> view Generic from { types } {
     entry
 }
 
+priv fn declared_bound(mut types: Types, index: u32) -> Type {
+    let variable = types.variables[index.to_u64()]
+    let base = Base.Class(variable.erasure)
+    if variable.bounds.is_empty() { return Type { base } }
+    if variable.bounds.len() == 1 { return variable.bounds[0] }
+    let parts = variable.bounds.clone()
+    Type { base, form: intern_form(mut types, .Intersection(move parts)) }
+}
+
 priv fn variable_type(mut types: Types, index: u32) -> Type {
     let name = types.variables[index.to_u64()].erasure
     Type { base: .Class(name), form: intern_form(mut types, .Variable(index)) }
