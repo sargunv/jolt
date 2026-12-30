@@ -14,6 +14,12 @@ public class Container<T> {
     public E inherited;
   }
 
+  public static class Pair<A extends CharSequence, B extends A> {
+    public B second;
+  }
+
+  public static Pair<String, ?> pair() { return null; }
+
   public class Item extends Base<String> {
     public class View {
       public T key;

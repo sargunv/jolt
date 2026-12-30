@@ -2,6 +2,10 @@ import api.Container;
 import java.util.List;
 
 class TypedMembers {
+  String second() {
+    return Container.pair().second;
+  }
+
   static class Strings extends Container<String> {
     static class CountingReader extends Reader {
       int next() { return super.read() + 1; }
