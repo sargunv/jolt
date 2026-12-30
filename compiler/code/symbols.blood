@@ -85,6 +85,8 @@ priv struct ClassSymbol {
     priv bound_checks: Vec<(Type, ArgumentSite)> = []
     priv retention: Retention = .Binary
     priv targets: u16 = ON_DECLARATION
+    priv documented: bool = false
+    priv inherited: bool = false
     priv repeatability: Repeatability = .Single
     priv type_params: Parameters = Parameters {}
     priv bases: Vec<Type> = []

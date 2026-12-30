@@ -50,7 +50,7 @@
 
 namespace jolt_compiler
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, Ord)
 priv enum Retention { Source, Binary, Runtime }
 
 priv struct Annotation {
@@ -90,6 +90,14 @@ priv struct Annotations {
     priv lists: Vec<Vec<u32>> = []
     priv entries: Vec<Annotation> = []
     priv values: Vec<ElementValue> = []
+}
+
+priv fn retention_label(policy: Retention) -> str {
+    match policy {
+        .Source => "SOURCE"
+        .Binary => "CLASS"
+        .Runtime => "RUNTIME"
+    }
 }
 
 priv fn retention_policy(name: str) -> Retention {

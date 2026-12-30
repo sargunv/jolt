@@ -165,7 +165,12 @@ priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.Clas
                     symbol.deprecation = read_deprecated(file, mut data)?
                     continue
                 }
-                if entry == "Ljava/lang/annotation/Repeatable;" { symbol.repeatability = .Invalid }
+                match entry {
+                    "Ljava/lang/annotation/Repeatable;" => symbol.repeatability = .Invalid
+                    "Ljava/lang/annotation/Documented;" => symbol.documented = true
+                    "Ljava/lang/annotation/Inherited;" => symbol.inherited = true
+                    _ => {}
+                }
                 for _ in 0..data.u2()?.to_u64() {
                     let key = file.text(data.u2()?)?
                     if entry == "Ljava/lang/annotation/Retention;" && key == "value" {

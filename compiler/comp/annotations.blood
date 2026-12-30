@@ -102,13 +102,15 @@ priv fn enter_annotations(mut ctx: Context, mut path: classpath.ClassPath) needs
             let .Some(index) = ctx.symbols.classes.index_of_opt(decl.binary) else { continue }
             for id in ctx.trees.annotations.lists[decl.annotations.to_u64() - 1] {
                 let ann = ctx.trees.annotations.entries[id.to_u64()]
-                if ctx.symbols.names.text(ann.name) == "java/lang/annotation/Repeatable" {
-                    let classes = ctx.symbols.classes.values_view_mut()
-                    classes[index].repeatability = .Invalid
+                let classes = ctx.symbols.classes.values_view_mut()
+                match ctx.symbols.names.text(ann.name) {
+                    "java/lang/annotation/Repeatable" => classes[index].repeatability = .Invalid
+                    "java/lang/annotation/Documented" => classes[index].documented = true
+                    "java/lang/annotation/Inherited" => classes[index].inherited = true
+                    _ => {}
                 }
                 if ann.pairs.is_empty() { continue }
                 let value = ctx.trees.annotations.values[ann.pairs[0].value.to_u64()]
-                let classes = ctx.symbols.classes.values_view_mut()
                 match ctx.symbols.names.text(ann.name) {
                     "java/lang/annotation/Retention" => {
                         if value is .Enum(_, name) { classes[index].retention = retention_policy(ctx.symbols.names.text(name)) }
@@ -143,19 +145,6 @@ priv fn enter_annotations(mut ctx: Context, mut path: classpath.ClassPath) needs
         }
     }
     finish_validation(mut ctx.log, mut ctx.trees.annotations)
-    for decl in ctx.classes {
-        if decl.annotations == 0 || decl.flags & ANNOTATION == 0 { continue }
-        let .Some(class) = ctx.symbols.classes.get_view(decl.binary) else { continue }
-        let .Container(container) = class.repeatability else { continue }
-        for id in ctx.trees.annotations.lists[decl.annotations.to_u64() - 1] {
-            let ann = ctx.trees.annotations.entries[id.to_u64()]
-            if ctx.symbols.names.text(ann.name) == "java/lang/annotation/Repeatable" {
-                if container_problem(ctx.symbols, decl.binary, container) is .Some(problem) {
-                    report_container(ctx.symbols, mut ctx.log, ann.pos, decl.binary, container, problem)
-                }
-            }
-        }
-    }
     for ann in mut ctx.trees.annotations.entries {
         if ctx.symbols.classes.get_view(ann.name) is .Some(class) {
             ann.retention = class.retention
@@ -575,17 +564,50 @@ priv enum ContainerProblem { Missing, WrongType(Type), NonDefault(Name) }
 
 priv fn container_problem(symbols: Symbols, name: Name, container: Name) -> Option<ContainerProblem> {
     let .Some(class) = symbols.classes.get_view(container) else { return .Some(.Missing) }
-    let found = false
+    let value: Option<Type> = .None
+    let missing: Option<Name> = .None
     for method in class.methods {
-        if symbols.names.text(method.name) == "value" {
-            found = true
-            let required = Type { base: .Class(name), rank: 1 }
-            if method.result != required { return .Some(.WrongType(method.result)) }
-        } else if !method.has_default && method.flags & ABSTRACT != 0 {
-            return .Some(.NonDefault(method.name))
-        }
+        if symbols.names.text(method.name) == "value" { value = .Some(method.result) }
+        else if !method.has_default && method.flags & ABSTRACT != 0 { missing = .Some(method.name) }
     }
-    if found { .None } else { .Some(.Missing) }
+    let .Some(result) = value else { return .Some(.Missing) }
+    let required = Type { base: .Class(name), rank: 1 }
+    if result != required { return .Some(.WrongType(result)) }
+    if missing is .Some(key) { return .Some(.NonDefault(key)) }
+    .None
+}
+
+// Check.validateRepeatable. The container may have a narrower target
+// set, but it must preserve the element's retention and meta-annotations.
+priv fn check_repeatable(mut log: Diagnostics, symbols: Symbols, store: Annotations, decl: ClassDecl) {
+    let .Some(element) = symbols.classes.get_view(decl.binary) else { return }
+    let .Container(name) = element.repeatability else { return }
+    let .Some(container) = symbols.classes.get_view(name) else { return }
+    let pos = for id in store.lists[decl.annotations.to_u64() - 1] {
+        let ann = store.entries[id.to_u64()]
+        if symbols.names.text(ann.name) == "java/lang/annotation/Repeatable" { break ann.pos }
+    } else { return }
+    let problem = container_problem(symbols, decl.binary, name)
+    if problem is .Some(issue) && !(issue is .NonDefault(_)) {
+        report_container(symbols, mut log, pos, decl.binary, name, issue)
+        return
+    }
+    let allowed = element.targets
+    if allowed & ON_TYPE_USE != 0 { allowed |= ON_TYPE | ON_TYPE_PARAMETER }
+    if allowed & ON_TYPE != 0 { allowed |= ON_ANNOTATION }
+    let reason = if container.retention < element.retention { "retention" }
+        else if element.documented && !container.documented { "not.documented" }
+        else if element.inherited && !container.inherited { "not.inherited" }
+        else if container.targets & ~allowed != 0 { "incompatible.target" }
+        else {
+            if problem is .Some(issue) { report_container(symbols, mut log, pos, decl.binary, name, issue) }
+            return
+        }
+    let owner = class_text(symbols, name)
+    let item = class_text(symbols, decl.binary)
+    let args = if reason == "retention" { "$owner, ${retention_label(container.retention)}, $item, ${retention_label(element.retention)}" }
+        else { "$owner, $item" }
+    log.error(pos, "invalid.repeatable.annotation.$reason", "invalid container $owner for repeatable annotation $item", move args)
 }
 
 priv fn report_container(symbols: Symbols, mut log: Diagnostics, pos: Position, name: Name, container: Name, problem: ContainerProblem) {
