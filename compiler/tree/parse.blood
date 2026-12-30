@@ -735,7 +735,7 @@ priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element, negated: bo
     id
 }
 
-// A class literal or parameterized reference uses a type name in
+// A class literal or constructor reference uses a type name in
 // the expression grammar's dotted-name representation.
 priv fn Parser.type_name(p: Parser, target: jolt.Element, mut names: Names) -> str {
     let t = p.tree
@@ -781,6 +781,8 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
         }
         .MethodReferenceExpression => {
             let qualifier = t.child(item, .Receiver)
+            let token = t.child(item, .Target)
+            let constructor = t.kind(token) == .NewKw
             // In a qualified type the final selection owns its arguments.
             let arguments = t.child(item, .ReceiverTypeArguments)
             let list = if t.kind(qualifier) == .FieldAccessExpression { t.child(qualifier, .TypeArguments) }
@@ -800,17 +802,22 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
                 let binary = if ty.base is .Class(name) | .BoundClass(name) { name } else { field_descriptor(mut ctx.symbols.names, ty) }
                 let at = if ty.rank == 0 { pos } else { p.position(t.child(qualifier, .Dimensions)) }
                 add_expr(mut ctx.trees, Expr { pos: at, kind: .Ident(binary), ty })
+            } else if constructor && t.kind(qualifier) is .NameExpression | .FieldAccessExpression {
+                // Attr.memberReferenceQualifierResult requires a type for
+                // ::new even when a value of the same name is in scope.
+                let text = p.type_name(qualifier, mut ctx.symbols.names)
+                let name = ctx.symbols.names.intern(text)
+                let ty = p.named_type(mut ctx, qualifier, text, 0)
+                add_expr(mut ctx.trees, Expr { pos: p.position(qualifier), kind: .Ident(name), ty })
             } else { p.expr(mut ctx, qualifier) }
-            if t.kind(qualifier) == .NameExpression && list == .Empty && expression(ctx.trees, receiver).kind is .Ident(name) {
+            if !constructor && t.kind(qualifier) == .NameExpression && list == .Empty && expression(ctx.trees, receiver).kind is .Ident(name) {
                 let text = ctx.symbols.names.text(name).to_owned()
                 let ty = p.named_type(mut ctx, qualifier, text, 0)
                 if ty.form != 0 { ctx.trees.expressions[receiver.index.to_u64()].ty = ty }
             }
-            let token = t.child(item, .Target)
-            let name = if t.kind(token) == .NewKw { ctx.symbols.names.intern("<init>") }
+            let name = if constructor { ctx.symbols.names.intern("<init>") }
                 else { p.identifier(token, mut ctx.symbols.names) }
             let id = add_expr(mut ctx.trees, Expr { pos, kind: .MethodReference(receiver, name) })
-            let constructor = t.kind(token) == .NewKw
             code_location(p, mut ctx, pos, .Reference(constructor), qualifier, .Empty, .Empty, arguments)
             p.witnesses(mut ctx, id, t.child(item, .TargetTypeArguments), pos, constructor, true)
             return id

@@ -1,5 +1,7 @@
 import java.util.function.*;
 class Refs {
+    static class Entry {}
+    static Supplier<Entry> Entry = Entry::new;
     @java.lang.annotation.Target(java.lang.annotation.ElementType.TYPE_USE)
     @interface Mark {}
     Supplier<java.util.ArrayList<String>> list = java.util.ArrayList<@Mark String>::new;
@@ -16,6 +18,11 @@ class Refs {
     int read() { return 7; }
     IntSupplier supply() { return this::read; }
     static int compute(String value) {
+        {
+            int Refs = 1;
+            Supplier<Refs.Entry> entry = Refs.Entry::new;
+            assert entry.get().getClass() == Entry.get().getClass();
+        }
         BiFunction<Text, Integer, String> get = java.util.List::get;
         Text text = new Text();
         text.add(value);
