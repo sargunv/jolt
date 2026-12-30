@@ -19,6 +19,7 @@ priv struct Graph {
 pub struct Binary {
     pub bytes: Vec<u8>
     pub proprietary: bool
+    pub hidden: bool
 }
 
 priv enum Source {
@@ -183,14 +184,16 @@ priv fn lookup(mut path: ClassPath, name: str) -> Option<Binary> needs { std.sys
     let package: view str = name[0..name.rfind("/") ?? 0]
     let index = package_index(mut path, package)?
     let modules = path.modules.entries.values_view_mut()
-    for source in path.packages.values_view()[index].sources {
+    let entry = path.packages.values_view()[index]
+    for i in 0..entry.sources.len() {
+        let source = entry.sources[i]
         let found = match source {
             .System(module) => path.platform.read(module, name)?
             .DirectoryOrJar(root) => root_read(mut path.classes[root], name)?
             .Named(root) => root_read(mut modules[root].root, name)?
         }
         if move found is .Some(bytes) {
-            return .Some(Binary { bytes: move bytes, proprietary: source is .System("jdk.unsupported") })
+            return .Some(Binary { bytes: move bytes, hidden: i >= entry.visible, proprietary: source is .System("jdk.unsupported") })
         }
     }
     .None

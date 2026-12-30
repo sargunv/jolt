@@ -20,8 +20,8 @@ test "the class path can extend hidden JDK packages but cannot shadow exported o
         assert cp.visible_package("jdk/internal/misc")?
         assert !cp.exported_package("jdk/internal/misc")?
         assert cp.list("jdk/internal/misc")?.contains("Extra")
-        assert cp.load("jdk/internal/misc/Extra")?.is_some()
-        assert cp.load("jdk/internal/misc/Unsafe")?.is_some()
+        assert cp.load("jdk/internal/misc/Extra")? is .Some(extra) && !extra.hidden
+        assert cp.load("jdk/internal/misc/Unsafe")? is .Some(unsafe_class) && unsafe_class.hidden
         assert cp.is_package("jdk/incubator/vector")?
         assert !cp.visible_package("jdk/incubator/vector")?
         assert cp.load("sun/misc/Unsafe")? is .Some(binary) && binary.proprietary

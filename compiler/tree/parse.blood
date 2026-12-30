@@ -1844,7 +1844,7 @@ priv fn Parser.named_type(p: Parser, mut ctx: Context, item: jolt.Element, text:
         if first != name { qualifier = .Some(index) }
         else if form == 0 { result = variable_type(mut ctx.symbols.types, index) }
     }
-    if static_only || qualifier.is_some() || parts.len() > 1 {
+    if static_only || qualifier.is_some() || first != name {
         let start = p.position(item)
         let pos = if p.tree.kind(item) == .ClassType { p.type_position(item) } else { start }
         let first = ctx.symbols.types.selections.len().to_u32()
@@ -1856,6 +1856,17 @@ priv fn Parser.named_type(p: Parser, mut ctx: Context, item: jolt.Element, text:
             }
             let list = parts[parts.len() - 1].arguments
             if list != .Empty { application = .Some(p.position(list)) }
+        } else if p.tree.kind(item) == .FieldAccessExpression {
+            // A class literal uses the expression grammar for the
+            // same sequence of selections. Walk its left spine once.
+            let node = item
+            let offsets: Vec<u32> = []
+            while p.tree.kind(node) == .FieldAccessExpression {
+                offsets.push(p.position(p.tree.child(node, .Dot)).offset)
+                node = p.tree.child(node, .Receiver)
+            }
+            ctx.symbols.types.selections.push(p.position(node).offset)
+            while (try offsets.pop()).ok() is .Some(offset) { ctx.symbols.types.selections.push(offset) }
         }
         let end = ctx.symbols.types.selections.len().to_u32()
         ctx.symbols.types.uses.insert(pos, TypeUse { first, end, start, static_only, qualifier, application, annotated_owner })

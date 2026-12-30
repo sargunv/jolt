@@ -120,7 +120,16 @@ priv fn check_variable_access(mut log: Diagnostics, symbols: Symbols, pos: Posit
 // member or local class by its binary name (JLS 13.1).
 priv fn package_class(mut symbols: Symbols, mut path: classpath.ClassPath, name: Name) -> bool
     needs { std.sys.Fs } fails { classpath.Error } {
-    complete(mut symbols, mut path, name)? && !symbols.nests.inner.contains(name)
+    if !complete(mut symbols, mut path, name)? || symbols.nests.inner.contains(name) { return false }
+    // Resolve.findIdentInPackage recovers an invisible type only for a
+    // missing package. A class path entry can supply the package without
+    // making any of the module's hidden classes available in it.
+    if symbols.classes.get_view(name) is .Some(class) && class.hidden {
+        let text = symbols.names.text(name).to_owned()
+        let package: view str = text[0..text.rfind("/") ?? 0]
+        return !symbols.packages.contains(symbols.names.intern(package)) && !path.visible_package(package)?
+    }
+    true
 }
 
 // Attr.selectSym follows a type variable to its upper bound for

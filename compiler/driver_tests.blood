@@ -64,23 +64,40 @@ test "reflection sees annotations on compact constructor parameter types" {
     }
 }
 
-priv fn check_diagnostics(files: [str], valid: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, classpath.Error, std.Malformed, std.NotFound } {
+priv fn check_diagnostics(files: [str], valid: bool, library: Option<str> = .None) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, classpath.Error, std.Malformed, std.NotFound } {
     let dir = std.r#test.TempDir.new()?
     defer std.r#test.TempDir.close_quiet(move dir)
     let sources: Vec<Source> = []
     let cmd = std.sys.command("javac")
     cmd.args = ["-proc:none", "-XDrawDiagnostics", "-d", dir.path()]
+    let roots: Vec<str> = []
+    if library is .Some(root) {
+        cmd.args.push("-classpath")
+        cmd.args.push(root.clone())
+        roots.push(root.clone())
+    }
     for file in files {
         sources.push(Source { path: file.clone(), text: std.sys.Fs.read_text(file)? })
         cmd.args.push(file.clone())
     }
     let expected = std.sys.Process.run_status(cmd)?
     assert expected.status == (if valid { .Code(0) } else { .Code(1) })
-    let path = classpath.ClassPath.open(std.os.env("JAVA_HOME")?, [], [])?
+    let path = classpath.ClassPath.open(std.os.env("JAVA_HOME")?, roots, [])?
     defer classpath.ClassPath.close(move path)
     let result = compile(sources, mut path)?
     check_files(dir.path(), result.files)?
     assert result.diagnostics.draw(sources, result.lines) == expected.stderr
+}
+
+test "a class path package does not expose hidden platform classes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let build = std.sys.command("javac")
+        build.args = ["-proc:none", "-d", dir.path(), "tests/compiler/classpath/Extra.java"]
+        let _ = std.sys.Process.run(build)?
+        check_diagnostics(["tests/compiler/classpath/Hidden.java"], false, .Some(dir.path()))?
+    }
 }
 
 test "module descriptors resolve transitive imports and check service factories" {
@@ -168,7 +185,7 @@ test "package-private members are not inherited across package boundaries" {
 
 test "invalid programs match javac diagnostics in order and location" {
     provide { std.sys.Host } {
-        for fixture in ["Assignment", "RawResult", "Attribution", "BlankCapture", "WriteTargets", "Boxed", "Inference", "Invocation", "Exceptions", "PreciseRethrow", "InitializerFailure", "Capture", "CaptureFlow", "Ambiguous", "Erasure", "Wildcards", "References", "Deferred", "Annotations", "AnnotationMembers", "ElementValues", "Containers", "RepeatTargets", "TypeQualifiers", "AnnotatedLiterals", "Functional", "Records", "Conditional", "Component", "Header", "Unrelated", "EnumClashes", "RestrictedBases", "Iteration", "Bounds", "IntersectionBounds", "BoundArguments", "MemberTypes", "NameLookup", "TypeScopes", "NestedNames", "HiddenTypes", "Hierarchy", "Contracts", "Recursive", "UnsafeTest", "Overlapping", "Dominated", "Disjoint", "Receivers", "CodeTargets", "BridgeClash", "OverrideRules", "OverrideIdentity", "MethodEntry", "Modifiers", "Results", "Inherited"] { check_diagnostics(["tests/compiler/errors/$fixture.java"], false)? }
+        for fixture in ["Assignment", "RawResult", "Attribution", "BlankCapture", "WriteTargets", "Boxed", "Inference", "Invocation", "Exceptions", "PreciseRethrow", "InitializerFailure", "Capture", "CaptureFlow", "Ambiguous", "Erasure", "Wildcards", "References", "Deferred", "Annotations", "AnnotationMembers", "ElementValues", "Containers", "RepeatTargets", "TypeQualifiers", "AnnotatedLiterals", "Functional", "Records", "Conditional", "Component", "Header", "Unrelated", "EnumClashes", "RestrictedBases", "Iteration", "Bounds", "IntersectionBounds", "BoundArguments", "MemberTypes", "NameLookup", "QualifiedMissing", "TypeScopes", "NestedNames", "HiddenTypes", "Hierarchy", "Contracts", "Recursive", "UnsafeTest", "Overlapping", "Dominated", "Disjoint", "Receivers", "CodeTargets", "BridgeClash", "OverrideRules", "OverrideIdentity", "MethodEntry", "Modifiers", "Results", "Inherited"] { check_diagnostics(["tests/compiler/errors/$fixture.java"], false)? }
     }
 }
 

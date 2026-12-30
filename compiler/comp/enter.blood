@@ -323,14 +323,21 @@ priv fn missing_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut l
     let full = symbols.names.text(name).to_owned()
     if (try full.rfind("/")).ok() is .Some(end) {
         let prefix: view str = full[0..end]
-        if symbols.packages.contains(symbols.names.intern(prefix)) || path.is_package(prefix)? ||
-            symbols.packages.contains(name) || path.is_package(full)? {
-            let simple = full[end + 1..full.len()]
-            let container = prefix.to_owned().replace("/", ".")
-            log.error(pos, "cant.resolve.location", "cannot find class $simple in $container",
-                "kindname.class, $simple, , , (compiler.misc.location: kindname.package, $container, null)")
+        let package = symbols.names.intern(prefix)
+        let exists = symbols.packages.contains(package) || path.is_package(prefix)? ||
+            symbols.packages.contains(name) || path.is_package(full)?
+        if !exists {
+            missing_package(mut log, symbols.names, pos, package)
             return ERROR
         }
+        let simple = full[end + 1..full.len()]
+        let container = prefix.to_owned().replace("/", ".")
+        let at = if symbols.types.uses.lookup(pos) is .Some(site) && site.end != site.first {
+            Position { file: pos.file, offset: symbols.types.selections[site.end.to_u64() - 1] }
+        } else { pos }
+        log.error(at, "cant.resolve.location", "cannot find class $simple in $container",
+            "kindname.class, $simple, , , (compiler.misc.location: kindname.package, $container, null)")
+        return ERROR
     }
     if symbols.classes.contains(owner) {
         let site = self_type(mut symbols, owner)

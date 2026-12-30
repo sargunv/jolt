@@ -102,7 +102,16 @@ priv fn missing_member(mut log: Diagnostics, names: Names, pos: Position, kind: 
 }
 
 @derive(Copy, Eq)
-priv enum Use { Value, Cast(Type), Resource, Argument, Store, Update, Receiver, Discard }
+priv enum Use { Value, Cast(Type), Resource, Argument, Store, Update, Receiver, Qualifier, Discard }
+
+// Attr.visitSelect allows a package only when the selection itself
+// can denote a type. The qualifier of a field or call must eventually
+// resolve to a value or type.
+priv fn receiver_use(kind: ExprKind, usage: Use) -> Use {
+    if kind is .Index(_, _) { return .Value }
+    if kind is .Select(_, _) && usage is .Receiver | .Qualifier { return .Qualifier }
+    .Receiver
+}
 
 // Attr.visitSelect / visitIndexed / visitApply. Visit call arguments
 // on the way down, then finish the receiver operations inside out.
@@ -126,7 +135,7 @@ priv fn attr_chain(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
         let kind = expression(trees, id).kind
         let values: Vec<Type> = if kind is .Call(_, _, args, _) { attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)? } else { [] }
         steps.push((id, use_at, move values))
-        use_at = if kind is .Index(_, _) { .Value } else { .Receiver }
+        use_at = receiver_use(kind, use_at)
         id = receiver
     }
     let ty = attr_tree(mut symbols, mut path, mut trees, mut log, mut env, id, use_at, if id == root { expected } else { ERROR })?
@@ -624,7 +633,7 @@ priv fn attr_ident(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     } else if member is .Some(hidden) {
         field_access_error(mut log, symbols, hidden.field, expr.pos)
         return ERROR
-    } else if usage == .Receiver && symbols.types.uses.lookup(expr.pos) is .Some(use_site) &&
+    } else if usage is .Receiver | .Qualifier && symbols.types.uses.lookup(expr.pos) is .Some(use_site) &&
         use_site.qualifier is .Some(index) && symbols.types.variables[index.to_u64()].name == name {
         let variable = variable_type(mut symbols.types, index)
         expr.ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, variable, expr.pos)?
@@ -633,7 +642,7 @@ priv fn attr_ident(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
         expr.kind = .Type(binary)
         expr.ty = Type { base: .Class(binary) }
         check_type_use(mut log, symbols, expr.pos, env.owner, expr.ty)
-    } else if usage == .Receiver {
+    } else if usage == .Qualifier {
         expr.kind = .Package(name)
     } else if env.owner == env.package {
         let text = symbols.names.text(name)
@@ -652,15 +661,18 @@ priv fn attr_select(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let qualifier = expression(trees, receiver).kind
     let qualified_this = qualifier is .Select(_, part) && symbols.names.text(part) == "this"
     let self_write = write && (qualifier is .This | .Super(_) || qualified_this)
-    let site = site_type ?? attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, if self_write { .Store } else { .Receiver })?
+    let site = site_type ?? attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, if self_write { .Store } else { receiver_use(expr.kind, usage) })?
     if expression(trees, receiver).kind is .Package(prefix) {
         let full = qualified(mut symbols.names, prefix, name)
         if package_class(mut symbols, mut path, full)? {
+            let at = expression(trees, receiver).pos
+            if !symbols.packages.contains(prefix) && !package_access(symbols, mut path, mut log, symbols.names.text(prefix), at)? { return ERROR }
+            if !check_class_access(mut symbols, mut path, mut log, env.owner, full, expr.pos)? { return ERROR }
             expr.kind = .Type(full)
             expr.ty = Type { base: .Class(full) }
             check_type_use(mut log, symbols, expr.pos, env.owner, expr.ty)
-        } else if usage == .Receiver { expr.kind = .Package(full) }
-        else { missing_package(mut log, symbols.names, expr.pos, prefix) }
+        } else if usage == .Qualifier { expr.kind = .Package(full) }
+        else { return missing_class(mut symbols, mut path, mut log, env.owner, full, expr.pos)? }
         trees.expressions[id.index.to_u64()] = expr
         return expr.ty
     }
@@ -871,10 +883,6 @@ priv fn attr_apply(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     let static_only = env.is_static
     if target is .Some(receiver) {
         let site = site_type ?? attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
-        if expression(trees, receiver).kind is .Package(prefix) {
-            missing_package(mut log, symbols.names, expr.pos, prefix)
-            return ERROR
-        }
         if site == ERROR { return ERROR }
         if site.rank != 0 {
             owner = symbols.names.intern("java/lang/Object")

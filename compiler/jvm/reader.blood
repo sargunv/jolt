@@ -242,7 +242,7 @@ priv fn read_class(mut symbols: Symbols, mut path: classpath.ClassPath, name: Na
         Malformed { at } => fail classpath.Error { message: "bad class file $binary.class at byte $at" }
     }
     symbol.proprietary = data.proprietary
-    symbol.hidden = !path.visible_package(binary[0..binary.rfind("/") ?? 0])?
+    symbol.hidden = data.hidden
     if symbol.parent is .Some(parent) { pending.push(parent) }
     for base in symbol.interfaces { pending.push(base) }
     symbols.classes.insert(name, move symbol)
