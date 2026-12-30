@@ -22,7 +22,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Check.java
+// OpenJDK 25.0.3: comp/Check.java, comp/Attr.java
 
 namespace jolt_compiler
 
@@ -335,6 +335,53 @@ priv fn check_local_store(mut log: Diagnostics, pos: Position, name: view str, k
 
 priv fn early_reference(mut log: Diagnostics, pos: Position, name: str) {
     log.error(pos, "cant.ref.before.ctor.called", "cannot reference $name before supertype constructor has been called", name.clone())
+}
+
+// Check.checkClassType and checkConstructorRefType. A type variable
+// keeps the name of its erased class in Type.base, but has no constructors
+// of its own. Only the immediate type arguments must be exact.
+priv fn check_class_type(mut log: Diagnostics, symbols: Symbols, pos: Position, ty: Type, exact: bool, arrays: bool = false) -> bool {
+    if ty == ERROR { return false }
+    if arrays && ty.rank != 0 { return true }
+    let variable = type_variable(symbols.types, ty).is_some()
+    if variable || ty.rank != 0 || !(ty.base is .Class(_)) {
+        let text = type_text(symbols, ty)
+        let found = if variable && ty.rank == 0 { "(compiler.misc.type.parameter: $text)" } else { text }
+        let required = if arrays { "class.array" } else { "class" }
+        log.error(pos, "type.found.req", "class type required", "$found, (compiler.misc.type.req.$required)")
+        return false
+    }
+    if exact && type_arguments(symbols.types, ty) is .Some(args) {
+        for arg in args {
+            if arg.form != 0 && generic(symbols.types, arg) is .Wildcard(_, _) {
+                log.error(pos, "type.found.req", "exact type argument required", "${type_text(symbols, arg)}, (compiler.misc.type.req.exact)")
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn extensible(mut log: Diagnostics, symbols: Symbols, pos: Position, owner: Name) -> bool {
+    let .Some(class) = symbols.classes.get_view(owner) else { return true }
+    if class.flags & FINAL == 0 { return true }
+    let text = class_text(symbols, owner)
+    log.error(pos, "cant.inherit.from.final", "cannot inherit from final $text", move text)
+    false
+}
+
+priv fn instantiable(mut log: Diagnostics, symbols: Symbols, pos: Position, owner: Name, anonymous: bool) -> bool {
+    let .Some(class) = symbols.classes.get_view(owner) else { return true }
+    if class.flags & ENUM != 0 {
+        log.error(pos, "enum.cant.be.instantiated", "enum types cannot be instantiated")
+        return false
+    }
+    if !anonymous && class.flags & (ABSTRACT | INTERFACE) != 0 {
+        let text = class_text(symbols, owner)
+        log.error(pos, "abstract.cant.be.instantiated", "$text is abstract and cannot be instantiated", text)
+        return false
+    }
+    true
 }
 
 priv fn check_field_access(mut log: Diagnostics, names: Names, env: Env, field: FieldSymbol, pos: Position, write: bool, qualified_this: bool = false) {

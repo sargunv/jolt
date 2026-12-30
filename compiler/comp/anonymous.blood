@@ -103,11 +103,6 @@ priv fn attr_anonymous(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let .Some(index) = symbols.classes.index_of_opt(binary) else { return }
     let .Construct(parent, actual) = expr.kind else { return }
     let .Class(base) = expr.ty.base else { return }
-    if symbols.classes.get_view(base) is .Some(supertype) && supertype.flags & FINAL != 0 {
-        let text = type_text(symbols, expr.ty)
-        log.error(pos, "cant.inherit.from.final", "cannot inherit from final $text", move text)
-        return
-    }
     if diamond {
         if type_arguments(symbols.types, expr.ty) is .Some(args) {
             for ty in args {

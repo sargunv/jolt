@@ -672,12 +672,7 @@ priv fn enter_bases(mut symbols: Symbols, mut path: classpath.ClassPath, mut log
     let seen: Set<Name> = Set.new()
     for base in decl.bases {
         let ty = resolve_type(mut symbols, mut path, mut log, scope, decl.package, base.ty, base.pos, .Some(decl.binary))?
-        if type_variable(symbols.types, ty).is_some() {
-            let text = type_text(symbols, ty)
-            log.error(base.pos, "type.found.req", "a type parameter cannot be a supertype",
-                "(compiler.misc.type.parameter: $text), (compiler.misc.type.req.class)")
-            continue
-        }
+        if !check_class_type(mut log, symbols, base.pos, ty, true) { continue }
         let .Class(name) = ty.base else { continue }
         let .Some(symbol) = symbols.classes.get_view(name) else { continue }
         if base.interface != (symbol.flags & INTERFACE != 0) {
@@ -688,10 +683,7 @@ priv fn enter_bases(mut symbols: Symbols, mut path: classpath.ClassPath, mut log
         if decl.components.is_none() && symbols.names.text(name) == "java/lang/Record" {
             log.error(decl.pos, "invalid.supertype.record", "classes cannot directly extend java.lang.Record", "java.lang.Record")
         }
-        if symbol.flags & FINAL != 0 {
-            let text = type_text(symbols, ty)
-            log.error(base.pos, "cant.inherit.from.final", "cannot inherit from final $text", move text)
-        }
+        let _ = extensible(mut log, symbols, base.pos, name)
         if !seen.insert(name) {
             log.error(base.pos, "repeated.interface", "repeated interface")
             continue

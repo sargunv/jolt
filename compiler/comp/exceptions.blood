@@ -181,16 +181,13 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
             if ty == ERROR { continue }
             // A union's least upper bound includes only well-formed
             // throwable types. Keep the original alternatives for Flow.
-            let valid = false
-            if type_variable(symbols.types, ty).is_some() {
-                let text = type_text(symbols, ty)
-                log.error(at, "type.found.req", "a catch parameter requires a class",
-                    "(compiler.misc.type.parameter: $text), (compiler.misc.type.req.class)")
-            } else if !subclass_of(mut symbols, mut path, ty, "java/lang/Throwable")? {
+            let valid = check_class_type(mut log, symbols, at, ty, false)
+            if valid && !subclass_of(mut symbols, mut path, ty, "java/lang/Throwable")? {
                 let text = type_text(symbols, ty)
                 log.error(at, "prob.found.req", "$text cannot be converted to java.lang.Throwable",
                     "(compiler.misc.inconvertible.types: $text, java.lang.Throwable)")
-            } else { valid = true }
+                valid = false
+            }
             place_locations(symbols, mut trees.annotations, item.pos, ty)
             finish_validation(mut log, mut trees.annotations)
             if k == 0 {

@@ -776,7 +776,9 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
         }
         .MethodReferenceExpression => {
             let qualifier = t.child(item, .Receiver)
-            let list = t.child(item, .ReceiverTypeArguments)
+            // In a qualified type the final selection owns its arguments.
+            let list = if t.kind(qualifier) == .FieldAccessExpression { t.child(qualifier, .TypeArguments) }
+                else { t.child(item, .ReceiverTypeArguments) }
             let receiver = if list != .Empty {
                 let at = p.position(list)
                 let site = ArgumentSite { open: at }

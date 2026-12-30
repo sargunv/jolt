@@ -55,3 +55,18 @@ class Diamond<T> {
     var both = new <String> Diamond<>("value");
   }
 }
+
+class Creation<T extends Creation<T>> {
+  static class Box<V> {}
+  abstract static class Base {}
+  enum Choice { ONE }
+
+  Object typeVariable = new T();
+  Object wildcard = new Box<? extends Number>();
+  Object nested = new Box<java.util.List<?>>();
+  java.util.function.Supplier<T> variable = T::new;
+  java.util.function.Supplier<Object> qualified = java.util.ArrayList<?>::new;
+  java.util.function.Supplier<Object> abstractClass = Base::new;
+  java.util.function.Supplier<Object> enumClass = Choice::new;
+  java.util.function.Supplier<Object> contract = Runnable::new;
+}

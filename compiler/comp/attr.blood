@@ -755,8 +755,17 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let expr = expression(trees, id)
     let nonnull = target is .New(_, .Some(id), _) | .Super(.Some(id)) && direct_receiver(expression(trees, id))
     let site = ERROR
-    let diamond_open: Option<u32> = if target is .New(ty, _, _) &&
-        symbols.types.sites.get_view((expr.pos, ty.form)) is .Some(info) && info.diamond { .Some(info.open.offset) } else { .None }
+    let type_pos = expr.pos
+    let applied = expr.pos
+    let diamond_open: Option<u32> = .None
+    if target is .New(ty, _, offset) {
+        type_pos.offset = offset
+        applied = type_pos
+        if symbols.types.sites.get_view((expr.pos, ty.form)) is .Some(info) {
+            applied = info.open
+            if info.diamond { diamond_open = .Some(applied.offset) }
+        }
+    }
     let owner = match target {
         .New(ty, .Some(receiver), offset) => {
             let qualifier = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver)?
@@ -801,6 +810,12 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             parent
         }
     }
+    let anonymous = trees.anonymous.lookup(id)
+    if target is .New(_, _, _) && !check_class_type(mut log, symbols, applied, site, true) {
+        // An anonymous declaration also checks its explicit base type.
+        if anonymous.is_some() && applied != type_pos { let _ = check_class_type(mut log, symbols, type_pos, site, true) }
+        return ERROR
+    }
     let before = log.errors
     let implicit: Option<Name> = if target is .New(_, .None, _) | .Super(.None) {
         let at = if target is .Super(_) { expression_start(expr) } else { expr.pos }
@@ -821,17 +836,15 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             return ERROR
         }
     }
-    let anonymous = trees.anonymous.lookup(id)
-    if target is .New(_, _, _) | .EnumConstant && symbols.classes.get_view(owner) is .Some(class) {
-        if target is .New(_, _, _) && class.flags & ENUM != 0 {
-            log.error(expr.pos, "enum.cant.be.instantiated", "enum types cannot be instantiated")
-            return ERROR
-        }
-        if anonymous.is_none() && class.flags & ABSTRACT != 0 {
-            let text = class_text(symbols, owner)
-            log.error(expr.pos, "abstract.cant.be.instantiated", "$text is abstract and cannot be instantiated", text)
-            return ERROR
-        }
+    if target is .New(_, _, _) {
+        let valid = instantiable(mut log, symbols, expr.pos, owner, anonymous.is_some())
+        if anonymous is .Some(child) {
+            let allowed = extensible(mut log, symbols, type_pos, owner)
+            if !valid && child < env.declarations.len() {
+                log.error(env.declarations[child].pos, "enum.types.not.extensible", "enum types cannot be extended")
+            }
+            if !allowed || !valid { return ERROR }
+        } else if !valid { return ERROR }
     }
     let implements = anonymous.is_some() && symbols.classes.get_view(owner) is .Some(base) && base.flags & INTERFACE != 0
     if implements { owner = symbols.names.intern("java/lang/Object") }

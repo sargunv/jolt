@@ -142,7 +142,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Resolve.java, comp/LambdaToMethod.java, comp/Attr.java, comp/ArgumentAttr.java, comp/InferenceContext.java, code/Types.java, comp/DeferredAttr.java
+// OpenJDK 25.0.3: comp/Resolve.java, comp/LambdaToMethod.java, comp/Attr.java, comp/ArgumentAttr.java, comp/InferenceContext.java, code/Types.java, comp/DeferredAttr.java, comp/Check.java
 
 namespace jolt_compiler
 
@@ -175,7 +175,7 @@ priv fn exact_reference(mut symbols: Symbols, mut path: classpath.ClassPath, tre
     let ids = methods_named(mut symbols, mut path, owner, name, site)?
     let params = applied_parameters(symbols, owner)
     let raw = unbound && site.form == 0 && params.start != params.end
-    if ids.is_empty() { return FunctionArgument { reference: .Missing } }
+    if ids.is_empty() && !constructor { return FunctionArgument { reference: .Missing } }
     let overloads: Vec<MethodId> = []
     let candidates: Vec<Candidate> = []
     for id in ids {
@@ -403,7 +403,9 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     check_function(mut symbols, mut path, mut log, env, sam, pos)?
     let function_type = sam.ty
     let constructor = symbols.names.text(name) == "<init>"
+    if constructor && !check_class_type(mut log, symbols, expression(trees, receiver).pos, site, true, true) { return error }
     if constructor && site.rank == 0 && site.base is .Class(owner) {
+        if !instantiable(mut log, symbols, expression(trees, receiver).pos, owner, false) { return error }
         let before = log.errors
         let _ = resolve_enclosing(mut symbols, mut path, mut log, env, owner, pos)?
         if log.errors != before { return error }
@@ -422,14 +424,6 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             log.error(pos, "invalid.mref", "cannot infer class arguments with explicit constructor arguments",
                 "kindname.constructor, (compiler.misc.mref.infer.and.explicit.params)")
             return error
-        }
-        if type_arguments(symbols.types, site) is .Some(args) {
-            for arg in args {
-                if arg.form != 0 && generic(symbols.types, arg) is .Wildcard(_, _) {
-                    log.error(expression(trees, receiver).pos, "type.found.req", "constructor requires exact type arguments", "${type_text(symbols, arg)}, (compiler.misc.type.req.exact)")
-                    return error
-                }
-            }
         }
     }
     let resolution = reference_method(mut symbols, mut path, mut trees, env.owner, mut call, name, function_type.params, bound)?
