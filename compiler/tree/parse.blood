@@ -488,28 +488,34 @@ priv fn parse_unit(mut ctx: Context, file: u32, unit: Unit) {
             }
             .ImportDeclaration => {
                 let node = tree.child(item, .Name)
-                let full = p.qualified_name(node, mut ctx.symbols.names)
+                let pos = p.position(item)
                 if tree.child(item, .ModuleKeyword) != .Empty {
-                    let module = ctx.symbols.names.text(full).to_owned().replace("/", ".")
-                    let owner = ctx.symbols.names.intern(module)
-                    ctx.symbols.imports[file.to_u64()].modules.push((owner, p.position(item)))
+                    let owner = p.module_name(mut ctx.symbols.names, node)
+                    ctx.symbols.imports[file.to_u64()].modules.push((owner, pos))
                     continue
                 }
-                let owner = full
-                let member: Option<Name> = .None
-                if tree.child(item, .Star) == .Empty {
-                    let spelling = ctx.symbols.names.text(full).to_owned()
-                    let .Some(dot) = (try spelling.rfind("/")).ok() else {
+                let star = tree.child(item, .Star) != .Empty
+                let is_static = tree.child(item, .StaticKeyword) != .Empty
+                let path: Vec<(Name, u32)> = []
+                if tree.kind(node) == .Name {
+                    if !star {
                         ctx.log.error(p.position(node), "expected", "'.' expected", "'.'")
                         continue
                     }
-                    owner = ctx.symbols.names.intern(spelling[0..dot])
-                    member = .Some(ctx.symbols.names.intern(spelling[dot + 1..spelling.len()]))
+                    path.push((p.identifier(node, mut ctx.symbols.names), p.position(node).offset))
+                } else {
+                    let first = tree.child(tree.child(node, .FirstSegment), .Identifier)
+                    path.push((p.identifier(first, mut ctx.symbols.names), p.position(first).offset))
+                    let offset = p.position(tree.child(node, .FirstDot)).offset
+                    let (a, b) = tree.bounds(tree.child(node, .RemainingSegments))
+                    for j in a..b {
+                        let part = tree.slots[j].child
+                        if tree.kind(part) == .Dot { offset = p.position(part).offset; continue }
+                        let name = p.identifier(tree.child(part, .Identifier), mut ctx.symbols.names)
+                        path.push((name, offset))
+                    }
                 }
-                let is_static = tree.child(item, .StaticKeyword) != .Empty
-                let name_offset = if member.is_some() { p.name_position(node).offset } else { p.position(tree.child(item, .OnDemandDot)).offset }
-                let owner_offset = if member.is_some() { p.owner_position(node).offset } else { p.name_position(node).offset }
-                ctx.symbols.imports[file.to_u64()].clauses.push(Import { pos: p.position(item), owner_offset, name_offset, owner, member, is_static })
+                ctx.symbols.imports[file.to_u64()].clauses.push(ImportClause { pos, path, star, is_static })
             }
             .EmptyDeclaration => {}
             .MethodDeclaration | .FieldDeclaration | .ClassDeclaration | .InterfaceDeclaration | .AnnotationInterfaceDeclaration | .RecordDeclaration | .EnumDeclaration => {

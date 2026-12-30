@@ -119,6 +119,10 @@ test "single imports resolve inherited member types and check unused declaration
         check_diagnostics(["$dir/Named.java"], true)?
         check_diagnostics(["$dir/Clash.java"], false)?
         check_diagnostics(["$dir/Only.java"], false)?
+        check_diagnostics(["$dir/Canonical.java"], false)?
+        check_diagnostics(["$dir/Direct.java"], false)?
+        check_diagnostics(["$dir/Inherited.java"], true)?
+        check_diagnostics(["$dir/Access.java"], false)?
     }
 }
 

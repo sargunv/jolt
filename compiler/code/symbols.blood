@@ -101,14 +101,18 @@ priv struct ClassSymbol {
     priv methods: Vec<MethodSymbol> = []
 }
 
+priv struct ImportClause {
+    priv pos: Position
+    priv path: Vec<(Name, u32)>
+    priv star: bool
+    priv is_static: bool
+}
+
 @derive(Copy)
-priv struct Import {
-    priv owner_offset: u32
-    priv name_offset: u32
+priv struct StaticImport {
     priv pos: Position
     priv owner: Name
     priv member: Option<Name>
-    priv is_static: bool
 }
 
 @derive(Copy)
@@ -129,9 +133,9 @@ priv struct Imports {
     priv module_packages: Set<Name> = Set.new()
     priv uses: Vec<(Name, Position, bool)> = []
     priv on_demand: Vec<ImportScope> = []
-    priv clauses: Vec<Import> = []
+    priv clauses: Vec<ImportClause> = []
     priv named: Map<Name, Name> = Map.new()
-    priv statics: Vec<Import> = []
+    priv statics: Vec<StaticImport> = []
 }
 
 @derive(Copy)

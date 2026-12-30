@@ -46,7 +46,31 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/TypeEnter.java, comp/Resolve.java, comp/Check.java
+// /*
+//  * Copyright (c) 1999, 2023, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/TypeEnter.java, comp/Resolve.java, comp/Check.java, code/Scope.java, comp/Attr.java
 
 namespace jolt_compiler
 
@@ -78,15 +102,14 @@ priv fn package_class(mut symbols: Symbols, mut path: classpath.ClassPath, name:
 }
 
 // The first segment of a type in a declaration can be a local name.
-// Imports instead start in the unnamed package. After a type prefix,
-// each subsequent segment names a member of that type. Keep the
+// After a type prefix, each segment selects a member. Keep the
 // qualifying type as well as the declaration. A subclass can fix
 // the type arguments of an inherited member's enclosing instance.
 priv fn qualified_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
-    name: Name, pos: Position, scope: Option<(Name, Name)> = .None) -> Option<(Name, Option<Type>)>
+    name: Name, pos: Position, owner: Name, package: Name) -> Option<(Name, Option<Type>)>
     needs { std.sys.Fs } fails { classpath.Error } {
     if package_class(mut symbols, mut path, name)? {
-        if scope.is_some() && symbols.classes.get_view(name) is .Some(class) && class.hidden {
+        if symbols.classes.get_view(name) is .Some(class) && class.hidden {
             let full = symbols.names.text(name)
             let end = full.rfind("/") ?? 0
             let at = if symbols.types.uses.lookup(pos) is .Some(site) { site.package_pos ?? pos } else { pos }
@@ -98,6 +121,7 @@ priv fn qualified_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let site = ERROR
     let qualifier: Option<Type> = .None
     let prefix = ""
+    let budget: u64 = 64 << 20
     for part in text.split("/") {
         let segment = symbols.names.intern(part)
         if site.base is .Class(outer) {
@@ -105,7 +129,7 @@ priv fn qualified_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             let .Some(binary) = member_type(symbols, mut log, outer, segment, pos, site) else { return .None }
             if !complete(mut symbols, mut path, binary)? { return .None }
             site = Type { base: .Class(binary) }
-        } else if prefix.is_empty() && scope is .Some((owner, package)) {
+        } else if prefix.is_empty() {
             if symbols.types.uses.lookup(pos) is .Some(loc) && loc.qualifier is .Some(index) &&
                 symbols.types.variables[index.to_u64()].name == segment {
                 check_variable_access(mut log, symbols, pos, index)
@@ -113,8 +137,10 @@ priv fn qualified_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             } else if find_class(mut symbols, mut path, mut log, owner, package, segment, pos)? is .Some((binary, _)) { site = Type { base: .Class(binary) } }
             prefix.push(part)
         } else {
-            if !prefix.is_empty() { prefix.push("/") }
+            prefix.push("/")
             prefix.push(part)
+            if prefix.len() > budget { fail classpath.Error { message: "type name expansion exceeds 64 MiB" } }
+            budget -= prefix.len()
             let full = symbols.names.intern(prefix)
             if package_class(mut symbols, mut path, full)? { site = Type { base: .Class(full) } }
         }
@@ -205,7 +231,7 @@ priv fn static_member_type(symbols: Symbols, owner: Name, name: Name, file: u32)
     .Some(binary)
 }
 
-priv fn static_import_exists(symbols: Symbols, item: Import, name: Name) -> bool {
+priv fn static_import_exists(symbols: Symbols, item: StaticImport, name: Name) -> bool {
     if static_member_type(symbols, item.owner, name, item.pos.file).is_some() { return true }
     let file = item.pos.file.to_u64()
     let pending: Vec<Name> = [item.owner]
@@ -275,28 +301,80 @@ priv struct NamedImport {
     priv is_static: bool
 }
 
-priv fn import_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, item: Import, simple: Name)
-    -> Option<Name> needs { std.sys.Fs } fails { classpath.Error } {
-    let pos = Position { file: item.pos.file, offset: item.name_offset }
-    let container = qualified_type(mut symbols, mut path, mut log, item.owner, pos)?
-    if container is .Some((owner, _)) {
-        if member_type(symbols, mut log, owner, simple, pos) is .Some(binary) && complete(mut symbols, mut path, binary)? {
-            return .Some(binary)
+// Attr.attribImportQualifier resolves each selection without consulting
+// other imports. Check.checkCanonical compares the owner at every step.
+// For a static import the final member lies outside the qualifier and
+// can be inherited, even when it is itself a type.
+priv fn import_target(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, clause: ImportClause)
+    -> Option<ImportScope> needs { std.sys.Fs } fails { classpath.Error } {
+    let file = clause.pos.file
+    let limit = if clause.is_static && !clause.star { clause.path.len() - 1 } else { clause.path.len() }
+    let package = symbols.names.intern("")
+    let owner: Option<Name> = .None
+    let canonical = true
+    let budget: u64 = 64 << 20
+    for i in 0..limit {
+        let (simple, offset) = clause.path[i]
+        let pos = Position { file, offset }
+        let last = i + 1 == limit
+        let binary: Option<Name> = .None
+        if owner is .Some(site) {
+            if member_type(symbols, mut log, site, simple, pos) is .Some(member) && complete(mut symbols, mut path, member)? {
+                if symbols.nests.inner.lookup(member) is .Some(inner) && inner.owner != site { canonical = false }
+                binary = .Some(member)
+            }
+        } else {
+            let full = qualified(mut symbols.names, package, simple)
+            let text = symbols.names.text(full)
+            if text.len() > budget { fail classpath.Error { message: "import name expansion exceeds 64 MiB" } }
+            budget -= text.len()
+            if package_class(mut symbols, mut path, full)? {
+                if i > 0 && !symbols.packages.contains(package) &&
+                    !package_access(symbols, mut path, mut log, symbols.names.text(package), Position { file, offset: clause.path[i - 1].1 })? {
+                    return .None
+                }
+                binary = .Some(full)
+            } else if !last {
+                package = full
+                continue
+            } else if clause.star && !clause.is_static {
+                if !symbols.packages.contains(full) {
+                    if !package_access(symbols, mut path, mut log, symbols.names.text(full), pos)? { return .None }
+                    if !path.is_package(symbols.names.text(full))? {
+                        missing_package(mut log, symbols.names, pos, full)
+                        return .None
+                    }
+                }
+                return .Some(.Package(full))
+            } else if !symbols.packages.contains(package) && !path.is_package(symbols.names.text(package))? &&
+                !symbols.packages.contains(full) && !path.is_package(symbols.names.text(full))? {
+                missing_package(mut log, symbols.names, pos, package)
+                return .None
+            }
         }
-    } else {
-        let full = qualified(mut symbols.names, item.owner, simple)
-        if package_class(mut symbols, mut path, full)? { return .Some(full) }
-        if !symbols.packages.contains(item.owner) && !path.is_package(symbols.names.text(item.owner))? {
-            missing_package(mut log, symbols.names, pos, item.owner)
+        let .Some(name) = binary else {
+            let kind = if owner.is_some() { "class" } else { "package" }
+            let where = if owner is .Some(site) { class_text(symbols, site) } else { symbols.names.text(package).to_owned().replace("/", ".") }
+            let label = symbols.names.text(simple)
+            log.error(pos, "cant.resolve.location", "cannot find class $label in $where",
+                "kindname.class, $label, , , (compiler.misc.location: kindname.$kind, $where, null)")
             return .None
         }
+        let flags = if symbols.nests.inner.lookup(name) is .Some(inner) { inner.flags }
+            else if symbols.classes.get_view(name) is .Some(symbol) { symbol.flags } else { return .None }
+        if !import_accessible(symbols, file.to_u64(), name, flags) {
+            class_access_error(mut log, symbols, name, pos, flags)
+            return .None
+        }
+        symbols.imports[file.to_u64()].uses.push((name, pos, !last || clause.star || clause.is_static))
+        if last && !canonical {
+            let text = class_text(symbols, name)
+            log.error(pos, "import.requires.canonical", "import requires canonical name for $text", move text)
+        }
+        owner = .Some(name)
     }
-    let kind = if container.is_some() { "class" } else { "package" }
-    let owner = symbols.names.text(item.owner).to_owned().replace("/", ".")
-    let name = symbols.names.text(simple)
-    log.error(pos, "cant.resolve.location", "cannot find class $name in $owner",
-        "kindname.class, $name, , , (compiler.misc.location: kindname.$kind, $owner, null)")
-    .None
+    let .Some(name) = owner else { return .None }
+    .Some(.Members(name, clause.is_static))
 }
 
 priv fn enter_imports(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, source: Option<SourceModule>) -> Vec<NamedImport>
@@ -309,35 +387,27 @@ priv fn enter_imports(mut symbols: Symbols, mut path: classpath.ClassPath, mut l
         let stars: Set<Name> = Set.new()
         let clauses = std.mem.take(mut symbols.imports[file].clauses)
         for clause in clauses {
-            let item = clause
-            let at = Position { file: item.pos.file, offset: item.owner_offset }
-            if !symbols.packages.contains(item.owner) &&
-                !package_access(symbols, mut path, mut log, symbols.names.text(item.owner), at)? { continue }
-            if item.is_static {
-                if qualified_type(mut symbols, mut path, mut log, item.owner, item.pos)? is .Some((owner, _)) {
-                    symbols.imports[file].uses.push((owner, at, true))
-                    if item.member.is_none() && !stars.insert(owner) { continue }
-                    item.owner = owner
-                    symbols.imports[file].statics.push(item)
-                    if item.member is .Some(simple) { named.push(NamedImport { pos: item.pos, simple, owner, is_static: true }) }
-                    else { symbols.imports[file].on_demand.push(.Members(owner, true)) }
-                } else { missing_package(mut log, symbols.names, at, item.owner) }
-            } else if item.member is .Some(simple) {
-                let .Some(name) = import_type(mut symbols, mut path, mut log, item, simple)? else { continue }
-                named.push(NamedImport { pos: item.pos, simple, owner: name, is_static: false })
-                if symbols.nests.inner.lookup(name) is .Some(inner) {
-                    symbols.imports[file].uses.push((inner.owner, at, true))
+            let pos = clause.pos
+            let .Some(scope) = import_target(mut symbols, mut path, mut log, clause)? else {
+                if clause.is_static && !clause.star {
+                    log.error(pos, "static.imp.only.classes.and.interfaces", "static import only from classes and interfaces")
                 }
-                symbols.imports[file].uses.push((name, Position { file: item.pos.file, offset: item.name_offset }, false))
-                symbols.imports[file].named.insert(simple, name)
-            } else {
-                if symbols.packages.contains(item.owner) || path.is_package(symbols.names.text(item.owner))? {
-                    symbols.imports[file].on_demand.push(.Package(item.owner))
-                } else if qualified_type(mut symbols, mut path, mut log, item.owner, item.pos)? is .Some((owner, _)) {
-                    symbols.imports[file].uses.push((owner, at, true))
-                    symbols.imports[file].on_demand.push(.Members(owner, false))
-                } else { missing_package(mut log, symbols.names, at, item.owner) }
+                continue
             }
+            if scope is .Members(owner, is_static) {
+                let member: Option<Name> = .None
+                if !clause.star {
+                    let simple = clause.path[clause.path.len() - 1].0
+                    named.push(NamedImport { pos, simple, owner, is_static })
+                    if !is_static { symbols.imports[file].named.insert(simple, owner) }
+                    member = .Some(simple)
+                }
+                if is_static {
+                    if clause.star && !stars.insert(owner) { continue }
+                    symbols.imports[file].statics.push(StaticImport { pos, owner, member })
+                }
+            }
+            if clause.star { symbols.imports[file].on_demand.push(scope) }
         }
     }
     move named
@@ -381,7 +451,7 @@ priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
         scope = inner.owner
     }
     if symbols.names.text(name).contains("/") {
-        return qualified_type(mut symbols, mut path, mut log, name, pos, .Some((owner, package)))?
+        return qualified_type(mut symbols, mut path, mut log, name, pos, owner, package)?
     }
     let file = pos.file.to_u64()
     if symbols.imports[file].named.lookup(name) is .Some(binary) { return .Some((binary, .None)) }
@@ -412,10 +482,13 @@ priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
         let binary = match scope {
             .Package(prefix) => qualified(mut symbols.names, prefix, name)
             .Members(site, static_only) => {
-                let .Some(member) = member_type(symbols, mut log, site, name, pos) else { continue }
+                // Scope.SymbolImporter inspects supertypes for static imports only.
+                let found = if static_only { member_type(symbols, mut log, site, name, pos) }
+                    else { symbols.nests.members.lookup((site, name)) }
+                let .Some(member) = found else { continue }
                 let .Some(inner) = symbols.nests.inner.lookup(member) else { continue }
                 if static_only && inner.flags & STATIC == 0 { continue }
-                if !accessible(symbols, owner, site, inner.flags) { continue }
+                if !import_accessible(symbols, file, inner.owner, inner.flags) { continue }
                 member
             }
         }

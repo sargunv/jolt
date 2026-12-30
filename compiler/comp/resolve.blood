@@ -184,6 +184,11 @@ priv fn check_class_access(mut symbols: Symbols, mut path: classpath.ClassPath, 
         if import_accessible(symbols, pos.file.to_u64(), binary, class.flags) { return true }
         class.flags
     }
+    class_access_error(mut log, symbols, binary, pos, flags)
+    false
+}
+
+priv fn class_access_error(mut log: Diagnostics, symbols: Symbols, binary: Name, pos: Position, flags: u16) {
     let what = class_text(symbols, binary)
     let where = class_container(symbols, binary)
     if flags & ACCESS == 0 {
@@ -192,7 +197,6 @@ priv fn check_class_access(mut symbols: Symbols, mut path: classpath.ClassPath, 
         let access = modifiers_text(flags & ACCESS)
         log.error(pos, "report.access", "$what has $access access in $where", "$what, $access, $where")
     }
-    false
 }
 
 // Resolve.accessibilityChecker visits the descriptor as well as the
