@@ -31,7 +31,9 @@ from cases import (
 )
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_JOLT = ROOT / "target/release/jolt"
+DEFAULT_JOLT = (
+    ROOT / "target/release" / ("jolt.exe" if os.name == "nt" else "jolt")
+)
 JAVAC = ["javac", "-proc:none", "-encoding", "UTF-8", "-XDrawDiagnostics"]
 DIAGNOSTIC = re.compile(
     r"([^/\\\n]+\.java):(\d+):(\d+): (error|unsupported): \S"
@@ -106,6 +108,10 @@ def compile_command(jolt, output, classpath, files, module_path=""):
         classpath,
         *(["--module-path", module_path] if module_path else []),
     ]
+    return with_sources(options, output, files, javac=not jolt)
+
+
+def with_sources(options, output, files, *, javac=False):
     command = [*options, *files]
     # CreateProcess limits the whole command line to 32,767 UTF-16 units.
     # Leave room for flags added by callers. Preserve the order of the batch.
@@ -115,11 +121,11 @@ def compile_command(jolt, output, classpath, files, module_path=""):
     ):
         manifest = output.with_name(output.name + ".sources")
         paths = [Path(file).as_posix() for file in command[len(options) :]]
-        lines = paths if jolt else [f'"{path}"' for path in paths]
+        lines = [f'"{path}"' for path in paths] if javac else paths
         manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        if jolt:
-            return [*options, "--source-list", manifest]
-        return [*options, f"@{manifest}"]
+        if javac:
+            return [*options, f"@{manifest}"]
+        return [*options, "--source-list", manifest]
     return command
 
 

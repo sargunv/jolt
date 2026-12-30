@@ -23,3 +23,26 @@ behavior of programs with an entry point. A byte difference and a runtime
 failure are separate findings. For example, the extended suite's
 `pattern-constant-local` case exercises a pattern variable read in code that
 javac 25.0.3 emits with an uninitialized local.
+
+## Timing clean builds
+
+Build both entry points from the same revision with the same optimization
+settings. On Windows, add `.exe` to both output names.
+
+```sh
+mise exec -- blood build jolt_cli.main --release -o target/release/jolt
+mise exec -- blood build jolt_cli.warm.main --release -o target/release/warm
+mise exec -- python tools/compiler/bench.py --files 100
+mise exec -- python tools/compiler/bench.py --library junit-jupiter-api
+```
+
+The benchmark reports median wall time after three warmups and seven measured
+builds. Each CLI sample starts a new process. The warm samples reuse the javac
+file manager or Jolt classpath in a single process. Each sample reads the
+sources and writes a fresh directory of class files. Source discovery and
+verification run outside the timers.
+
+The first CLI pair must agree on the API and program output. Every subsequent
+build must reproduce its own compiler's class files byte for byte. The harness
+also checks Jolt with reversed and shuffled source paths. For binaries outside
+`target/release`, pass both `--jolt` and `--warm-jolt`.

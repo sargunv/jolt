@@ -12,7 +12,9 @@ public class Warm {
         var compiler = ToolProvider.getSystemJavaCompiler();
         int rounds = Integer.parseInt(args[0]);
         var outputs = Path.of(args[1]);
-        var names = Arrays.copyOfRange(args, 4, args.length);
+        var names = args.length == 6 && args[4].equals("--source-list")
+                ? Files.readAllLines(Path.of(args[5])).toArray(String[]::new)
+                : Arrays.copyOfRange(args, 4, args.length);
         try (var files = compiler.getStandardFileManager(null, null, null)) {
             for (int i = 0; i < rounds; i++) {
                 var output = Files.createDirectory(outputs.resolve(Integer.toString(i)));

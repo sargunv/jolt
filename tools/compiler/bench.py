@@ -25,6 +25,7 @@ from oracle import (
     observe,
     prepare,
     run,
+    with_sources,
     write_sources,
 )
 
@@ -122,7 +123,7 @@ def benchmark(work, jolt, warm_jolt, case, warmups, runs):
         warm = work / f"warm-{compiler}"
         warm.mkdir()
         result = run(
-            [*command, str(rounds), warm, cp, mp, *files],
+            with_sources([*command, str(rounds), warm, cp, mp], warm, files),
             timeout=120,
         )
         elapsed = [int(line) for line in result.stdout.splitlines()]
@@ -163,7 +164,7 @@ def main():
     parser.add_argument(
         "--warm-jolt",
         type=Path,
-        help="release build of the compiler warm example",
+        help="release build of jolt_cli.warm.main",
     )
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--files", type=int, default=100)
@@ -179,7 +180,7 @@ def main():
     if args.warm_jolt is None:
         if args.jolt.resolve() != DEFAULT_JOLT.resolve():
             parser.error("a custom --jolt requires its matching --warm-jolt")
-        args.warm_jolt = DEFAULT_JOLT.parent / "examples/warm"
+        args.warm_jolt = DEFAULT_JOLT.with_stem("warm")
     if not 1 <= args.files <= 2000 or args.runs < 1 or args.warmups < 1:
         parser.error("expected 1..2000 files, at least one warmup and one run")
     with tempfile.TemporaryDirectory() as temp:
