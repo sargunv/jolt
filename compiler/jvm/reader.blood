@@ -46,7 +46,31 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: jvm/ClassReader.java, jvm/PoolReader.java
+// /*
+//  * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: jvm/ClassReader.java, jvm/PoolReader.java, code/ClassFinder.java, util/Convert.java
 
 namespace jolt_compiler
 
@@ -180,18 +204,34 @@ priv fn complete(mut symbols: Symbols, mut path: classpath.ClassPath, name: Name
     // Completing an ancestor once also bounds cycles and diamonds.
     let pending: Vec<Name> = [name]
     while (try pending.pop()).ok() is .Some(current) {
-        if symbols.classes.contains(current) || !read_class(mut symbols, mut path, current)? { continue }
-        let .Some(class) = symbols.classes.get_view(current) else { continue }
-        if class.parent is .Some(parent) { pending.push(parent) }
-        for base in class.interfaces { pending.push(base) }
+        if symbols.classes.contains(current) { continue }
+        let binary = symbols.names.text(current).to_owned()
+        // ClassFinder.completeEnclosing. A signature can mention an
+        // inner class before its owner. Load possible owners outside
+        // in, but let InnerClasses alone establish membership. A
+        // dollar sign is also legal in a top-level identifier.
+        if !symbols.nests.inner.contains(current) && binary.contains("\u{24}") && path.load(binary)?.is_some() {
+            let start = if (try binary.rfind("/")).ok() is .Some(slash) { slash + 1 } else { 0 }
+            let budget: u64 = 1 << 20
+            for end in start + 1..binary.len() {
+                if binary.byte(end) != '$' { continue }
+                // Bound the total length of class path keys even for
+                // a class name consisting entirely of dollar signs.
+                if end > budget { fail classpath.Error { message: "class nesting limit exceeded for $binary" } }
+                budget -= end
+                let prefix: view str = binary[0..end]
+                let owner = symbols.names.intern(prefix)
+                if !symbols.classes.contains(owner) { read_class(mut symbols, mut path, owner, prefix.to_owned(), mut pending)? }
+            }
+        }
+        read_class(mut symbols, mut path, current, binary, mut pending)?
     }
     symbols.classes.contains(name)
 }
 
-priv fn read_class(mut symbols: Symbols, mut path: classpath.ClassPath, name: Name) -> bool
+priv fn read_class(mut symbols: Symbols, mut path: classpath.ClassPath, name: Name, binary: str, mut pending: Vec<Name>)
     needs { std.sys.Fs } fails { classpath.Error } {
-    let binary = symbols.names.text(name).to_owned()
-    let .Some(data) = path.load(binary)? else { return false }
+    let .Some(data) = path.load(binary)? else { return }
     let enclosing: Vec<Parameters> = []
     let scope = name
     while enclosing_type(symbols.nests, scope) is .Some(outer) {
@@ -203,8 +243,9 @@ priv fn read_class(mut symbols: Symbols, mut path: classpath.ClassPath, name: Na
     }
     symbol.proprietary = data.proprietary
     symbol.hidden = !path.visible_package(binary[0..binary.rfind("/") ?? 0])?
+    if symbol.parent is .Some(parent) { pending.push(parent) }
+    for base in symbol.interfaces { pending.push(base) }
     symbols.classes.insert(name, move symbol)
-    true
 }
 
 // JVMS 4.7.6. Record both sides of an enclosing relationship. Lookup
