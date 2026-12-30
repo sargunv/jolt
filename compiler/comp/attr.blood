@@ -95,13 +95,6 @@ priv fn enter_local(mut env: Env, names: Names, name: Name, local: Local) {
     if names.text(name) != "_" { env.locals.insert(name, local) }
 }
 
-priv fn missing_member(mut log: Diagnostics, names: Names, pos: Position, kind: str, name: Name, owner: Name) {
-    let what = names.text(name)
-    let where = names.text(owner).to_owned().replace("/", ".").replace("\u{24}", ".")
-    log.error(pos, "cant.resolve.location", "cannot find symbol: $what",
-        "kindname.$kind, $what, , , (compiler.misc.location: kindname.class, $where, null)")
-}
-
 @derive(Copy, Eq)
 priv enum Use { Value, Cast(Type), Resource, Argument, Store, Update, Receiver, Qualifier, Discard }
 
@@ -173,7 +166,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         return ERROR
     }
     if env.invalid_initializer && expected == ERROR && expr.kind is .Lambda(_) | .MethodReference(_, _) { return ERROR }
-    if !trees.annotations.code.is_empty() && expr.kind is .Cast(_, _, _) | .InstanceOf(_, _) | .Array(_, _, _) | .Constructor(_, _) | .Call(_, _, _, _) {
+    if !trees.annotations.code.is_empty() && expr.kind is .Cast(_, _, _) | .InstanceOf(_, _) | .NewArray(_, _, _) | .Constructor(_, _) | .Call(_, _, _, _) {
         let at = expression_position(expr)
         check_code_annotations(mut symbols, mut path, mut trees, mut log, mut env, at)?
     }
@@ -206,7 +199,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 log.error(failure.pos, "prob.found.req", "incompatible lambda expression", function_reason(symbols, failure))
             }
         }
-        .Closure(_, _) | .ReadTarget(_) | .Let(_, _, _) | .Temp(_) => return expr.ty
+        .Array(_, _, _) | .Closure(_, _) | .ReadTarget(_) | .Let(_, _, _) | .Temp(_) => return expr.ty
         .Switch(index) => {
             let argument = usage == .Argument
             let _ = attr_switch(mut symbols, mut path, mut trees, mut log, mut env, index, true, expected, argument)?
@@ -220,8 +213,8 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 trees.partial_calls.insert(id, .Branches(move arms))
             }
         }
-        .Array(form, args, _) =>
-            return attr_array(mut symbols, mut path, mut trees, mut log, mut env, id, usage, form, args, expected)?
+        .NewArray(form, args, offset) =>
+            return attr_array(mut symbols, mut path, mut trees, mut log, mut env, id, usage, form, args, offset, expected)?
         .Index(array, index) => {
             let ty = site_type ?? attr_expr(mut symbols, mut path, mut trees, mut log, mut env, array)?
             attr_init(mut symbols, mut path, mut trees, mut log, mut env, index, INT)?
@@ -307,23 +300,28 @@ priv fn finish_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
 }
 
 priv fn attr_array(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut env: Env, id: ExprId, usage: Use, form: ArrayKind, args: Arguments, expected: Type) -> Type
+    mut env: Env, id: ExprId, usage: Use, form: ArrayKind, args: Arguments, offset: Option<u32>, expected: Type) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     let expr = expression(trees, id)
-    expr.ty = if expr.ty == ERROR { expected }
-        else { resolve_type(mut symbols, mut path, mut log, env.owner, env.package, expr.ty, expr.pos)? }
-    if expr.ty.rank == 0 {
-        log.error(expr.pos, "illegal.initializer.for.type", "array initializer requires an array type")
-        return ERROR
+    if offset is .Some(start) {
+        let at = Position { file: expr.pos.file, offset: start }
+        expr.ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, expr.ty, at)?
+        place_code_type(symbols, mut trees.annotations, expr.pos, expr.ty)
+    } else if expected.rank != 0 { expr.ty = expected }
+    else if expected != ERROR && !env.invalid_initializer {
+        let text = type_text(symbols, expected)
+        log.error(expr.pos, "illegal.initializer.for.type", "illegal initializer for $text", move text)
     }
-    place_code_type(symbols, mut trees.annotations, expr.pos, expr.ty)
-    if !reifiable(symbols, expr.ty) { log.error(expr.pos, "generic.array.creation", "generic array creation") }
-    let component = component_type(expr.ty)
+    // Attr.visitNewArray checks dimensions and elements even if the
+    // element type is erroneous. Reifiability is checked afterwards.
+    let component = if expr.ty.rank == 0 { ERROR } else { component_type(expr.ty) }
     let target = if form == .Dimensions { INT } else { component }
     for i in args.start..args.end {
         let arg = trees.arguments[i.to_u64()]
         attr_init(mut symbols, mut path, mut trees, mut log, mut env, arg, target)?
     }
+    if component == ERROR { return ERROR }
+    if !reifiable(symbols, component) { log.error(expr.pos, "generic.array.creation", "generic array creation") }
     let class_name: Option<Name> = if form == .Dimensions && args.end - args.start > 1 {
         .Some(field_descriptor(mut symbols.names, expr.ty))
     } else if component.rank > 0 {
@@ -648,7 +646,8 @@ priv fn attr_ident(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
         let text = symbols.names.text(name)
         log.error(expr.pos, "cant.resolve", "cannot find variable $text", "kindname.variable, $text, , ")
     } else {
-        missing_member(mut log, symbols.names, expr.pos, "variable", name, env.owner)
+        let site = self_type(mut symbols, env.owner)
+        missing_member(mut log, symbols, trees, env, expr.pos, "variable", name, site)
     }
     finish_expr(mut symbols, mut path, mut trees, id, expr, usage)?
 }
@@ -684,7 +683,7 @@ priv fn attr_select(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     if site == ERROR { return ERROR }
     if site.rank != 0 {
         if symbols.names.text(name) != "length" {
-            log.error(expr.pos, "cant.resolve.location", "array has no such field")
+            missing_member(mut log, symbols, trees, env, expr.pos, "variable", name, site, .Some(receiver))
             return ERROR
         }
         trees.expressions[id.index.to_u64()] = Expr { pos: expr.pos, ty: INT, kind: .Length(receiver) }
@@ -729,7 +728,7 @@ priv fn attr_select(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         }
         return attr_field(mut symbols, mut path, mut trees, mut log, mut env, id, usage, lookup, site, .Some(receiver), qualifier is .This)?
     } else {
-        missing_member(mut log, symbols.names, expr.pos, "variable", name, owner)
+        missing_member(mut log, symbols, trees, env, expr.pos, "variable", name, site, .Some(receiver))
     }
     finish_expr(mut symbols, mut path, mut trees, id, expr, usage)?
 }
@@ -748,7 +747,7 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             let .Class(outer) = qualifier.base else { return ERROR }
             let .Class(simple) = ty.base else { return ERROR }
             let .Some(binary) = member_type(symbols, mut log, outer, simple, expr.pos) else {
-                missing_member(mut log, symbols.names, expr.pos, "class", simple, outer)
+                missing_member(mut log, symbols, trees, env, expr.pos, "class", simple, qualifier, .Some(receiver))
                 return ERROR
             }
             if enclosing_type(symbols.nests, binary).is_none() {

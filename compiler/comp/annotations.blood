@@ -484,7 +484,7 @@ priv fn annotation_expression(trees: Trees, root: ExprId) -> bool {
 priv fn check_element(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
     mut env: Env, id: u32, expected: Type) needs { std.sys.Fs } fails { classpath.Error } {
     let index = id.to_u64()
-    if trees.annotations.values[index] is .Expression(expr, at) && expression(trees, expr).kind is .Array(_, _, _) {
+    if trees.annotations.values[index] is .Expression(expr, at) && expression(trees, expr).kind is .NewArray(_, _, _) {
         if expected.rank == 0 {
             log.error(expression(trees, expr).pos, "annotation.value.not.allowable.type", "array initializer is not allowed here")
         }

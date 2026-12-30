@@ -227,6 +227,7 @@ priv enum ExprKind {
     Let(Arguments, Option<ExprId>, ExprId)
     Temp(u16)
     Update(ExprId, i32, bool)
+    NewArray(ArrayKind, Arguments, Option<u32>)
     Array(ArrayKind, Arguments, Option<Name>)
     Index(ExprId, ExprId)
     Length(ExprId)

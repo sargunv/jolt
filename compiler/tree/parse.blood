@@ -112,6 +112,15 @@ priv fn Parser.modifiers(p: Parser, mut log: Diagnostics, item: jolt.Element) ->
 priv fn Parser.syntax_error(p: Parser, mut log: Diagnostics, d: jolt.Diagnostic) {
     let pos = Position { file: p.file, offset: d.span.start.to_u32() }
     let message = d.message
+    if message == "array initializer cannot follow dimension expressions" {
+        log.error(pos, "illegal.array.creation.both.dimension.and.initialization", message.clone())
+        return
+    }
+    if message == "sized array dimension cannot follow unsized dimensions" {
+        let end = Position { file: p.file, offset: d.span.end.to_u32() }
+        log.error(end, "expected", "']' expected", "']'")
+        return
+    }
     if d.code == "java.parse.expected_syntax" || message == "unexpected token in expression" {
         let prev = p.tree.tokens.view_of().partition_point { t => t.span.start < d.span.start }
         let end = if prev == 0 { pos } else { Position { file: p.file, offset: p.tree.tokens[prev - 1].span.end.to_u32() } }
@@ -125,6 +134,7 @@ priv fn Parser.syntax_error(p: Parser, mut log: Diagnostics, d: jolt.Diagnostic)
         match message {
             "unexpected token in expression" => log.error(end, "expected", "';' expected", "';'")
             "expected expression" | "expected assignment left-hand side" => log.error(pos, "illegal.start.of.expr", "illegal start of expression")
+            "expected array initializer or dimension expression" => log.error(pos, "array.dimension.missing", "array dimension missing")
             "expected statement" => log.error(pos, "illegal.start.of.stmt", "illegal start of statement")
             "expected type" | "expected reference type" | "expected class or interface type" |
             "expected array element type" | "expected class type in object creation" =>
@@ -916,12 +926,14 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
         }
         .FieldAccessExpression | .ArrayAccessExpression | .MethodInvocationExpression =>
             return p.receiver_chain(mut ctx, item, pos)
-        .ArrayInitializer => .Array(.Elements, p.expr_list(mut ctx, t.child(item, .Values)), .None)
+        .ArrayInitializer => .NewArray(.Elements, p.expr_list(mut ctx, t.child(item, .Values)), .None)
         .ArrayCreationExpression => {
             code_location(p, mut ctx, pos, .New, t.child(item, .Type), .Empty, item)
             let node = t.child(item, .Type)
-            let element = p.ty(mut ctx, node, .Some(pos))
-            if element.form != 0 && ctx.symbols.types.sites.get_view((pos, element.form)) is .Some(site) && site.diamond {
+            let base = if t.kind(node) == .ArrayType { t.child(node, .ElementType) } else { node }
+            let at = p.type_position(base)
+            let element = p.ty(mut ctx, node)
+            if element.form != 0 && ctx.symbols.types.sites.get_view((at, element.form)) is .Some(site) && site.diamond {
                 ctx.log.error(site.open, "cannot.create.array.with.diamond", "cannot create array with '<>'")
             }
             let ty = p.dimensions(mut ctx.log, element, item, pos)
@@ -937,7 +949,7 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             let form: ArrayKind = if init == .Empty { .Dimensions } else { .Elements }
             let elements = if init == .Empty { dimensions } else { t.child(init, .Values) }
             let args = p.expr_list(mut ctx, elements)
-            return add_expr(mut ctx.trees, Expr { pos, ty, kind: .Array(form, args, .None) })
+            return add_expr(mut ctx.trees, Expr { pos, ty, kind: .NewArray(form, args, .Some(at.offset)) })
         }
         .SuperExpression => {
             let qualifier = t.child(item, .Qualifier)

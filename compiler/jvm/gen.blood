@@ -366,7 +366,7 @@ priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
             let width = emit_arguments(mut code, mut pool, mut names, trees, args)?
             emit_closure(mut code, mut pool, mut names, closure, expr.ty, width)?
         }
-        .ClassLiteral(_) | .MethodReference(_, _) | .Lambda(_) | .CapturedTarget(_, _) | .Error | .Cast(_, _, _) | .Package(_) | .This | .Constructor(_, _) | .Ident(_) | .Select(_, _) | .Call(_, _, _, _) | .Type(_) => fail .Code
+        .ClassLiteral(_) | .NewArray(_, _, _) | .MethodReference(_, _) | .Lambda(_) | .CapturedTarget(_, _) | .Error | .Cast(_, _, _) | .Package(_) | .This | .Constructor(_, _) | .Ident(_) | .Select(_, _) | .Call(_, _, _, _) | .Type(_) => fail .Code
     }
 }
 

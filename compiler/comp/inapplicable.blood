@@ -137,9 +137,8 @@ priv fn report_call_failure(mut log: Diagnostics, mut symbols: Symbols, mut path
 // Resolve.SymbolNotFoundError.getLocationDiag. A variable carries its
 // declared type. Expressions use the type of the selection site. Explicit
 // this and super have no location suffix.
-priv fn method_location(symbols: Symbols, trees: Trees, env: Env, call: CallSite) -> str {
-    let site = call.receiver
-    if call.qualifier is .Some(id) {
+priv fn symbol_location(symbols: Symbols, trees: Trees, env: Env, site: Type, qualifier: Option<ExprId>) -> str {
+    if qualifier is .Some(id) {
         let expr = expression(trees, erased_operand(trees, id))
         if expr.kind is .Super(_) || !env.is_static && expr.kind is .Local(0) { return "" }
         if expr.kind is .Local(slot) {
@@ -166,6 +165,17 @@ priv fn method_location(symbols: Symbols, trees: Trees, env: Env, call: CallSite
     "(compiler.misc.location: kindname.$tag, ${type_text(symbols, site)}, null)"
 }
 
+priv fn missing_member(mut log: Diagnostics, symbols: Symbols, trees: Trees, env: Env, pos: Position,
+    kind: str, name: Name, site: Type, qualifier: Option<ExprId> = .None) {
+    let what = symbols.names.text(name)
+    let where = symbol_location(symbols, trees, env, site, qualifier)
+    if where.is_empty() {
+        log.error(pos, "cant.resolve", "cannot find symbol: $what", "kindname.$kind, $what, , ")
+    } else {
+        log.error(pos, "cant.resolve.location", "cannot find symbol: $what", "kindname.$kind, $what, , , $where")
+    }
+}
+
 priv fn report_no_method(mut log: Diagnostics, mut symbols: Symbols, mut path: classpath.ClassPath, pos: Position, owner: Name,
     name: Name, call: CallSite, actual: [Type], candidates: [Candidate], failures: [Applicability], trees: Trees, arguments: Arguments, env: Env)
     needs { std.sys.Fs } fails { classpath.Error } {
@@ -188,7 +198,7 @@ priv fn report_no_method(mut log: Diagnostics, mut symbols: Symbols, mut path: c
     if candidates.is_empty() {
         let what = call_name(symbols, owner, name)
         let list = if actual.is_empty() { "" } else { args.clone() }
-        let where = method_location(symbols, trees, env, call)
+        let where = symbol_location(symbols, trees, env, call.receiver, call.qualifier)
         let key = if where.is_empty() { "cant.resolve.args" } else { "cant.resolve.location.args" }
         let types = ""
         if !call.explicit.is_empty() {
