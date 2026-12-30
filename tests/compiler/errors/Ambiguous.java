@@ -29,3 +29,19 @@ class Ambiguous {
     String text = read(null);
   }
 }
+
+class FunctionalTies {
+  interface Read { String read(String x); }
+  interface Mapper<T> { T read(T x); }
+  static int pick(Read r, Object input) { return 1; }
+  static <T> int pick(Mapper<T> r, T input) { return 2; }
+
+  interface Value<T> { T get(); }
+  static int select(Value<? super Integer> f) { return 1; }
+  static int select(java.util.function.Supplier<Number> f) { return 2; }
+
+  static void test() {
+    pick((String s) -> s, "sample");
+    select(() -> 1);
+  }
+}

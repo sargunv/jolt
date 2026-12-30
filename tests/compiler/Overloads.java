@@ -82,7 +82,16 @@ class GenericSpecificity {
   static int select(java.io.Serializable value) { return 8; }
   static int select(CharSequence value) { return 9; }
 
+  interface Result { Integer get(); }
+  interface Length { Integer apply(String s); }
+  static int value(Result f) { return f.get(); }
+  static <T extends Number> int value(java.util.function.Supplier<T> f) { return -1; }
+  static int apply(Length f, String s) { return f.apply(s); }
+  static <T, R extends Number> int apply(java.util.function.Function<T, R> f, T s) { return -1; }
+
   static void check() {
+    assert value(() -> 3) == 3;
+    assert apply((String s) -> s.length(), "abc") == 3;
     java.util.function.ToIntFunction<String> fn = GenericSpecificity::select;
     assert fn.applyAsInt("x") == 7;
     assert read(java.util.List.of("a")) == 2;

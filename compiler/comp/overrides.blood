@@ -169,8 +169,8 @@ priv fn subsignature(mut types: Types, method: MethodSymbol, site: Bindings, oth
         rename.values.insert(b.start + i, ty)
     }
     for i in 0..a.end - a.start {
-        let x = descriptor_bounds(mut types, a.start + i, site, rename, Bindings {})
-        let y = descriptor_bounds(mut types, b.start + i, parent, rename, Bindings {})
+        let x = descriptor_bounds(mut types, a.start + i, site, rename)
+        let y = descriptor_bounds(mut types, b.start + i, parent, rename)
         if x.len() != y.len() || !x.items_view().all({ ty => y.contains(ty) }) { return false }
     }
     for i in 0..method.params.len() {

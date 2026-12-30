@@ -466,27 +466,24 @@ priv fn more_specific(mut symbols: Symbols, mut path: classpath.ClassPath, trees
     let m = b.ty.params.len()
     if !expanded && n != m { return false }
     let count = std.num.max(std.num.max(n, m), functions.len())
-    let solution = Bindings {}
-    if b.variables.start != b.variables.end {
-        let context = inference_context(b.variables)
-        for i in 0..count {
-            let left = signature_parameter(a, i, expanded)
-            let right = signature_parameter(b, i, expanded)
-            if reference(left) != reference(right) { return false }
-            if proper(symbols.types, context, right) { continue }
-            reduce_constraint(mut context, mut symbols, mut path, right, left, .Lower)?
-        }
-        solve_bounds(mut context, mut symbols, mut path, mut solution, .All)?
-        if context.unchecked || check_solution(mut symbols, mut path, context, solution)?.is_some() ||
-            !(invocation_bounds(mut symbols, mut path, b.variables, solution)? is .Applicable) { return false }
-    }
+    let check = Specificity { context: inference_context(b.variables) }
     for i in 0..count {
         let left = signature_parameter(a, i, expanded)
-        let formal = signature_parameter(b, i, expanded)
-        if left == formal { continue }
-        let right = substitute(mut symbols.types, solution, formal)
-        if convertible(mut symbols, mut path, left, right)? && !unchecked_conversion(mut symbols, mut path, left, right)? { continue }
-        if i >= functions.len() || !function_more_specific(mut symbols, mut path, trees, functions[i], left, formal, b.variables)? { return false }
+        let right = signature_parameter(b, i, expanded)
+        if left == right { continue }
+        if i < functions.len() && (functions[i].exact || !functions[i].branches.is_empty()) &&
+            unrelated_interfaces(mut symbols, mut path, left, right)? {
+            if !function_more_specific(mut symbols, mut path, trees, functions[i], left, right, mut check)? { return false }
+        } else if !compare_signature(mut symbols, mut path, mut check, left, right, .Lower)? { return false }
+    }
+    if b.variables.start == b.variables.end { return true }
+    let solution = Bindings {}
+    solve_bounds(mut check.context, mut symbols, mut path, mut solution, .All)?
+    if check.context.unchecked || check_solution(mut symbols, mut path, check.context, solution)?.is_some() ||
+        !(invocation_bounds(mut symbols, mut path, b.variables, solution)? is .Applicable) { return false }
+    for (left, right, kind) in check.pending {
+        let resolved = substitute(mut symbols.types, solution, right)
+        if !signature_matches(mut symbols, mut path, left, resolved, kind)? { return false }
     }
     true
 }

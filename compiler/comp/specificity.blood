@@ -234,31 +234,123 @@ priv fn function_applicable(mut symbols: Symbols, mut path: classpath.ClassPath,
     true
 }
 
+// Resolve.MostSpecificCheckContext. The second signature has one set
+// of inference variables shared by ordinary arguments, descriptor input
+// equalities and result subtyping. Recheck open comparisons after solving.
+priv struct Specificity {
+    priv context: InferenceContext
+    priv pending: Vec<(Type, Type, InferenceBound)> = []
+}
+
+priv fn signature_matches(mut symbols: Symbols, mut path: classpath.ClassPath, left: Type, right: Type, kind: InferenceBound)
+    -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    if kind == .Equal { return same_parameter(symbols.types, left, Parameters {}, right, Parameters {}) }
+    let (source, target) = if kind == .Lower { (left, right) } else { (right, left) }
+    convertible(mut symbols, mut path, source, target)? && !unchecked_conversion(mut symbols, mut path, source, target)?
+}
+
+priv fn compare_signature(mut symbols: Symbols, mut path: classpath.ClassPath, mut check: Specificity,
+    left: Type, right: Type, kind: InferenceBound, local: Parameters = Parameters {}) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if left == right { return true }
+    if reference(left) != reference(right) { return false }
+    if proper(symbols.types, check.context, right) { return signature_matches(mut symbols, mut path, left, right, kind)? }
+    if local.start != local.end {
+        let escaped: Vec<u32> = []
+        free_variables(symbols.types, local, left, mut escaped)
+        if !escaped.is_empty() { return false }
+    }
+    reduce_constraint(mut check.context, mut symbols, mut path, right, left, kind)?
+    check.pending.push((left, right, kind))
+    true
+}
+
+// Related interfaces compare by ordinary subtyping, regardless of the
+// actual type arguments at which the declarations are being compared.
+priv fn unrelated_interfaces(mut symbols: Symbols, mut path: classpath.ClassPath, left: Type, right: Type)
+    -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    if left.rank != 0 || right.rank != 0 || left.base == right.base { return false }
+    let .Class(x) = left.base else { return false }
+    let .Class(y) = right.base else { return false }
+    for ty in [left, right] {
+        if type_variable(symbols.types, ty).is_some() { return false }
+        let .Class(owner) = ty.base else { return false }
+        if !complete(mut symbols, mut path, owner)? { return false }
+        let .Some(class) = symbols.classes.get_view(owner) else { return false }
+        if class.flags & INTERFACE == 0 { return false }
+    }
+    as_super(mut symbols, mut path, left, y)? == ERROR && as_super(mut symbols, mut path, right, x)? == ERROR
+}
+
 priv fn function_more_specific(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees,
-    info: FunctionArgument, left: Type, right: Type, variables: Parameters) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    info: FunctionArgument, left: Type, right: Type, mut check: Specificity) -> bool needs { std.sys.Fs } fails { classpath.Error } {
     if info.selection { return false }
     if !info.branches.is_empty() {
         for branch in info.branches {
-            if !function_more_specific(mut symbols, mut path, trees, branch, left, right, variables)? { return false }
+            if !function_more_specific(mut symbols, mut path, trees, branch, left, right, mut check)? { return false }
         }
         return true
     }
-    if !info.exact || left.base == right.base { return false }
-    if convertible(mut symbols, mut path, right, left)? { return false }
+    if !info.exact { return false }
     let .Found(a) = function_descriptor(mut symbols, mut path, left)? else { return false }
     let .Found(b) = function_descriptor(mut symbols, mut path, right)? else { return false }
-    if wildcard_target(symbols.types, left) {
-        let captured = capture_type(mut symbols, mut path, left)?
-        let signature = function_type(mut symbols, mut path, captured, a.id)?
-        if signature.params.len() != b.ty.params.len() { return false }
-        for i in 0..signature.params.len() {
-            if !convertible(mut symbols, mut path, b.ty.params[i], signature.params[i])? { return false }
+    let first = method_at(symbols.classes.values_view(), a.id).type_params
+    let second = method_at(symbols.classes.values_view(), b.id).type_params
+    if first.end - first.start != second.end - second.start || a.ty.params.len() != b.ty.params.len() { return false }
+    let rename = Bindings {}
+    for i in 0..first.end - first.start {
+        let canonical = variable_type(mut symbols.types, first.start + i)
+        rename.values.insert(first.start + i, canonical)
+        rename.values.insert(second.start + i, canonical)
+    }
+    let captured = capture_type(mut symbols, mut path, left)?
+    if first.start != first.end {
+        let l = member_bindings(mut symbols, mut path, a.target, a.id.site)?
+        let r = member_bindings(mut symbols, mut path, b.target, b.id.site)?
+        let c = if captured == left { Bindings {} } else { member_bindings(mut symbols, mut path, captured, a.id.site)? }
+        for i in 0..first.end - first.start {
+            let x = descriptor_bounds(mut symbols.types, first.start + i, l, rename)
+            if captured != left {
+                let bounds = descriptor_bounds(mut symbols.types, first.start + i, c, rename)
+                if bounds.len() != x.len() || !x.items_view().all({ t => bounds.contains(t) }) { return false }
+            }
+            let y = descriptor_bounds(mut symbols.types, second.start + i, r, rename)
+            if x.len() != y.len() { return false }
+            for bound in x.items_view() {
+                if y.contains(bound) { continue }
+                let other = for ty in y.items_view() {
+                    if !x.contains(ty) && (y.len() == 1 || ty.base == bound.base) { break ty }
+                } else { return false }
+                if !compare_signature(mut symbols, mut path, mut check, bound, other, .Equal, first)? { return false }
+            }
         }
     }
-    let .Some(y) = adapted_result(mut symbols, mut path, a, b, variables)? else { return false }
-    let x = a.ty.result
+    // The captured descriptor supplies the result and the upper
+    // limit on inputs. The ground descriptor supplies input equalities.
+    let result = a.ty.result
+    if captured != left {
+        let signature = function_type(mut symbols, mut path, captured, a.id)?
+        result = signature.result
+        for i in 0..signature.params.len() {
+            let input = substitute(mut symbols.types, rename, b.ty.params[i])
+            if !compare_signature(mut symbols, mut path, mut check, signature.params[i], input, .Upper, first)? { return false }
+        }
+    }
+    for i in 0..a.ty.params.len() {
+        let actual = substitute(mut symbols.types, rename, a.ty.params[i])
+        let expected = substitute(mut symbols.types, rename, b.ty.params[i])
+        if !compare_signature(mut symbols, mut path, mut check, actual, expected, .Equal, first)? { return false }
+    }
+    let x = substitute(mut symbols.types, rename, result)
+    let y = substitute(mut symbols.types, rename, b.ty.result)
     if y == VOID { return true }
     if x == VOID { return false }
+    if !info.nested.is_empty() && unrelated_interfaces(mut symbols, mut path, x, y)? {
+        for returned in info.nested {
+            if !function_more_specific(mut symbols, mut path, trees, returned, x, y, mut check)? { return false }
+        }
+        return true
+    }
     if reference(x) != reference(y) {
         if info.method { return reference(info.referent) == reference(x) }
         for id in info.results {
@@ -267,65 +359,18 @@ priv fn function_more_specific(mut symbols: Symbols, mut path: classpath.ClassPa
         }
         return !info.results.is_empty()
     }
-    if convertible(mut symbols, mut path, x, y)? { return true }
-    for returned in info.nested {
-        if !function_more_specific(mut symbols, mut path, trees, returned, x, y, variables)? { return false }
-    }
-    !info.nested.is_empty()
-}
-
-// Resolve.MostSpecificCheck. Adapt the descriptor variables by position,
-// then use input equalities to constrain only the second overload's
-// inference variables. Descriptor variables are local to this comparison.
-priv fn adapted_result(mut symbols: Symbols, mut path: classpath.ClassPath, a: FunctionDescriptor, b: FunctionDescriptor,
-    variables: Parameters) -> Option<Type> needs { std.sys.Fs } fails { classpath.Error } {
-    let first = method_at(symbols.classes.values_view(), a.id).type_params
-    let second = method_at(symbols.classes.values_view(), b.id).type_params
-    if first.end - first.start != second.end - second.start || a.ty.params.len() != b.ty.params.len() { return .None }
-    let rename = Bindings {}
-    for i in 0..first.end - first.start {
-        // An F-bound may mention its own variable before its erasure
-        // is known. Normalize both occurrences to the completed type.
-        let canonical = variable_type(mut symbols.types, first.start + i)
-        rename.values.insert(first.start + i, canonical)
-        rename.values.insert(second.start + i, canonical)
-    }
-    let inferred = Bindings {}
-    for i in 0..a.ty.params.len() {
-        let expected = substitute(mut symbols.types, rename, b.ty.params[i])
-        let actual = substitute(mut symbols.types, rename, a.ty.params[i])
-        infer_arguments(symbols.types, variables, expected, actual, mut inferred)
-        if substitute(mut symbols.types, inferred, expected) != actual { return .None }
-    }
-    let escaped: Vec<u32> = []
-    for i in 0..inferred.values.len() {
-        let ty = inferred.values.values_view()[i]
-        let index = inferred.values.keys_view()[i]
-        free_variables(symbols.types, first, ty, mut escaped)
-        if !escaped.is_empty() || !reference(ty) || violated_bound(mut symbols, mut path, inferred, index, ty)?.is_some() { return .None }
-    }
-    if first.start != first.end {
-        let left = member_bindings(mut symbols, mut path, a.target, a.id.site)?
-        let right = member_bindings(mut symbols, mut path, b.target, b.id.site)?
-        for i in 0..first.end - first.start {
-            let x = descriptor_bounds(mut symbols.types, first.start + i, left, rename, inferred)
-            let y = descriptor_bounds(mut symbols.types, second.start + i, right, rename, inferred)
-            if x.len() != y.len() || !x.items_view().all({ bound => y.contains(bound) }) { return .None }
-        }
-    }
-    let result = substitute(mut symbols.types, rename, b.ty.result)
-    .Some(substitute(mut symbols.types, inferred, result))
+    compare_signature(mut symbols, mut path, mut check, x, y, .Lower, first)?
 }
 
 // The order of interface bounds affects erasure but not equality (JLS 4.9).
-priv fn descriptor_bounds(mut types: Types, index: u32, site: Bindings, rename: Bindings, inferred: Bindings) -> Set<Type> {
+priv fn descriptor_bounds(mut types: Types, index: u32, site: Bindings, rename: Bindings) -> Set<Type> {
     let result: Set<Type> = Set.new()
     let n = types.variables[index.to_u64()].bounds.len()
     for i in 0..std.num.max(1u64, n) {
         let ty = if n == 0 { declared_bound(mut types, index) } else { types.variables[index.to_u64()].bounds[i] }
         ty = substitute(mut types, site, ty)
         ty = substitute(mut types, rename, ty)
-        let _ = result.insert(substitute(mut types, inferred, ty))
+        let _ = result.insert(ty)
     }
     result
 }
