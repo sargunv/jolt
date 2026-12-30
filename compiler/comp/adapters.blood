@@ -88,8 +88,8 @@ priv fn reference_adapter(mut symbols: Symbols, mut path: classpath.ClassPath, m
     let site = expression(trees, qualifier).ty
     let shared = selected.id is .Some(id) && method_at(symbols.classes.values_view(), id).flags & STATIC != 0
     let receiver: Option<ExprId> = if constructor || shared { .None }
-        else if expression(trees, qualifier).kind is .Super {
-            env.uses_this = true
+        else if expression(trees, qualifier).kind is .Super(_) {
+            env.uses_this = expression(trees, qualifier).kind is .Super(.None)
             .Some(qualifier)
         } else if captured is .Some(id) {
             let value = lambda_capture(mut env, .Receiver(id), pos, site)
@@ -150,7 +150,6 @@ priv fn adapter_expression(mut symbols: Symbols, mut path: classpath.ClassPath, 
     let method = method_at(symbols.classes.values_view(), id)
     let flags = method.flags
     let descriptor = method.descriptor
-    let result = method.result
     let owner = id.site
     if constructor {
         let actual = args
@@ -164,11 +163,9 @@ priv fn adapter_expression(mut symbols: Symbols, mut path: classpath.ClassPath, 
         let ctor = Member { owner, name, descriptor, flags }
         return Expr { pos, ty: selected.ty.result, kind: .Construct(ctor, actual) }
     }
-    if receiver is .Some(value) && !(expression(trees, value).kind is .Super) {
+    if receiver is .Some(value) && !(expression(trees, value).kind is .Super(_)) {
         convert_reference(mut symbols, mut path, mut trees, value, Type { base: .Class(owner) })?
     }
-    let interface = symbols.classes.get_view(owner) is .Some(class) && class.flags & INTERFACE != 0
-    let member = Member { owner, name, descriptor, flags, interface }
-    let call = Expr { pos, ty: result, kind: .Invoke(receiver, member, args) }
+    let call = method_invocation(mut symbols, mut trees, mut log, mut env, pos, receiver, id, args)
     if env.result == VOID { call } else { specialized_read(mut trees, call, selected.ty.result) }
 }

@@ -152,7 +152,7 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let function_type = function_type(mut symbols, mut path, target, sam)?
     let constructor = symbols.names.text(name) == "<init>"
     let call = call_site(mut symbols, mut path, mut log, trees, env, id, pos, site, function_type.result)?
-    call.super_call = expression(trees, receiver).kind is .Super
+    call.super_call = expression(trees, receiver).kind is .Super(_)
     let super_call = call.super_call
     if constructor && site.rank != 0 && !reifiable(symbols, site) {
         log.error(expression(trees, receiver).pos, "generic.array.creation", "generic array creation")
@@ -218,12 +218,7 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             log.error(expression(trees, receiver).pos, "invalid.mref", "static method reference with type arguments", "kindname.method, (compiler.misc.static.mref.with.targs)")
             return error
         }
-        if super_call && method.flags & ABSTRACT != 0 {
-            let signature = method_text(symbols, method)
-            let owner = class_text(symbols, symbols.classes.keys_view()[chosen.class])
-            log.error(pos, "abstract.cant.be.accessed.directly", "cannot call abstract method $signature directly", "kindname.method, $signature, $owner")
-            return error
-        }
+        if super_call { check_super_method(mut symbols, mut path, mut log, env.owner, chosen, pos, pos)? }
     }
     let adapter = super_call || needs_adapter(symbols, env.owner, selected, function_type.params, constructor)
     let arg: Option<ExprId> = .None

@@ -32,7 +32,7 @@ priv fn bridge_body(mut trees: Trees, mut names: Names, pos: Position, owner: Na
     contract: MethodSymbol, implementation: MethodSymbol, inherited: bool) -> Block {
     let site = if inherited { parent ?? owner } else { owner }
     let target: Option<ExprId> = if inherited {
-        .Some(add_expr(mut trees, Expr { pos, kind: .Super, ty: Type { base: .Class(site) } }))
+        .Some(add_expr(mut trees, Expr { pos, kind: .Super(.None), ty: Type { base: .Class(site) } }))
     } else { .None }
     let start = trees.arguments.len().to_u32()
     let slot = 1u16

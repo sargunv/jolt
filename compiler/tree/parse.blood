@@ -661,8 +661,13 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             return add_expr(mut ctx.trees, Expr { pos, ty, kind: .Array(form, args, .None) })
         }
         .SuperExpression => {
-            if t.child(item, .Qualifier) != .Empty { p.unsupported(mut ctx.log, item) }
-            .Super
+            let qualifier = t.child(item, .Qualifier)
+            if qualifier != .Empty {
+                let spelling = p.type_name(qualifier, mut ctx.symbols.names)
+                let name = ctx.symbols.names.intern(spelling)
+                return add_expr(mut ctx.trees, Expr { pos: p.position(t.child(item, .Dot)), kind: .Super(.Some(name)) })
+            }
+            .Super(.None)
         }
         .ThisExpression => {
             let qualifier = t.child(item, .Qualifier)

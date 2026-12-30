@@ -69,7 +69,7 @@ priv fn field_access(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
     if !write && field.flags & FINAL != 0 && field_constant(mut symbols, mut path, mut trees, mut log, field)? is .Some(value) {
         if target is .Some(receiver) {
             let kind = expression(trees, receiver).kind
-            if !(kind is .Type(_) | .Super) {
+            if !(kind is .Type(_) | .Super(_)) {
                 return .QualifiedConstant(receiver, field.flags & STATIC != 0, value)
             }
             trees.constant_refs.insert(id, .Owner(owner))

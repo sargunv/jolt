@@ -1,0 +1,127 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Attr.java, comp/Resolve.java, comp/Lower.java
+
+namespace jolt_compiler
+
+// Resolve.resolveSelf. An interface qualifier selects a direct
+// superinterface of this class. A class qualifier identifies the
+// enclosing instance whose superclass starts the member search.
+priv fn super_site(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, env: Env, pos: Position,
+    qualifier: Option<Name>, write: bool) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
+    let error = Expr { pos, kind: .Error }
+    let scope = env.owner
+    let base: Option<Name> = .None
+    if qualifier is .Some(name) {
+        let .Some((owner, _)) = find_class(mut symbols, mut path, mut log, env.owner, env.package, name, pos)? else {
+            let text = class_text(symbols, name)
+            log.error(pos, "not.encl.class", "$text is not an enclosing class", move text)
+            return error
+        }
+        if symbols.classes.get_view(owner) is .Some(class) && class.flags & INTERFACE != 0 {
+            let .Some(index) = symbols.classes.index_of_opt(scope) else { return error }
+            let count = symbols.classes.values_view()[index].bases.len()
+            for i in 0..count {
+                let parent = symbols.classes.values_view()[index].bases[i]
+                let .Class(other) = parent.base else { continue }
+                if other == owner { base = .Some(owner); continue }
+                if convertible(mut symbols, mut path, parent, Type { base: .Class(owner) })? {
+                    let a = class_text(symbols, owner)
+                    let b = class_text(symbols, other)
+                    log.error(pos, "illegal.default.super.call", "$a is redundant through $b", "$a, (compiler.misc.redundant.supertype: $a, $b)")
+                    return error
+                }
+            }
+            if base.is_none() {
+                let text = class_text(symbols, owner)
+                log.error(pos, "not.encl.class", "$text is not a direct superinterface", move text)
+                return error
+            }
+        } else {
+            while scope != owner {
+                let .Some(parent) = enclosing_type(symbols.nests, scope) else {
+                    let text = class_text(symbols, owner)
+                    log.error(pos, "not.encl.class", "$text is not an enclosing class", move text)
+                    return error
+                }
+                scope = parent
+            }
+        }
+    }
+    if env.early && scope == env.owner && !write { early_reference(mut log, pos, "super") }
+    if env.is_static {
+        log.error(pos, "non-static.cant.be.ref", "super cannot be referenced from a static context", "kindname.variable, super")
+    }
+    let outer: Option<Name> = if base.is_none() && qualifier.is_some() { .Some(scope) } else { .None }
+    if base.is_none() && symbols.classes.get_view(scope) is .Some(class) { base = class.parent }
+    let .Some(parent) = base else {
+        log.error(pos, "no.superclass", "no superclass")
+        return error
+    }
+    let current = self_type(mut symbols, scope)
+    let ty = as_super(mut symbols, mut path, current, parent)?
+    Expr { pos, ty, kind: .Super(outer) }
+}
+
+// JLS 15.12.1. A default method cannot bypass a more specific
+// override inherited through another direct supertype.
+priv fn check_super_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, caller: Name,
+    id: MethodId, pos: Position, invocation: Position) needs { std.sys.Fs } fails { classpath.Error } {
+    let method = method_at(symbols.classes.values_view(), id)
+    let owner = symbols.classes.keys_view()[id.class]
+    if method.flags & ABSTRACT != 0 {
+        let signature = method_text(symbols, method)
+        let text = class_text(symbols, owner)
+        log.error(pos, "abstract.cant.be.accessed.directly", "cannot call abstract method $signature directly", "kindname.method, $signature, $text")
+        return
+    }
+    let .Some(site) = symbols.classes.get_view(id.site) else { return }
+    if site.flags & INTERFACE == 0 { return }
+    if method.flags & STATIC != 0 {
+        let text = class_text(symbols, owner)
+        log.error(invocation, "illegal.static.intf.meth.call", "static interface method requires a type qualifier", move text)
+        return
+    }
+    let name = method.name
+    let key = method.parameter_key
+    let .Some(index) = symbols.classes.index_of_opt(caller) else { return }
+    let count = symbols.classes.values_view()[index].bases.len()
+    for i in 0..count {
+        let .Class(other) = symbols.classes.values_view()[index].bases[i].base else { continue }
+        if other == id.site { continue }
+        for entry in methods_named(mut symbols, mut path, other, name)? {
+            let candidate = method_at(symbols.classes.values_view(), entry)
+            if entry.class == id.class || candidate.parameter_key != key || candidate.flags & (PRIVATE | STATIC) != 0 { continue }
+            let declaring = symbols.classes.keys_view()[entry.class]
+            if !convertible(mut symbols, mut path, Type { base: .Class(declaring) }, Type { base: .Class(owner) })? { continue }
+            let a = class_text(symbols, id.site)
+            let b = class_text(symbols, other)
+            let signature = method_text(symbols, method_at(symbols.classes.values_view(), id))
+            log.error(invocation, "illegal.default.super.call", "$signature is overridden in $b",
+                "$a, (compiler.misc.overridden.default: $signature, $b)")
+            return
+        }
+    }
+}

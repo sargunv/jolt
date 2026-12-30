@@ -27,6 +27,8 @@ public class Main {
     System.out.println(Refs.compute("method"));
     System.out.println(new Adapter().test());
     System.out.println(Compound.read(true) + Compound.read(false));
+    Overridden override = new Overridden();
+    System.out.println(override.original().get() + override.new Calls().read());
     System.out.println(Boxing.compute() + Boxing.recover(2));
     System.out.println(Varargs.run());
     System.out.println(Uses.run());

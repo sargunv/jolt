@@ -64,3 +64,26 @@ class Compound {
         }
     }
 }
+
+interface DefaultText {
+    default String text() { return "default"; }
+}
+class Provided<T> {
+    T value;
+    T get() { return value; }
+}
+class Overridden extends Provided<String> implements DefaultText {
+    Overridden() { value = "parent"; }
+    @Override String get() { return "override"; }
+    @Override public String text() { return "override"; }
+    Supplier<String> original() { return DefaultText.super::text; }
+    class Calls {
+        final Supplier<String> inherited;
+        Calls() {
+            Supplier<String> first = Overridden.super::get;
+            super();
+            inherited = first;
+        }
+        String read() { return inherited.get() + Overridden.super.get() + get(); }
+    }
+}

@@ -92,7 +92,7 @@ priv struct Thrown {
 }
 
 @derive(Copy, Eq)
-priv enum MethodRole { Ordinary, Anonymous, Implicit, Compact, Canonical, ObjectMethod, Accessor, EnumValues, EnumLookup, EnumArray }
+priv enum MethodRole { Ordinary, Anonymous, Implicit, Compact, Canonical, ObjectMethod, Accessor, AccessBridge, EnumValues, EnumLookup, EnumArray }
 
 priv struct MethodDecl {
     priv role: MethodRole = .Ordinary
@@ -207,7 +207,7 @@ priv enum ExprKind {
     Convert(ExprId)
     Null
     This
-    Super
+    Super(Option<Name>)
     Constructor(ConstructorTarget, Arguments)
     Construct(Member, Arguments)
     Ident(Name)

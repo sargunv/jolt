@@ -1,0 +1,113 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Lower.java
+
+namespace jolt_compiler
+
+// Lower.accessSymbol records the calls that need a synthetic method
+// on the enclosing class. The subclass, not its nestmate, has the
+// authority to invoke a superclass method non-virtually.
+priv struct AccessMethod {
+    priv target: Member
+    priv symbol: MethodSymbol
+    priv special: bool
+}
+
+priv fn access_method(mut symbols: Symbols, owner: Name, target: Member, special: bool, code: u8,
+    move params: Vec<Type>, result: Type, move exceptions: Vec<Name>) -> Member {
+    let index = symbols.nests.access_number
+    symbols.nests.access_number += 1
+    let suffix = if code < 10 { "0$code" } else { "$code" }
+    let name = symbols.names.intern("access\u{24}$index$suffix")
+    let descriptor = method_descriptor(mut symbols.names, params, result)
+    let key = method_descriptor(mut symbols.names, params, VOID)
+    let flags = STATIC | SYNTHETIC
+    let symbol = MethodSymbol { name, flags, descriptor, result, params: move params, exceptions: move exceptions,
+        parameter_key: key }
+    if symbols.classes.index_of_opt(owner) is .Some(i) {
+        let classes = symbols.classes.values_view_mut()
+        classes[i].accessors.push(AccessMethod { target, special, symbol: move symbol })
+    }
+    Member { owner, name, descriptor, flags }
+}
+
+priv fn method_invocation(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env,
+    pos: Position, receiver: Option<ExprId>, id: MethodId, args: Arguments) -> Expr {
+    let declaring = symbols.classes.values_view()[id.class]
+    let method = declaring.methods[id.index]
+    let result = method.result
+    let interface = symbols.classes.get_view(id.site) is .Some(class) && class.flags & INTERFACE != 0
+    let object_method = symbols.names.text(declaring.name) == "java/lang/Object"
+    let direct = receiver is .Some(value) && expression(trees, value).kind is .Super(_)
+    let owner = if !interface && (object_method || direct && declaring.flags & INTERFACE == 0) { declaring.name } else { id.site }
+    let target = Member { owner, name: method.name, descriptor: method.descriptor, flags: method.flags, interface,
+        implicit_object: interface && object_method }
+    if receiver is .Some(value) && expression(trees, value).kind is .Super(.Some(scope)) {
+        let shared = method.flags & STATIC != 0
+        let params: Vec<Type> = []
+        if !shared { params.push(Type { base: .Class(scope) }) }
+        for param in method.params { params.push(Type { base: param.base, rank: param.rank }) }
+        let exceptions = method.exceptions.clone()
+        let accessor = access_method(mut symbols, scope, target, true, 1, move params, result, move exceptions)
+        let actual = args
+        if !shared {
+            let base = enclosing_instance(mut symbols, mut trees, mut log, mut env, scope, pos)
+            actual = prepend_argument(mut trees, base, args)
+        }
+        return Expr { pos, ty: result, kind: .Invoke(.None, accessor, actual) }
+    }
+    Expr { pos, ty: result, kind: .Invoke(receiver, target, args) }
+}
+
+priv fn lower_accessors(mut symbols: Symbols, mut trees: Trees, mut decl: ClassDecl) {
+    let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
+    let classes = symbols.classes.values_view_mut()
+    let pending = std.mem.take(mut classes[index].accessors)
+    let pos = decl.start
+    for access in move pending {
+        let method = access.symbol
+        let shared = access.target.flags & STATIC != 0
+        let receiver: Option<ExprId> = if shared { .None } else {
+            let kind: ExprKind = if access.special { .Super(.None) } else { .Local(0) }
+            .Some(add_expr(mut trees, Expr { pos, ty: method.params[0], kind }))
+        }
+        let start = trees.arguments.len().to_u32()
+        let slot = 0u16
+        for ty in method.params {
+            if shared || slot != 0 {
+                let arg = add_expr(mut trees, Expr { pos, ty, kind: .Local(slot) })
+                trees.arguments.push(arg)
+            }
+            slot += slots(ty)
+        }
+        let args = Arguments { start, end: trees.arguments.len().to_u32() }
+        let result = method.result
+        let call = add_expr(mut trees, Expr { pos, ty: result, kind: .Invoke(receiver, access.target, args) })
+        let kind: StatementKind = if result == VOID { .Exec(call) } else { .Return(.Some(call)) }
+        let body = finish_block(mut trees, [Statement { pos, kind }], pos, pos)
+        decl.methods.push(MethodDecl { role: .AccessBridge, pos, name: method.name, flags: method.flags, result, body: .Some(body) })
+        classes[index].methods.push(move access.symbol)
+    }
+}

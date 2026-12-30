@@ -82,6 +82,7 @@ priv struct ClassSymbol {
     priv type_params: Parameters = Parameters {}
     priv bases: Vec<Type> = []
     priv signature: Option<Name> = .None
+    priv accessors: Vec<AccessMethod> = []
     priv lambdas: Vec<LambdaMethod> = []
     priv pruned: Vec<ExprId> = []
     priv captures: Vec<Capture> = []
@@ -144,6 +145,7 @@ priv struct Capture {
 }
 
 priv struct Nests {
+    priv access_number: u32 = 0
     priv diamonds: Set<Name> = Set.new()
     priv member_names: Set<Name> = Set.new()
     priv numbering: Map<(Name, Name), u32> = Map.new()

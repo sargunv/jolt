@@ -282,7 +282,7 @@ priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
             }
             bind(mut code, done)
         }
-        .Super => emit(mut code, 0x2a, 0, code.locals[0])?
+        .Super(_) => emit(mut code, 0x2a, 0, code.locals[0])?
         .Null => emit(mut code, 0x01, 0, Type { base: .Null })?
         .ReadTarget(left) => load_target(mut code, mut pool, names, expression(trees, left))?
         .Update(_, _, _) | .Assign(_, _, _) => emit_assignment(mut code, mut pool, mut names, trees, expr, true)?
@@ -332,7 +332,7 @@ priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
                 .InterfaceMethod(method.owner, method.name, method.descriptor)
             } else { .Method(method.owner, method.name, method.descriptor) }
             let index = pool.put(names, reference)?
-            let special = target is .Some(receiver) && expression(trees, receiver).kind is .Super
+            let special = target is .Some(receiver) && expression(trees, receiver).kind is .Super(_)
             let opcode: u8 = if is_static { 0xb8 } else if special { 0xb7 } else if method.interface { 0xb9 } else { 0xb6 }
             mark_line(mut code, line_number(trees, expr.pos))
             emit(mut code, opcode, consumed, expr.ty)?
@@ -720,6 +720,20 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
     // record constructors first, in declaration order.
     let enumeration = decl.flags & ENUM != 0 && !names.text(decl.simple).is_empty()
     let order = if enumeration { enum_code_order(decl) } else { record_code_order(decl) }
+    // Access methods are prepended to the definitions visited by
+    // Gen but appended to the class members in allocation order.
+    if decl.methods.any({ method => method.role == .AccessBridge }) {
+        let with_access: Vec<u64> = []
+        let n = decl.methods.len()
+        for i in 0..n {
+            if decl.methods[n - 1 - i].role == .AccessBridge { with_access.push(n - 1 - i) }
+        }
+        for i in 0..n {
+            let j = if order.is_empty() { i } else { order[i] }
+            if decl.methods[j].role != .AccessBridge { with_access.push(j) }
+        }
+        order = move with_access
+    }
     for step in 0..class.methods.len() {
         let i = if order.is_empty() { step } else { order[step] }
         let declaration = decl.methods[i]
