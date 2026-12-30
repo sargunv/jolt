@@ -94,10 +94,12 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
     // Source<String>.copy(T) the override key is copy(String), while the
     // JVM still invokes the bridge through copy(Object).
     let substitutions: Vec<Bindings> = []
-    let site = self_type(mut symbols, decl.binary)
+    let bases = check_class_bounds(mut symbols, mut log, decl)
     for index in order {
         let name = symbols.classes.keys_view()[index]
-        substitutions.push(member_bindings(mut symbols, mut path, site, name)?)
+        let bindings = Bindings {}
+        if bases.lookup(name) is .Some(ty) { bind_site(symbols, mut bindings, ty) }
+        substitutions.push(move bindings)
     }
     let classes = symbols.classes.values_view()
     let owner = classes[order[0]]

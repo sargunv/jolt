@@ -179,14 +179,14 @@ priv fn interface_diamond(mut symbols: Symbols, site: Type, expected: Type) -> T
     let params = applied_parameters(symbols, owner)
     let values: Vec<Type> = []
     for index in params.start..params.end { values.push(Type { base: .Class(symbols.types.variables[index.to_u64()].erasure) }) }
-    Type { base: site.base, form: intern_form(mut symbols.types, .Applied(move values)) }
+    Type { base: site.base, form: intern_form(mut symbols.types, .Applied(ERROR, move values)) }
 }
 
 priv fn non_denotable(types: Types, ty: Type) -> bool {
     if ty.form == 0 { return false }
     match generic(types, ty) {
         .Capture(_, _, _) | .Intersection(_) => true
-        .Applied(args) => args.any({ arg => non_denotable(types, arg) })
+        .Applied(outer, args) => non_denotable(types, outer) || args.any({ arg => non_denotable(types, arg) })
         .Wildcard(_, bound) => non_denotable(types, bound)
         .Variable(_) => false
     }

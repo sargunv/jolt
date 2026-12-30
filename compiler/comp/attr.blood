@@ -102,7 +102,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let arg = if reference(target) { target }
                 else if target == VOID { Type { base: .Class(symbols.names.intern("java/lang/Void")) } }
                 else { wrapper(mut symbols.names, target) }
-            let form = intern_form(mut symbols.types, .Applied([arg]))
+            let form = intern_form(mut symbols.types, .Applied(ERROR, [arg]))
             expr.ty = Type { base: .Class(class), form }
             if target.rank != 0 { expr.kind = .Literal(.Class(field_descriptor(mut symbols.names, target))) }
             else if target.base is .Class(owner) { expr.kind = .Literal(.Class(owner)) }
@@ -381,7 +381,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 check_deprecated(mut log, symbols, expr.pos, .Some(env.owner), field.owner, field.deprecation, .Field(field.name))
                 expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, owner, field, .None, write)?
                 expr.ty = field.ty
-            } else if find_class(mut symbols, mut path, mut log, env.owner, env.package, name, expr.pos)? is .Some(binary) {
+            } else if find_class(mut symbols, mut path, mut log, env.owner, env.package, name, expr.pos)? is .Some((binary, _)) {
                 expr.kind = .Type(binary)
                 expr.ty = Type { base: .Class(binary) }
                 check_type_use(mut log, symbols, expr.pos, env.owner, expr.ty)
@@ -507,9 +507,9 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     }
                     let member = Type { base: .Class(binary), form: ty.form }
                     site = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, member, expr.pos, .None, .Some(offset))?
-                    if site.form == 0 && qualifier.form != 0 && symbols.classes.get_view(binary) is .Some(nested) &&
-                        nested.type_params.start == nested.type_params.end {
-                        site.form = qualifier.form
+                    if enclosing_type(symbols.nests, binary) is .Some(parent) {
+                        let enclosing = as_super(mut symbols, mut path, qualifier, parent)?
+                        site = with_enclosing(mut symbols.types, site, enclosing)
                     }
                     if trees.anonymous.contains(id) && type_arguments(symbols.types, qualifier) is .Some(types) &&
                         types.any({ arg => arg.form != 0 && generic(symbols.types, arg) is .Wildcard(_, _) | .Capture(_, _, _) }) {
@@ -586,7 +586,12 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     let first = if target is .New(_, .Some(receiver), _) | .Super(.Some(receiver)) {
                         let ty = expression(trees, receiver).ty
                         if nonnull { receiver } else { add_expr(mut trees, Expr { pos: expr.pos, kind: .RequireNonNull(receiver), ty }) }
-                    } else { enclosing_instance(mut symbols, mut trees, mut log, mut env, outer, expr.pos) }
+                    } else {
+                        let scope = if convertible(mut symbols, mut path, Type { base: .Class(env.owner) }, Type { base: .Class(outer) })? {
+                            env.owner
+                        } else { enclosing_subclass(mut symbols, mut path, env.owner, outer)? }
+                        enclosing_instance(mut symbols, mut trees, mut log, mut env, scope, expr.pos)
+                    }
                     actual = prepend_argument(mut trees, first, actual)
                 }
                 if !(target is .This) && symbols.nests.inner.contains(owner) {
@@ -595,7 +600,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     descriptor = constructor_descriptor(mut symbols.names, enclosing_type(symbols.nests, owner), captures, descriptor)
                 }
                 expr.kind = .Construct(Member { owner, name, descriptor, flags: method.flags }, actual)
-                let diamond = type_arguments(symbols.types, site) is .Some(types) && types.is_empty()
+                let diamond = is_diamond(symbols, site)
                 expr.ty = if target is .EnumConstant { site }
                 else if implements && diamond {
                     interface_diamond(mut symbols, site, expected)
@@ -685,7 +690,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     if args.start == args.end && symbols.names.text(name) == "getClass" && symbols.names.text(declaring.name) == "java/lang/Object" {
                         let bound = Type { base: site.base, rank: site.rank }
                         let wildcard = intern_form(mut symbols.types, .Wildcard(.Extends, bound))
-                        result.form = intern_form(mut symbols.types, .Applied([Type { base: .Class(declaring.name), form: wildcard }]))
+                        result.form = intern_form(mut symbols.types, .Applied(ERROR, [Type { base: .Class(declaring.name), form: wildcard }]))
                     }
                     if usage == .Argument && call.explicit.is_empty() && result.form != 0 {
                         let params = declaring.methods[method.id.index].type_params

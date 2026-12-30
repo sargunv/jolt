@@ -68,7 +68,7 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
     needs { std.sys.Fs } fails { classpath.Error } {
     let .Class(name) = ty.base else { return ty }
     let form = ty.form
-    let site: Option<ArgumentSite> = if form != 0 && generic(symbols.types, ty) is .Applied(_) { symbols.types.sites.remove(pos) } else { .None }
+    let site: Option<ArgumentSite> = if form != 0 && generic(symbols.types, ty) is .Applied(_, _) { symbols.types.sites.remove((pos, form)) } else { .None }
     if form != 0 {
         match generic(symbols.types, ty) {
             .Capture(_, _, _) | .Intersection(_) => return ty
@@ -80,23 +80,48 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
                 let resolved = resolve_type(mut symbols, mut path, mut log, owner, package, bound, pos, defer_to)?
                 return Type { base: ty.base, form: intern_form(mut symbols.types, .Wildcard(variance, resolved)) }
             }
-            .Applied(args) => {
+            .Applied(outer, args) => {
                 let resolved: Vec<Type> = []
                 let count = args.len()
+                let parent = resolve_type(mut symbols, mut path, mut log, owner, package, outer, pos, defer_to)?
                 for i in 0..count {
-                    let .Applied(items) = generic(symbols.types, ty) else { return ERROR }
+                    let .Applied(_, items) = generic(symbols.types, ty) else { return ERROR }
                     let arg = items[i]
                     let at = if site is .Some(loc) && i < loc.offsets.len() { Position { file: pos.file, offset: loc.offsets[i] } } else { pos }
                     resolved.push(resolve_type(mut symbols, mut path, mut log, owner, package, arg, at, defer_to)?)
                 }
-                form = intern_form(mut symbols.types, .Applied(move resolved))
+                form = intern_form(mut symbols.types, .Applied(parent, move resolved))
             }
         }
     }
     let before = log.errors
-    if find_class(mut symbols, mut path, mut log, owner, package, name, pos)? is .Some(binary) {
+    if find_class(mut symbols, mut path, mut log, owner, package, name, pos)? is .Some((binary, qualifier)) {
         let result = Type { base: .Class(binary), rank: ty.rank, form }
         if log.errors != before { return result }
+        if enclosing_argument(symbols.types, result) == ERROR &&
+            symbols.nests.inner.lookup(binary) is .Some(inner) && !inner.local && inner.flags & STATIC == 0 {
+            let parent = inner.owner
+            let scope = qualifier ?? owner
+            loop {
+                let declared = if qualifier.is_some() { Type { base: .Class(scope) } } else { self_type(mut symbols, scope) }
+                let enclosing = if scope == parent { declared } else { as_super(mut symbols, mut path, declared, parent)? }
+                if enclosing != ERROR {
+                    result = with_enclosing(mut symbols.types, result, enclosing)
+                    break
+                }
+                if qualifier.is_some() { break }
+                let .Some(next) = enclosing_type(symbols.nests, scope) else {
+                    let params = applied_parameters(symbols, parent)
+                    if params.start != params.end && inner.simple == name && symbols.nests.inner.contains(scope) {
+                        let text = class_text(symbols, binary)
+                        log.error(pos, "non-static.cant.be.ref", "non-static class $text cannot be referenced from a static context",
+                            "kindname.class, $text")
+                    }
+                    break
+                }
+                scope = next
+            }
+        }
         if defer_to.is_some() && symbols.classes.get_view(binary) is .Some(class) &&
             class.source_file is .Some(file) && file != pos.file {
             let _ = symbols.imports[pos.file.to_u64()].references.insert(file)
@@ -108,10 +133,10 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
         if move site is .Some(loc) {
             let params = applied_parameters(symbols, binary)
             let count = params.end - params.start
-            if count == 0 {
+            if !loc.offsets.is_empty() && count == 0 {
                 let text = class_text(symbols, binary)
                 log.error(loc.open, "type.doesnt.take.params", "type $text does not take parameters", text)
-            } else if count.to_u64() != loc.offsets.len() {
+            } else if !loc.offsets.is_empty() && count.to_u64() != loc.offsets.len() {
                 log.error(loc.open, "wrong.number.type.args", "wrong number of type arguments, required $count", "$count")
             } else if defer_to is .Some(class) && symbols.classes.index_of_opt(class) is .Some(index) {
                 let entries = symbols.classes.values_view_mut()

@@ -76,7 +76,7 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, ca
     let best: Option<Candidate> = .None
     let call = CallSite { receiver: site, expected }
     // A raw constructor reference infers class arguments from the SAM.
-    if constructor && site.form == 0 { call.receiver.form = intern_form(mut symbols.types, .Applied([])) }
+    if constructor && site.form == 0 { call.receiver.form = intern_form(mut symbols.types, .Applied(ERROR, [])) }
     for phase in [Phase.Strict, .Loose] {
         for id in candidates {
             let method = method_at(symbols.classes.values_view(), id)

@@ -614,12 +614,8 @@ priv fn parse_object_creation_type(mut p: Parser) {
     let _ = lookahead.skip_annotations()
 
     if lookahead.at_name_segment() {
-        let segments = p.pending
-        let segment = p.pending
         parse_annotations(mut p)
-        parse_class_type_to_instantiate_tail(mut p)
-        p.reduce(segment, .ClassTypeSegmentNode)
-        p.reduce(segments, .ClassTypeSegmentList)
+        parse_class_type_tail(mut p, ty, true)
         return p.reduce(ty, .ClassType)
     }
 
@@ -630,52 +626,6 @@ priv fn parse_object_creation_type(mut p: Parser) {
     }
 
     p.reduce(ty, .Bogus)
-}
-
-priv fn parse_class_type_to_instantiate_tail(mut p: Parser) {
-    if p.nth(1) != .Dot {
-        let name = p.pending
-        p.bump()
-        p.reduce(name, .Name)
-        parse_optional_type_argument_list(mut p)
-        return
-    }
-
-    let name = p.pending
-    let first_segment = p.pending
-    parse_annotations(mut p)
-    p.bump()
-    p.reduce(first_segment, .QualifiedNameSegmentNode)
-    p.bump()
-
-    let remaining_segments = p.pending
-    // Unguarded: every further iteration first bumps a `.`.
-    loop {
-        let segment = p.pending
-        parse_annotations(mut p)
-        expect_type_identifier(mut p, "expected class type segment")
-        if p.at(.Lt) && type_arguments_followed_by(p, .Dot) {
-            p.error_unexpected(
-                "type arguments in class instance creation must appear on the final type segment"
-            )
-            parse_optional_type_argument_list(mut p)
-        }
-        p.reduce(segment, .QualifiedNameSegmentNode)
-
-        if !p.at(.Dot) {
-            break
-        }
-
-        if !dot_is_followed_by_annotated_name(p) {
-            break
-        }
-
-        p.bump()
-    }
-
-    p.reduce(remaining_segments, .NameSegmentDotList)
-    p.reduce(name, .QualifiedName)
-    parse_optional_type_argument_list(mut p)
 }
 
 priv fn parse_array_creation_expression(mut p: Parser) -> Completed {

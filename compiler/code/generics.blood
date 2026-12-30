@@ -58,7 +58,9 @@ priv enum Variance { Any, Extends, Super }
 @derive(Eq, Hash)
 priv enum Generic {
     Variable(u32)
-    Applied(Vec<Type>)
+    // A parameterized member class has its own arguments and the
+    // enclosing instance type. Static and top-level classes have no outer.
+    Applied(Type, Vec<Type>)
     Wildcard(Variance, Type)
     Capture(u32, Type, Type)
     Intersection(Vec<Type>)
@@ -81,12 +83,14 @@ priv struct TypeVariable {
 
 // Keep use-site positions separate from the interned semantic types.
 priv struct ArgumentSite {
+    priv diamond: bool = false
+    priv selection: Option<Position> = .None
     priv open: Position
     priv offsets: Vec<u32> = []
 }
 
 priv struct Types {
-    priv sites: Map<Position, ArgumentSite> = Map.new()
+    priv sites: Map<(Position, u32), ArgumentSite> = Map.new()
     priv forms: Map<Generic, ()> = Map.new()
     priv variables: Vec<TypeVariable> = []
 }
@@ -167,9 +171,9 @@ priv fn same_parameter(types: Types, a: Type, left: Parameters, b: Type, right: 
             let .Variable(y) = generic(types, b) else { return false }
             x >= left.start && x < left.end && y >= right.start && y < right.end && x - left.start == y - right.start
         }
-        .Applied(xs) => {
-            let .Applied(ys) = generic(types, b) else { return false }
-            if a.base != b.base || xs.len() != ys.len() { return false }
+        .Applied(outer, xs) => {
+            let .Applied(other, ys) = generic(types, b) else { return false }
+            if a.base != b.base || xs.len() != ys.len() || !same_parameter(types, outer, left, other, right) { return false }
             for i in 0..xs.len() {
                 if !same_parameter(types, xs[i], left, ys[i], right) { return false }
             }

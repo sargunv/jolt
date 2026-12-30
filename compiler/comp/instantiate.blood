@@ -58,7 +58,7 @@ priv struct Bindings {
 }
 
 priv fn type_arguments(types: Types, ty: Type) -> Option<[Type]> from { types } {
-    if ty.form != 0 && generic(types, ty) is .Applied(args) { return .Some(args.view_of()) }
+    if ty.form != 0 && generic(types, ty) is .Applied(_, args) { return .Some(args.view_of()) }
     .None
 }
 
@@ -82,57 +82,83 @@ priv fn substitute(mut types: Types, bindings: Bindings, ty: Type) -> Type {
             let value = substitute(mut types, bindings, bound)
             if value != bound { result.form = intern_form(mut types, .Wildcard(variance, value)) }
         }
-        .Applied(args) => {
+        .Applied(outer, args) => {
             let values = args.clone()
+            let parent = substitute(mut types, bindings, outer)
             for i in 0..values.len() {
                 let arg = values[i]
                 values[i] = substitute(mut types, bindings, arg)
             }
-            result.form = intern_form(mut types, .Applied(move values))
+            result.form = intern_form(mut types, .Applied(parent, move values))
         }
     }
     result
 }
 
-// For a non-generic member of a parameterized enclosing type the
-// argument list belongs to the nearest generic enclosing declaration.
 priv fn applied_parameters(symbols: Symbols, owner: Name) -> Parameters {
-    let current = owner
-    while symbols.classes.get_view(current) is .Some(class) {
-        let params = class.type_params
-        if params.start != params.end { return params }
-        let .Some(outer) = enclosing_type(symbols.nests, current) else { break }
-        current = outer
-    }
-    Parameters {}
+    if symbols.classes.get_view(owner) is .Some(class) { class.type_params } else { Parameters {} }
 }
 
-// A use of this in C<T> denotes C<T>, whereas a reference declared
-// simply as C is raw and exposes the erasures of instance members.
+priv fn enclosing_argument(types: Types, ty: Type) -> Type {
+    if ty.form != 0 && generic(types, ty) is .Applied(outer, _) { outer } else { ERROR }
+}
+
+priv fn with_enclosing(mut types: Types, ty: Type, outer: Type) -> Type {
+    if outer.form == 0 { return ty }
+    let args = if type_arguments(types, ty) is .Some(items) { items.to_vec() } else { [] }
+    let result = ty
+    result.form = intern_form(mut types, .Applied(outer, move args))
+    result
+}
+
+priv fn is_diamond(symbols: Symbols, ty: Type) -> bool {
+    let .Class(name) = ty.base else { return false }
+    if !(type_arguments(symbols.types, ty) is .Some(args) && args.is_empty()) { return false }
+    let params = applied_parameters(symbols, name)
+    params.start != params.end
+}
+
+// A use of this in Outer<T>.Inner<U> has both sets of variables.
+// A static member or local declaration stops the enclosing type chain.
 priv fn self_type(mut symbols: Symbols, owner: Name) -> Type {
     let params = applied_parameters(symbols, owner)
     let ty = Type { base: .Class(owner) }
-    if params.start == params.end { return ty }
+    let outer = ERROR
+    if symbols.nests.inner.lookup(owner) is .Some(inner) && !inner.local && inner.flags & STATIC == 0 {
+        let parent = inner.owner
+        let enclosing = self_type(mut symbols, parent)
+        if enclosing.form != 0 { outer = enclosing }
+    }
+    if params.start == params.end && outer == ERROR { return ty }
     let args: Vec<Type> = []
     for index in params.start..params.end { args.push(variable_type(mut symbols.types, index)) }
-    ty.form = intern_form(mut symbols.types, .Applied(move args))
+    ty.form = intern_form(mut symbols.types, .Applied(outer, move args))
     ty
 }
 
-priv fn member_bindings(mut symbols: Symbols, mut path: classpath.ClassPath, site: Type, owner: Name) -> Bindings
-    needs { std.sys.Fs } fails { classpath.Error } {
-    let bindings = Bindings {}
-    let params = applied_parameters(symbols, owner)
-    if params.start != params.end {
-        let ty = as_super(mut symbols, mut path, site, owner)?
+priv fn bind_site(symbols: Symbols, mut bindings: Bindings, site: Type) {
+    let ty = site
+    while ty.base is .Class(name) {
+        let params = applied_parameters(symbols, name)
         if type_arguments(symbols.types, ty) is .Some(args) { bind_arguments(mut bindings, params, args) }
-        else if ty != ERROR {
+        else if params.start != params.end {
             bindings.raw = true
             for index in params.start..params.end {
                 let erasure = symbols.types.variables[index.to_u64()].erasure
                 bindings.values.insert(index, Type { base: .Class(erasure) })
             }
         }
+        ty = enclosing_argument(symbols.types, ty)
+    }
+}
+
+priv fn member_bindings(mut symbols: Symbols, mut path: classpath.ClassPath, site: Type, owner: Name) -> Bindings
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let bindings = Bindings {}
+    let params = applied_parameters(symbols, owner)
+    if params.start != params.end || enclosing_type(symbols.nests, owner).is_some() {
+        let ty = as_super(mut symbols, mut path, site, owner)?
+        bind_site(symbols, mut bindings, ty)
     }
     bindings
 }
@@ -161,21 +187,36 @@ priv fn as_super(mut symbols: Symbols, mut path: classpath.ClassPath, site: Type
         }
         let .Class(name) = ty.base else { continue }
         if !seen.insert(name) || !complete(mut symbols, mut path, name)? { continue }
-        let .Some(entry) = symbols.classes.get_view(name) else { continue }
         if name == owner { return ty }
-        let bindings = Bindings {}
-        if type_arguments(symbols.types, ty) is .Some(args) { bind_arguments(mut bindings, entry.type_params, args) }
-        if !entry.bases.is_empty() {
-            let raw = ty.form == 0 && entry.type_params.start != entry.type_params.end
-            for base in entry.bases {
-                pending.push(if raw { Type { base: base.base } } else { substitute(mut symbols.types, bindings, base) })
-            }
-        } else {
-            if entry.parent is .Some(parent) { pending.push(Type { base: .Class(parent) }) }
-            for parent in entry.interfaces { pending.push(Type { base: .Class(parent) }) }
-        }
+        push_supertypes(mut symbols, mut pending, name, ty)
     }
     ERROR
+}
+
+// Push in reverse visitation order for Check.checkClassBounds. The
+// interfaces precede the superclass, in declaration order.
+priv fn push_supertypes(mut symbols: Symbols, mut pending: Vec<Type>, name: Name, ty: Type) {
+    let .Some(entry) = symbols.classes.get_view(name) else { return }
+    let count = entry.bases.len()
+    if count == 0 {
+        if entry.parent is .Some(parent) { pending.push(Type { base: .Class(parent) }) }
+        for i in 0..entry.interfaces.len() {
+            pending.push(Type { base: .Class(entry.interfaces[entry.interfaces.len() - 1 - i]) })
+        }
+        return
+    }
+    let bindings = Bindings {}
+    bind_site(symbols, mut bindings, ty)
+    let first = 0u64
+    if entry.parent is .Some(parent) && entry.bases[0].base == .Class(parent) {
+        let base = entry.bases[0]
+        pending.push(if bindings.raw { Type { base: base.base } } else { substitute(mut symbols.types, bindings, base) })
+        first = 1
+    }
+    for i in first..count {
+        let base = entry.bases[count - 1 - i + first]
+        pending.push(if bindings.raw { Type { base: base.base } } else { substitute(mut symbols.types, bindings, base) })
+    }
 }
 
 priv struct MethodType {
@@ -241,8 +282,9 @@ priv fn infer_arguments(types: Types, params: Parameters, formal: Type, actual: 
             let value = if arg.form != 0 && generic(types, arg) is .Wildcard(other, ty) && variance == other { ty } else { arg }
             infer_arguments(types, params, bound, value, mut values)
         }
-        .Applied(args) => {
+        .Applied(outer, args) => {
             if formal.base != actual.base || formal.rank != actual.rank { return }
+            infer_arguments(types, params, outer, enclosing_argument(types, actual), mut values)
             let .Some(items) = type_arguments(types, actual) else { return }
             if items.len() != args.len() { return }
             for i in 0..args.len() { infer_arguments(types, params, args[i], items[i], mut values) }
@@ -280,9 +322,22 @@ priv fn check_type_bounds(mut symbols: Symbols, mut path: classpath.ClassPath, m
     needs { std.sys.Fs } fails { classpath.Error } {
     let .Class(owner) = ty.base else { return }
     let params = applied_parameters(symbols, owner)
-    let .Some(args) = type_arguments(symbols.types, ty) else { return }
+    // Check.Validator runs after entry, so a malformed type in a
+    // later declaration cannot suppress an earlier class file.
+    if site.selection is .Some(dot) && symbols.nests.inner.lookup(owner) is .Some(inner) {
+        let outer = enclosing_argument(symbols.types, ty)
+        let parent = applied_parameters(symbols, inner.owner)
+        if outer.form != 0 && inner.flags & STATIC != 0 {
+            log.error(dot, "cant.select.static.class.from.param.type", "cannot select a static class from a parameterized type")
+        } else if outer.form != 0 && params.start != params.end && !site.diamond && site.offsets.is_empty() {
+            log.error(dot, "improperly.formed.type.param.missing", "some type parameters are missing")
+        } else if inner.flags & STATIC == 0 && outer.form == 0 && parent.start != parent.end && (site.diamond || !site.offsets.is_empty()) {
+            log.error(site.open, "improperly.formed.type.inner.raw.param", "type arguments given on a raw type")
+        }
+    }
+    if site.offsets.is_empty() { return }
     let bindings = Bindings {}
-    bind_arguments(mut bindings, params, args)
+    bind_site(symbols, mut bindings, ty)
     for index in params.start..params.end {
         let .Some(value) = bindings.values.lookup(index) else { continue }
         if violated_bound(mut symbols, mut path, bindings, index, value)?.is_none() { continue }
@@ -311,7 +366,7 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
         return Candidate { id, raw: true, ty: MethodType { params: move erased, result, thrown: move thrown } }
     }
     // Diamond leaves the class variables open to constructor arguments.
-    let diamond = type_arguments(symbols.types, call.receiver) is .Some(args) && args.is_empty()
+    let diamond = is_diamond(symbols, call.receiver)
     let result = method.result
     if diamond {
         let variables = symbols.classes.values_view()[id.class].type_params

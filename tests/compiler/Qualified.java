@@ -14,3 +14,33 @@ class Qualified {
 class Next {
     static int read() { return Qualified.Factory.create(new Qualified()).total(); }
 }
+
+class Index<K> {
+    class Entry<V> {
+        K key;
+        V value;
+
+        Entry(K key, V value) {
+            this.key = key;
+            this.value = value;
+        }
+
+        class View {
+            K key() { return key; }
+            V value() { return value; }
+        }
+
+        View view() { return new View(); }
+    }
+
+    Entry<Integer> make(K k) {
+        return new Index<K>.Entry<>(k, 42) {};
+    }
+
+    static int run() {
+        Index<String> index = new Index<>();
+        Index<String>.Entry<Integer> item = index.make("text");
+        Index<String>.Entry<Integer>.View view = item.new View();
+        return view.key().length() + item.view().value();
+    }
+}

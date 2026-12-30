@@ -71,7 +71,10 @@ priv fn free_variables(types: Types, params: Parameters, ty: Type, mut found: Ve
         .Variable(index) => {
             if index >= params.start && index < params.end && !found.contains(index) { found.push(index) }
         }
-        .Applied(args) => { for arg in args { free_variables(types, params, arg, mut found) } }
+        .Applied(outer, args) => {
+            free_variables(types, params, outer, mut found)
+            for arg in args { free_variables(types, params, arg, mut found) }
+        }
         .Wildcard(_, bound) => free_variables(types, params, bound, mut found)
         .Capture(_, _, _) | .Intersection(_) => {}
     }

@@ -70,7 +70,7 @@ priv fn enter_permits(mut symbols: Symbols, mut path: classpath.ClassPath, mut l
                 log.error(pos, "cant.resolve", "cannot find class $text", "kindname.class, $text, , ")
                 continue
             }
-            let .Some(child) = binary else { continue }
+            let .Some((child, _)) = binary else { continue }
             let text = class_text(symbols, child)
             if symbols.nests.inner.lookup(child) is .Some(inner) && !accessible(symbols, decl.binary, inner.owner, inner.flags) {
                 let owner = class_text(symbols, inner.owner)

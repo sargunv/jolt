@@ -400,10 +400,21 @@ priv fn Parser.ty(p: Parser, mut ctx: Context, item: jolt.Element, at: Option<Po
             for i in start..end {
                 let segment = t.slots[i].child
                 if t.kind(segment) != .ClassTypeSegmentNode { continue }
+                let outer = if form == 0 { ERROR } else { Type { base: .Class(ctx.symbols.names.intern(text)), form } }
                 let list = t.child(segment, .TypeArguments)
                 if list != .Empty {
-                    let args = p.type_arguments(mut ctx, list, .Some(at ?? p.type_position(item)))
-                    form = intern_form(mut ctx.symbols.types, .Applied(move args))
+                    let site = ArgumentSite { open: p.position(list) }
+                    let args = p.type_arguments(mut ctx, list, mut site)
+                    form = intern_form(mut ctx.symbols.types, .Applied(outer, move args))
+                    if outer != ERROR || t.kind(t.child(segment, .Name)) == .QualifiedName {
+                        site.selection = .Some(p.type_position(item))
+                    }
+                    site.diamond = site.offsets.is_empty()
+                    ctx.symbols.types.sites.insert((at ?? p.type_position(item), form), move site)
+                } else if outer != ERROR {
+                    form = intern_form(mut ctx.symbols.types, .Applied(outer, []))
+                    let pos = p.type_position(item)
+                    ctx.symbols.types.sites.insert((at ?? pos, form), ArgumentSite { open: pos, selection: .Some(pos) })
                 }
                 let name = p.qualified_name(t.child(segment, .Name), mut ctx.symbols.names)
                 if !text.is_empty() { text.push("/") }
@@ -1188,25 +1199,24 @@ priv fn Parser.type_parameters(p: Parser, mut ctx: Context, item: jolt.Element) 
     Parameters { start, end: ctx.symbols.types.variables.len().to_u32() }
 }
 
-priv fn Parser.type_arguments(p: Parser, mut ctx: Context, list: jolt.Element, at: Option<Position> = .None) -> Vec<Type> {
+priv fn Parser.type_arguments(p: Parser, mut ctx: Context, list: jolt.Element, mut site: ArgumentSite) -> Vec<Type> {
     let t = p.tree
     let args: Vec<Type> = []
-    let site = ArgumentSite { open: p.position(list) }
     let (a, b) = t.bounds(t.child(list, .Arguments))
     for j in a..b {
         let arg = t.slots[j].child
         if t.kind(arg) != .TypeArgument { continue }
         let child = t.child(arg, .Type)
-        if at.is_some() { site.offsets.push(p.type_position(child).offset) }
+        site.offsets.push(p.type_position(child).offset)
         args.push(p.ty(mut ctx, child))
     }
-    if at is .Some(pos) && !args.is_empty() { ctx.symbols.types.sites.insert(pos, move site) }
     args
 }
 
 priv fn Parser.witnesses(p: Parser, mut ctx: Context, id: ExprId, list: jolt.Element) {
     if list == .Empty { return }
-    let args = p.type_arguments(mut ctx, list)
+    let site = ArgumentSite { open: p.position(list) }
+    let args = p.type_arguments(mut ctx, list, mut site)
     ctx.trees.witnesses.insert(id, move args)
 }
 
@@ -1292,7 +1302,7 @@ priv fn Parser.enum_header(p: Parser, mut ctx: Context, mut decl: ClassDecl, bod
     let pos = decl.pos
     let ty = Type { base: .Class(decl.binary) }
     let parent = ctx.symbols.names.intern("java/lang/Enum")
-    let form = intern_form(mut ctx.symbols.types, .Applied([ty]))
+    let form = intern_form(mut ctx.symbols.types, .Applied(ERROR, [ty]))
     decl.bases.push(Supertype { pos, ty: Type { base: .Class(parent), form }, interface: false })
     let t = p.tree
     let (a, b) = t.bounds(t.child(body, .Constants))

@@ -32,6 +32,7 @@ priv struct SignatureReader {
     priv text: str
     priv at: u64 = 0
     priv owner: Parameters = Parameters {}
+    priv enclosing: [Parameters] = []
     priv params: Parameters = Parameters {}
 }
 
@@ -60,7 +61,8 @@ priv fn SignatureReader.ty(mut r: SignatureReader, mut names: Names, mut types: 
     let rank = (r.at - start).to_u8()
     if r.take('T') {
         let name = r.name(mut names, ";")?
-        for scope in [r.params, r.owner] {
+        for j in 0..r.enclosing.len() + 2 {
+            let scope = if j == 0 { r.params } else if j == 1 { r.owner } else { r.enclosing[j - 2] }
             for i in scope.start..scope.end {
                 if types.variables[i.to_u64()].name != name { continue }
                 let ty = variable_type(mut types, i)
@@ -77,6 +79,7 @@ priv fn SignatureReader.ty(mut r: SignatureReader, mut names: Names, mut types: 
         return read_type(mut names, r.text, mut r.at, true)?
     }
     let binary = ""
+    let outer = ERROR
     let form = 0u32
     loop {
         let segment = r.at
@@ -96,9 +99,10 @@ priv fn SignatureReader.ty(mut r: SignatureReader, mut names: Names, mut types: 
                     args.push(Type { base: object.base, form: wildcard })
                 } else { args.push(r.ty(mut names, mut types, depth + 1)?) }
             }
-            form = intern_form(mut types, .Applied(move args))
-        }
+            form = intern_form(mut types, .Applied(outer, move args))
+        } else if outer.form != 0 { form = intern_form(mut types, .Applied(outer, [])) }
         if !r.take('.') { break }
+        if form != 0 { outer = Type { base: .Class(names.intern(binary)), form } }
         binary.push("\u{24}")
     }
     r.expect(';')?
@@ -146,7 +150,7 @@ priv fn SignatureReader.method(mut r: SignatureReader, mut names: Names, mut typ
 }
 
 priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.ClassFile, mut input: classpath.Input,
-    mut symbol: ClassSymbol, mut nests: Nests, signatures: [(bool, u64, u16)], budget: u64) fails { Malformed } {
+    mut symbol: ClassSymbol, mut nests: Nests, signatures: [(bool, u64, u16)], budget: u64, enclosing: [Parameters]) fails { Malformed } {
     let remaining = budget
     for _ in 0..input.u2()?.to_u64() {
         let (attr, data) = input.attribute()?
@@ -198,7 +202,7 @@ priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.Clas
             data.end()?
         }
         if kind != "Signature" { continue }
-        let r = SignatureReader { text: file.text(data.u2()?)? }
+        let r = SignatureReader { text: file.text(data.u2()?)?, enclosing }
         data.end()?
         r.formals(mut names, mut types)?
         symbol.type_params = r.params
@@ -211,7 +215,7 @@ priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.Clas
         let text = file.text(signature)?
         if text.len() > remaining { fail Malformed { at: 0 } }
         remaining -= text.len()
-        let r = SignatureReader { text: move text, owner: symbol.type_params }
+        let r = SignatureReader { text: move text, owner: symbol.type_params, enclosing }
         if method {
             r.method(mut names, mut types, mut symbol.methods[index])?
         } else {

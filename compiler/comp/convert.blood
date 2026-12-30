@@ -305,7 +305,7 @@ priv fn conversion_step(mut symbols: Symbols, mut path: classpath.ClassPath, sou
     let .Class(start) = source.base else { return false }
     if symbols.names.text(to) == "java/lang/Object" { return true }
     if source.form != 0 && generic(symbols.types, source) is .Variable(_) | .Intersection(_) ||
-        target.form != 0 && generic(symbols.types, target) is .Applied(_) {
+        target.form != 0 && generic(symbols.types, target) is .Applied(_, _) {
         let site = as_super(mut symbols, mut path, source, to)?
         return site != ERROR && compatible_arguments(symbols.types, site, target, mut pending)
     }

@@ -17,6 +17,7 @@ public class Main {
     Operators.print(0);
     System.out.println(Resources.count());
     System.out.println(Next.read());
+    System.out.println(Index.run());
     System.out.println(Locals.f(36) + Locals.g(1L));
     System.out.println(Closures.f(3) + Closures.test(4).getAsInt());
     new Closures().read().run();

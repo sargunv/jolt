@@ -59,11 +59,10 @@ priv fn type_signature(mut text: str, names: Names, types: Types, ty: Type) {
         .Intersection(bounds) => type_signature(mut text, names, types, bounds[0])
         .Capture(_, wildcard, _) => type_signature(mut text, names, types, wildcard)
         .Variable(index) => text.push("T${names.text(types.variables[index.to_u64()].name)};")
-        .Applied(args) => {
-            let .Class(name) = ty.base else { return }
-            text.push("L${names.text(name)}<")
-            for arg in args { type_signature(mut text, names, types, arg) }
-            text.push(">;")
+        .Applied(_, _) => {
+            text.push("L")
+            class_type_signature(mut text, names, types, ty)
+            text.push(";")
         }
         .Wildcard(variance, bound) => {
             if variance == .Any { text.push("*"); return }
@@ -71,6 +70,24 @@ priv fn type_signature(mut text: str, names: Names, types: Types, ty: Type) {
             type_signature(mut text, names, types, bound)
         }
     }
+}
+
+// Types.assembleClassSig. Only a parameterized enclosing type
+// contributes a separate segment. A static nested type keeps its
+// binary name even when it has type arguments of its own.
+priv fn class_type_signature(mut text: str, names: Names, types: Types, ty: Type) {
+    let .Class(name) = ty.base else { return }
+    let .Applied(outer, args) = generic(types, ty) else { return }
+    let binary = names.text(name)
+    if outer.form != 0 && outer.base is .Class(parent) && binary.starts_with("${names.text(parent)}\u{24}") {
+        class_type_signature(mut text, names, types, outer)
+        text.push(".")
+        text.push(binary[names.text(parent).len() + 1..binary.len()])
+    } else { text.push(binary) }
+    if args.is_empty() { return }
+    text.push("<")
+    for arg in args { type_signature(mut text, names, types, arg) }
+    text.push(">")
 }
 
 priv fn formal_signature(mut text: str, symbols: Symbols, params: Parameters) {

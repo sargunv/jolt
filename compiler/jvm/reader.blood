@@ -83,7 +83,7 @@ priv fn binary_name(mut names: Names, file: classpath.ClassFile, index: u16) -> 
     names.intern(text)
 }
 
-priv fn read_binary(mut names: Names, mut types: Types, mut nests: Nests, expected: Name, bytes: [u8]) -> ClassSymbol fails { Malformed } {
+priv fn read_binary(mut names: Names, mut types: Types, mut nests: Nests, expected: Name, bytes: [u8], enclosing: [Parameters]) -> ClassSymbol fails { Malformed } {
     let file = classpath.ClassFile.read(bytes)?
     let input = file.declarations()
     let flags = input.u2()?
@@ -110,6 +110,13 @@ priv fn read_binary(mut names: Names, mut types: Types, mut nests: Nests, expect
             let member = names.intern(id)
             if method {
                 let entry = binary_method(mut names, access, member, text)?
+                // ClassReader.readMethod. Source signatures omit the
+                // enclosing instance. Lowering restores it at the call.
+                if id == "<init>" && !enclosing.is_empty() && !entry.params.is_empty() {
+                    entry.params = entry.params[1..entry.params.len()].to_vec()
+                    entry.descriptor = method_descriptor(mut names, entry.params, VOID)
+                    entry.parameter_key = entry.descriptor
+                }
                 for _ in 0..input.u2()?.to_u64() {
                     let (attr, data) = input.attribute()?
                     let kind = file.text(attr)?
@@ -160,7 +167,7 @@ priv fn read_binary(mut names: Names, mut types: Types, mut nests: Nests, expect
             }
         }
     }
-    read_signatures(mut names, mut types, file, mut input, mut symbol, mut nests, signatures, remaining)?
+    read_signatures(mut names, mut types, file, mut input, mut symbol, mut nests, signatures, remaining, enclosing)?
     input.end()?
     symbol
 }
@@ -170,7 +177,13 @@ priv fn complete(mut symbols: Symbols, mut path: classpath.ClassPath, name: Name
     if symbols.classes.contains(name) { return true }
     let binary = symbols.names.text(name).to_owned()
     let .Some(data) = path.load(binary)? else { return false }
-    let symbol = read_binary(mut symbols.names, mut symbols.types, mut symbols.nests, name, data.bytes) catch {
+    let enclosing: Vec<Parameters> = []
+    let scope = name
+    while enclosing_type(symbols.nests, scope) is .Some(outer) {
+        enclosing.push(applied_parameters(symbols, outer))
+        scope = outer
+    }
+    let symbol = read_binary(mut symbols.names, mut symbols.types, mut symbols.nests, name, data.bytes, enclosing) catch {
         Malformed { at } => fail classpath.Error { message: "bad class file $binary.class at byte $at" }
     }
     symbol.proprietary = data.proprietary

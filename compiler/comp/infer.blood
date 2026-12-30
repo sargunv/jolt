@@ -279,7 +279,7 @@ priv fn incorporate(mut symbols: Symbols, mut path: classpath.ClassPath, params:
             let bound = symbols.types.variables[index.to_u64()].bounds[i]
             if bound.form == 0 { continue }
             let arg = value
-            if generic(symbols.types, bound) is .Applied(_) && bound.base is .Class(owner) {
+            if generic(symbols.types, bound) is .Applied(_, _) && bound.base is .Class(owner) {
                 arg = as_super(mut symbols, mut path, value, owner)?
             }
             infer_arguments(symbols.types, params, bound, arg, mut bindings)

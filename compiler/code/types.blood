@@ -134,7 +134,13 @@ priv fn display_type(symbols: Symbols, ty: Type, mut captures: Map<u32, u64>) ->
                 "compiler.misc.type.captureof: $number, ${display_type(symbols, wildcard, mut captures)}"
             }
             .Variable(index) => symbols.names.text(symbols.types.variables[index.to_u64()].name).to_owned()
-            .Applied(args) => "${erased_text(symbols, ty.base)}<${display_types(symbols, args, mut captures)}>"
+            .Applied(outer, args) => {
+                let name = if outer.form != 0 && ty.base is .Class(binary) && symbols.nests.inner.lookup(binary) is .Some(inner) {
+                    "${display_type(symbols, outer, mut captures)}.${symbols.names.text(inner.simple)}"
+                } else { erased_text(symbols, ty.base) }
+                if !args.is_empty() { name.push("<${display_types(symbols, args, mut captures)}>") }
+                name
+            }
             .Wildcard(.Any, _) => "?"
             .Wildcard(.Super, bound) => "? super ${display_type(symbols, bound, mut captures)}"
             .Wildcard(.Extends, bound) => "? extends ${display_type(symbols, bound, mut captures)}"

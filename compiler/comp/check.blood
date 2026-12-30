@@ -122,6 +122,31 @@ priv fn display_method(symbols: Symbols, method: MethodSymbol, arguments: [Type]
     signature
 }
 
+// JLS 8.1.5. Visit each declaration once but check every incoming
+// edge. The resulting parameterizations also specialize inherited
+// methods without a fresh hierarchy walk for each method owner.
+priv fn check_class_bounds(mut symbols: Symbols, mut log: Diagnostics, decl: ClassDecl) -> Map<Name, Type> {
+    let seen: Map<Name, Type> = Map.new()
+    let pending: Vec<Type> = [self_type(mut symbols, decl.binary)]
+    while (try pending.pop()).ok() is .Some(ty) {
+        let .Class(name) = ty.base else { continue }
+        if seen.lookup(name) is .Some(previous) {
+            if previous == ty || same_parameter(symbols.types, previous, Parameters {}, ty, Parameters {}) { continue }
+            let old = type_arguments(symbols.types, previous) ?? []
+            let current = type_arguments(symbols.types, ty) ?? []
+            let first = if old.is_empty() { "" } else { type_list(symbols, old) }
+            let second = if current.is_empty() { "" } else { type_list(symbols, current) }
+            let text = class_text(symbols, name)
+            log.error(decl.pos, "cant.inherit.diff.arg", "$text cannot be inherited with different arguments",
+                "$text, $first, $second")
+            continue
+        }
+        seen.insert(name, ty)
+        push_supertypes(mut symbols, mut pending, name, ty)
+    }
+    move seen
+}
+
 priv fn check_bodies(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl) {
     let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
     let interface = decl.flags & INTERFACE != 0
