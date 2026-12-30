@@ -46,7 +46,55 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: tree/JCTree.java, code/Attribute.java
+// /*
+//  * Copyright (c) 2005, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: tree/JCTree.java, code/Attribute.java, util/Constants.java, util/Convert.java
 
 namespace jolt_compiler
 
@@ -73,7 +121,7 @@ priv struct AnnotationPair {
 priv enum ElementValue {
     Expression(ExprId, Position)
     Literal(u8, Constant)
-    Class(Name)
+    Class(Type)
     Enum(Name, Name, Position)
     Nested(u32)
     Array(Position, Vec<u32>)
@@ -183,4 +231,97 @@ priv struct TypeAnnotation {
     priv id: u32
     priv site: TypeSite
     priv path: Vec<u16> = []
+}
+
+// Attribute.Compound and Attribute.Array print the attributed values,
+// including implicit array initializers and folded constant expressions.
+priv fn print_annotation(mut out: str, symbols: Symbols, entries: [Annotation], values: [ElementValue], ann: Annotation) {
+    out.push("@${class_text(symbols, ann.name)}")
+    if ann.pairs.is_empty() { return }
+    out.push("(")
+    for i in 0..ann.pairs.len() {
+        if i != 0 { out.push(", ") }
+        let pair = ann.pairs[i]
+        let name = symbols.names.text(pair.name)
+        if ann.pairs.len() != 1 || name != "value" { out.push("$name=") }
+        print_element(mut out, symbols, entries, values, pair.value)
+    }
+    out.push(")")
+}
+
+priv fn print_element(mut out: str, symbols: Symbols, entries: [Annotation], values: [ElementValue], id: u32) {
+    match values[id.to_u64()] {
+        .Expression(_, _) => out.push("<error>")
+        .Class(ty) => out.push("${type_text(symbols, ty)}.class")
+        .Enum(_, name, _) => out.push(symbols.names.text(name))
+        .Nested(index) => print_annotation(mut out, symbols, entries, values, entries[index.to_u64()])
+        .Array(_, items) => {
+            out.push("{")
+            for i in 0..items.len() {
+                if i != 0 { out.push(", ") }
+                print_element(mut out, symbols, entries, values, items[i])
+            }
+            out.push("}")
+        }
+        .Literal(tag, constant) => match constant {
+            .Integer(n) if tag == 'Z' => out.push(if n == 0 { "false" } else { "true" })
+            .Integer(n) if tag == 'B' => {
+                out.push("(byte)0x")
+                print_hex(mut out, n & 255, 2)
+            }
+            .Integer(n) if tag == 'C' => print_quoted(mut out, [n.to_u16()], '\'')
+            .Integer(n) => out.push("${n.cast_signed()}")
+            .Long(n) => out.push("${n.cast_signed()}L")
+            .Float(bits) => {
+                let value = std.f32.from_bits(bits)
+                print_decimal(mut out, java_decimal("$value", value.to_f64()), "f")
+            }
+            .Double(bits) => {
+                let value = std.f64.from_bits(bits)
+                print_decimal(mut out, java_decimal("$value", value), "")
+            }
+            .Utf8(name) => print_quoted(mut out, std.utf16.utf8_to_utf16(symbols.names.text(name)), '"')
+            .Utf8Units(index) => print_quoted(mut out, symbols.names.isolated.keys_view()[index.to_u64()], '"')
+            _ => out.push("<error>")
+        }
+    }
+}
+
+priv fn print_decimal(mut out: str, text: str, suffix: str) {
+    match text {
+        "NaN" => out.push("0.0$suffix/0.0$suffix")
+        "Infinity" => out.push("1.0$suffix/0.0$suffix")
+        "-Infinity" => out.push("-1.0$suffix/0.0$suffix")
+        _ => { out.push(text); out.push(suffix) }
+    }
+}
+
+priv fn print_hex(mut out: str, value: u32, width: u32) {
+    for i in 0..width {
+        let digit = (value >> ((width - i - 1) * 4)) & 15
+        let at = digit.to_u64()
+        out.push("0123456789abcdef"[at..at + 1])
+    }
+}
+
+priv fn print_quoted(mut out: str, units: [u16], quote: u8) {
+    out.push_char(std.text.Char(quote.to_u32()))
+    for unit in units {
+        match unit {
+            8 => out.push("\\b")
+            9 => out.push("\\t")
+            10 => out.push("\\n")
+            12 => out.push("\\f")
+            13 => out.push("\\r")
+            _ if unit < 32 || unit > 126 => {
+                out.push("\\u")
+                print_hex(mut out, unit.to_u32(), 4)
+            }
+            _ => {
+                if unit.to_u8() == quote || unit.to_u8() == '\\' { out.push("\\") }
+                out.push_char(std.text.Char(unit.to_u32()))
+            }
+        }
+    }
+    out.push_char(std.text.Char(quote.to_u32()))
 }

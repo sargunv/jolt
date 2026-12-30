@@ -154,12 +154,7 @@ priv fn enter_annotations(mut ctx: Context, mut path: classpath.ClassPath) needs
                         }
                     }
                     "java/lang/annotation/Repeatable" => {
-                        if value is .Class(descriptor) {
-                            let text = ctx.symbols.names.text(descriptor).to_owned()
-                            let at = 0u64
-                            let ty = read_type(mut ctx.symbols.names, text, mut at, false) ?? ERROR
-                            if ty.base is .Class(name) { classes[index].repeatability = .Container(name) }
-                        }
+                        if value is .Class(ty) && ty.base is .Class(name) { classes[index].repeatability = .Container(name) }
                     }
                     _ => {}
                 }
@@ -579,7 +574,7 @@ priv fn check_element_expression(mut symbols: Symbols, mut path: classpath.Class
         if !convertible(mut symbols, mut path, actual, expected)? {
             report_conversion(mut log, symbols, ConversionFailure { pos, source: actual, target: expected })
         }
-        trees.annotations.values[index] = .Class(field_descriptor(mut symbols.names, ty))
+        trees.annotations.values[index] = .Class(ty)
         return
     }
     let before = log.errors

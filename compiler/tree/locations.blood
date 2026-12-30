@@ -250,7 +250,7 @@ priv fn inner_depth(nests: Nests, name: Name) -> u32 {
 }
 
 priv fn locate_classes(mut validation: Vec<Diagnostic>, symbols: Symbols, lists: [Vec<u32>], entries: [Annotation],
-    mut uses: Vec<LocatedList>, root: Type) {
+    values: [ElementValue], mut uses: Vec<LocatedList>, root: Type) {
     for item in mut uses {
         let ty = root
         for i in 0..item.path.len() {
@@ -275,7 +275,7 @@ priv fn locate_classes(mut validation: Vec<Diagnostic>, symbols: Symbols, lists:
                         if i + 1 == item.path.len() && item.selector is .Some(offset) {
                             let ids = lists[item.list.to_u64() - 1]
                             let pos = Position { file: entries[ids[0].to_u64()].pos.file, offset }
-                            if inadmissible_annotations(symbols, entries, ids, 0, pos, ty) is .Some(d) { validation.push(move d) }
+                            if inadmissible_annotations(symbols, entries, values, ids, 0, pos, ty) is .Some(d) { validation.push(move d) }
                         }
                         break
                     }
@@ -290,7 +290,7 @@ priv fn locate_classes(mut validation: Vec<Diagnostic>, symbols: Symbols, lists:
 priv fn place_locations(symbols: Symbols, mut store: Annotations, pos: Position, ty: Type) {
     if store.locations.index_of_opt(pos) is .Some(index) {
         let sites = store.locations.values_view_mut()
-        locate_classes(mut store.validation, symbols, store.lists, store.entries, mut sites[index].uses, ty)
+        locate_classes(mut store.validation, symbols, store.lists, store.entries, store.values, mut sites[index].uses, ty)
     }
 }
 
@@ -310,7 +310,7 @@ priv fn place_modifiers(mut log: Diagnostics, symbols: Symbols, mut store: Annot
     let ids = store.lists[list.to_u64() - 1]
     if selections > depth {
         let at = if symbols.types.uses.lookup(pos) is .Some(site) { site.application ?? pos } else { pos }
-        if inadmissible_annotations(symbols, store.entries, ids, targets, at, ty) is .Some(d) { log.report(move d) }
+        if inadmissible_annotations(symbols, store.entries, store.values, ids, targets, at, ty) is .Some(d) { log.report(move d) }
         return
     }
     for id in ids {
@@ -320,14 +320,16 @@ priv fn place_modifiers(mut log: Diagnostics, symbols: Symbols, mut store: Annot
 
 // TypeAnnotations.typeWithAnnotations leaves dual-purpose annotations
 // on the declaration when the qualifier cannot carry a type annotation.
-priv fn inadmissible_annotations(symbols: Symbols, entries: [Annotation], ids: [u32],
+priv fn inadmissible_annotations(symbols: Symbols, entries: [Annotation], values: [ElementValue], ids: [u32],
     targets: u16, pos: Position, ty: Type) -> Option<Diagnostic> {
     let .Class(binary) = ty.base else { return .None }
     let labels: Vec<str> = []
     for id in ids {
         let ann = entries[id.to_u64()]
         if ann.targets & ON_TYPE_USE != 0 && ann.targets & targets & ON_DECLARATION == 0 {
-            labels.push("@${class_text(symbols, ann.name)}")
+            let label = ""
+            print_annotation(mut label, symbols, entries, values, ann)
+            labels.push(move label)
         }
     }
     if labels.is_empty() { return .None }
@@ -360,7 +362,7 @@ priv fn place_code_type(mut log: Diagnostics, symbols: Symbols, mut store: Annot
             }
             _ => ty
         }
-        locate_classes(mut store.validation, symbols, store.lists, store.entries, mut site.uses, target)
+        locate_classes(mut store.validation, symbols, store.lists, store.entries, store.values, mut site.uses, target)
     }
     finish_validation(mut log, mut store)
 }

@@ -623,8 +623,9 @@ priv fn Writer.element(mut w: Writer, mut names: Names, store: Annotations, id: 
             w.annotation_type(names, descriptor)?
             w.constant(names, .Utf8(name))?
         }
-        .Class(descriptor) => {
+        .Class(ty) => {
             w.body.push_byte('c')
+            let descriptor = field_descriptor(mut names, ty)
             w.annotation_type(names, descriptor)?
         }
         .Nested(index) => {
