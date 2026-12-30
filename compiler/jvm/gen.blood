@@ -603,7 +603,7 @@ priv fn finish_ranges(mut code: Code) {
     }
     let ranges = code.local_ranges.view_of()
     code.type_annotations.retain { item => match item.site {
-        .Local(i) => !ranges[i].spans.is_empty()
+        .Local(i) | .LocalType(i) => !ranges[i].spans.is_empty()
         .Exception(i) => i != std.u16.MAX
         _ => true
     } }
@@ -728,7 +728,7 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
                 let range = code.local_ranges.len()
                 let site = TypeSite.Local(range)
                 collect_type_annotations(mut code.type_annotations, trees.annotations, var.variable.annotations, site, ty.rank)
-                variable_locations(mut code.type_annotations, trees.annotations, var.variable, site)
+                variable_locations(mut code.type_annotations, trees.annotations, var.variable, .LocalType(range))
                 if first < code.type_annotations.len() {
                     let local = LocalRanges { slot, resource: var.resource }
                     update_range(mut local, code.instructions.len().to_u16(), var.init.is_some())

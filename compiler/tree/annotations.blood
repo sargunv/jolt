@@ -153,6 +153,7 @@ priv enum TypeSite {
     Parameter(u8)
     Throws(u16)
     Local(u64)
+    LocalType(u64)
     Exception(u16)
     Code(CodeTarget, u16)
 }

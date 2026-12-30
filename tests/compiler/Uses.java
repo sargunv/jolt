@@ -82,6 +82,13 @@ class Enclosing<T> {
 }
 
 class LocalTypeUses {
+  List<String> choose(boolean flag, List<String> source) {
+    @At(43) List<@At(44) String> first, second = source;
+    if (flag) first = List.of();
+    else first = second;
+    return first;
+  }
+
   long delayed(boolean flag) {
     @At(38) long value;
     if (flag) value = 10L;

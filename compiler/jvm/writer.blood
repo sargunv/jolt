@@ -22,7 +22,31 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: jvm/ClassWriter.java
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: jvm/ClassWriter.java, jvm/Code.java
 
 namespace jolt_compiler
 
@@ -589,7 +613,30 @@ priv fn Writer.element(mut w: Writer, mut names: Names, store: Annotations, id: 
     }
 }
 
+priv fn Writer.local_ranges(mut w: Writer, local: LocalRanges) {
+    for (pc, length) in local.spans {
+        w.body.push_u16_be(pc)
+        w.body.push_u16_be(length)
+        w.body.push_u16_be(local.slot)
+    }
+}
+
 priv fn Writer.type_annotations(mut w: Writer, mut names: Names, store: Annotations, uses: [TypeAnnotation], locals: [LocalRanges] = []) -> u16 fails { Limit } {
+    // Code.fillLocalVarPosition appends the live ranges of all slots
+    // that share an annotated type tree. Modifiers belong to each
+    // declaration. Only trailing brackets can change a shared path,
+    // by adding ARRAY steps, so distinct lengths need separate entries.
+    let groups: Map<(u32, u64), Vec<u64>> = Map.new()
+    if !locals.is_empty() {
+        for item in uses {
+            let .LocalType(index) = item.site else { continue }
+            let key = (item.id, item.path.len())
+            if groups.index_of_opt(key) is .Some(i) {
+                let values = groups.values_view_mut()
+                values[i].push(index)
+            } else { groups.insert(key, [index]) }
+        }
+    }
     let count = 0u16
     for retention in [Retention.Runtime, .Binary] {
         if !uses.any({ item => store.entries[item.id.to_u64()].retention == retention }) { continue }
@@ -601,7 +648,6 @@ priv fn Writer.type_annotations(mut w: Writer, mut names: Names, store: Annotati
         for item in uses {
             let entry = store.entries[item.id.to_u64()]
             if entry.retention != retention { continue }
-            if n == std.u16.MAX { fail .Members }
             match item.site {
                 .TypeParameter(method, index) => {
                     w.body.push_byte(if method { 0x01 } else { 0x00 })
@@ -636,17 +682,21 @@ priv fn Writer.type_annotations(mut w: Writer, mut names: Names, store: Annotati
                     let local = locals[index]
                     w.body.push_byte(if local.resource { 0x41 } else { 0x40 })
                     w.count(local.spans.len())?
-                    for (pc, length) in local.spans {
-                        w.body.push_u16_be(pc)
-                        w.body.push_u16_be(length)
-                        w.body.push_u16_be(local.slot)
-                    }
+                    w.local_ranges(local)
+                }
+                .LocalType(index) => {
+                    let .Some(slots) = groups.remove((item.id, item.path.len())) else { continue }
+                    w.body.push_byte(if locals[index].resource { 0x41 } else { 0x40 })
+                    let size = 0u64
+                    for slot in slots { size += locals[slot].spans.len() }
+                    w.count(size)?
+                    for slot in slots { w.local_ranges(locals[slot]) }
                 }
                 .Exception(index) => { w.body.push_byte(0x42); w.body.push_u16_be(index) }
                 .Parameter(index) => { w.body.push_byte(0x16); w.body.push_byte(index) }
                 .Throws(index) => { w.body.push_byte(0x17); w.body.push_u16_be(index) }
             }
-            if item.path.len() > 255 { fail .Members }
+            if n == std.u16.MAX || item.path.len() > 255 { fail .Members }
             w.body.push_byte(item.path.len().to_u8())
             for step in item.path { w.body.push_u16_be(step) }
             w.annotation(mut names, store, entry)?
