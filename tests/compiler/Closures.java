@@ -53,6 +53,8 @@ class Functions {
     interface ReadList<T> { int size(T list); }
     interface Texts<S extends CharSequence> extends ReadList<java.util.List<S>> {}
     interface Count<T> { int count(T value); }
+    interface Get<T extends CharSequence & Comparable<T>> { T get(); }
+    interface Lists<T> extends ReadList<java.util.List<T>> {}
     static <T extends Object & Marker & Trim> String trim(T transform) {
         return transform.apply(" ok ");
     }
@@ -62,6 +64,9 @@ class Functions {
 
     static void check() {
         Texts<?> size = values -> values.get(0).length();
+        Lists<? super String> lists = (java.util.List<CharSequence> values) -> values.getFirst().length();
+        Get<? extends String> get = () -> "abc";
+        assert lists.size(java.util.List.of("abc")) == get.get().length();
         Count<? super Integer> wide = (Number n) -> n.intValue();
         Object narrow = (Count<? extends Number> & Marker) (Integer n) -> n * 2;
         assert wide.count(42) == 42 && narrow instanceof Marker;

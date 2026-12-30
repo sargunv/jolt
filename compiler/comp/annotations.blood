@@ -426,7 +426,7 @@ priv fn check_functional_annotation(mut symbols: Symbols, mut path: classpath.Cl
         let ty = self_type(mut symbols, decl.binary)
         let reason = match function_descriptor(mut symbols, mut path, ty)? {
             .Found(_) => continue
-            .Invalid => ""
+            .Invalid | .Failed(_) => ""
             .Empty => "no.abstracts"
             .Incompatible => "incompatible.abstracts"
         }

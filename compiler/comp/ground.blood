@@ -69,36 +69,46 @@ priv fn ground_component(mut symbols: Symbols, mut path: classpath.ClassPath, ta
     let params = applied_parameters(symbols, owner)
     if args.len() != (params.end - params.start).to_u64() || !wildcard_target(symbols.types, target) { return target }
     let values = args.to_vec()
-    let inferred = Bindings {}
+    // Infer.instantiateFunctionalInterface (JLS 18.5.3). Explicit
+    // parameter types contribute equalities, including through an
+    // inherited descriptor. Keep the original argument where there is
+    // no proper equality. Do not infer from the lambda body here.
     if !explicit.is_empty() {
         let original = self_type(mut symbols, owner)
         let decl = function_type(mut symbols, mut path, original, sam)?
         if decl.params.len() != explicit.len() { return ERROR }
+        let context = inference_context(params)
         for i in 0..explicit.len() {
-            infer_arguments(symbols.types, params, decl.params[i], explicit[i], mut inferred)
+            let formal = decl.params[i]
+            let actual = explicit[i]
+            if proper(symbols.types, context, formal) {
+                if !same_parameter(symbols.types, formal, Parameters {}, actual, Parameters {}) { return ERROR }
+            } else {
+                if type_variable(symbols.types, formal).is_some() {
+                    if actual.rank < formal.rank || actual.rank == formal.rank && !(actual.base is .Class(_)) { return ERROR }
+                } else if formal.base != actual.base || formal.rank != actual.rank { return ERROR }
+                reduce_constraint(mut context, mut symbols, mut path, formal, actual, .Equal)?
+            }
+        }
+        let inferred = Bindings {}
+        bind_equalities(symbols.types, context, mut inferred)
+        for i in 0..values.len() {
+            if inferred.values.lookup(params.start + i.to_u32()) is .Some(value) { values[i] = value }
         }
     }
+    // Types.removeWildcards (JLS 9.9). An independent declared upper
+    // bound constrains an extends wildcard by greatest lower bound.
     for i in 0..values.len() {
         let arg = values[i]
         if arg.form == 0 { continue }
         let .Wildcard(variance, bound) = generic(symbols.types, arg) else { continue }
-        let index = params.start + i.to_u32()
-        if inferred.values.lookup(index) is .Some(value) {
-            values[i] = value
-            continue
-        }
-        let declared = declared_bound(mut symbols.types, index)
+        let declared = declared_bound(mut symbols.types, params.start + i.to_u32())
         let dependencies: Vec<u32> = []
         free_variables(symbols.types, params, declared, mut dependencies)
         values[i] = if !dependencies.is_empty() || variance == .Super { bound }
-            else if variance == .Any || convertible(mut symbols, mut path, declared, bound)? { declared }
-            else if convertible(mut symbols, mut path, bound, declared)? { bound }
-            else {
-                // Neither interface implies the other. The GLB must
-                // satisfy both the wildcard and declaration bounds.
-                if !possible_cast(mut symbols, mut path, declared, bound)? { return ERROR }
-                Type { base: declared.base, form: intern_form(mut symbols.types, .Intersection([declared, bound])) }
-            }
+            else if variance == .Any { declared }
+            else { greatest_lower_bound(mut symbols, mut path, [declared, bound])? }
+        if values[i] == ERROR { return ERROR }
     }
     let outer = enclosing_argument(symbols.types, target)
     let site = Type { base: target.base, form: intern_form(mut symbols.types, .Applied(outer, move values)) }
@@ -108,7 +118,6 @@ priv fn ground_component(mut symbols: Symbols, mut path: classpath.ClassPath, ta
         let .Some(value) = bindings.values.lookup(index) else { continue }
         if violated_bound(mut symbols, mut path, bindings, index, value)?.is_some() { return ERROR }
     }
-    if !explicit.is_empty() && !convertible(mut symbols, mut path, site, target)? { return ERROR }
     site
 }
 

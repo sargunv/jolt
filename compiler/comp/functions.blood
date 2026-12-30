@@ -98,6 +98,7 @@ priv fn matching_method(symbols: Symbols, owner: Name, method: MethodSymbol) -> 
 }
 
 priv enum DescriptorLookup {
+    Failed(FunctionFailureKind)
     Found(FunctionDescriptor)
     Invalid
     Empty
@@ -192,8 +193,13 @@ priv fn function_descriptor(mut symbols: Symbols, mut path: classpath.ClassPath,
         contracts = move abstracts
         thrown = move merged
     }
-    target = ground_target(mut symbols, mut path, target, id, explicit)?
-    if target == ERROR { return .Invalid }
+    if !explicit.is_empty() && explicit.len() != method_at(symbols.classes.values_view(), id).params.len() { return .Failed(.Parameters) }
+    let requested = target
+    target = ground_target(mut symbols, mut path, requested, id, explicit)?
+    if target == ERROR { return .Failed(.NoGround(requested)) }
+    if !explicit.is_empty() && !convertible(mut symbols, mut path, target, requested)? {
+        return .Failed(.Inconvertible(target, requested))
+    }
     let ty = function_type(mut symbols, mut path, target, id)?
     // The merged throws clause belongs to the declaration, even
     // when the descriptor's parameters and return are specialized.

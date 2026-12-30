@@ -442,7 +442,7 @@ priv fn solve_step(mut symbols: Symbols, mut path: classpath.ClassPath, context:
     }
     if cyclic && !inferred { return .None }
     if bounds.is_empty() { return .Some(Type { base: .Class(symbols.types.variables[variable].erasure) }) }
-    let value = greatest_lower_bound(mut symbols, mut path, bounds)?
+    let value = inference_upper_bound(mut symbols, mut path, bounds)?
     if cyclic {
         // A target can itself satisfy an F-bound (String implements
         // Comparable<String>). Otherwise keep it as an additional upper
@@ -483,10 +483,25 @@ priv fn recursive_bounds(mut symbols: Symbols, mut path: classpath.ClassPath, co
             let bound = context.bounds.items_view()[offset]
             if bound.kind == .Upper { upper.push(substitute(mut symbols.types, bindings, bound.value)) }
         }
-        let value = greatest_lower_bound(mut symbols, mut path, upper)?
+        let value = inference_upper_bound(mut symbols, mut path, upper)?
         if value == ERROR { bindings.values.insert(index, ERROR) }
         else { symbols.types.variables[id.to_u64()].bounds.push(value) }
     }
+}
+
+// Infer.CheckUpperBounds compares the parameterizations of common
+// supertypes before Types.glb unions the closures by declaration.
+// Capturing a wildcard does not impose those inference equalities.
+priv fn inference_upper_bound(mut symbols: Symbols, mut path: classpath.ClassPath, bounds: [Type]) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    for i in 0..bounds.len() {
+        for j in 0..i {
+            for (p, q) in upper_equations(mut symbols, mut path, bounds[i], bounds[j])? {
+                if !same_parameter(symbols.types, p, Parameters {}, q, Parameters {}) { return ERROR }
+            }
+        }
+    }
+    greatest_lower_bound(mut symbols, mut path, bounds)?
 }
 
 // Types.glbFlattened. Removing redundant supertypes from the combined
@@ -518,10 +533,11 @@ priv fn greatest_lower_bound(mut symbols: Symbols, mut path: classpath.ClassPath
                 let other = minimal[i]
                 if convertible(mut symbols, mut path, other, part)? { redundant = true }
                 else if convertible(mut symbols, mut path, part, other)? { continue }
-                else {
-                    for (p, q) in upper_equations(mut symbols, mut path, part, other)? {
-                        if !same_parameter(symbols.types, p, Parameters {}, q, Parameters {}) { return ERROR }
-                    }
+                else if part.rank == 0 && part.base is .Class(owner) && type_arguments(symbols.types, part).is_some() &&
+                    as_super(mut symbols, mut path, other, owner)? != ERROR {
+                    // Types.union keeps the first projection of each
+                    // declaration, including a recursive capture bound.
+                    redundant = true
                 }
                 minimal[n] = other
                 n += 1
