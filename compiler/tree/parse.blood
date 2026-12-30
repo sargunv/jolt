@@ -344,6 +344,7 @@ priv fn parse_unit(mut ctx: Context, file: u32, source: Source) {
     for i in start..end {
         let item = tree.slots[i].child
         match tree.kind(item) {
+            .ModuleDeclaration => p.module_decl(mut ctx, item, name)
             .PackageDeclaration => {
                 if compact {
                     ctx.log.error(p.position(item), "implicit.class.should.not.have.package.declaration", "compact source file should not have a package declaration")
@@ -392,13 +393,7 @@ priv fn parse_unit(mut ctx: Context, file: u32, source: Source) {
                 }
                 let is_static = tree.child(item, .StaticKeyword) != .Empty
                 let name_offset = p.name_position(node).offset
-                let owner_offset = name_offset
-                if member.is_some() {
-                    let (a, b) = tree.bounds(tree.child(node, .RemainingSegments))
-                    owner_offset = if b >= a + 5 { p.position(tree.slots[b - 4].child).offset }
-                        else if b >= a + 3 { p.position(tree.child(node, .FirstDot)).offset }
-                        else { p.position(node).offset }
-                }
+                let owner_offset = if member.is_some() { p.owner_position(node).offset } else { name_offset }
                 ctx.symbols.imports[file.to_u64()].clauses.push(Import { pos: p.position(node), owner_offset, name_offset, owner, member, is_static })
             }
             .EmptyDeclaration => {}
@@ -1295,6 +1290,13 @@ priv fn Parser.name_position(p: Parser, name: jolt.Element) -> Position {
     p.position(p.tree.child(name, .FirstDot))
 }
 
+priv fn Parser.owner_position(p: Parser, name: jolt.Element) -> Position {
+    let (a, b) = p.tree.bounds(p.tree.child(name, .RemainingSegments))
+    if b >= a + 5 { p.position(p.tree.slots[b - 4].child) }
+    else if b >= a + 3 { p.position(p.tree.child(name, .FirstDot)) }
+    else { p.position(name) }
+}
+
 priv fn Parser.type_position(p: Parser, item: jolt.Element) -> Position {
     let (a, b) = p.tree.bounds(p.tree.child(item, .Segments))
     if b >= a + 3 { return p.position(p.tree.slots[b - 2].child) }
@@ -1540,10 +1542,15 @@ priv fn Parser.named_type(p: Parser, mut ctx: Context, item: jolt.Element, text:
         if first != name { qualifier = .Some(index) }
         else if form == 0 { result = variable_type(mut ctx.symbols.types, index) }
     }
-    if static_only || qualifier.is_some() {
+    let package_pos: Option<Position> = .None
+    if first != name && p.tree.kind(item) == .ClassType {
+        let (a, b) = p.tree.bounds(p.tree.child(item, .Segments))
+        if a < b { package_pos = .Some(p.owner_position(p.tree.child(p.tree.slots[a].child, .Name))) }
+    }
+    if static_only || qualifier.is_some() || package_pos.is_some() {
         let start = p.position(item)
         let pos = if p.tree.kind(item) == .ClassType { p.type_position(item) } else { start }
-        ctx.symbols.types.uses.insert(pos, TypeUse { start, static_only, qualifier })
+        ctx.symbols.types.uses.insert(pos, TypeUse { start, static_only, qualifier, package_pos })
     }
     result
 }
@@ -1586,4 +1593,78 @@ priv fn Parser.enum_header(p: Parser, mut ctx: Context, mut decl: ClassDecl, bod
     decl.methods.push(MethodDecl { pos, name: values, flags, role: .EnumValues, result: Type { base: ty.base, rank: 1 } })
     decl.definitions.push(.Method(decl.methods.len()))
     decl.methods.push(MethodDecl { pos, name: lookup, flags, role: .EnumLookup, result: ty, params: [param] })
+}
+
+priv fn Parser.module_name(p: Parser, mut names: Names, item: jolt.Element) -> Name {
+    let binary = p.qualified_name(item, mut names)
+    let text = names.text(binary).to_owned().replace("/", ".")
+    names.intern(text)
+}
+
+priv fn Parser.module_decl(p: Parser, mut ctx: Context, item: jolt.Element, source: Name) {
+    let t = p.tree
+    let pos = p.position(t.child(item, .ModuleKeyword))
+    let name = p.module_name(mut ctx.symbols.names, t.child(item, .Name))
+    if ctx.trees.module.is_some() {
+        ctx.log.error(pos, "too.many.modules", "too many module declarations found")
+        return
+    }
+    if ctx.symbols.names.text(source) != "module-info.java" {
+        ctx.log.error(pos, "module.decl.sb.in.module-info.java", "module declarations should be in file module-info.java")
+    }
+    if ctx.symbols.imports[p.file.to_u64()].package is .Some(pkg) {
+        ctx.log.error(pkg.pos, "no.pkg.in.module-info.java", "package declaration not allowed in module-info.java")
+    }
+    let module = SourceModule { name, pos, open: t.child(item, .OpenKeyword) != .Empty }
+    let (a, b) = t.bounds(t.child(item, .Directives))
+    for i in a..b {
+        let node = t.slots[i].child
+        let kind = t.kind(node)
+        let keyword = p.position(node)
+        if kind == .RequiresDirective {
+            let target = t.child(node, .Module)
+            let dependency = p.module_name(mut ctx.symbols.names, target)
+            let flags = 0u16
+            let (start, end) = t.bounds(t.child(node, .Modifiers))
+            for j in start..end {
+                let token = t.slots[j].child
+                let bit = if t.kind(token) == .StaticKw { REQUIRES_STATIC } else { REQUIRES_TRANSITIVE }
+                if flags & bit != 0 { ctx.log.error(p.position(token), "repeated.modifier", "repeated modifier") }
+                flags |= bit
+            }
+            if flags & REQUIRES_STATIC != 0 && ctx.symbols.names.text(dependency) == "java.base" {
+                ctx.log.error(keyword, "mod.not.allowed.here", "modifier static not allowed here", "static")
+            }
+            module.dependencies.push(Requires { name: dependency, pos: p.name_position(target), flags })
+            continue
+        }
+        let package = kind is .ExportsDirective | .OpensDirective
+        let subject = t.child(node, if package { .Package } else { .Service })
+        let tag: DirectiveKind = match kind {
+            .ExportsDirective => .Exports
+            .OpensDirective => .Opens
+            .UsesDirective => .Uses
+            .ProvidesDirective => .Provides
+            _ => { p.unsupported(mut ctx.log, node); continue }
+        }
+        let directive = Directive { kind: tag, keyword, name: p.qualified_name(subject, mut ctx.symbols.names), pos: p.name_position(subject) }
+        let list = if package { t.child(t.child(node, .Targets), .Targets) }
+            else { t.child(t.child(node, .Implementation), .Implementations) }
+        let (start, end) = t.bounds(list)
+        for j in start..end {
+            let target = t.slots[j].child
+            if t.kind(target) == .Comma { continue }
+            let binary = if package { p.module_name(mut ctx.symbols.names, target) } else { p.qualified_name(target, mut ctx.symbols.names) }
+            directive.targets.push((binary, p.name_position(target)))
+        }
+        module.directives.push(move directive)
+    }
+    let binary = ctx.symbols.names.intern("module-info")
+    let package = ctx.symbols.names.intern("")
+    let annotations = p.annotations(mut ctx, item)
+    ctx.order.push(ctx.classes.len())
+    ctx.classes.push(ClassDecl {
+        start: p.position(item), pos, simple: binary, binary, package, flags: MODULE, source, annotations, target: ON_MODULE
+    })
+    ctx.trees.module = .Some(move module)
 }

@@ -384,6 +384,7 @@ priv struct CaptureUse {
 }
 
 priv struct Trees {
+    priv module: Option<SourceModule> = .None
     // The root TreeMaker is shared by null checks and initializer
     // lowering within a top-level declaration. Its position supplies
     // the end of a generated constructor with no closing brace.

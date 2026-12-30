@@ -709,6 +709,11 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
     let pool = Pool {}
     let flags = decl.flags & (PUBLIC | FINAL | ABSTRACT | INTERFACE | ANNOTATION | ENUM | SYNTHETIC)
     let info = ClassInfo { target: decl.target, components: decl.components, annotations: decl.annotations, signature: class.signature, name: decl.binary, flags, source: decl.source, parent: class.parent }
+    if decl.target == ON_MODULE {
+        info.flags = MODULE
+        info.parent = .None
+        return write_class(mut names, move pool, info, nests, trees.annotations, trees.module)?
+    }
     if flags & INTERFACE == 0 { info.flags |= SUPER }
     if decl.flags & PROTECTED != 0 { info.flags |= PUBLIC }
     for interface in class.interfaces { info.interfaces.push(interface) }

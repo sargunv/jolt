@@ -56,7 +56,7 @@ priv fn needs_adapter(symbols: Symbols, caller: Name, selected: ReferenceTarget,
     let .Some(id) = selected.id else { return true }
     let owner = symbols.classes.values_view()[id.class]
     let flags = owner.methods[id.index].flags
-    if selected.expanded || !accessible(symbols, caller, owner.name, owner.flags) ||
+    if selected.expanded || owner.hidden || !accessible(symbols, caller, owner.name, owner.flags) ||
         (flags & PROTECTED != 0 && !accessible(symbols, caller, owner.name, flags)) { return true }
     if constructor {
         if enclosing_type(symbols.nests, owner.name).is_some() { return true }

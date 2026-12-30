@@ -77,7 +77,15 @@ priv fn check_variable_access(mut log: Diagnostics, symbols: Symbols, pos: Posit
 priv fn qualified_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
     name: Name, pos: Position, scope: Option<(Name, Name)> = .None) -> Option<(Name, Option<Type>)>
     needs { std.sys.Fs } fails { classpath.Error } {
-    if complete(mut symbols, mut path, name)? { return .Some((name, .None)) }
+    if complete(mut symbols, mut path, name)? {
+        if scope.is_some() && symbols.classes.get_view(name) is .Some(class) && class.hidden {
+            let full = symbols.names.text(name)
+            let end = full.rfind("/") ?? 0
+            let at = if symbols.types.uses.lookup(pos) is .Some(site) { site.package_pos ?? pos } else { pos }
+            let _ = package_access(symbols, mut path, mut log, full[0..end], at)?
+        }
+        return .Some((name, .None))
+    }
     let text = symbols.names.text(name).to_owned()
     let site = ERROR
     let qualifier: Option<Type> = .None
@@ -109,17 +117,42 @@ priv fn qualified_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
 // TypeEnter.doModuleImport. A module contributes public types from
 // exported packages, including those of transitive dependencies. Keep
 // these packages in a separate scope below ordinary star imports.
-priv fn module_imports(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, file: u64)
+priv fn module_imports(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, file: u64, source: Option<SourceModule>)
     needs { std.sys.Fs } fails { classpath.Error } {
     let seen: Set<Name> = Set.new()
     let pending: Vec<Name> = []
+    let automatic = false
     for i in 0..symbols.imports[file].modules.len() {
         let (root, pos) = symbols.imports[file].modules[i]
         pending.push(root)
         while (try pending.pop()).ok() is .Some(name) {
             if !seen.insert(name) { continue }
             let text = symbols.names.text(name).to_owned()
-            let .Some(module) = path.default_module(text)? else {
+            let target = ""
+            if symbols.module is .Some(current) {
+                target = symbols.names.text(current.name).to_owned()
+                if name == current.name && source is .Some(decl) {
+                    for d in decl.directives {
+                        if d.kind != .Exports { continue }
+                        if d.targets.is_empty() || d.targets.any({ pair => pair.0 == current.name }) {
+                            let _ = symbols.imports[file].module_packages.insert(d.name)
+                        }
+                    }
+                    for dep in decl.dependencies {
+                        if dep.flags & REQUIRES_TRANSITIVE != 0 { pending.push(dep.name) }
+                    }
+                    continue
+                }
+                if !current.readable.contains(text) {
+                    if name != root { continue }
+                    if path.module(text)?.is_some() {
+                        log.error(pos, "import.module.does.not.read", "module $target does not read $text", "$target, $text")
+                    } else { log.error(pos, "import.module.not.found", "module not found: $text", move text) }
+                    continue
+                }
+            }
+            let selected = if symbols.module.is_some() { path.module(text)? } else { path.default_module(text)? }
+            let .Some(module) = selected else {
                 if name != root { continue }
                 if path.module(text)?.is_some() {
                     log.error(pos, "import.module.does.not.read.unnamed", "unnamed module does not read $text", move text)
@@ -127,10 +160,14 @@ priv fn module_imports(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
                 continue
             }
             for package in module.exports.keys_view() {
-                if module.exports_to(package, "") {
+                if module.exports_to(package, target) {
                     let prefix = symbols.names.intern(package)
                     let _ = symbols.imports[file].module_packages.insert(prefix)
                 }
+            }
+            if module.automatic && !automatic {
+                automatic = true
+                for other in path.automatic_modules() { pending.push(symbols.names.intern(other)) }
             }
             for dependency in module.dependencies {
                 if dependency.transitive { pending.push(symbols.names.intern(dependency.name)) }
@@ -139,15 +176,18 @@ priv fn module_imports(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     }
 }
 
-priv fn enter_imports(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics)
+priv fn enter_imports(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, source: Option<SourceModule>)
     needs { std.sys.Fs } fails { classpath.Error } {
     let core = symbols.names.intern("java/lang")
     for file in 0..symbols.imports.len() {
-        if !symbols.imports[file].modules.is_empty() { module_imports(mut symbols, mut path, mut log, file)? }
+        if !symbols.imports[file].modules.is_empty() { module_imports(mut symbols, mut path, mut log, file, source)? }
         symbols.imports[file].on_demand.push(.Package(core))
         let stars: Set<Name> = Set.new()
         for i in 0..symbols.imports[file].clauses.len() {
             let item = symbols.imports[file].clauses[i]
+            let at = Position { file: item.pos.file, offset: item.owner_offset }
+            if !symbols.packages.contains(item.owner) &&
+                !package_access(symbols, mut path, mut log, symbols.names.text(item.owner), at)? { continue }
             if item.is_static {
                 if qualified_type(mut symbols, mut path, mut log, item.owner, item.pos)? is .Some((owner, _)) {
                     symbols.imports[file].uses.push((owner, Position { file: item.pos.file, offset: item.owner_offset }, true))
@@ -245,7 +285,10 @@ priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
             }
         }
         if !complete(mut symbols, mut path, binary)? { continue }
-        if scope is .Package(_) && symbols.classes.get_view(binary) is .Some(symbol) && symbol.flags & PUBLIC == 0 { continue }
+        if symbols.classes.get_view(binary) is .Some(symbol) {
+            if scope is .Package(_) && symbol.flags & PUBLIC == 0 { continue }
+            if symbol.hidden { continue }
+        }
         if found is .Some(other) && other != binary {
             let text = symbols.names.text(name)
             log.error(pos, "ref.ambiguous", "reference to $text is ambiguous",

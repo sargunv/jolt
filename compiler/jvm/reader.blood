@@ -175,6 +175,21 @@ priv fn read_binary(mut names: Names, mut types: Types, mut nests: Nests, expect
 priv fn complete(mut symbols: Symbols, mut path: classpath.ClassPath, name: Name) -> bool
     needs { std.sys.Fs } fails { classpath.Error } {
     if symbols.classes.contains(name) { return true }
+    // Resolve.findMemberType walks the inherited scopes. Populate those
+    // scopes before a negative lookup, even for a hidden binary base.
+    // Completing an ancestor once also bounds cycles and diamonds.
+    let pending: Vec<Name> = [name]
+    while (try pending.pop()).ok() is .Some(current) {
+        if symbols.classes.contains(current) || !read_class(mut symbols, mut path, current)? { continue }
+        let .Some(class) = symbols.classes.get_view(current) else { continue }
+        if class.parent is .Some(parent) { pending.push(parent) }
+        for base in class.interfaces { pending.push(base) }
+    }
+    symbols.classes.contains(name)
+}
+
+priv fn read_class(mut symbols: Symbols, mut path: classpath.ClassPath, name: Name) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
     let binary = symbols.names.text(name).to_owned()
     let .Some(data) = path.load(binary)? else { return false }
     let enclosing: Vec<Parameters> = []
@@ -187,6 +202,7 @@ priv fn complete(mut symbols: Symbols, mut path: classpath.ClassPath, name: Name
         Malformed { at } => fail classpath.Error { message: "bad class file $binary.class at byte $at" }
     }
     symbol.proprietary = data.proprietary
+    symbol.hidden = !path.visible_package(binary[0..binary.rfind("/") ?? 0])?
     symbols.classes.insert(name, move symbol)
     true
 }

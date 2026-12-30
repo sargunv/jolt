@@ -56,6 +56,10 @@ priv fn enter_packages(mut ctx: Context, mut path: classpath.ClassPath) needs { 
     let descriptors: Map<Name, bool> = Map.new()
     for unit in ctx.symbols.imports {
         let .Some(pkg) = unit.package else { continue }
+        let package = ctx.symbols.names.text(pkg.name)
+        if path.exported_package(package)? && path.package_owner(package)? is .Some(owner) {
+            ctx.log.error(pkg.pos, "package.in.other.module", "package exists in another module: $owner", move owner)
+        }
         if pkg.info {
             if descriptors.lookup(pkg.name) is .Some(annotated) {
                 let name = ctx.symbols.names.text(pkg.name).to_owned().replace("/", ".")

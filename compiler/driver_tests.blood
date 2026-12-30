@@ -64,6 +64,15 @@ priv fn check_diagnostics(files: [str], valid: bool) needs { std.sys.Fs, std.sys
     assert result.diagnostics.draw(sources, result.lines) == expected.stderr
 }
 
+test "module descriptors resolve transitive imports and check service factories" {
+    provide { std.sys.Host } {
+        let dir = "tests/compiler/modules"
+        check_diagnostics(["$dir/valid/module-info.java", "$dir/valid/demo/Factory.java"], true)?
+        check_diagnostics(["$dir/invalid/module-info.java"], false)?
+        check_diagnostics(["$dir/service/module-info.java", "$dir/service/demo/Invalid.java"], false)?
+    }
+}
+
 test "package descriptors use the package import scope and emit only annotated packages" {
     provide { std.sys.Host } {
         let dir = "tests/compiler/packages"

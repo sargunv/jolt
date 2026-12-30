@@ -205,3 +205,30 @@ pub fn ClassPath.load(mut path: ClassPath, name: str) -> Option<view Binary> fro
     let .Some(binary) = entry else { return .None }
     .Some(binary)
 }
+
+/// Identify the module declaring a package, including a package that
+/// cannot be imported. An empty owner denotes the ordinary class path.
+pub fn ClassPath.package_owner(mut path: ClassPath, name: view str) -> Option<str> from {} needs { std.sys.Fs } fails { Error } {
+    let index = package_index(mut path, name)?
+    let sources = path.packages.values_view()[index].sources
+    if !sources.is_empty() {
+        return match sources[0] {
+            .System(module) => .Some(module.clone())
+            .DirectoryOrJar(_) => .Some("")
+            .Named(i) => .Some(path.modules.entries.keys_view()[i].clone())
+        }
+    }
+    // Diagnostics also distinguish an unresolved module or an unreadable
+    // class path from a package that does not exist at all.
+    let package = name.to_owned()
+    let modules = path.modules.entries.values_view_mut()
+    for entry in mut modules {
+        if root_package(mut entry.root, package)? { return .Some(entry.descriptor.name.clone()) }
+    }
+    if path.graph.is_some() {
+        for root in mut path.classes {
+            if root_package(mut root, package)? { return .Some("") }
+        }
+    }
+    .None
+}

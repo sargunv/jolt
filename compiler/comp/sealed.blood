@@ -84,7 +84,7 @@ priv fn enter_permits(mut symbols: Symbols, mut path: classpath.ClassPath, mut l
                 log.error(pos, "invalid.permits.clause", "$text is duplicated", "(compiler.misc.is.duplicated: $text)")
             } else if symbols.classes.get_view(child) is .Some(sub) {
                 let full = symbols.names.text(child)
-                if full[0..full.rfind("/") ?? 0] != symbols.names.text(decl.package) {
+                if symbols.module.is_none() && full[0..full.rfind("/") ?? 0] != symbols.names.text(decl.package) {
                     let base = class_text(symbols, decl.binary)
                     log.error(pos, "class.in.unnamed.module.cant.extend.sealed.in.diff.package",
                         "permitted subtype must be in the same package as $base", base)

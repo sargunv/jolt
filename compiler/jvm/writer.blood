@@ -204,7 +204,7 @@ priv fn Writer.signature(mut w: Writer, mut names: Names, signature: Option<Name
 
 /// Instruction operands have already reserved their pool slots. Write
 /// the declarations next, then prepend the resulting constant pool.
-priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: Nests, annotations: Annotations) -> Vec<u8> fails { Limit } {
+priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: Nests, annotations: Annotations, module: Option<SourceModule> = .None) -> Vec<u8> fails { Limit } {
     let w = Writer { pool: move pool }
     w.body.push_u16_be(info.flags)
     w.constant(names, .Class(info.name))?
@@ -228,6 +228,10 @@ priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: N
     if info.target & ON_TYPE != 0 { count += w.deprecated(mut names, annotations, info.annotations)? }
     count += w.annotations(mut names, annotations, info.annotations, info.target)?
     count += w.type_annotations(mut names, annotations, info.type_annotations)?
+    if module is .Some(descriptor) {
+        w.module_attribute(mut names, descriptor)?
+        count += 1
+    }
     let bootstrap = !w.pool.bootstraps.is_empty()
     if nests.inner.lookup(info.name) is .Some(inner) && inner.local {
         let at = w.attribute(mut names, "EnclosingMethod")?
@@ -649,4 +653,45 @@ priv fn Writer.type_annotations(mut w: Writer, mut names: Names, store: Annotati
         count += 1
     }
     count
+}
+
+// JVMS 4.7.25. Compiled versions belong to the direct requires entries,
+// even if the same modules are also reachable through transitive edges.
+priv fn Writer.module_attribute(mut w: Writer, mut names: Names, module: SourceModule) fails { Limit } {
+    let at = w.attribute(mut names, "Module")?
+    w.constant(names, .Module(module.name))?
+    w.body.push_u16_be(if module.open { 0x20 } else { 0 })
+    w.body.push_u16_be(0)
+    w.count(module.dependencies.len())?
+    for dep in module.dependencies {
+        w.constant(names, .Module(dep.name))?
+        w.body.push_u16_be(dep.flags)
+        if dep.version is .Some(version) { w.constant(names, .Utf8(version))? }
+        else { w.body.push_u16_be(0) }
+    }
+    // Diagnostics follow source order. Only the class file groups
+    // directives by kind, preserving order within each group.
+    for kind in [DirectiveKind.Exports, .Opens, .Uses, .Provides] {
+        let count_at = w.body.len()
+        w.body.push_u16_be(0)
+        let count = 0u16
+        for d in module.directives {
+            if d.kind != kind { continue }
+            if count == std.u16.MAX { fail .Members }
+            count += 1
+            if kind is .Exports | .Opens {
+                w.constant(names, .Package(d.name))?
+                w.body.push_u16_be(0)
+                w.count(d.targets.len())?
+                for (target, _) in d.targets { w.constant(names, .Module(target))? }
+            } else {
+                w.constant(names, .Class(d.name))?
+                if kind == .Uses { continue }
+                w.count(d.targets.len())?
+                for (target, _) in d.targets { w.constant(names, .Class(target))? }
+            }
+        }
+        w.body.put_u16_be(count_at, count)
+    }
+    w.finish(at)
 }

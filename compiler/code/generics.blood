@@ -94,6 +94,7 @@ priv struct ArgumentSite {
 // are available. A static boundary restricts the first segment only.
 @derive(Copy)
 priv struct TypeUse {
+    priv package_pos: Option<Position> = .None
     priv start: Position
     priv static_only: bool
     priv qualifier: Option<u32>
