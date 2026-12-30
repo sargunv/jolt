@@ -199,6 +199,7 @@ test "single imports resolve inherited member types and check unused declaration
 test "imports see completed hierarchies and cycle checks visit all type qualifiers" {
     provide { std.sys.Host } {
         let dir = "tests/compiler/imports"
+        check_diagnostics(["$dir/AfterImports.java", "$dir/api/Parent.java"], false)?
         check_diagnostics(["$dir/Header.java", "$dir/api/Child.java", "$dir/api/Parent.java"], true)?
         check_diagnostics(["$dir/Derived.java", "$dir/Witness.java", "$dir/api/Child.java", "$dir/api/Parent.java"], true)?
         check_diagnostics(["$dir/api/Parent.java", "$dir/api/Child.java", "$dir/Derived.java", "$dir/Witness.java", "$dir/Header.java"], true)?

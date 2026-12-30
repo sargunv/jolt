@@ -22,7 +22,31 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: main/JavaCompiler.java, comp/TransTypes.java, comp/Enter.java
+// /*
+//  * Copyright (c) 2003, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: main/JavaCompiler.java, comp/TransTypes.java, comp/Enter.java, comp/TypeEnter.java
 
 namespace jolt_compiler
 
@@ -146,21 +170,37 @@ priv struct Nest {
 // References in method bodies are attributed after this queue is built.
 priv fn compilation_order(symbols: Symbols, classes: [ClassDecl], roots: Map<Name, Nest>) -> Vec<Nest> {
     let result: Vec<Nest> = []
-    let pending: Vec<Name> = []
+    let pending: Vec<(Name, bool)> = []
     let seen: Set<Name> = Set.new()
+    let imported: Set<u32> = Set.new()
     for root in roots.keys_view() {
-        pending.push(root)
-        while (try pending.pop()).ok() is .Some(name) {
-            if !seen.insert(name) { continue }
+        pending.push((root, false))
+        while (try pending.pop()).ok() is .Some((name, ready)) {
             let .Some(nest) = roots.lookup(name) else { continue }
+            if !ready {
+                if !seen.insert(name) { continue }
+                let file = classes[nest.root].pos.file
+                // ImportsPhase completes the classes whose member scopes
+                // it opens before queuing the importer. Visit each unit
+                // once, including when two static imports form a cycle.
+                if imported.insert(file) {
+                    let uses = symbols.imports[file.to_u64()].uses
+                    pending.push((name, true))
+                    for i in 0..uses.len() {
+                        let (owner, _, qualifier) = uses[uses.len() - 1 - i]
+                        if qualifier { pending.push((nest_host(symbols.nests, owner), false)) }
+                    }
+                    continue
+                }
+            }
             result.push(nest)
             if !classes[nest.root].permits.is_empty() && symbols.classes.get_view(name) is .Some(class) {
                 let children = class.permitted.items_view()
-                for i in 0..children.len() { pending.push(nest_host(symbols.nests, children[children.len() - 1 - i])) }
+                for i in 0..children.len() { pending.push((nest_host(symbols.nests, children[children.len() - 1 - i]), false)) }
             }
             if symbols.references.get_view(name) is .Some(references) {
                 let deps = references.items_view()
-                for i in 0..deps.len() { pending.push(deps[deps.len() - 1 - i]) }
+                for i in 0..deps.len() { pending.push((deps[deps.len() - 1 - i], false)) }
             }
         }
     }

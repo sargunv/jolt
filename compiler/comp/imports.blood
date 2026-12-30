@@ -633,7 +633,7 @@ priv fn check_imports(mut log: Diagnostics, symbols: Symbols, classes: [ClassDec
 }
 
 priv fn check_unit_imports(mut log: Diagnostics, symbols: Symbols, imports: Imports) {
-    for (owner, pos, deprecation) in imports.uses {
-        check_class_use(mut log, symbols, pos, .None, owner, deprecation)
+    for (owner, pos, qualifier) in imports.uses {
+        check_class_use(mut log, symbols, pos, .None, owner, qualifier)
     }
 }
