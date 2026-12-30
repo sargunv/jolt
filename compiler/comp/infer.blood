@@ -351,7 +351,7 @@ priv fn infer_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, mut en
         if expanded {
             free_variables(symbols.types, params, entry.ty.params[entry.ty.params.len() - 1], mut context.stuck)
         }
-        entry.partial = partial_call(mut symbols, mut path, context, open)?
+        entry.partial = partial_call(mut symbols, mut path, context, open, bindings)?
     }
     entry.unchecked = context.unchecked
     apply_solution(mut symbols.types, mut entry.ty, bindings)
@@ -376,7 +376,7 @@ priv fn equivalent_variable(types: Types, context: InferenceContext, edge: Bound
     true
 }
 
-priv fn partial_call(mut symbols: Symbols, mut path: classpath.ClassPath, context: InferenceContext, open: Type)
+priv fn partial_call(mut symbols: Symbols, mut path: classpath.ClassPath, context: InferenceContext, open: Type, bindings: Bindings)
     -> Option<ArgumentKind> needs { std.sys.Fs } fails { classpath.Error } {
     // InferenceContext.min. Follow declared and inferred bounds from
     // the open result and the variables needed by deferred arguments.
@@ -407,9 +407,26 @@ priv fn partial_call(mut symbols: Symbols, mut path: classpath.ClassPath, contex
             bounds.push(bound)
         }
     }
-    let result = capture_type(mut symbols, mut path, open)?
+    let site = result_wildcards(mut symbols.types, open, bindings)
+    let result = capture_type(mut symbols, mut path, site)?
     let capture = needs_result_capture(mut symbols, mut path, context, open)?
     .Some(.Poly(PartialCall { variables: move variables, stuck: context.stuck.clone(), equivalent: move equivalent, result, bounds: move bounds, capture }))
+}
+
+// Infer.generateReturnConstraints and InferenceStep.CAPTURED.
+// Capture the result once for the enclosing call. Apply the argument
+// solution to the wildcard bounds first, since substitution treats
+// each capture as a rigid variable. Other arguments remain open.
+priv fn result_wildcards(mut types: Types, ty: Type, bindings: Bindings) -> Type {
+    if bindings.values.is_empty() { return ty }
+    let .Some(args) = type_arguments(types, ty) else { return ty }
+    if !args.any({ arg => arg.form != 0 && generic(types, arg) is .Wildcard(_, _) }) { return ty }
+    let values = args.to_vec()
+    for arg in mut values {
+        if arg.form != 0 && generic(types, arg) is .Wildcard(_, _) { arg = substitute(mut types, bindings, arg) }
+    }
+    let outer = enclosing_argument(types, ty)
+    Type { base: ty.base, form: intern_form(mut types, .Applied(outer, move values)) }
 }
 
 // Infer.needsEagerInstantiation, JLS 18.5.2.1. The lower bounds of a

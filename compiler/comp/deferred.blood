@@ -528,7 +528,7 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         apply_solution(mut symbols.types, mut calls[slot].chosen.ty, bindings)
     }
     chosen.unchecked = context.unchecked || unchecked_bound(mut symbols, mut path, bindings, params)?
-    if argument { chosen.partial = partial_call(mut symbols, mut path, context, open.result)? }
+    if argument { chosen.partial = partial_call(mut symbols, mut path, context, open.result, bindings)? }
     apply_solution(mut symbols.types, mut open, bindings)
     chosen.ty = move open
 }

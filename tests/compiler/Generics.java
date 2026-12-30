@@ -494,6 +494,17 @@ class FunctionalTarget {
 class NestedTarget {
   static int value;
 
+  static <T, R> java.util.function.Function<? super T, ? extends R> wrap(
+      java.util.function.Function<? super T, ? extends R> fn) { return fn; }
+
+  static <T> T invoke(T input, java.util.function.Function<? super T, ? extends T> fn) {
+    return fn.apply(input);
+  }
+
+  static <T> T nested(T input, java.util.function.Function<? super T, ? extends T> fn) {
+    return invoke(input, wrap(fn));
+  }
+
   static <T> T map(java.util.function.Function<String, T> f) { return f.apply("abc"); }
   static <T> T identity(T value) { return value; }
   @SuppressWarnings("unchecked")
@@ -508,6 +519,7 @@ class NestedTarget {
   static void store(Integer i) { value = i * 2; }
 
   static void run(Object input) {
+    assert nested("java", String::toUpperCase).equals("JAVA");
     var text = identity(identity(map(s -> s.trim())));
     assert text.length() == 3;
     List<? extends List<? extends Number>> rows = List.of(List.of(42));

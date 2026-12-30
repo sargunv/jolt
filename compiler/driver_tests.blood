@@ -52,6 +52,8 @@ test "source compilation matches javac and passes JVM verification" {
 // class and no enclosing method or constructor.
 // JVMS 4.7.20.2. A constructor type argument's path starts at
 // the argument type, independently of the class being instantiated.
+// A parameter annotation inside a lambda belongs to its generated
+// method. A bridge copies only its implementation's signature.
 // JLS 14.11.3. A colon group's statements can also be reached without
 // matching its label. The compiler shares their bytecode on both paths.
 test "generated classes preserve reflection metadata and switch fallthrough" {
@@ -61,7 +63,7 @@ test "generated classes preserve reflection metadata and switch fallthrough" {
         let path = classpath.ClassPath.open(std.os.env("JAVA_HOME")?, [], [])?
         defer classpath.ClassPath.close(move path)
         let sources: Vec<Source> = []
-        let classes = ["RecordMetadata", "LocalMetadata", "ConstructorMetadata", "GuardFallthrough"]
+        let classes = ["RecordMetadata", "LocalMetadata", "ConstructorMetadata", "BridgeMetadata", "GuardFallthrough"]
         for name in classes {
             let source = "tests/compiler/runtime/$name.java"
             sources.push(Source { path: source, text: std.sys.Fs.read_text(source)? })
