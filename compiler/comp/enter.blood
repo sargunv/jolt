@@ -46,7 +46,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Enter.java, comp/MemberEnter.java
+// OpenJDK 25.0.3: comp/Enter.java, comp/MemberEnter.java, comp/TypeEnter.java
 
 namespace jolt_compiler
 
@@ -322,6 +322,68 @@ priv fn duplicate_member(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl
 // but not in its annotations, bounds or supertype clauses (JLS 6.3).
 priv fn header_scope(nests: Nests, decl: ClassDecl) -> Name {
     if nests.inner.lookup(decl.binary) is .Some(inner) { inner.owner } else { decl.package }
+}
+
+// TypeEnter.HierarchyPhase looks up supertypes without their type
+// arguments. A declared member is already in scope. Finding an inherited
+// member first requires completion of its qualifying class.
+priv fn hierarchy_target(mut symbols: Symbols, mut path: classpath.ClassPath, decl: ClassDecl, base: Supertype)
+    -> Option<Name> needs { std.sys.Fs } fails { classpath.Error } {
+    let .Class(name) = base.ty.base else { return .None }
+    if type_variable(symbols.types, base.ty).is_some() { return .None }
+    let scope = header_scope(symbols.nests, decl)
+    // Header attribution below issues diagnostics with the full types.
+    let pending = Diagnostics {}
+    if find_class(mut symbols, mut path, mut pending, scope, decl.package, name, base.pos)? is .Some((binary, _)) {
+        return .Some(binary)
+    }
+    let text = symbols.names.text(name).to_owned()
+    let .Some(end) = (try text.rfind("/")).ok() else { return .None }
+    let prefix = symbols.names.intern(text[0..end])
+    if find_class(mut symbols, mut path, mut pending, scope, decl.package, prefix, base.pos)? is .Some((owner, _)) {
+        return .Some(owner)
+    }
+    .None
+}
+
+priv fn enter_hierarchy(mut ctx: Context, mut path: classpath.ClassPath) needs { std.sys.Fs } fails { classpath.Error } {
+    let indices: Map<Name, u64> = Map.new()
+    for i in ctx.order { indices.insert(ctx.classes[i].binary, i) }
+    let dependencies: Vec<Vec<u64>> = []
+    for decl in ctx.classes {
+        let targets: Vec<u64> = []
+        for base in decl.bases {
+            if hierarchy_target(mut ctx.symbols, mut path, decl, base)? is .Some(name) &&
+                indices.lookup(name) is .Some(index) { targets.push(index) }
+        }
+        dependencies.push(move targets)
+    }
+    // Use an explicit completion stack for long chains of source files.
+    let order: Vec<u64> = []
+    let pending: Vec<(u64, bool)> = []
+    let visited = Vec.filled<bool>(ctx.classes.len(), false)
+    for root in ctx.order {
+        pending.push((root, false))
+        while (try pending.pop()).ok() is .Some((i, ready)) {
+            if ready { order.push(i); continue }
+            if visited[i] { continue }
+            visited[i] = true
+            pending.push((i, true))
+            let targets = dependencies[i]
+            for j in 0..targets.len() { pending.push((targets[targets.len() - 1 - j], false)) }
+        }
+    }
+    // CycleChecker scans enclosing classes too. These edges participate
+    // in cycle detection without forcing completion of the owner.
+    for i in ctx.order {
+        if ctx.symbols.nests.inner.lookup(ctx.classes[i].binary) is .Some(inner) && !inner.local &&
+            indices.lookup(inner.owner) is .Some(parent) { dependencies[i].push(parent) }
+    }
+    let headers = check_cycles(mut ctx.log, ctx.symbols, ctx.classes, order, dependencies)
+    for i in order {
+        if !(headers[i] is .Done) { continue }
+        enter_bases(mut ctx.symbols, mut path, mut ctx.log, mut ctx.trees.annotations, ctx.classes[i])?
+    }
 }
 
 priv fn enter_bases(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, mut annotations: Annotations, decl: ClassDecl)

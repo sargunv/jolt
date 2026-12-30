@@ -249,31 +249,42 @@ priv fn check_constructors(mut log: Diagnostics, symbols: Symbols, trees: Trees,
     }
 }
 
-priv fn check_cycles(mut log: Diagnostics, symbols: Symbols, classes: [ClassDecl]) {
-    let done: Set<Name> = Set.new()
-    let active: Set<Name> = Set.new()
-    for decl in classes {
-        if done.contains(decl.binary) { continue }
-        let stack: Vec<(Name, bool)> = [(decl.binary, false)]
-        while (try stack.pop()).ok() is .Some(entry) {
-            let (name, leave) = entry
+@derive(Copy)
+priv enum HeaderState { Unseen, Active, Done, Cycle, Erroneous }
+
+// The last completed declaration closes a cycle. Check its dependencies
+// first, then publish errors in completion order. As in Check.handleCyclic,
+// invalidate every active header so it cannot cause further lookup errors.
+priv fn check_cycles(mut log: Diagnostics, symbols: Symbols, classes: [ClassDecl], order: [u64], edges: [Vec<u64>]) -> Vec<HeaderState> {
+    let states = Vec.filled<HeaderState>(classes.len(), .Unseen)
+    let pending: Vec<(u64, bool)> = []
+    for n in 0..order.len() {
+        pending.push((order[order.len() - 1 - n], false))
+        while (try pending.pop()).ok() is .Some((i, leave)) {
             if leave {
-                let _ = active.remove(name)
-                let _ = done.insert(name)
+                states[i] = .Done
                 continue
             }
-            if done.contains(name) { continue }
-            let .Some(class) = symbols.classes.get_view(name) else { continue }
-            if !active.insert(name) {
-                let text = symbols.names.text(name).to_owned().replace("/", ".")
-                log.error(decl.pos, "cyclic.inheritance", "cyclic inheritance involving $text", move text)
-                continue
+            if states[i] is .Active {
+                for (index, leaving) in pending {
+                    if leaving { states[index] = .Erroneous }
+                }
+                states[i] = .Cycle
+                pending.clear()
+                break
             }
-            stack.push((name, true))
-            if class.parent is .Some(parent) { stack.push((parent, false)) }
-            for interface in class.interfaces { stack.push((interface, false)) }
+            if !(states[i] is .Unseen) { continue }
+            states[i] = .Active
+            pending.push((i, true))
+            for target in edges[i] { pending.push((target, false)) }
         }
     }
+    for i in order {
+        if !(states[i] is .Cycle) { continue }
+        let text = class_text(symbols, classes[i].binary)
+        log.error(classes[i].pos, "cyclic.inheritance", "cyclic inheritance involving $text", move text)
+    }
+    move states
 }
 
 // Even a constant that needs no pool entry is subject to javac's
