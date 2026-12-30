@@ -18,6 +18,10 @@ class Refs {
     int read() { return 7; }
     IntSupplier supply() { return this::read; }
     static int compute(String value) {
+        Supplier<Entry> supplier = Refs.Entry;
+        assert supplier.get().getClass() == Refs.Entry.get().getClass();
+        Supplier<Entry> bound = Refs.Entry::get;
+        assert bound.get().getClass() == Refs.Entry.class;
         {
             int Refs = 1;
             Supplier<Refs.Entry> entry = Refs.Entry::new;

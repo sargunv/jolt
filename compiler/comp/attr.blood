@@ -694,7 +694,8 @@ priv fn attr_ident(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
         let variable = variable_type(mut symbols.types, index)
         expr.ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, variable, expr.pos)?
         if expr.ty.base is .Class(binary) { expr.kind = .Type(binary) }
-    } else if find_class(mut symbols, mut path, mut log, env.owner, env.package, name, expr.pos)? is .Some((binary, _)) {
+    } else if usage is .Receiver | .Qualifier &&
+        find_class(mut symbols, mut path, mut log, env.owner, env.package, name, expr.pos)? is .Some((binary, _)) {
         expr.kind = .Type(binary)
         expr.ty = Type { base: .Class(binary) }
         check_type_use(mut log, symbols, expr.pos, env.owner, expr.ty)
@@ -751,7 +752,16 @@ priv fn attr_select(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         cannot_dereference(mut log, symbols, expr.pos, site)
         return ERROR
     }
-    if expression(trees, receiver).kind is .Type(_) {
+    if expression(trees, receiver).kind is .Super(_) && symbols.classes.get_view(owner) is .Some(class) && class.flags & INTERFACE != 0 {
+        let text = class_text(symbols, owner)
+        log.error(expression(trees, receiver).pos, "not.encl.class", "$text is not an enclosing class", move text)
+        return ERROR
+    }
+    // Resolve.findIdentInType searches the value namespace first. A
+    // member type is a fallback only when qualifying another selection.
+    let found = find_field(mut symbols, mut path, mut log, owner, name, expr.pos, .Some(env.owner), site, expression(trees, receiver).kind is .Super(_))?
+    if usage is .Receiver | .Qualifier && expression(trees, receiver).kind is .Type(_) &&
+        !(found is .Some(candidate) && candidate.scope.is_some()) {
         if member_type(symbols, mut log, owner, name, expr.pos, site) is .Some(binary) {
             let ty = Type { base: .Class(binary) }
             check_type_use(mut log, symbols, expr.pos, env.owner, ty)
@@ -759,12 +769,7 @@ priv fn attr_select(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             return ty
         }
     }
-    if expression(trees, receiver).kind is .Super(_) && symbols.classes.get_view(owner) is .Some(class) && class.flags & INTERFACE != 0 {
-        let text = class_text(symbols, owner)
-        log.error(expression(trees, receiver).pos, "not.encl.class", "$text is not an enclosing class", move text)
-        return ERROR
-    }
-    if find_field(mut symbols, mut path, mut log, owner, name, expr.pos, .Some(env.owner), site, expression(trees, receiver).kind is .Super(_))? is .Some(lookup) {
+    if found is .Some(lookup) {
         let field = lookup.field
         if inaccessible_class(mut symbols, mut path, env.owner, owner, expr.pos)?.is_some() {
             site_access_error(mut log, symbols, field.owner, expr.pos, symbols.names.text(name))
