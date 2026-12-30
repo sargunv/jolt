@@ -50,7 +50,7 @@ pub fn skip_element(mut data: Input, depth: u64 = 0) fails { Malformed } {
 
 // Deprecated is a zero-length attribute, independent of the runtime
 // annotation. Either can come first, so never discard forRemoval.
-pub fn read_deprecated(file: ClassFile, mut data: Input) -> Deprecation fails { Malformed } {
+pub fn read_deprecated(mut file: ClassFile, mut data: Input) -> Deprecation fails { Malformed } {
     let status = Deprecation.Deprecated
     for _ in 0..data.u2()?.to_u64() {
         let key = file.text(data.u2()?)?
@@ -64,12 +64,12 @@ pub fn read_deprecated(file: ClassFile, mut data: Input) -> Deprecation fails { 
     status
 }
 
-pub fn read_deprecation_attribute(file: ClassFile, mut data: Input, kind: str, mut status: Deprecation) fails { Malformed } {
+pub fn read_deprecation_attribute(mut file: ClassFile, mut data: Input, kind: str, mut status: Deprecation) fails { Malformed } {
     if kind == "Deprecated" && status == .None { status = .Tag }
     if kind != "RuntimeVisibleAnnotations" { return }
     for _ in 0..data.u2()?.to_u64() {
         if file.text(data.u2()?)? == "Ljava/lang/Deprecated;" {
-            status = read_deprecated(file, mut data)?
+            status = read_deprecated(mut file, mut data)?
         } else {
             for _ in 0..data.u2()?.to_u64() {
                 data.skip(2)?

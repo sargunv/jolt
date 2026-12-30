@@ -12,7 +12,7 @@ test "JDK image lookup distinguishes packages, prefixes, subdirectories and abse
         assert image.find("/java.base/java/lang/Missing.class")?.is_none()
         let bytes = image.resource("/java.base/java/lang/Object.class")?.unwrap_or([])
         let file = ClassFile.read(bytes)?
-        let input = file.declarations()
+        let input = file.declarations
         assert input.u2()? == 0x21
         assert file.symbol(input.u2()?, 7)? == "java/lang/Object"
         assert input.u2()? == 0

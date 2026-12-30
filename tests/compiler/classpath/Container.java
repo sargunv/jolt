@@ -18,6 +18,12 @@ public class Container<T> {
     public B second;
   }
 
+  public static class Forward<A extends B, B extends Number> {
+    public A first;
+  }
+
+  public static <A extends B, B extends Number> A bounded(A value) { return value; }
+
   public static Pair<String, ?> pair() { return null; }
 
   public class Item extends Base<String> {

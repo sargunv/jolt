@@ -54,7 +54,7 @@ priv fn SignatureReader.name(mut r: SignatureReader, mut names: Names, delimiter
     name
 }
 
-priv fn SignatureReader.ty(mut r: SignatureReader, mut names: Names, mut types: Types, depth: u64 = 0) -> Type fails { Malformed } {
+priv fn SignatureReader.ty(mut r: SignatureReader, mut names: Names, mut types: Types, mut budget: classpath.Expansion, depth: u64 = 0) -> Type fails { Malformed } {
     let start = r.at
     while r.take('[') {}
     if depth > 256 || r.at - start > 255 { fail Malformed { at: r.at } }
@@ -81,6 +81,7 @@ priv fn SignatureReader.ty(mut r: SignatureReader, mut names: Names, mut types: 
     let binary = ""
     let outer = ERROR
     let form = 0u32
+    let nesting = depth
     loop {
         let segment = r.at
         while r.at < r.text.len() && !(r.text.byte(r.at) is ';' | '<' | '.') { r.at += 1 }
@@ -94,51 +95,93 @@ priv fn SignatureReader.ty(mut r: SignatureReader, mut names: Names, mut types: 
                     else if r.take('-') { .Some(.Super) } else { .None }
                 if variance is .Some(v) {
                     let object = Type { base: .Class(names.intern("java/lang/Object")) }
-                    let bound = if v == .Any { object } else { r.ty(mut names, mut types, depth + 1)? }
+                    let bound = if v == .Any { object } else { r.ty(mut names, mut types, mut budget, nesting + 1)? }
                     let wildcard = intern_form(mut types, .Wildcard(v, bound))
                     args.push(Type { base: object.base, form: wildcard })
-                } else { args.push(r.ty(mut names, mut types, depth + 1)?) }
+                } else { args.push(r.ty(mut names, mut types, mut budget, nesting + 1)?) }
             }
             form = intern_form(mut types, .Applied(outer, move args))
         } else if outer.form != 0 { form = intern_form(mut types, .Applied(outer, [])) }
         if !r.take('.') { break }
-        if form != 0 { outer = Type { base: .Class(names.intern(binary)), form } }
+        nesting += 1
+        if nesting > 256 { fail Malformed { at: r.at } }
+        if form != 0 {
+            budget.charge(binary.len())?
+            outer = Type { base: .Class(names.intern(binary)), form }
+        }
         binary.push("\u{24}")
     }
     r.expect(';')?
     Type { base: .Class(names.intern(binary)), rank, form }
 }
 
-priv fn SignatureReader.formals(mut r: SignatureReader, mut names: Names, mut types: Types) fails { Malformed } {
+// ClassReader.sigToTypeParams enters the entire scope before resolving
+// bounds. Locate each bound without constructing types on the first pass.
+// A semicolon inside type arguments ends only the nested signature.
+priv fn SignatureReader.skip_bound(mut r: SignatureReader) fails { Malformed } {
+    let start = r.at
+    while r.take('[') {}
+    if r.at == r.text.len() { fail Malformed { at: r.at } }
+    if r.at != start && !(r.text.byte(r.at) is 'L' | 'T') {
+        r.at += 1
+        return
+    }
+    let depth = 0u64
+    while r.at < r.text.len() {
+        let tag = r.text.byte(r.at)
+        r.at += 1
+        match tag {
+            '<' => depth += 1
+            '>' if depth > 0 => depth -= 1
+            '>' => fail Malformed { at: r.at }
+            ';' if depth == 0 => return
+            _ => {}
+        }
+    }
+    fail Malformed { at: r.at }
+}
+
+priv fn SignatureReader.formals(mut r: SignatureReader, mut names: Names, mut types: Types, mut budget: classpath.Expansion) fails { Malformed } {
     if !r.take('<') { return }
     let object = names.intern("java/lang/Object")
     let start = types.variables.len().to_u32()
-    r.params = Parameters { start, end: start }
+    let offsets: Vec<u64> = []
     while !r.take('>') {
         let name = r.name(mut names, ":")?
         let pos = Position { file: 0, offset: 0 }
-        let index = types.variables.len()
-        types.variables.push(TypeVariable { name, pos, erasure: object })
-        r.params.end += 1
-        let _ = r.take(':')
+        let interface_bound = r.take(':')
+        types.variables.push(TypeVariable { name, pos, erasure: object, interface_bound })
+        offsets.push(r.at)
         loop {
-            let bound = r.ty(mut names, mut types)?
-            let .Class(base) = bound.base else { fail Malformed { at: r.at } }
-            if types.variables[index].bounds.is_empty() { types.variables[index].erasure = base }
-            types.variables[index].bounds.push(bound)
+            r.skip_bound()?
             if !r.take(':') { break }
         }
     }
+    let end = r.at
+    r.params = Parameters { start, end: types.variables.len().to_u32() }
+    for i in 0..offsets.len() {
+        r.at = offsets[i]
+        loop {
+            let bound = r.ty(mut names, mut types, mut budget)?
+            if !(bound.base is .Class(_)) { fail Malformed { at: r.at } }
+            types.variables[start.to_u64() + i].bounds.push(bound)
+            if !r.take(':') { break }
+        }
+    }
+    r.at = end
+    let cycles: Vec<(Position, Name)> = []
+    let _ = parameter_erasures(mut types, r.params, mut cycles)
+    if !cycles.is_empty() { fail Malformed { at: end } }
 }
 
-priv fn SignatureReader.method(mut r: SignatureReader, mut names: Names, mut types: Types, mut entry: MethodSymbol) fails { Malformed } {
-    r.formals(mut names, mut types)?
+priv fn SignatureReader.method(mut r: SignatureReader, mut names: Names, mut types: Types, mut budget: classpath.Expansion, mut entry: MethodSymbol) fails { Malformed } {
+    r.formals(mut names, mut types, mut budget)?
     r.expect('(')?
     let params: Vec<Type> = []
-    while !r.take(')') { params.push(r.ty(mut names, mut types)?) }
-    let result = r.ty(mut names, mut types)?
+    while !r.take(')') { params.push(r.ty(mut names, mut types, mut budget)?) }
+    let result = r.ty(mut names, mut types, mut budget)?
     while r.take('^') {
-        let ty = r.ty(mut names, mut types)?
+        let ty = r.ty(mut names, mut types, mut budget)?
         if type_variable(types, ty) is .Some(index) { types.variables[index.to_u64()].throws = true }
         entry.thrown.push(ty)
     }
@@ -149,10 +192,9 @@ priv fn SignatureReader.method(mut r: SignatureReader, mut names: Names, mut typ
     entry.result = result
 }
 
-priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.ClassFile, mut input: classpath.Input,
-    mut symbol: ClassSymbol, mut nests: Nests, signatures: [(bool, u64, u16)], budget: u64, enclosing: [Parameters], internal: bool) fails { Malformed } {
+priv fn read_signatures(mut names: Names, mut types: Types, mut file: classpath.ClassFile, mut input: classpath.Input,
+    mut symbol: ClassSymbol, mut nests: Nests, signatures: [(bool, u64, u16)], enclosing: [Parameters], internal: bool) fails { Malformed } {
     let identity: Vec<IdentityParameter> = []
-    let remaining = budget
     for _ in 0..input.u2()?.to_u64() {
         let (attr, data) = input.attribute()?
         let kind = file.text(attr)?
@@ -163,7 +205,7 @@ priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.Clas
             for _ in 0..data.u2()?.to_u64() {
                 let entry = file.text(data.u2()?)?
                 if entry == "Ljava/lang/Deprecated;" {
-                    symbol.deprecation = classpath.read_deprecated(file, mut data)?
+                    symbol.deprecation = classpath.read_deprecated(mut file, mut data)?
                     continue
                 }
                 match entry {
@@ -200,11 +242,11 @@ priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.Clas
             data.end()?
         }
         if kind == "RuntimeVisibleTypeAnnotations" || kind == "RuntimeInvisibleTypeAnnotations" {
-            read_identity_types(file, mut data, mut identity, 0x00, internal)?
+            read_identity_types(mut file, mut data, mut identity, 0x00, internal)?
             continue
         }
         if kind == "InnerClasses" {
-            read_members(mut names, mut nests, file, mut data, symbol.name)?
+            read_members(mut names, mut nests, mut file, mut data, symbol.name)?
         }
         if kind == "Record" {
             if symbol.components.is_some() { fail Malformed { at: 0 } }
@@ -225,7 +267,7 @@ priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.Clas
             if symbol.sealed || symbol.flags & FINAL != 0 { fail Malformed { at: 0 } }
             symbol.sealed = true
             for _ in 0..data.u2()?.to_u64() {
-                let child = binary_name(mut names, file, data.u2()?)?
+                let child = binary_name(mut names, mut file, data.u2()?)?
                 if !symbol.permitted.insert(child) { fail Malformed { at: 0 } }
             }
             data.end()?
@@ -233,30 +275,28 @@ priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.Clas
         if kind != "Signature" { continue }
         let r = SignatureReader { text: file.text(data.u2()?)?, enclosing }
         data.end()?
-        r.formals(mut names, mut types)?
+        r.formals(mut names, mut types, mut file.expansion)?
         symbol.type_params = r.params
         while r.at < r.text.len() {
-            let ty = r.ty(mut names, mut types)?
+            let ty = r.ty(mut names, mut types, mut file.expansion)?
             symbol.bases.push(ty)
         }
     }
     if !identity.is_empty() { types.identity.insert(.Class(symbol.name), move identity) }
     for (method, index, signature) in signatures {
         let text = file.text(signature)?
-        if text.len() > remaining { fail Malformed { at: 0 } }
-        remaining -= text.len()
         let r = SignatureReader { text: move text, owner: symbol.type_params, enclosing }
         if method {
-            r.method(mut names, mut types, mut symbol.methods[index])?
+            r.method(mut names, mut types, mut file.expansion, mut symbol.methods[index])?
         } else {
-            let ty = r.ty(mut names, mut types)?
+            let ty = r.ty(mut names, mut types, mut file.expansion)?
             if r.at != r.text.len() { fail Malformed { at: r.at } }
             symbol.fields[index].ty = ty
         }
     }
 }
 
-priv fn read_identity_annotation(file: classpath.ClassFile, mut data: classpath.Input, internal: bool) -> bool fails { Malformed } {
+priv fn read_identity_annotation(mut file: classpath.ClassFile, mut data: classpath.Input, internal: bool) -> bool fails { Malformed } {
     let name = file.text(data.u2()?)?
     for _ in 0..data.u2()?.to_u64() {
         data.skip(2)?
@@ -267,7 +307,7 @@ priv fn read_identity_annotation(file: classpath.ClassFile, mut data: classpath.
 
 // JVMS 4.7.20. Only declaration attributes reach this reader. Code
 // targets have a separate attribute nested inside Code.
-priv fn read_identity_types(file: classpath.ClassFile, mut data: classpath.Input,
+priv fn read_identity_types(mut file: classpath.ClassFile, mut data: classpath.Input,
     mut parameters: Vec<IdentityParameter>, parameter_target: u8, internal: bool) fails { Malformed } {
     for _ in 0..data.u2()?.to_u64() {
         let target = data.u1()?
@@ -280,7 +320,7 @@ priv fn read_identity_types(file: classpath.ClassFile, mut data: classpath.Input
         }
         let depth = data.u1()?.to_u64()
         data.skip(depth * 2)?
-        if read_identity_annotation(file, mut data, internal)? && target == parameter_target {
+        if read_identity_annotation(mut file, mut data, internal)? && target == parameter_target {
             parameters.push(.Type(index.to_u32()))
         }
     }

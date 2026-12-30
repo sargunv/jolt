@@ -5,6 +5,11 @@ class RawMembers {
     return owner.reader().count + owner.reader().read();
   }
 
+  Object invalid() {
+    Container.Forward<Integer, Long> pair = null;
+    return Container.<String, Integer>bounded("bad");
+  }
+
   void read(Container.Item item) {
     String a = item.value;
     String b = item.strings.get(0);

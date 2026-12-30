@@ -101,7 +101,7 @@ priv fn binary_method(mut names: Names, flags: u16, name: Name, text: str) -> Me
     MethodSymbol { parameter_key: method_descriptor(mut names, params, VOID), flags, name, descriptor: names.intern(text), params: move params, result }
 }
 
-priv fn binary_name(mut names: Names, file: classpath.ClassFile, index: u16) -> Name fails { Malformed } {
+priv fn binary_name(mut names: Names, mut file: classpath.ClassFile, index: u16) -> Name fails { Malformed } {
     let text = file.symbol(index, 7)?
     if !classpath.valid_name(text) { fail Malformed { at: 0 } }
     names.intern(text)
@@ -109,28 +109,25 @@ priv fn binary_name(mut names: Names, file: classpath.ClassFile, index: u16) -> 
 
 priv fn read_binary(mut names: Names, mut types: Types, mut nests: Nests, expected: Name, binary: classpath.Binary, enclosing: [Parameters]) -> ClassSymbol fails { Malformed } {
     let file = classpath.ClassFile.read(binary.bytes)?
-    let input = file.declarations()
+    let input = file.declarations
     let flags = input.u2()?
-    let name = binary_name(mut names, file, input.u2()?)?
+    let name = binary_name(mut names, mut file, input.u2()?)?
     if name != expected { fail Malformed { at: 0 } }
     let parent_index = input.u2()?
-    let parent: Option<Name> = if parent_index == 0 { .None } else { .Some(binary_name(mut names, file, parent_index)?) }
+    let parent: Option<Name> = if parent_index == 0 { .None } else { .Some(binary_name(mut names, mut file, parent_index)?) }
     if parent == .Some(name) { fail Malformed { at: 0 } }
     let symbol = ClassSymbol { flags, name, parent }
     for _ in 0..input.u2()?.to_u64() {
-        let interface = binary_name(mut names, file, input.u2()?)?
+        let interface = binary_name(mut names, mut file, input.u2()?)?
         if interface == name { fail Malformed { at: 0 } }
         symbol.interfaces.push(interface)
     }
     let signatures: Vec<(bool, u64, u16)> = []
-    let remaining: u64 = 64 << 20
     for method in [false, true] {
         for _ in 0..input.u2()?.to_u64() {
             let access = input.u2()?
             let id = file.text(input.u2()?)?
             let text = file.text(input.u2()?)?
-            if id.len() + text.len() > remaining { fail Malformed { at: 0 } }
-            remaining -= id.len() + text.len()
             let member = names.intern(id)
             if method {
                 let identity: Vec<IdentityParameter> = []
@@ -154,22 +151,22 @@ priv fn read_binary(mut names: Names, mut types: Types, mut nests: Nests, expect
                     if kind == "RuntimeVisibleParameterAnnotations" || kind == "RuntimeInvisibleParameterAnnotations" {
                         for i in 0..data.u1()?.to_u64() {
                             for _ in 0..data.u2()?.to_u64() {
-                                if read_identity_annotation(file, mut data, binary.internal_annotations)? { identity.push(.Argument(i.to_u32())) }
+                                if read_identity_annotation(mut file, mut data, binary.internal_annotations)? { identity.push(.Argument(i.to_u32())) }
                             }
                         }
                         data.end()?
                         continue
                     }
                     if kind == "RuntimeVisibleTypeAnnotations" || kind == "RuntimeInvisibleTypeAnnotations" {
-                        read_identity_types(file, mut data, mut identity, 0x01, binary.internal_annotations)?
+                        read_identity_types(mut file, mut data, mut identity, 0x01, binary.internal_annotations)?
                         continue
                     }
                     if kind != "Exceptions" {
-                        classpath.read_deprecation_attribute(file, mut data, kind, mut entry.deprecation)?
+                        classpath.read_deprecation_attribute(mut file, mut data, kind, mut entry.deprecation)?
                         continue
                     }
                     for _ in 0..data.u2()?.to_u64() {
-                        entry.exceptions.push(binary_name(mut names, file, data.u2()?)?)
+                        entry.exceptions.push(binary_name(mut names, mut file, data.u2()?)?)
                     }
                     data.end()?
                 }
@@ -186,7 +183,7 @@ priv fn read_binary(mut names: Names, mut types: Types, mut nests: Nests, expect
                         continue
                     }
                     if kind != "ConstantValue" {
-                        classpath.read_deprecation_attribute(file, mut data, kind, mut field.deprecation)?
+                        classpath.read_deprecation_attribute(mut file, mut data, kind, mut field.deprecation)?
                         continue
                     }
                     if field.value is .Constant(_) { fail Malformed { at: 0 } }
@@ -206,7 +203,7 @@ priv fn read_binary(mut names: Names, mut types: Types, mut nests: Nests, expect
             }
         }
     }
-    read_signatures(mut names, mut types, file, mut input, mut symbol, mut nests, signatures, remaining, enclosing, binary.internal_annotations)?
+    read_signatures(mut names, mut types, mut file, mut input, mut symbol, mut nests, signatures, enclosing, binary.internal_annotations)?
     input.end()?
     symbol
 }
@@ -266,7 +263,7 @@ priv fn read_class(mut symbols: Symbols, mut path: classpath.ClassPath, name: Na
 // JVMS 4.7.6. Record both sides of an enclosing relationship. Lookup
 // can open a member by binary name before it opens the declaring class.
 // An unrelated entry in InnerClasses never contributes to either scope.
-priv fn read_members(mut names: Names, mut nests: Nests, file: classpath.ClassFile, mut data: classpath.Input, owner: Name) fails { Malformed } {
+priv fn read_members(mut names: Names, mut nests: Nests, mut file: classpath.ClassFile, mut data: classpath.Input, owner: Name) fails { Malformed } {
     for _ in 0..data.u2()?.to_u64() {
         let member = data.u2()?
         let outer = data.u2()?
@@ -274,8 +271,8 @@ priv fn read_members(mut names: Names, mut nests: Nests, file: classpath.ClassFi
         let flags = data.u2()?
         if outer == 0 || name == 0 { continue }
         if file.symbol(outer, 7)? != names.text(owner) && file.symbol(member, 7)? != names.text(owner) { continue }
-        let binary = binary_name(mut names, file, member)?
-        let parent = binary_name(mut names, file, outer)?
+        let binary = binary_name(mut names, mut file, member)?
+        let parent = binary_name(mut names, mut file, outer)?
         let simple = names.intern(file.text(name)?)
         if names.text(binary) != "${names.text(parent)}\u{24}${names.text(simple)}" { fail Malformed { at: 0 } }
         if nests.inner.contains(binary) { continue }

@@ -2,6 +2,10 @@ import api.Container;
 import java.util.List;
 
 class TypedMembers {
+  Integer first(Container.Forward<Integer, Number> pair) {
+    return Container.<Integer, Number>bounded(pair.first);
+  }
+
   String second() {
     return Container.pair().second;
   }

@@ -32,25 +32,21 @@ pub fn valid_name(name: str) -> bool {
 }
 
 /// JVMS 4.7.25. Only requires and exports govern compile-time visibility.
-/// Bound the total expanded names even when the pool reuses long strings.
-priv fn module_name(file: ClassFile, index: u16, tag: u8, mut budget: u64) -> str fails { Malformed } {
+priv fn module_name(mut file: ClassFile, index: u16, tag: u8) -> str fails { Malformed } {
     let name = file.symbol(index, tag)?
-    if name.len() > budget || (if tag == 20 { !valid_name(name) } else { name.is_empty() || name.contains("/") }) {
-        fail Malformed { at: 0 }
-    }
-    budget -= name.len()
+    let valid = if tag == 20 { valid_name(name) } else { !name.is_empty() && !name.contains("/") }
+    if !valid { fail Malformed { at: 0 } }
     name
 }
 
-priv fn module_attribute(file: ClassFile, mut data: Input) -> Descriptor fails { Malformed } {
-    let budget: u64 = 64 << 20
-    let name = module_name(file, data.u2()?, 19, mut budget)?
+priv fn module_attribute(mut file: ClassFile, mut data: Input) -> Descriptor fails { Malformed } {
+    let name = module_name(mut file, data.u2()?, 19)?
     data.skip(2)?
     let version = data.u2()?
     let module = Descriptor { name: move name }
     if version != 0 { module.version = .Some(file.text(version)?) }
     for _ in 0..data.u2()?.to_u64() {
-        let dependency = module_name(file, data.u2()?, 19, mut budget)?
+        let dependency = module_name(mut file, data.u2()?, 19)?
         let flags = data.u2()?
         data.skip(2)?
         module.dependencies.push(Requirement {
@@ -60,11 +56,11 @@ priv fn module_attribute(file: ClassFile, mut data: Input) -> Descriptor fails {
         })
     }
     for _ in 0..data.u2()?.to_u64() {
-        let package = module_name(file, data.u2()?, 20, mut budget)?
+        let package = module_name(mut file, data.u2()?, 20)?
         data.skip(2)?
         let targets: Vec<str> = []
         for _ in 0..data.u2()?.to_u64() {
-            targets.push(module_name(file, data.u2()?, 19, mut budget)?)
+            targets.push(module_name(mut file, data.u2()?, 19)?)
         }
         if module.exports.contains(package) { fail Malformed { at: 0 } }
         module.exports.insert(move package, move targets)
@@ -88,7 +84,7 @@ priv fn module_attribute(file: ClassFile, mut data: Input) -> Descriptor fails {
 
 pub fn Descriptor.read(bytes: [u8]) -> Descriptor fails { Malformed } {
     let file = ClassFile.read(bytes)?
-    let input = file.declarations()
+    let input = file.declarations
     if file.major < 53 || input.u2()? != 0x8000 || file.symbol(input.u2()?, 7)? != "module-info" {
         fail Malformed { at: 0 }
     }
@@ -103,14 +99,14 @@ pub fn Descriptor.read(bytes: [u8]) -> Descriptor fails { Malformed } {
         match kind {
             "Module" => {
                 if descriptor.is_some() { fail Malformed { at: 0 } }
-                descriptor = .Some(module_attribute(file, mut data)?)
+                descriptor = .Some(module_attribute(mut file, mut data)?)
             }
             "ModuleResolution" => {
                 if resolution.is_some() { fail Malformed { at: 0 } }
                 resolution = .Some(data.u2()?)
                 data.end()?
             }
-            _ => read_deprecation_attribute(file, mut data, kind, mut deprecation)?
+            _ => read_deprecation_attribute(mut file, mut data, kind, mut deprecation)?
         }
     }
     input.end()?

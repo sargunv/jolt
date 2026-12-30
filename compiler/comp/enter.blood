@@ -83,14 +83,15 @@ priv fn resolve_parameters(mut symbols: Symbols, mut path: classpath.ClassPath, 
             }
         }
     }
-    let bindings = parameter_erasures(mut symbols, mut log, params)
+    let cycles: Vec<(Position, Name)> = []
+    let bindings = parameter_erasures(mut symbols.types, params, mut cycles)
+    for (pos, key) in cycles {
+        let name = symbols.names.text(key)
+        log.error(pos, "cyclic.inheritance", "cyclic inheritance involving $name", name.to_owned())
+    }
     if bindings.values.is_empty() { return }
-    // A type occurrence stores its erasure. Substitute the completed
-    // variables in forward references, including nested type arguments.
     for i in params.start.to_u64()..params.end.to_u64() {
         for j in 0..symbols.types.variables[i].bounds.len() {
-            let ty = symbols.types.variables[i].bounds[j]
-            symbols.types.variables[i].bounds[j] = substitute(mut symbols.types, bindings, ty)
             let variable = symbols.types.variables[i]
             let at = Position { file: variable.pos.file, offset: variable.bound_sites[j].name }
             substitute_checks(mut symbols, bindings, at)
@@ -115,7 +116,7 @@ priv fn substitute_checks(mut symbols: Symbols, bindings: Bindings, at: Position
 // Check.checkNonCyclic1 visits every direct variable bound, but does
 // not descend into the arguments of Comparable<T>. Finish each variable
 // after its dependencies so the first bound supplies its final erasure.
-priv fn parameter_erasures(mut symbols: Symbols, mut log: Diagnostics, params: Parameters) -> Bindings {
+priv fn parameter_erasures(mut types: Types, params: Parameters, mut cycles: Vec<(Position, Name)>) -> Bindings {
     let start = params.start.to_u64()
     let end = params.end.to_u64()
     let state = Vec.filled<HeaderState>(end - start, .Unseen)
@@ -124,24 +125,23 @@ priv fn parameter_erasures(mut symbols: Symbols, mut log: Diagnostics, params: P
     for root in start..end {
         pending.push((root, false))
         while (try pending.pop()).ok() is .Some((i, leave)) {
-            let variable = symbols.types.variables[i]
+            let variable = types.variables[i]
             if leave {
                 state[i - start] = .Done
                 let .Some(bound) = variable.bounds.get_view(0) else { continue }
                 let .Class(name) = bound.base else { continue }
-                let erasure = if type_variable(symbols.types, bound) is .Some(index) {
-                    symbols.types.variables[index.to_u64()].erasure
+                let erasure = if type_variable(types, bound) is .Some(index) {
+                    types.variables[index.to_u64()].erasure
                 } else { name }
                 if variable.erasure != erasure {
-                    symbols.types.variables[i].erasure = erasure
-                    bindings.values.insert(i.to_u32(), variable_type(mut symbols.types, i.to_u32()))
+                    types.variables[i].erasure = erasure
+                    bindings.values.insert(i.to_u32(), variable_type(mut types, i.to_u32()))
                 }
                 continue
             }
             if state[i - start] is .Active {
-                let name = symbols.names.text(variable.name)
-                log.error(symbols.types.variables[root].pos, "cyclic.inheritance", "cyclic inheritance involving $name", name.to_owned())
-                symbols.types.variables[i].bounds = [ERROR]
+                cycles.push((types.variables[root].pos, variable.name))
+                types.variables[i].bounds = [ERROR]
                 state[i - start] = .Cycle
                 continue
             }
@@ -150,8 +150,18 @@ priv fn parameter_erasures(mut symbols: Symbols, mut log: Diagnostics, params: P
             pending.push((i, true))
             for j in 0..variable.bounds.len() {
                 let bound = variable.bounds[variable.bounds.len() - 1 - j]
-                if bound.rank == 0 && type_variable(symbols.types, bound) is .Some(index) &&
+                if bound.rank == 0 && type_variable(types, bound) is .Some(index) &&
                     index >= params.start && index < params.end { pending.push((index.to_u64(), false)) }
+            }
+        }
+    }
+    // Type occurrences store their erasure, including forward
+    // references nested in type arguments of earlier bounds.
+    if !bindings.values.is_empty() {
+        for i in start..end {
+            for j in 0..types.variables[i].bounds.len() {
+                let bound = types.variables[i].bounds[j]
+                types.variables[i].bounds[j] = substitute(mut types, bindings, bound)
             }
         }
     }

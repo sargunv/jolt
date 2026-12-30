@@ -121,7 +121,7 @@ test "a class path package does not expose hidden platform classes" {
     }
 }
 
-test "raw member types include the type parameters of enclosing classes" {
+test "source and binary members retain enclosing parameters and forward bounds" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
