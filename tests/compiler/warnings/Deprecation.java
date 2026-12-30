@@ -4,6 +4,9 @@ class Legacy {
   /** @deprecated Use current instead. */
   static int previous, original;
 
+  /// @deprecated Markdown does not set the classfile attribute.
+  static int current;
+
   @Deprecated(forRemoval = true)
   static void old(String name) {}
 

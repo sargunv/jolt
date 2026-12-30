@@ -82,29 +82,26 @@ pub fn Tree.child(t: Tree, element: Element, field: Field) -> Element {
     if element is .Node(id) { t.field(id, field) } else { .Empty }
 }
 
-// JLS 9.6.4.6. A documentation comment can start on the previous
-// token's line. Scan the complete gap before the declaration.
+// javac 25 recognizes @deprecated only in traditional Javadoc. The
+// comment can start on the previous token's line, so scan the whole gap.
 pub fn Tree.has_deprecated_tag(t: Tree, item: Element) -> bool {
     let .Some(first) = t.first(item) else { return false }
     let start = if first == 0 { 0 } else { t.token(first - 1).trailing }
     let end = t.token(first).trailing
     for i in start..end {
         let piece = t.trivia[i.to_u64()]
-        if !(piece.kind is .DocComment | .LineComment) { continue }
+        if piece.kind != .DocComment { continue }
         let raw = piece.span.text(t.source)
         if !raw.contains("@") && !raw.contains("\\") { continue }
         let translated = translate(raw)
         let text: view str = if translated.replacements.is_empty() { raw } else { translated.text }
-        let block = text.starts_with("/**") && text.len() >= 5
-        if !block && !text.starts_with("///") { continue }
-        let limit = if block { text.len() - 2 } else { text.len() }
+        if text.len() < 5 || !text.starts_with("/**") || !text.ends_with("*/") { continue }
+        let limit = text.len() - 2
         let at = 3u64
         while at < limit {
             while at < limit && horizontal(text.byte(at)) { at += 1 }
-            if block {
-                while at < limit && text.byte(at) == '*' { at += 1 }
-                while at < limit && horizontal(text.byte(at)) { at += 1 }
-            }
+            while at < limit && text.byte(at) == '*' { at += 1 }
+            while at < limit && horizontal(text.byte(at)) { at += 1 }
             if text[at..limit].starts_with("@deprecated") {
                 let next = at + 11
                 if next == limit || horizontal(text.byte(next)) || newline(text.byte(next)) { return true }
