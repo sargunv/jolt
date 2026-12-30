@@ -1,4 +1,12 @@
 class Strings {
+  static class Buffer<T> {
+    T value;
+  }
+
+  static String append(Buffer<String> buffer, int n) {
+    return buffer.value += " " + n;
+  }
+
   static final String LABEL = "value=" + 42;
   static final String SCALES = "" + 1e-4 + 1e-3 + 1e6 + 1e7 + -0.0F;
   static final String TINY = "" + 0x7p-149F + 0x1p-1073 + Float.MIN_VALUE;

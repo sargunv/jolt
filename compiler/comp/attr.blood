@@ -576,7 +576,10 @@ priv fn attr_assign(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
                 report_conversion(mut log, symbols, ConversionFailure { pos: at, source: operation.ty, target: ty })
                 return ERROR
             }
-            // StringConcat.makeConcat uses the type of the assignment.
+            // TransTypes.visitAssignop erases the storage type separately
+            // from the result. StringConcat consumes the raw field load.
+            let storage = expression(trees, left).ty
+            trees.expressions[load.index.to_u64()].ty = storage
             operation.ty = ty
         }
         if access is .Some(plan) {

@@ -70,6 +70,10 @@ public class Main {
     System.out.println(Numeric.bits(true, false, Long.MAX_VALUE));
     System.out.println(new Child().value());
     System.out.println(Strings.show("ok", 4));
+    Strings.Buffer<String> buffer = new Strings.Buffer<>();
+    buffer.value = "count";
+    assert Strings.append(buffer, 3).equals("count 3");
+    assert buffer.value.equals("count 3");
     System.out.println(Strings.escaped(7).length());
     System.out.println(Arrays.total(10));
     System.out.println(Arrays.nested());
