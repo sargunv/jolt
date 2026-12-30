@@ -253,6 +253,32 @@ priv fn merge_parameterized(mut symbols: Symbols, mut path: classpath.ClassPath,
     Type { base: left.base, form: intern_form(mut symbols.types, .Applied(parent, move args)) }
 }
 
+// An inferred type is interned, but later visitors may need every
+// occurrence. Count occurrences, including repeated uses of the same
+// argument in e.g. Pair<T, T>, before passing a result to another call.
+priv fn oversized_invocation(types: Types, method: MethodType) -> bool {
+    let pending = method.params.clone()
+    pending.push(method.result)
+    let remaining = 1024u64
+    while (try pending.pop()).ok() is .Some(ty) {
+        let cost = 1 + ty.rank.to_u64()
+        if remaining < cost { return true }
+        remaining -= cost
+        if ty.form == 0 { continue }
+        match generic(types, ty) {
+            .Applied(outer, args) => {
+                if outer != ERROR { pending.push(outer) }
+                for arg in args { pending.push(arg) }
+            }
+            .Wildcard(_, bound) => pending.push(bound)
+            .Intersection(bounds) => { for bound in bounds { pending.push(bound) } }
+            .Variable(_) | .Capture(_, _) => {}
+        }
+        if pending.len() > remaining { return true }
+    }
+    false
+}
+
 // Infer.PartiallyInferredMethodType. A nested call carries the bounds
 // inferred from its arguments until an enclosing overload supplies a
 // target. A candidate's return constraints never enter this snapshot.
@@ -289,6 +315,25 @@ priv fn infer_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, method
     partial_call(mut symbols, mut path, context, open)?
 }
 
+// InferenceContext.ReachabilityVisitor.isEquiv. When two variables
+// have the same bounds apart from the edge between them, the nested
+// one contributes no further constraints. This keeps a chain of
+// identity calls from accumulating a variable at every level.
+priv fn equivalent_variable(types: Types, context: InferenceContext, edge: Bound, other: u32) -> bool {
+    let .Some(left) = context.variables.get_view(edge.index) else { return false }
+    let .Some(right) = context.variables.get_view(other) else { return false }
+    if left.len() != right.len() { return false }
+    let x = types.variables[edge.index.to_u64()]
+    let y = types.variables[other.to_u64()]
+    if x.throws != y.throws || x.erasure != y.erasure || x.bounds != y.bounds { return false }
+    for offset in left {
+        let bound = context.bounds.items_view()[offset]
+        if bound == edge { continue }
+        if !context.bounds.contains(Bound { index: other, kind: bound.kind, value: bound.value }) { return false }
+    }
+    true
+}
+
 priv fn partial_call(mut symbols: Symbols, mut path: classpath.ClassPath, context: InferenceContext, open: Type)
     -> Option<ArgumentKind> needs { std.sys.Fs } fails { classpath.Error } {
     // InferenceContext.min. Retain only variables reachable from
@@ -307,6 +352,8 @@ priv fn partial_call(mut symbols: Symbols, mut path: classpath.ClassPath, contex
         let .Some(offsets) = context.variables.get_view(index) else { continue }
         for offset in offsets {
             let bound = context.bounds.items_view()[offset]
+            if bound.value.rank == 0 && type_variable(symbols.types, bound.value) is .Some(other) &&
+                !variables.contains(other) && equivalent_variable(symbols.types, context, bound, other) { continue }
             dependencies(symbols.types, context, bound.value, mut variables)
             bounds.push(bound)
         }
