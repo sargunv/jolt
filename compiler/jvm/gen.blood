@@ -390,6 +390,12 @@ priv fn emit_discard(mut code: Code, mut pool: Pool, mut names: Names, trees: Tr
     }
 }
 
+// A static access evaluates an expression qualifier for its side
+// effects. Neither a type name nor super has a value to discard.
+priv fn receiver_value(expr: Expr, is_static: bool) -> bool {
+    !(expr.kind is .Type(_) || is_static && expr.kind is .Super(_))
+}
+
 // Gen.visitSelect, visitIndexed, visitApply. The first operand of each
 // step is already on the stack when we unwind. Visit annotation sites
 // before their receivers and method arguments after them.
@@ -410,7 +416,7 @@ priv fn emit_chain(mut code: Code, mut pool: Pool, mut names: Names, trees: Tree
                     steps.push(current)
                     break
                 }
-                if expression(trees, id).kind is .Type(_) { steps.push(current); break }
+                if !receiver_value(expression(trees, id), member.flags & STATIC != 0) { steps.push(current); break }
                 id
             }
             .Index(id, _) | .Length(id) | .ErasedRead(id) => id
@@ -426,7 +432,7 @@ priv fn emit_chain(mut code: Code, mut pool: Pool, mut names: Names, trees: Tree
     while (try steps.pop()).ok() is .Some(id) {
         let expr = expression(trees, id)
         if expr.kind is .Invoke(.Some(target), member, _) | .Field(.Some(target), member) &&
-            member.flags & STATIC != 0 && !(expression(trees, target).kind is .Type(_)) {
+            member.flags & STATIC != 0 && receiver_value(expression(trees, target), true) {
             drop_value(mut code, expression(trees, target).ty)?
         }
         emit_step(mut code, mut pool, mut names, trees, id, expr)?
@@ -506,7 +512,7 @@ priv fn emit_step(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
 priv fn emit_receiver(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, target: Option<ExprId>, is_static: bool) fails { Limit, Abrupt } {
     if target is .Some(receiver) {
         let expr = expression(trees, receiver)
-        if expr.kind is .Type(_) { return }
+        if !receiver_value(expr, is_static) { return }
         emit_expr(mut code, mut pool, mut names, trees, receiver)?
         if is_static { drop_value(mut code, expr.ty)? }
     } else if !is_static { emit(mut code, 0x2a, 0, code.locals[0])? }

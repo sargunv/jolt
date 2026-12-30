@@ -300,7 +300,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let target = resolve_select_type(mut symbols, mut path, mut log, env, expr, ty)?
             let .Class(owner) = target.base else { return ERROR }
             if expr.kind is .QualifiedSuper(_) {
-                expr = super_site(mut symbols, mut path, mut log, env, expr.pos, .Some(owner), write)?
+                expr = super_site(mut symbols, mut path, mut log, mut env, expr.pos, .Some(owner), write)?
             } else {
                 if !resolve_self(mut log, symbols, expr.pos, env.owner, owner, env.is_static, "this") { return ERROR }
                 if write && owner == env.owner {
@@ -315,7 +315,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         .Super(qualifier) => {
             if expr.ty != ERROR { return expr.ty }
-            expr = super_site(mut symbols, mut path, mut log, env, expr.pos, qualifier, write)?
+            expr = super_site(mut symbols, mut path, mut log, mut env, expr.pos, qualifier, write)?
         }
         .This => {
             if env.early && !write { early_reference(mut log, expr.pos, "this") }
@@ -1037,7 +1037,6 @@ priv fn attr_apply(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
         let receiver = target
         if super_call {
             check_super_method(mut symbols, mut path, mut log, env.owner, method.id, expr.pos, Position { file: expr.pos.file, offset: open })?
-            if target is .Some(value) && expression(trees, value).kind is .Super(.None) { use_this(mut env) }
         }
         if target is .Some(value) && method.owner != owner && method.flags & STATIC == 0 {
             convert_reference(mut symbols, mut path, mut trees, value, Type { base: .Class(method.owner) })?
@@ -1822,7 +1821,8 @@ priv fn attr_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     check_deprecated(mut log, symbols, pos, .Some(env.owner), field.owner, field.deprecation, .Field(field.name))
     // TransTypes.visitSelect uses the declaring class for a compound
     // receiver. Its first bound need not provide the selected field.
-    let binary = if compound_bounds(symbols.types, site).is_some() { field.owner } else { owner }
+    let static_bridge = field.flags & STATIC != 0 && access is .Some(plan) && plan.special
+    let binary = if static_bridge || compound_bounds(symbols.types, site).is_some() { field.owner } else { owner }
     if binary != owner && field.flags & STATIC == 0 && receiver is .Some(value) {
         convert_reference(mut symbols, mut path, mut trees, value, Type { base: .Class(binary) })?
     }

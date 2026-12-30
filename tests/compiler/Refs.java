@@ -114,9 +114,13 @@ class Provided<T> {
     T value;
     T get() { return value; }
 }
-class Overridden extends Provided<String> implements DefaultText {
+class Inherited<T> extends Provided<T> {}
+class Overridden extends Inherited<String> implements DefaultText {
     Overridden() { value = "parent"; }
-    @Override String get() { return "override"; }
+    @Override String get() {
+        assert super.get().equals("parent");
+        return "override";
+    }
     @Override public String text() { return "override"; }
     Supplier<String> original() { return DefaultText.super::text; }
     class Calls {
@@ -135,10 +139,13 @@ class Counters {
     long wide = 5;
     static int shared = 7;
 }
-class CounterOwner extends Counters {
+class InheritedCounters extends Counters {}
+class CounterOwner extends InheritedCounters {
     int n = -1;
+    IntSupplier sum = () -> super.n + super.shared;
     class Worker {
         long update() {
+            assert sum.getAsInt() == 10;
             CounterOwner.super.wide <<= 2L;
             CounterOwner.super.n += CounterOwner.super.shared++;
             return CounterOwner.super.wide + CounterOwner.super.n + n;

@@ -22,7 +22,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Lower.java
+// OpenJDK 25.0.3: comp/Lower.java, jvm/Gen.java
 
 namespace jolt_compiler
 
@@ -118,7 +118,9 @@ priv fn method_invocation(mut symbols: Symbols, mut path: classpath.ClassPath, m
     let interface = symbols.classes.get_view(id.site) is .Some(class) && class.flags & INTERFACE != 0
     let object_method = symbols.names.text(declaring.name) == "java/lang/Object"
     let direct = receiver is .Some(value) && expression(trees, value).kind is .Super(_)
-    let owner = if !interface && (object_method || direct && declaring.flags & INTERFACE == 0) { declaring.name } else { id.site }
+    // Gen.binaryQualifier, JLS 13.1. A super invocation names the
+    // direct superclass even when an ancestor declares the method.
+    let owner = if !interface && object_method { declaring.name } else { id.site }
     let target = Member { owner, name: method.name, descriptor: method.descriptor, flags: method.flags, interface,
         synthetic_lookup: id.synthetic_lookup || interface && object_method }
     let declared = declaring.name
@@ -132,6 +134,9 @@ priv fn method_invocation(mut symbols: Symbols, mut path: classpath.ClassPath, m
     if access is .Some(scope) {
         let method = method_at(symbols.classes.values_view(), id)
         let shared = method.flags & STATIC != 0
+        // Lower.accessDef emits an unqualified identifier for a static
+        // member. Gen.visitIdent keeps its owner in a super accessor.
+        if direct && shared { target.owner = declared }
         let params: Vec<Type> = []
         if !shared { params.push(Type { base: .Class(scope) }) }
         for param in method.params { params.push(Type { base: param.base, rank: param.rank }) }
