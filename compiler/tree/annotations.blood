@@ -81,6 +81,7 @@ priv enum ElementValue {
 // Index zero denotes an empty modifier list. The values of annotations
 // and element defaults share an arena, including arrays and nested uses.
 priv struct Annotations {
+    priv locations: Map<Position, TypeLocations> = Map.new()
     priv deprecated: Map<u32, Deprecation> = Map.new()
     priv lists: Vec<Vec<u32>> = []
     priv entries: Vec<Annotation> = []
@@ -130,11 +131,20 @@ priv fn element_target(name: str) -> u16 {
 }
 
 @derive(Copy)
-priv enum TypeSite { Field, Return, Receiver, Parameter(u8), Local(u16, u16, u16) }
+priv enum TypeSite {
+    TypeParameter(bool, u8)
+    Bound(bool, u8, u8)
+    Supertype(u16)
+    Field
+    Return
+    Receiver
+    Parameter(u8)
+    Throws(u16)
+    Local(u16, u16, u16)
+}
 
-@derive(Copy)
 priv struct TypeAnnotation {
     priv id: u32
     priv site: TypeSite
-    priv rank: u8
+    priv path: Vec<u16> = []
 }

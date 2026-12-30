@@ -99,8 +99,7 @@ priv fn formal_signature(mut text: str, symbols: Symbols, params: Parameters) {
         if variable.bounds.is_empty() { text.push("Ljava/lang/Object;") }
         for j in 0..variable.bounds.len() {
             let bound = variable.bounds[j]
-            if j != 0 || (type_variable(symbols.types, bound).is_none() && bound.base is .Class(name) &&
-                symbols.classes.get_view(name) is .Some(class) && class.flags & INTERFACE != 0) {
+            if j != 0 || variable.interface_bound {
                 text.push(":")
             }
             type_signature(mut text, symbols.names, symbols.types, bound)

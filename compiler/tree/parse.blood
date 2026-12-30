@@ -220,6 +220,7 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
             let base = t.slots[i].child
             if base is .Node(_) {
                 let ty = p.ty(mut ctx, base)
+                type_locations(p, mut ctx, p.type_position(base), base)
                 decl.bases.push(Supertype { ty, pos: p.type_position(base), interface: interface || field == .Implements })
             }
         }
@@ -931,6 +932,7 @@ priv fn Parser.parameter(p: Parser, mut ctx: Context, param: jolt.Element, last:
         ctx.log.error(p.position(id), "use.of.underscore.not.allowed.non.variable", "unnamed parameters are only allowed in lambdas and catch clauses")
     }
     let ty = p.ty(mut ctx, t.child(param, .Type))
+    type_locations(p, mut ctx, p.position(id), t.child(param, .Type), param)
     if t.child(param, .Ellipsis) != .Empty {
         if !last { ctx.log.error(p.position(id), "varargs.must.be.last", "varargs parameter must be last") }
         if ty.rank == 255 { ctx.log.error(p.position(id), "limit.dimensions", "array type has too many dimensions") }
@@ -975,6 +977,7 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
             let qualifier = t.child(param, .Qualifier)
             let pos = p.position(t.child(param, if qualifier == .Empty { .ThisKeyword } else { .Dot }))
             let node = t.child(param, .Type)
+            type_locations(p, mut ctx, pos, node)
             let receiver = Receiver {
                 flags: p.modifiers(mut ctx.log, param)
                 pos
@@ -995,6 +998,7 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
     }
     if !constructor {
         let result = p.ty(mut ctx, result_node)
+        type_locations(p, mut ctx, method.pos, result_node, item)
         method.result = p.dimensions(mut ctx.log, result, item)
     }
     if element && t.child(item, .Default) != .Empty {
@@ -1010,6 +1014,7 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
     for i in a..b {
         let exception = t.slots[i].child
         if exception is .Node(_) {
+            type_locations(p, mut ctx, p.position(exception), exception)
             method.exceptions.push(Thrown { pos: p.position(exception), ty: p.ty(mut ctx, exception) })
         }
     }
@@ -1027,6 +1032,7 @@ priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut va
     let type_node = t.child(item, .Type)
     let inferred = t.kind(type_node) == .Identifier
     let ty = if inferred { ERROR } else { p.ty(mut ctx, type_node) }
+    if !inferred { type_locations(p, mut ctx, p.type_position(type_node), type_node) }
     let (start, end) = t.bounds(t.child(item, .Declarators))
     if inferred && end > start + 1 {
         ctx.log.error(p.position(type_node), "restricted.type.not.allowed.compound", "var is not allowed in a compound declaration", "var")
@@ -1035,6 +1041,7 @@ priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut va
         let var = t.slots[i].child
         if t.kind(var) != .VariableDeclarator { continue }
         let token = t.child(var, .Name)
+        if t.child(var, .Dimensions) != .Empty { type_locations(p, mut ctx, p.position(token), .Empty, var) }
         if t.kind(token) == .UnderscoreKw {
             let pos = p.position(token)
             if t.kind(item) != .LocalVariableDeclaration {
@@ -1348,6 +1355,7 @@ priv fn Parser.type_parameters(p: Parser, mut ctx: Context, item: jolt.Element) 
         let param = t.slots[i].child
         if t.kind(param) != .TypeParameter { continue }
         let id = t.child(param, .Name)
+        type_locations(p, mut ctx, p.position(id), param)
         let name = p.identifier(id, mut ctx.symbols.names)
         ctx.variables.push(ctx.symbols.types.variables.len().to_u32())
         ctx.symbols.types.variables.push(TypeVariable { name, pos: p.position(id), erasure: object })
@@ -1360,6 +1368,7 @@ priv fn Parser.type_parameters(p: Parser, mut ctx: Context, item: jolt.Element) 
         let index = start.to_u64() + i
         for part in parts {
             let ty = p.ty(mut ctx, part)
+            type_locations(p, mut ctx, p.type_position(part), part)
             ctx.symbols.types.variables[index].bounds.push(ty)
             ctx.symbols.types.variables[index].bound_offsets.push(p.type_position(part).offset)
         }
@@ -1395,8 +1404,10 @@ priv fn Parser.annotations(p: Parser, mut ctx: Context, item: jolt.Element) -> u
     let ids: Vec<u32> = []
     for i in a..b {
         let node = t.slots[i].child
-        if t.kind(node) == .Annotation { ids.push(p.annotation(mut ctx, node)) }
+        if t.kind(node) == .Annotation { ids.push(parse_annotation(p, mut ctx, node)) }
     }
+    let (start, end) = t.bounds(t.child(item, .ReturnAnnotations))
+    for i in start..end { ids.push(parse_annotation(p, mut ctx, t.slots[i].child)) }
     let tagged = t.kind(item) is .ClassDeclaration | .InterfaceDeclaration | .AnnotationInterfaceDeclaration |
         .EnumDeclaration | .RecordDeclaration | .FieldDeclaration | .EnumConstant | .MethodDeclaration |
         .ConstructorDeclaration | .CompactConstructorDeclaration | .AnnotationElementDeclaration
@@ -1408,7 +1419,7 @@ priv fn Parser.annotations(p: Parser, mut ctx: Context, item: jolt.Element) -> u
     index
 }
 
-priv fn Parser.annotation(p: Parser, mut ctx: Context, item: jolt.Element) -> u32 {
+priv fn parse_annotation(p: Parser, mut ctx: Context, item: jolt.Element) -> u32 {
     let t = p.tree
     let name = p.qualified_name(t.child(item, .Name), mut ctx.symbols.names)
     let entry = Annotation { pos: p.position(item), name_offset: .Some(p.position(t.child(item, .Name)).offset), name }
@@ -1430,7 +1441,7 @@ priv fn Parser.annotation_value(p: Parser, mut ctx: Context, element: jolt.Eleme
     let t = p.tree
     let item = t.child(element, .Value)
     let value: ElementValue = match t.kind(item) {
-        .Annotation => .Nested(p.annotation(mut ctx, item))
+        .Annotation => .Nested(parse_annotation(p, mut ctx, item))
         .AnnotationArrayInitializer => {
             let items: Vec<u32> = []
             let (a, b) = t.bounds(t.child(item, .Values))

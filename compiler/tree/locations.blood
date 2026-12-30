@@ -1,0 +1,162 @@
+// /*
+//  * Copyright (c) 2009, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2003, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: code/TypeAnnotations.java, code/TypeAnnotationPosition.java
+
+namespace jolt_compiler
+
+// JVMS 4.7.20.2. A path belongs to a use of a type, never to the
+// interned type. Store the two bytes of each step in class-file order.
+priv const ARRAY_STEP: u16 = 0
+priv const INNER_STEP: u16 = 0x100
+priv const WILDCARD_STEP: u16 = 0x200
+priv const ARGUMENT_STEP: u16 = 0x300
+
+priv struct LocatedList {
+    priv list: u32
+    priv path: Vec<u16>
+}
+
+priv struct TypeLocations {
+    priv rank: u64 = 0
+    priv uses: Vec<LocatedList> = []
+}
+
+priv fn locate_list(p: Parser, mut ctx: Context, mut loc: TypeLocations, path: [u16], annotations: jolt.Element) {
+    let (a, b) = p.tree.bounds(annotations)
+    if a == b { return }
+    let ids: Vec<u32> = []
+    for i in a..b {
+        let item = p.tree.slots[i].child
+        if p.tree.kind(item) == .Annotation { ids.push(parse_annotation(p, mut ctx, item)) }
+    }
+    if ids.is_empty() { return }
+    ctx.trees.annotations.lists.push(move ids)
+    loc.uses.push(LocatedList { list: ctx.trees.annotations.lists.len().to_u32(), path: path.to_vec() })
+}
+
+priv fn locate_dimensions(p: Parser, mut ctx: Context, mut loc: TypeLocations, mut path: Vec<u16>, item: jolt.Element) {
+    let t = p.tree
+    let (start, end) = t.bounds(t.child(item, .Dimensions))
+    for i in start..end {
+        locate_list(p, mut ctx, mut loc, path, t.child(t.slots[i].child, .Annotations))
+        path.push(ARRAY_STEP)
+    }
+}
+
+// TypeAnnotations.visitAnnotatedType. An argument's leading annotation
+// applies to the array element. A dimension has its own annotation list.
+priv fn locate(p: Parser, mut ctx: Context, mut loc: TypeLocations, mut path: Vec<u16>,
+    item: jolt.Element, prefix: jolt.Element = .Empty, ellipsis: jolt.Element = .Empty) {
+    let t = p.tree
+    let base = path.len()
+    let node = item
+    if t.kind(item) == .ArrayType {
+        locate_dimensions(p, mut ctx, mut loc, mut path, item)
+        node = t.child(item, .ElementType)
+    }
+    if ellipsis != .Empty {
+        locate_list(p, mut ctx, mut loc, path, ellipsis)
+        path.push(ARRAY_STEP)
+    }
+    if prefix != .Empty { locate_list(p, mut ctx, mut loc, path, prefix) }
+    match t.kind(node) {
+        .WildcardType => {
+            let bound = t.child(node, .Bound)
+            if bound != .Empty {
+                path.push(WILDCARD_STEP)
+                locate(p, mut ctx, mut loc, mut path, bound)
+            }
+        }
+        .PrimitiveType | .TypeParameter => locate_list(p, mut ctx, mut loc, path, t.child(node, .Annotations))
+        .ClassType => {
+            let (start, end) = t.bounds(t.child(node, .Segments))
+            for i in start..end {
+                let segment = t.slots[i].child
+                if t.kind(segment) != .ClassTypeSegmentNode { continue }
+                if i != start { path.push(INNER_STEP) }
+                locate_list(p, mut ctx, mut loc, path, t.child(segment, .Annotations))
+                let name = t.child(segment, .Name)
+                let (a, b) = t.bounds(t.child(name, .RemainingSegments))
+                for j in a..b {
+                    let part = t.slots[j].child
+                    if t.kind(part) == .QualifiedNameSegmentNode {
+                        locate_list(p, mut ctx, mut loc, path, t.child(part, .Annotations))
+                    }
+                }
+                let list = t.child(segment, .TypeArguments)
+                let (first, limit) = t.bounds(t.child(list, .Arguments))
+                for j in first..limit {
+                    let arg = t.slots[j].child
+                    if t.kind(arg) != .TypeArgument { continue }
+                    let n = path.len()
+                    path.push(ARGUMENT_STEP | ((j - first) / 2).to_u16())
+                    locate(p, mut ctx, mut loc, mut path, t.child(arg, .Type), t.child(arg, .Annotations))
+                    path.truncate(n)
+                }
+            }
+        }
+        _ => {}
+    }
+    path.truncate(base)
+}
+
+priv fn type_locations(p: Parser, mut ctx: Context, pos: Position, item: jolt.Element, suffix: jolt.Element = .Empty) {
+    let loc = TypeLocations {}
+    let path: Vec<u16> = []
+    let t = p.tree
+    let ellipsis = jolt.Element.Empty
+    if suffix != .Empty {
+        locate_dimensions(p, mut ctx, mut loc, mut path, suffix)
+        if t.child(suffix, .Ellipsis) != .Empty { ellipsis = t.child(suffix, .VarargsAnnotations) }
+    }
+    let (a, b) = t.bounds(t.child(item, .Dimensions))
+    loc.rank = path.len() + (b - a) + (if ellipsis == .Empty { 0 } else { 1 })
+    locate(p, mut ctx, mut loc, mut path, item, .Empty, ellipsis)
+    if !loc.uses.is_empty() { ctx.trees.annotations.locations.insert(pos, move loc) }
+}

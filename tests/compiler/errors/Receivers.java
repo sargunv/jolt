@@ -12,3 +12,10 @@ class Receivers<T> {
     void check(Nested Receivers.this) {}
   }
 }
+
+@Target(ElementType.TYPE_USE)
+@interface Dimension {}
+
+class Duplicates {
+  int @Dimension @Dimension [] values;
+}

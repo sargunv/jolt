@@ -73,6 +73,7 @@ priv struct Parameters {
 }
 
 priv struct TypeVariable {
+    priv interface_bound: bool = false
     priv throws: bool = false
     priv name: Name
     priv pos: Position
@@ -169,6 +170,10 @@ priv fn resolve_parameters(mut symbols: Symbols, mut path: classpath.ClassPath, 
             let ty = resolve_type(mut symbols, mut path, mut log, owner, package, bound, Position { file: pos.file, offset }, .Some(declaration))?
             symbols.types.variables[i].bounds[j] = ty
             if j == 0 && ty.base is .Class(name) { symbols.types.variables[i].erasure = name }
+            if j == 0 && type_variable(symbols.types, ty).is_none() && ty.base is .Class(name) &&
+                symbols.classes.get_view(name) is .Some(class) && class.flags & INTERFACE != 0 {
+                symbols.types.variables[i].interface_bound = true
+            }
         }
     }
     // The first bound can name a later variable. Follow only variable

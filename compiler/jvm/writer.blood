@@ -51,6 +51,7 @@ priv struct MethodInfo {
 }
 
 priv struct ClassInfo {
+    priv type_annotations: Vec<TypeAnnotation> = []
     priv permitted: Vec<Name> = []
     priv components: Option<u64> = .None
     priv annotations: u32 = 0
@@ -143,7 +144,8 @@ priv fn Writer.members(mut w: Writer, mut names: Names, info: ClassInfo, annotat
         }
         count += w.deprecated(mut names, annotations, field.annotations)?
         w.signature(mut names, field.signature)?
-        count += w.annotations(mut names, annotations, field.annotations, ON_FIELD)?
+        let target = if field.flags & ENUM == 0 { ON_FIELD } else { ON_FIELD | ON_TYPE_USE }
+        count += w.annotations(mut names, annotations, field.annotations, target)?
         count += w.type_annotations(mut names, annotations, field.type_annotations)?
         w.body.put_u16_be(count_at, count)
     }
@@ -224,6 +226,7 @@ priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: N
     w.finish(at)
     count += w.deprecated(mut names, annotations, info.annotations)?
     count += w.annotations(mut names, annotations, info.annotations, ON_TYPE | ON_ANNOTATION | ON_TYPE_USE)?
+    count += w.type_annotations(mut names, annotations, info.type_annotations)?
     let bootstrap = !w.pool.bootstraps.is_empty()
     if nests.inner.lookup(info.name) is .Some(inner) && inner.local {
         let at = w.attribute(mut names, "EnclosingMethod")?
@@ -595,6 +598,16 @@ priv fn Writer.type_annotations(mut w: Writer, mut names: Names, store: Annotati
             if entry.retention != retention { continue }
             if n == std.u16.MAX { fail .Members }
             match item.site {
+                .TypeParameter(method, index) => {
+                    w.body.push_byte(if method { 0x01 } else { 0x00 })
+                    w.body.push_byte(index)
+                }
+                .Supertype(index) => { w.body.push_byte(0x10); w.body.push_u16_be(index) }
+                .Bound(method, index, bound) => {
+                    w.body.push_byte(if method { 0x12 } else { 0x11 })
+                    w.body.push_byte(index)
+                    w.body.push_byte(bound)
+                }
                 .Field => w.body.push_byte(0x13)
                 .Return => w.body.push_byte(0x14)
                 .Receiver => w.body.push_byte(0x15)
@@ -606,9 +619,11 @@ priv fn Writer.type_annotations(mut w: Writer, mut names: Names, store: Annotati
                     w.body.push_u16_be(slot)
                 }
                 .Parameter(index) => { w.body.push_byte(0x16); w.body.push_byte(index) }
+                .Throws(index) => { w.body.push_byte(0x17); w.body.push_u16_be(index) }
             }
-            w.body.push_byte(item.rank)
-            for _ in 0..item.rank { w.body.push_u16_be(0) }
+            if item.path.len() > 255 { fail .Members }
+            w.body.push_byte(item.path.len().to_u8())
+            for step in item.path { w.body.push_u16_be(step) }
             w.annotation(mut names, store, entry)?
             n += 1
         }

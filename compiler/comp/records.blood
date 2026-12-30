@@ -128,7 +128,8 @@ priv fn enter_record(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostic
         let expr = component_expr(mut trees, field, pos)
         let body = finish_block(mut trees, [Statement { pos, kind: .Return(.Some(expr)) }], pos, pos)
         let annotations = decl.fields[i].variable.annotations
-        let method = MethodDecl { role: .Accessor, pos, annotations, name, flags: PUBLIC, result: field.ty, body: .Some(body) }
+        let method = MethodDecl { role: .Accessor, pos, annotations, name, flags: PUBLIC, result: field.ty,
+            result_offset: decl.fields[i].variable.pos.offset, body: .Some(body) }
         generated_method(mut symbols, mut decl, mut methods, move method, [])
     }
 }

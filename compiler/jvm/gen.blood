@@ -545,11 +545,12 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
             if var.init is .Some(init) {
                 emit_expr(mut code, mut pool, mut names, trees, init)?
                 local_access(mut code, ty, slot, true)?
-                if var.variable.annotations != 0 {
+                if var.variable.annotations != 0 || !trees.annotations.locations.is_empty() {
                     if code.instructions.len() > 65535 { fail .Code }
                     let first = code.type_annotations.len()
                     let site = TypeSite.Local(code.instructions.len().to_u16(), 0, slot)
                     collect_type_annotations(mut code.type_annotations, trees.annotations, var.variable.annotations, site, ty.rank)
+                    variable_locations(mut code.type_annotations, trees.annotations, var.variable, site)
                     for i in first..code.type_annotations.len() { code.annotated_locals.push(i) }
                 }
                 code.locals[slot.to_u64()] = ty
@@ -674,6 +675,14 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
     if flags & INTERFACE == 0 { info.flags |= SUPER }
     if decl.flags & PROTECTED != 0 { info.flags |= PUBLIC }
     for interface in class.interfaces { info.interfaces.push(interface) }
+    if !trees.annotations.locations.is_empty() {
+        let index = 0u16
+        for base in decl.bases {
+            collect_locations(mut info.type_annotations, trees.annotations, base.pos, .Supertype(if base.interface { index } else { std.u16.MAX }))
+            if base.interface { index += 1 }
+        }
+        parameter_locations(mut info.type_annotations, trees.annotations, types, decl.type_params, false)
+    }
     for name in class.permitted.items_view() { info.permitted.push(name) }
     for i in 0..class.fields.len() {
         let field = class.fields[i]
@@ -688,7 +697,10 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
         } else { .None }
         let item = FieldInfo { annotations: decl.fields[i].variable.annotations, signature, name: field.name, flags: field.flags,
             descriptor: field.descriptor, value: field.constant }
-        collect_type_annotations(mut item.type_annotations, trees.annotations, item.annotations, .Field, field.ty.rank)
+        if field.flags & ENUM == 0 {
+            variable_locations(mut item.type_annotations, trees.annotations, decl.fields[i].variable, .Field)
+            collect_type_annotations(mut item.type_annotations, trees.annotations, item.annotations, .Field, field.ty.rank)
+        }
         info.fields.push(move item)
     }
     // Lower prepends each pruned tree. Visit the list after field
@@ -712,6 +724,19 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
         let declaration = decl.methods[i]
         item.annotations = declaration.annotations
         item.default_value = declaration.default_value
+        // MemberEnter.signature attaches the return type, bounds and
+        // throws before TypeAnnotations separates the modifiers and
+        // copies parameter type annotations to the method.
+        if !trees.annotations.locations.is_empty() {
+            let result_pos = if declaration.role == .Accessor {
+                Position { file: declaration.pos.file, offset: declaration.result_offset }
+            } else { declaration.pos }
+            collect_locations(mut item.type_annotations, trees.annotations, result_pos, .Return)
+            parameter_locations(mut item.type_annotations, trees.annotations, types, declaration.type_params, true)
+            for j in 0..declaration.exceptions.len() {
+                collect_locations(mut item.type_annotations, trees.annotations, declaration.exceptions[j].pos, .Throws(j.to_u16()))
+            }
+        }
         collect_type_annotations(mut item.type_annotations, trees.annotations, item.annotations, .Return, declaration.result.rank)
         if declaration.receiver is .Some(receiver) {
             collect_type_annotations(mut item.type_annotations, trees.annotations, receiver.annotations, .Receiver, 0)
@@ -722,6 +747,14 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
                 let param = declaration.params[j]
                 item.parameter_annotations.push(param.annotations)
                 collect_type_annotations(mut item.type_annotations, trees.annotations, param.annotations, .Parameter(j.to_u8()), param.ty.rank)
+            }
+        }
+        if !trees.annotations.locations.is_empty() {
+            if declaration.receiver is .Some(receiver) {
+                collect_locations(mut item.type_annotations, trees.annotations, receiver.pos, .Receiver)
+            }
+            for j in 0..declaration.params.len() {
+                collect_locations(mut item.type_annotations, trees.annotations, declaration.params[j].pos, .Parameter(j.to_u8()))
             }
         }
         let ctor = names.text(method.name) == "<init>"
@@ -987,7 +1020,39 @@ priv fn collect_type_annotations(mut annotations: Vec<TypeAnnotation>, store: An
     if list == 0 { return }
     for id in store.lists[list.to_u64() - 1] {
         if store.entries[id.to_u64()].targets & ON_TYPE_USE != 0 {
-            annotations.push(TypeAnnotation { id, site, rank })
+            annotations.push(TypeAnnotation { id, site, path: Vec.filled<u16>(rank.to_u64(), ARRAY_STEP) })
+        }
+    }
+}
+
+priv fn variable_locations(mut annotations: Vec<TypeAnnotation>, store: Annotations, variable: Parameter, site: TypeSite) {
+    if store.locations.is_empty() { return }
+    collect_locations(mut annotations, store, variable.pos, site)
+    let pos = Position { file: variable.pos.file, offset: variable.type_offset }
+    if pos != variable.pos { collect_locations(mut annotations, store, pos, site, variable.ty.rank) }
+}
+
+priv fn parameter_locations(mut annotations: Vec<TypeAnnotation>, store: Annotations, types: Types, params: Parameters, method: bool) {
+    for i in params.start..params.end {
+        let variable = types.variables[i.to_u64()]
+        let index = (i - params.start).to_u8()
+        collect_locations(mut annotations, store, variable.pos, .TypeParameter(method, index))
+        for j in 0..variable.bound_offsets.len() {
+            let pos = Position { file: variable.pos.file, offset: variable.bound_offsets[j] }
+            let bound = if variable.interface_bound { j + 1 } else { j }
+            collect_locations(mut annotations, store, pos, .Bound(method, index, bound.to_u8()))
+        }
+    }
+}
+
+priv fn collect_locations(mut annotations: Vec<TypeAnnotation>, store: Annotations, pos: Position, site: TypeSite, rank: u8 = 0) {
+    let .Some(loc) = store.locations.get_view(pos) else { return }
+    let extra = rank.to_u64() - std.num.min(rank.to_u64(), loc.rank)
+    for item in loc.uses {
+        for id in store.lists[item.list.to_u64() - 1] {
+            let path = Vec.filled<u16>(extra, ARRAY_STEP)
+            for step in item.path { path.push(step) }
+            annotations.push(TypeAnnotation { id, site, path: move path })
         }
     }
 }

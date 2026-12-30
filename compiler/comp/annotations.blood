@@ -131,7 +131,43 @@ priv fn enter_annotations(mut ctx: Context, mut path: classpath.ClassPath) needs
         }
     }
     for decl in ctx.classes {
+        if ctx.trees.annotations.locations.is_empty() { break }
+        let env = Env { declarations: ctx.classes, owner: decl.binary, package: decl.package, is_static: true, result: VOID }
+        let sites: Vec<(Position, u16)> = []
+        for base in decl.bases { sites.push((base.pos, ON_TYPE_USE)) }
+        parameter_sites(ctx.symbols.types, decl.type_params, mut sites)
+        for def in decl.definitions {
+            match def {
+                .Field(i) => {
+                    let field = decl.fields[i].variable
+                    sites.push((field.pos, ON_TYPE_USE))
+                    sites.push((Position { file: field.pos.file, offset: field.type_offset }, ON_TYPE_USE))
+                }
+                .Method(i) => {
+                    let method = decl.methods[i]
+                    sites.push((method.pos, ON_TYPE_USE))
+                    parameter_sites(ctx.symbols.types, method.type_params, mut sites)
+                    for thrown in method.exceptions { sites.push((thrown.pos, ON_TYPE_USE)) }
+                    if method.receiver is .Some(receiver) { sites.push((receiver.pos, ON_TYPE_USE)) }
+                    for param in method.params { sites.push((param.pos, ON_TYPE_USE)) }
+                }
+                .Initializer(_, _) | .Member(_) => {}
+            }
+        }
+        for (pos, target) in sites {
+            check_locations(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut env, pos, target)?
+        }
+    }
+    for decl in ctx.classes {
         check_declaration_targets(mut ctx.log, ctx.symbols, ctx.trees.annotations, decl)
+    }
+}
+
+priv fn parameter_sites(types: Types, params: Parameters, mut sites: Vec<(Position, u16)>) {
+    for index in params.start..params.end {
+        let variable = types.variables[index.to_u64()]
+        sites.push((variable.pos, ON_TYPE_PARAMETER | ON_TYPE_USE))
+        for offset in variable.bound_offsets { sites.push((Position { file: variable.pos.file, offset }, ON_TYPE_USE)) }
     }
 }
 
@@ -150,8 +186,25 @@ priv fn resolve_annotation(mut symbols: Symbols, mut path: classpath.ClassPath, 
 // declarators of the same type share a single modifier list.
 priv fn check_local_annotations(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, variable: Parameter)
     needs { std.sys.Fs } fails { classpath.Error } {
-    let list = variable.annotations
-    if list == 0 { return }
+    let allowed = if variable.inferred { ON_LOCAL } else { ON_LOCAL | ON_TYPE_USE }
+    attribute_annotations(mut symbols, mut path, mut trees, mut log, mut env, variable.annotations, allowed)?
+    if trees.annotations.locations.is_empty() { return }
+    check_locations(mut symbols, mut path, mut trees, mut log, mut env, variable.pos)?
+    check_locations(mut symbols, mut path, mut trees, mut log, mut env, Position { file: variable.pos.file, offset: variable.type_offset })?
+}
+
+priv fn check_locations(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env,
+    pos: Position, allowed: u16 = ON_TYPE_USE) needs { std.sys.Fs } fails { classpath.Error } {
+    let .Some(index) = trees.annotations.locations.index_of_opt(pos) else { return }
+    for i in 0..trees.annotations.locations.values_view()[index].uses.len() {
+        let list = trees.annotations.locations.values_view()[index].uses[i].list
+        attribute_annotations(mut symbols, mut path, mut trees, mut log, mut env, list, allowed)?
+    }
+}
+
+priv fn attribute_annotations(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env,
+    list: u32, allowed: u16) needs { std.sys.Fs } fails { classpath.Error } {
+    if list == 0 || trees.annotations.lists[list.to_u64() - 1].is_empty() { return }
     let index = list.to_u64() - 1
     if trees.annotations.entries[trees.annotations.lists[index][0].to_u64()].name_offset.is_none() { return }
     check_annotations(mut symbols, mut path, mut trees, mut log, mut env, list)?
@@ -163,7 +216,7 @@ priv fn check_local_annotations(mut symbols: Symbols, mut path: classpath.ClassP
             trees.annotations.entries[id.to_u64()].targets = class.targets
         }
     }
-    check_targets(mut log, symbols, trees.annotations, list, if variable.inferred { ON_LOCAL } else { ON_LOCAL | ON_TYPE_USE })
+    check_targets(mut log, symbols, trees.annotations, list, allowed, allowed == ON_TYPE_USE)
 }
 
 priv fn check_annotations(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
