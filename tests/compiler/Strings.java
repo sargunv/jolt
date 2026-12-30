@@ -1,5 +1,14 @@
 class Strings {
   static final String LABEL = "value=" + 42;
+  static final String SCALES = "" + 1e-4 + 1e-3 + 1e6 + 1e7 + -0.0F;
+  static final String TINY = "" + 0x7p-149F + 0x1p-1073 + Float.MIN_VALUE;
+  static final String BLOCK =
+      """
+        alpha\s
+          beta\
+        gamma
+      \t\141
+      """;
 
   static String show(Object object, int x) {
     return object + " " + x + " -> " + (x + x);
