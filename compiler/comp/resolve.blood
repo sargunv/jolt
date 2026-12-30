@@ -262,7 +262,7 @@ priv fn parameter_type(method: MethodType, i: u64, expanded: bool) -> Type {
 }
 
 @derive(Copy)
-priv enum ArgumentKind { Standalone, Lambda(u64), Partial(Parameters), Poly(Parameters, Type) }
+priv enum ArgumentKind { Standalone, Conditional(ExprId), Lambda(u64), Partial(Parameters), Poly(Parameters, Type) }
 
 priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, functions: [FunctionArgument], caller: Name, entry: Candidate, actual: [Type], phase: Phase, kinds: [ArgumentKind], call: CallSite) -> Applicability
     needs { std.sys.Fs } fails { classpath.Error } {
@@ -284,6 +284,16 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: T
             if !functions.is_empty() {
                 let params = method_at(symbols.classes.values_view(), id).type_params
                 if !function_applicable(mut symbols, mut path, trees, functions[i], sam, params)? { return .LambdaArity }
+            }
+            continue
+        }
+        if !kinds.is_empty() && kinds[i] is .Conditional(arg) &&
+            expression(trees, arg).kind is .Conditional(_, yes, no, _, _) {
+            for arm in [yes, no] {
+                let ty = expression(trees, arm).ty
+                if convertible(mut symbols, mut path, ty, formal)? { continue }
+                if phase != .Strict && boxing_conversion(mut symbols, mut path, ty, formal)? { continue }
+                return .Mismatch(ty, formal)
             }
             continue
         }
@@ -521,9 +531,9 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let polymorphic = !functional && signature_polymorphic(symbols, chosen)
     if !polymorphic {
         check_invocation_lint(mut log, mut symbols, mut path, trees, candidates[winner], args, actual, expanded, pos)?
-        check_arguments(mut symbols, mut path, mut trees, mut log, mut env, args, actual, candidates[winner],
-            pos, open, expanded, call, recovery)?
     }
+    check_arguments(mut symbols, mut path, mut trees, mut log, mut env, args, actual, kinds, candidates[winner],
+        pos, open, expanded, call, recovery, polymorphic)?
     check_method_use(mut log, symbols, pos, caller, chosen)
     let method = method_at(symbols.classes.values_view(), chosen)
     let .Some(site) = symbols.classes.get_view(chosen.site) else { return .None }

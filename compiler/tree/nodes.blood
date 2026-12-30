@@ -244,6 +244,9 @@ priv enum ExprKind {
 
 @derive(Copy)
 priv struct Expr {
+    // Attr.isBooleanOrNumeric uses the member return type before
+    // invocation inference. A type variable is never a boxed primitive.
+    priv variable_result: bool = false
     priv kind: ExprKind
     priv start: u32 = std.u32.MAX
     priv pos: Position

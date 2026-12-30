@@ -424,11 +424,26 @@ priv fn type_parameter_list(symbols: Symbols, params: Parameters) -> str {
 }
 
 priv fn check_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut env: Env, args: Arguments, actual: [Type], candidate: Candidate, pos: Position, open: Option<u32>,
-    expanded: bool, call: CallSite, recovery: bool) needs { std.sys.Fs } fails { classpath.Error } {
+    mut env: Env, args: Arguments, actual: [Type], kinds: [ArgumentKind], candidate: Candidate, pos: Position, open: Option<u32>,
+    expanded: bool, call: CallSite, recovery: bool, polymorphic: bool) needs { std.sys.Fs } fails { classpath.Error } {
     for i in 0..actual.len() {
         let arg = trees.arguments[args.start.to_u64() + i]
-        let formal = parameter_type(candidate.ty, i, expanded)
+        let formal = if polymorphic { actual[i] } else { parameter_type(candidate.ty, i, expanded) }
+        if !kinds.is_empty() && kinds[i] is .Conditional(_) {
+            let expr = expression(trees, arg)
+            let .Conditional(cond, yes, no, parens, _) = expr.kind else { continue }
+            for arm in [yes, no] {
+                assign_result(mut trees, mut log, mut symbols, mut path, mut env, arm, formal, .Conditional)?
+            }
+            let join = if reference(formal) {
+                reference_join(mut symbols, mut path, operand_type(trees, yes), operand_type(trees, no))?
+            } else { ERROR }
+            expr.ty = formal
+            expr.kind = .Conditional(cond, yes, no, parens, join)
+            trees.expressions[arg.index.to_u64()] = expr
+            continue
+        }
+        if polymorphic { continue }
         if actual[i] != ERROR {
             if recovery { continue }
             if reference(actual[i]) && reference(formal) { convert_reference(mut symbols, mut path, mut trees, arg, formal)? }

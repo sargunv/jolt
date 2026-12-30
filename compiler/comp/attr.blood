@@ -280,10 +280,25 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             env.discarded = discarded
             if truth.is_some() { record_pruned(mut symbols, trees, env, cond) }
             if a == ERROR || b == ERROR { return ERROR }
+            // JLS 15.25. A reference conditional takes its target
+            // from the assignment or the selected overload. Preserve
+            // both arms until that overload is known.
+            let x = unboxed(symbols.names, a)
+            let y = unboxed(symbols.names, b)
+            expr.variable_result = expression(trees, yes).variable_result || expression(trees, no).variable_result ||
+                type_variable(symbols.types, a).is_some() || type_variable(symbols.types, b).is_some()
+            let standalone = expected == ERROR && usage != .Argument
+            let primitive = (standalone || !expr.variable_result) && ((numeric(x) && numeric(y)) || (x == BOOLEAN && y == BOOLEAN))
+            if usage == .Argument && !primitive && a != b {
+                let left = if reference(a) { a } else { wrapper(mut symbols.names, a) }
+                let right = if reference(b) { b } else { wrapper(mut symbols.names, b) }
+                expr.ty = reference_join(mut symbols, mut path, left, right)?
+                trees.partial_calls.insert(id, .Conditional(id))
+                trees.expressions[id.index.to_u64()] = expr
+                return expr.ty
+            }
             if a != b || reference(a) && reference(expected) && a != expected {
-                let x = unboxed(symbols.names, a)
-                let y = unboxed(symbols.names, b)
-                if a != b && ((numeric(x) && numeric(y)) || (x == BOOLEAN && y == BOOLEAN)) {
+                if a != b && primitive {
                     a = unbox(mut trees, mut symbols.names, yes)
                     b = unbox(mut trees, mut symbols.names, no)
                 } else if !reference(expected) && reference(a) != reference(b) {
@@ -772,8 +787,13 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     if args.start == args.end && symbols.names.text(name) == "getClass" && symbols.names.text(declaring.name) == "java/lang/Object" {
                         result = get_class_result(mut symbols.types, site, declaring.name, result)
                     }
+                    let declaration = declaring.methods[method.id.index]
+                    if type_variable(symbols.types, declaration.result) is .Some(index) {
+                        let params = declaration.type_params
+                        expr.variable_result = index >= params.start && index < params.end
+                    }
                     if usage == .Argument && implicit && result.form != 0 {
-                        let params = declaring.methods[method.id.index].type_params
+                        let params = declaration.type_params
                         if params.start != params.end {
                             let open: Vec<u32> = []
                             free_variables(symbols.types, params, result, mut open)
