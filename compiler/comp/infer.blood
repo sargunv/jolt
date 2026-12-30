@@ -480,7 +480,7 @@ priv fn constrain_inputs(mut context: InferenceContext, mut symbols: Symbols, mu
         let formal = invocation_parameter(params, i, expanded)
         if formal.form == 0 { continue }
         if actual[i] == ERROR && !functions.is_empty() {
-            constrain_references(mut context, mut symbols, mut path, formal, functions[i])?
+            constrain_function(mut context, mut symbols, mut path, formal, functions[i])?
         }
         if kinds.is_empty() { constrain_argument(mut context, mut symbols, mut path, formal, actual[i])? }
         else { constrain_value(mut context, mut symbols, mut path, formal, actual[i], kinds[i])? }
@@ -493,11 +493,18 @@ priv fn constrain_inputs(mut context: InferenceContext, mut symbols: Symbols, mu
     .Applicable
 }
 
-// Exact method references contribute constraints even when they occur
-// in different branches of a single argument (JLS 18.2.1).
-priv fn constrain_references(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath,
+// Infer.instantiateFunctionalInterface. First infer the ground target
+// from explicit parameter types. Its compatibility with the wildcard
+// target then constrains the enclosing invocation (JLS 18.5.3).
+priv fn constrain_function(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath,
     formal: Type, info: FunctionArgument) needs { std.sys.Fs } fails { classpath.Error } {
-    for branch in info.branches { constrain_references(mut context, mut symbols, mut path, formal, branch)? }
+    for branch in info.branches { constrain_function(mut context, mut symbols, mut path, formal, branch)? }
+    if info.reference is .None && !info.inputs.is_empty() && wildcard_target(symbols.types, formal) {
+        if function_descriptor(mut symbols, mut path, formal, info.inputs, true)? is .Found(sam) {
+            constrain_argument(mut context, mut symbols, mut path, formal, sam.target)?
+        }
+        return
+    }
     if !exact_method(info) { return }
     if info.reference is .Exact(id, false) && method_at(symbols.classes.values_view(), id).flags & STATIC != 0 { return }
     let .Found(sam) = function_descriptor(mut symbols, mut path, formal)? else { return }

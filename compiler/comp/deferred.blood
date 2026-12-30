@@ -156,24 +156,25 @@ priv fn free_variables(types: Types, params: Parameters, ty: Type, mut found: Ve
 
 // DeferredAttr.CheckStuckPolicy descends into result expressions only.
 // Siblings can depend on different variables of the same descriptor.
-priv fn collect_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, env: Env,
+priv fn collect_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees,
     arg: ExprId, kind: ArgumentKind, formal: Type, params: Parameters, mut context: InferenceContext,
     info: FunctionArgument, mut pending: Vec<Deferred>) needs { std.sys.Fs } fails { classpath.Error } {
     if kind is .Branches(arms) {
         for i in 0..arms.len() {
             if arms[i].ty != ERROR { continue }
-            collect_deferred(mut symbols, mut path, trees, env, arms[i].id, arms[i].kind, formal, params, mut context, info.branches[i], mut pending)?
+            collect_deferred(mut symbols, mut path, trees, arms[i].id, arms[i].kind, formal, params, mut context, info.branches[i], mut pending)?
         }
     } else if deferred(expression(trees, arg).kind) &&
-        deferred_constraints(mut symbols, mut path, trees, env, arg, formal, params, mut context, info)? is .Some(item) {
+        deferred_constraints(mut symbols, mut path, trees, arg, formal, params, mut context, info)? is .Some(item) {
         pending.push(move item)
     }
 }
 
-priv fn deferred_constraints(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, env: Env,
+priv fn deferred_constraints(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees,
     arg: ExprId, formal: Type, params: Parameters, mut context: InferenceContext, info: FunctionArgument) -> Option<Deferred>
     needs { std.sys.Fs } fails { classpath.Error } {
-    let .Found(sam) = function_descriptor(mut symbols, mut path, formal)? else { return .None }
+    let explicit: [Type] = if info.reference is .None { info.inputs.view_of() } else { [] }
+    let .Found(sam) = function_descriptor(mut symbols, mut path, formal, explicit, true)? else { return .None }
     let function = sam.ty
     let item = Deferred { arg, formal: function.result, variables: params }
     free_variables(symbols.types, params, function.result, mut item.outputs)
@@ -190,10 +191,8 @@ priv fn deferred_constraints(mut symbols: Symbols, mut path: classpath.ClassPath
                 let param = lambda.params[i]
                 if param.inferred {
                     free_variables(symbols.types, params, function.params[i], mut item.inputs)
-                } else {
-                    let log = Diagnostics {}
-                    let ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, param.ty, param.pos)?
-                    constrain_argument(mut context, mut symbols, mut path, function.params[i], ty, .Equal)?
+                } else if i < explicit.len() {
+                    constrain_argument(mut context, mut symbols, mut path, function.params[i], explicit[i], .Equal)?
                 }
             }
         }
@@ -377,11 +376,11 @@ priv fn nested_call(trees: Trees, arg: ExprId, kind: ArgumentKind) -> bool {
 // DeferredAttrNode.process. An argument whose result variables were
 // adopted by this invocation shares its inference context. Collect
 // the dependent bodies once, in argument order, before solving inputs.
-priv fn propagate_calls(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, env: Env, arg: ExprId,
+priv fn propagate_calls(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, arg: ExprId,
     kind: ArgumentKind, mut context: InferenceContext, mut pending: Vec<Deferred>, mut adopted: Vec<ExprId>)
     needs { std.sys.Fs } fails { classpath.Error } {
     if kind is .Branches(arms) {
-        for arm in arms { propagate_calls(mut symbols, mut path, trees, env, arm.id, arm.kind, mut context, mut pending, mut adopted)? }
+        for arm in arms { propagate_calls(mut symbols, mut path, trees, arm.id, arm.kind, mut context, mut pending, mut adopted)? }
         return
     }
     let .Poly(inner) = kind else { return }
@@ -391,11 +390,11 @@ priv fn propagate_calls(mut symbols: Symbols, mut path: classpath.ClassPath, tre
     let entry = saved.chosen
     for i in 0..saved.kinds.len() {
         let id = trees.arguments[saved.args.start.to_u64() + i]
-        propagate_calls(mut symbols, mut path, trees, env, id, saved.kinds[i], mut context, mut pending, mut adopted)?
+        propagate_calls(mut symbols, mut path, trees, id, saved.kinds[i], mut context, mut pending, mut adopted)?
         if saved.actual[i] != ERROR { continue }
         let formal = signature_parameter(entry, i, saved.array.is_some())
         let start = pending.len()
-        collect_deferred(mut symbols, mut path, trees, env, id, saved.kinds[i], formal, entry.variables,
+        collect_deferred(mut symbols, mut path, trees, id, saved.kinds[i], formal, entry.variables,
             mut context, saved.call.functions[i], mut pending)?
         for j in start..pending.len() { pending[j].origin = .Some(arg) }
     }
@@ -423,11 +422,11 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     for i in 0..kinds.len() {
         let arg = trees.arguments[args.start.to_u64() + i]
         if !trees.deferred_calls.is_empty() {
-            propagate_calls(mut symbols, mut path, trees, env, arg, kinds[i], mut context, mut pending, mut adopted)?
+            propagate_calls(mut symbols, mut path, trees, arg, kinds[i], mut context, mut pending, mut adopted)?
         }
         if actual[i] != ERROR { continue }
         let formal = invocation_parameter(open.params, i, expanded)
-        collect_deferred(mut symbols, mut path, trees, env, arg, kinds[i], formal, params, mut context, call.functions[i], mut pending)?
+        collect_deferred(mut symbols, mut path, trees, arg, kinds[i], formal, params, mut context, call.functions[i], mut pending)?
     }
     // The provisional solution gives a target to nested returns. It
     // must not fix inputs before all ready bodies have contributed.
@@ -480,7 +479,7 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
                     let value = expression(trees, id).ty
                     if trees.partial_calls.get_view(id) is .Some(kind) {
                         constrain_value(mut context, mut symbols, mut path, item.formal, value, kind)?
-                        propagate_calls(mut symbols, mut path, trees, env, id, kind, mut context, mut next, mut adopted)?
+                        propagate_calls(mut symbols, mut path, trees, id, kind, mut context, mut next, mut adopted)?
                     } else {
                         let ty = substitute(mut symbols.types, bindings, value)
                         constrain_argument(mut context, mut symbols, mut path, item.formal, ty)?

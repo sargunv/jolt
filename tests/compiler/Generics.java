@@ -30,6 +30,14 @@ class Integers extends Generics<Integer> {
 }
 
 class Inferred {
+  static <V, R> R map(java.util.Collection<V> source, java.util.function.Function<? super V, R> fn) {
+    return fn.apply(source.iterator().next());
+  }
+
+  static <V, R> R map(List<V> source, java.util.function.Function<? super V, R> fn) {
+    return fn.apply(source.getLast());
+  }
+
   record Rows<T>(List<List<? extends T>> values) {
     @SafeVarargs
     static <V> Rows<V> of(List<? extends V>... rows) {
@@ -84,6 +92,8 @@ class Inferred {
   }
 
   static int run() {
+    String mapped = map(List.of("a", "b"), (CharSequence s) -> s.toString());
+    assert mapped.equals("b");
     Rows<Number> rows = Rows.of(List.of(1), List.of(2.5));
     assert rows.values().get(1).get(0).doubleValue() == 2.5;
     Choice<Number> choice = new LastNumber();

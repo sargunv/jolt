@@ -145,10 +145,8 @@ priv fn function_argument(mut symbols: Symbols, mut path: classpath.ClassPath, m
             info.results.push(value)
         }
     }
-    for param in lambda.params {
-        if param.inferred { return info }
-        info.inputs.push(resolve_type(mut symbols, mut path, mut log, env.owner, env.package, param.ty, param.pos)?)
-    }
+    info.inputs = explicit_inputs(mut symbols, mut path, mut log, env, lambda)?
+    if info.inputs.len() != lambda.params.len() { return info }
     info.exact = true
     if info.results.any({ id => functional_argument(trees, id) }) {
         for id in info.results {

@@ -480,7 +480,8 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: T
             // An array of that variable still requires an array argument.
             if inference_target(symbols.types, target, entry.variables) { continue }
             let variable = expanded && i + 1 >= n
-            let sam = match function_descriptor(mut symbols, mut path, target, explicit)? {
+            let descriptor = if !explicit.is_empty() && wildcard_target(symbols.types, target) { formal } else { target }
+            let sam = match function_descriptor(mut symbols, mut path, descriptor, explicit)? {
                 .Found(value) => move value
                 .Failed(kind) => return .Function(kind, variable)
             }
@@ -716,7 +717,13 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
                 trees.lambdas[index.to_u64()].params.get_view(0) is .Some(param) && param.inferred
             if actual[i] == ERROR && (ids.len() > 1 || implicit || !(expression(trees, arg).kind is .Lambda(_))) {
                 call.functions.push(function_argument(mut symbols, mut path, mut trees, mut log, mut env, arg)?)
-            } else { call.functions.push(FunctionArgument {}) }
+            } else {
+                let info = FunctionArgument {}
+                if actual[i] == ERROR && expression(trees, arg).kind is .Lambda(index) {
+                    info.inputs = explicit_inputs(mut symbols, mut path, mut log, env, trees.lambdas[index.to_u64()])?
+                }
+                call.functions.push(move info)
+            }
         }
     }
     let lookup = lookup_methods(mut symbols, mut path, trees, caller, ids, call, actual, kinds)?

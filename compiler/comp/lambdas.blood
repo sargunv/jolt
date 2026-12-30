@@ -194,16 +194,22 @@ priv fn commit_returns(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     leave_capture_scope(mut symbols.nests, mut enclosing)
 }
 
+priv fn explicit_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, env: Env, lambda: Lambda)
+    -> Vec<Type> needs { std.sys.Fs } fails { classpath.Error } {
+    let inputs: Vec<Type> = []
+    for param in lambda.params {
+        if param.inferred { break }
+        inputs.push(resolve_type(mut symbols, mut path, mut log, env.owner, env.package, param.ty, param.pos)?)
+    }
+    move inputs
+}
+
 priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
     mut enclosing: Env, index: u32, pos: Position, target: Type, mut problems: Vec<FunctionFailure>, recovery: bool = false) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
     let error = Expr { pos, kind: .Error }
-    let explicit: Vec<Type> = []
-    if wildcard_target(symbols.types, target) {
-        for param in trees.lambdas[index.to_u64()].params {
-            if param.inferred { break }
-            explicit.push(resolve_type(mut symbols, mut path, mut log, enclosing.owner, enclosing.package, param.ty, param.pos)?)
-        }
-    }
+    let explicit: Vec<Type> = if wildcard_target(symbols.types, target) {
+        explicit_inputs(mut symbols, mut path, mut log, enclosing, trees.lambdas[index.to_u64()])?
+    } else { [] }
     let descriptor = function_descriptor(mut symbols, mut path, target, explicit)?
     let sam = match move descriptor {
         .Found(value) => move value
