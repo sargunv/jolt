@@ -168,6 +168,7 @@ priv struct Inner {
 
 @derive(Copy)
 priv struct Capture {
+    priv declaration: Position
     priv pos: Position
     priv name: Name
     priv ty: Type

@@ -795,6 +795,9 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             parent
         }
     }
+    if target is .New(_, .None, _) | .Super(.None) {
+        check_local_creation(mut log, symbols, env, owner, expr.pos)
+    }
     // Check.checkDiamond runs before constructor resolution, even for
     // anonymous classes and explicit arguments on a non-generic class.
     if diamond_open is .Some(offset) {

@@ -23,7 +23,21 @@ class Locals {
 }
 
 class Forwarded {
+  static int shadowed(int value) {
+    class First {
+      int read() { return value; }
+    }
+    class Second {
+      int read(long value) {
+        java.util.function.IntSupplier sum = () -> new First().read() + (int) value;
+        return sum.getAsInt();
+      }
+    }
+    return new Second().read(1);
+  }
+
   static void check(String prefix, double fraction, int count, long id) {
+    assert shadowed(41) == 42;
     class Base {
       String name() {
         return prefix + fraction + count;

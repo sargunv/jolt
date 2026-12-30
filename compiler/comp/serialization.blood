@@ -48,7 +48,7 @@ priv fn serialized_name(mut symbols: Symbols, env: Env, index: u64, base: Name, 
         let capture = expression(trees, captures[i + if instance { 1 } else { 0 }])
         match free.keys_view()[i] {
             .Receiver(_) => text.push("rec\u{24}")
-            .Local(name) => {
+            .Local(name, _) => {
                 if capture.kind is .Field(_, member) { text.push(symbols.names.text(member.name)) }
                 else { text.push(symbols.names.text(name)) }
             }

@@ -240,10 +240,9 @@ priv fn finish_lambda(mut symbols: Symbols, mut trees: Trees, mut log: Diagnosti
                 if enclosing.lambda { lambda_capture(mut enclosing, free, pos, ty) }
                 else { Expr { pos, ty, kind: .Local(1) } }
             }
-            .Local(name) => {
-                if enclosing.locals.lookup(name) is .Some(local) { Expr { pos: at, ty: local.ty, kind: .Local(local.index) } }
-                else if captured_local(mut symbols, mut trees, mut log, mut enclosing, name, at) is .Some(value) { value }
-                else { return error }
+            .Local(name, declaration) => {
+                let .Some(value) = load_capture(mut symbols, mut trees, mut log, mut enclosing, name, declaration, at) else { return error }
+                value
             }
         }
         let id = add_expr(mut trees, value)

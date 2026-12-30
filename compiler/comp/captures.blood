@@ -22,12 +22,36 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Lower.java
+// /*
+//  * Copyright (c) 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Lower.java, comp/CaptureScanner.java, comp/Flow.java, comp/Resolve.java, comp/Attr.java
 
 namespace jolt_compiler
 
 @derive(Copy, Eq, Hash)
-priv enum FreeVariable { Local(Name), Enclosing(Name), Receiver(ExprId) }
+priv enum FreeVariable { Local(Name, Position), Enclosing(Name), Receiver(ExprId) }
 
 @derive(Copy)
 priv struct FreeSlot {
@@ -50,15 +74,14 @@ priv fn lambda_capture(mut env: Env, source: FreeVariable, pos: Position, ty: Ty
 priv enum CaptureContext { Lambda, Named, Anonymous(Name, Name, bool) }
 
 priv struct CaptureScope {
-    priv boundary: bool
+    priv owner: Name
     priv context: CaptureContext
     priv locals: Map<Name, Local>
-    priv is_static: bool
 }
 
-priv fn enter_capture_scope(mut nests: Nests, mut env: Env, context: CaptureContext = .Lambda, boundary: bool = false) {
+priv fn enter_capture_scope(mut nests: Nests, mut env: Env, context: CaptureContext = .Lambda) {
     let locals = std.mem.replace(mut env.locals, Map.new())
-    nests.scopes.push(CaptureScope { boundary, context, locals: move locals, is_static: env.is_static && !env.lambda })
+    nests.scopes.push(CaptureScope { owner: env.owner, context, locals: move locals })
 }
 
 priv fn leave_capture_scope(mut nests: Nests, mut env: Env) {
@@ -98,21 +121,45 @@ priv fn capture_final_read(scopes: [CaptureScope], mut trees: Trees, field: Fiel
     }
 }
 
+// Resolve.findLocalClassOwner. A local and a local class have the
+// same static boundaries. The declaring method can itself be static.
+priv fn local_accessible(nests: Nests, env: Env, owner: Name) -> bool {
+    let scope = env.owner
+    if scope == owner { return true }
+    if env.is_static { return false }
+    while nests.inner.lookup(scope) is .Some(inner) {
+        if inner.flags & STATIC != 0 { return false }
+        if inner.owner == owner { return true }
+        if inner.static_context { return false }
+        scope = inner.owner
+    }
+    false
+}
+
+priv fn check_local_creation(mut log: Diagnostics, symbols: Symbols, env: Env, owner: Name, pos: Position) {
+    let .Some(inner) = symbols.nests.inner.lookup(owner) else { return }
+    if !inner.local || inner.flags & STATIC != 0 || local_accessible(symbols.nests, env, inner.owner) { return }
+    let text = class_text(symbols, owner)
+    log.error(pos, "local.cant.be.inst.static", "local class $text cannot be instantiated from a static context", "kindname.class, $text")
+}
+
 // Free variables are recorded in first-use order. A nested class that
 // allocates another local class may itself need to carry its captures.
-priv fn captured_local(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env, name: Name, pos: Position, direct: Option<Use> = .None) -> Option<Expr> {
+priv fn captured_local(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env, name: Name, pos: Position, direct: Option<Use> = .None,
+    declaration: Option<Position> = .None) -> Option<Expr> {
     let scopes = symbols.nests.scopes
-    let blocked = env.is_static && !env.lambda
     for i in 0..scopes.len() {
         let scope = scopes[scopes.len() - 1 - i]
-        blocked = blocked || scope.boundary
-        let .Some(local) = scope.locals.lookup(name) else {
-            blocked = blocked || scope.is_static
-            continue
-        }
-        if blocked {
+        let .Some(local) = scope.locals.lookup(name) else { continue }
+        if declaration is .Some(origin) && local.pos != origin { continue }
+        let owner = scope.owner
+        if !local_accessible(symbols.nests, env, owner) {
             let text = symbols.names.text(name)
             log.error(pos, "non-static.cant.be.ref", "non-static variable $text referenced from a static context", "kindname.variable, $text")
+            return .Some(Expr { pos, kind: .Error })
+        }
+        if local.inferring {
+            inference_error(mut log, symbols.names, local.pos, name, "self.ref")
             return .Some(Expr { pos, kind: .Error })
         }
         let ty = local.ty
@@ -130,28 +177,53 @@ priv fn captured_local(mut symbols: Symbols, mut trees: Trees, mut log: Diagnost
         }
         if local.value is .Some(value) { return .Some(Expr { pos, ty, kind: .Literal(value) }) }
         if env.lambda {
-            return .Some(lambda_capture(mut env, .Local(name), pos, ty))
+            return .Some(lambda_capture(mut env, .Local(name, local.pos), pos, ty))
         }
         let .Some(index) = symbols.classes.index_of_opt(env.owner) else { return .None }
-        let entry = capture_field(mut symbols, index, env.owner, name, ty, pos)
+        let entry = capture_field(mut symbols, index, env.owner, name, local.pos, ty, pos)
+        // CaptureScanner also visits declarations of nested classes,
+        // even if the enclosing class never constructs them.
+        let parent = env.owner
+        while symbols.nests.inner.lookup(parent) is .Some(inner) && inner.owner != owner {
+            parent = inner.owner
+            let .Some(outer) = symbols.classes.index_of_opt(parent) else { break }
+            let _ = capture_field(mut symbols, outer, parent, name, local.pos, ty, pos)
+        }
         let kind: ExprKind = if env.constructor { .CaptureParam(entry.offset) } else { .Field(.None, entry.field) }
         return .Some(Expr { pos, ty, kind })
     }
     .None
 }
 
-priv fn capture_field(mut symbols: Symbols, index: u64, owner: Name, name: Name, ty: Type, pos: Position) -> Capture {
+priv fn capture_field(mut symbols: Symbols, index: u64, owner: Name, name: Name, declaration: Position, ty: Type, pos: Position) -> Capture {
     let offset = 0u16
-    for entry in symbols.classes.values_view()[index].captures {
-        if name == entry.name { return entry }
+    let captures = symbols.classes.values_view()[index].captures
+    for entry in captures {
+        if declaration == entry.declaration { return entry }
         offset += slots(entry.ty)
     }
-    let spelling = "val\u{24}${symbols.names.text(name)}"
+    let base = "val\u{24}${symbols.names.text(name)}"
+    let spelling = base.clone()
+    let suffix = 0u64
+    while captures.any({ item => symbols.names.text(item.field.name) == spelling }) {
+        suffix += 1
+        spelling = "$base\u{24}$suffix"
+    }
     let field = Member { owner, name: symbols.names.intern(spelling), descriptor: field_descriptor(mut symbols.names, ty), flags: FINAL | SYNTHETIC }
-    let entry = Capture { pos, name, ty, field, offset }
+    let entry = Capture { declaration, pos, name, ty, field, offset }
     let classes = symbols.classes.values_view_mut()
     classes[index].captures.push(entry)
     entry
+}
+
+// A new expression can occur under a parameter that shadows a free
+// variable of the class it constructs. Forward the original declaration.
+priv fn load_capture(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env,
+    name: Name, declaration: Position, pos: Position) -> Option<Expr> {
+    if env.locals.lookup(name) is .Some(local) && local.pos == declaration {
+        return .Some(Expr { pos, kind: .Local(local.index), ty: local.ty })
+    }
+    captured_local(mut symbols, mut trees, mut log, mut env, name, pos, .None, .Some(declaration))
 }
 
 priv fn capture_arguments(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env, owner: Name, pos: Position, args: Arguments) -> Arguments {
@@ -167,10 +239,10 @@ priv fn capture_arguments(mut symbols: Symbols, mut trees: Trees, mut log: Diagn
     let loads: Vec<ExprId> = []
     for i in 0..n {
         let entry = symbols.classes.values_view()[index].captures[if forwarded { n - 1 - i } else { i }]
-        let arg = if env.locals.lookup(entry.name) is .Some(local) {
-            Expr { pos: if symbols.nests.inner.lookup(owner) is .Some(inner) && symbols.names.text(inner.simple).is_empty() { entry.pos } else { pos }, kind: .Local(local.index), ty: local.ty }
-        } else if captured_local(mut symbols, mut trees, mut log, mut env, entry.name, pos) is .Some(expr) { expr }
-        else { continue }
+        let at = if symbols.nests.inner.lookup(owner) is .Some(inner) && symbols.names.text(inner.simple).is_empty() {
+            entry.pos
+        } else { pos }
+        let .Some(arg) = load_capture(mut symbols, mut trees, mut log, mut env, entry.name, entry.declaration, at) else { continue }
         let id = add_expr(mut trees, arg)
         if forwarded { loads.push(id) } else { trees.arguments.push(id) }
     }
