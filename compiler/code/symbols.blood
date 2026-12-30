@@ -67,6 +67,9 @@ priv struct LambdaMethod {
     priv symbol: MethodSymbol
 }
 
+@derive(Copy)
+priv enum Repeatability { Single, Invalid, Container(Name) }
+
 priv struct ClassSymbol {
     // Field indices in the order of the record header or Record attribute.
     priv components: Option<Vec<u64>> = .None
@@ -82,7 +85,7 @@ priv struct ClassSymbol {
     priv bound_checks: Vec<(Type, ArgumentSite)> = []
     priv retention: Retention = .Binary
     priv targets: u16 = ON_DECLARATION
-    priv container: Option<Name> = .None
+    priv repeatability: Repeatability = .Single
     priv type_params: Parameters = Parameters {}
     priv bases: Vec<Type> = []
     priv signature: Option<Name> = .None

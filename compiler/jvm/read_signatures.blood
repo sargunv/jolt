@@ -165,6 +165,7 @@ priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.Clas
                     symbol.deprecation = read_deprecated(file, mut data)?
                     continue
                 }
+                if entry == "Ljava/lang/annotation/Repeatable;" { symbol.repeatability = .Invalid }
                 for _ in 0..data.u2()?.to_u64() {
                     let key = file.text(data.u2()?)?
                     if entry == "Ljava/lang/annotation/Retention;" && key == "value" {
@@ -183,7 +184,7 @@ priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.Clas
                         if data.u1()? != 'c' { fail Malformed { at: 0 } }
                         let at = 0u64
                         let ty = read_type(mut names, file.text(data.u2()?)?, mut at, false)?
-                        if ty.base is .Class(name) { symbol.container = .Some(name) }
+                        if ty.base is .Class(name) { symbol.repeatability = .Container(name) }
                     } else { skip_element(mut data, 0)? }
                 }
             }

@@ -81,6 +81,8 @@ priv enum ElementValue {
 // Index zero denotes an empty modifier list. The values of annotations
 // and element defaults share an arena, including arrays and nested uses.
 priv struct Annotations {
+    // Annotate groups repeated uses before validating required elements.
+    priv validation: Vec<Diagnostic> = []
     priv locations: Map<Position, TypeLocations> = Map.new()
     priv code: Map<Position, CodeLocations> = Map.new()
     priv deprecated: Map<u32, Deprecation> = Map.new()
