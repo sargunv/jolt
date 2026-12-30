@@ -612,7 +612,7 @@ priv fn lookup_methods(mut symbols: Symbols, mut path: classpath.ClassPath, tree
 }
 
 priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut env: Env, owner: Name, name: Name, args: Arguments, pos: Position, actual: [Type], move call: CallSite, unqualified: bool = false, open: Option<u32> = .None) -> Option<Selected>
+    mut env: Env, owner: Name, name: Name, args: Arguments, pos: Position, actual: [Type], mut call: CallSite, unqualified: bool = false, open: Option<u32> = .None) -> Option<Selected>
     needs { std.sys.Fs } fails { classpath.Error } {
     let caller = env.owner
     let kinds: Vec<ArgumentKind> = []

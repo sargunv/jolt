@@ -138,7 +138,7 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
             log.error(pos, "type.found.req", "synchronized expression must have reference type", "$text, (compiler.misc.type.req.ref)")
         } else if ty.rank == 0 && ty.base is .Class(name) && type_variable(symbols.types, ty).is_none() &&
             log.suppressed & LINT_IDENTITY == 0 && complete(mut symbols, mut path, name)? &&
-            symbols.classes.get_view(name) is .Some(class) && class.value_based {
+            value_based(symbols, ty) {
             log.report(Diagnostic { severity: .Warning, position: .Some(pos),
                 key: "compiler.warn.attempt.to.synchronize.on.instance.of.value.based.class",
                 message: "attempt to synchronize on an instance of a value-based class" })

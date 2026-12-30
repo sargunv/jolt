@@ -140,6 +140,102 @@ priv fn check_varargs(mut log: Diagnostics, symbols: Symbols, store: Annotations
     if varargs && !reifiable(symbols, method.params[method.params.len() - 1]) { note_unchecked(mut log, decl.pos) }
 }
 
+priv fn value_based(symbols: Symbols, ty: Type) -> bool {
+    let .Class(name) = ty.base else { return false }
+    if ty.rank != 0 { return false }
+    if ty.form != 0 && !(generic(symbols.types, ty) is .Applied(_, _)) { return false }
+    symbols.classes.get_view(name) is .Some(class) && class.value_based
+}
+
+// Check.RequiresIdentityVisitor. A bound may refer back to its own
+// variable. Visit each shared type once and warn once per written type.
+priv fn identity_mismatch(symbols: Symbols, ty: Type) -> bool {
+    if symbols.types.identity.is_empty() { return false }
+    let pending: Vec<Type> = [ty]
+    let seen: Set<Type> = Set.new()
+    while (try pending.pop()).ok() is .Some(current) {
+        if current.form == 0 || !seen.insert(current) { continue }
+        match generic(symbols.types, current) {
+            .Applied(outer, args) => {
+                if current.base is .Class(name) && symbols.types.identity.get_view(.Class(name)) is .Some(parameters) {
+                    for parameter in parameters {
+                        if parameter is .Type(i) && i.to_u64() < args.len() && value_based(symbols, args[i.to_u64()]) { return true }
+                    }
+                }
+                if outer.form != 0 { pending.push(outer) }
+                for arg in args { if arg.form != 0 { pending.push(arg) } }
+            }
+            .Variable(i) => {
+                for bound in symbols.types.variables[i.to_u64()].bounds { pending.push(bound) }
+            }
+            .Capture(i, wildcard) => {
+                pending.push(symbols.types.capture_bounds[i.to_u64()])
+                pending.push(wildcard)
+            }
+            .Wildcard(_, bound) => pending.push(bound)
+            .Intersection(bounds) => { for bound in bounds { pending.push(bound) } }
+        }
+    }
+    false
+}
+
+priv fn warn_identity(mut log: Diagnostics, pos: Position) {
+    log.report(Diagnostic { severity: .Warning, position: .Some(pos),
+        key: "compiler.warn.attempt.to.use.value.based.where.identity.expected",
+        message: "attempt to use a value-based class where an identity class is expected" })
+}
+
+priv fn check_identity(mut log: Diagnostics, symbols: Symbols, pos: Position, ty: Type) {
+    if ty.form == 0 || log.suppressed & LINT_IDENTITY != 0 || !identity_mismatch(symbols, ty) { return }
+    let offset = symbols.types.tree_offsets.lookup(pos) ?? pos.offset
+    warn_identity(mut log, Position { file: pos.file, offset })
+}
+
+priv fn check_identity_bounds(mut log: Diagnostics, symbols: Symbols, params: Parameters) {
+    if log.suppressed & LINT_IDENTITY != 0 { return }
+    for i in params.start..params.end {
+        let variable = symbols.types.variables[i.to_u64()]
+        if variable.bounds.any({ bound => bound.form != 0 && identity_mismatch(symbols, bound) }) {
+            warn_identity(mut log, variable.pos)
+        }
+    }
+}
+
+priv fn check_identity_call(mut log: Diagnostics, symbols: Symbols, trees: Trees, method: MethodId, id: ExprId,
+    explicit: [Type], args: Arguments = Arguments { start: 0, end: 0 }, actual: [Type] = []) {
+    if log.suppressed & LINT_IDENTITY != 0 || symbols.types.identity.is_empty() { return }
+    let name = symbols.classes.keys_view()[method.class]
+    let parameters = symbols.types.identity.get_view(.Method(name, method.index))
+    if parameters is .Some(items) && !actual.is_empty() {
+        for parameter in items {
+            let .Argument(index) = parameter else { continue }
+            let start = index.to_u64()
+            if start >= actual.len() { continue }
+            let symbol = method_at(symbols.classes.values_view(), method)
+            let end = if variable_arity(symbol) && start + 1 == symbol.params.len() { actual.len() } else { start + 1 }
+            for i in start..end {
+                if value_based(symbols, actual[i]) {
+                    warn_identity(mut log, diagnostic_position(trees, trees.arguments[args.start.to_u64() + i]))
+                }
+            }
+        }
+    }
+    if explicit.is_empty() { return }
+    let .Some(witnesses) = trees.witnesses.get_view(id) else { return }
+    let pos = expression(trees, id).pos
+    for i in 0..explicit.len() {
+        let at = Position { file: pos.file, offset: witnesses[i].1.tree }
+        check_identity(mut log, symbols, at, explicit[i])
+    }
+    if parameters is .Some(items) {
+        for parameter in items {
+            if parameter is .Type(i) && i.to_u64() < explicit.len() && value_based(symbols, explicit[i.to_u64()]) {
+                warn_identity(mut log, Position { file: pos.file, offset: witnesses[i.to_u64()].1.tree })
+            }
+        }
+    }
+}
+
 // A call through a raw type is unchecked only when erasure changed a
 // parameter type. An erased result alone does not trigger a warning.
 priv fn check_invocation_lint(mut log: Diagnostics, mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees,

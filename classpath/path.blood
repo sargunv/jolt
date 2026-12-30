@@ -18,6 +18,9 @@ priv struct Graph {
 
 pub struct Binary {
     pub bytes: Vec<u8>
+    // ClassReader resolves jdk.internal annotation types in the
+    // module that owns the class file, not the client's module.
+    pub internal_annotations: bool
     pub proprietary: bool
     pub hidden: bool
 }
@@ -193,7 +196,15 @@ priv fn lookup(mut path: ClassPath, name: str) -> Option<Binary> needs { std.sys
             .Named(root) => root_read(mut modules[root].root, name)?
         }
         if move found is .Some(bytes) {
-            return .Some(Binary { bytes: move bytes, hidden: i >= entry.visible, proprietary: source is .System("jdk.unsupported") })
+            let owner = match source {
+                .System(module) => module
+                .Named(root) => modules[root].descriptor.name
+                .DirectoryOrJar(_) => ""
+            }
+            let internal_annotations = owner == "java.base" ||
+                path.platform.module("java.base")? is .Some(base) && base.exports_to("jdk/internal", owner)
+            return .Some(Binary { bytes: move bytes, internal_annotations, hidden: i >= entry.visible,
+                proprietary: source is .System("jdk.unsupported") })
         }
     }
     .None

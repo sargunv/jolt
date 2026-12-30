@@ -416,7 +416,7 @@ priv struct Trees {
     priv annotations: Annotations = Annotations {}
     priv arm_locals: Map<ExprId, Vec<(Name, Local)>> = Map.new()
     priv partial_calls: Map<ExprId, ArgumentKind> = Map.new()
-    priv witnesses: Map<ExprId, Vec<Type>> = Map.new()
+    priv witnesses: Map<ExprId, Vec<(Type, TypePosition)>> = Map.new()
     priv enclosing_reads: Map<Name, Vec<(Name, Position)>> = Map.new()
     priv captures: Vec<CaptureUse> = []
     priv exceptions: Diagnostics = Diagnostics {}

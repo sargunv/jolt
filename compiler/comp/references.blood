@@ -131,7 +131,7 @@ priv fn reference_search(mut symbols: Symbols, mut path: classpath.ClassPath, tr
 // A type-qualified reference may be a static call or an unbound
 // instance call. Only the latter consumes the first function parameter
 // as a receiver. A bound receiver is evaluated at the capture site.
-priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, caller: Name, move call: CallSite, name: Name, params: [Type], bound: bool)
+priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, caller: Name, mut call: CallSite, name: Name, params: [Type], bound: bool)
     -> ReferenceResolution needs { std.sys.Fs } fails { classpath.Error } {
     let site = call.receiver
     let constructor = symbols.names.text(name) == "<init>"
@@ -242,7 +242,7 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             }
         }
     }
-    let resolution = reference_method(mut symbols, mut path, trees, env.owner, move call, name, function_type.params, bound)?
+    let resolution = reference_method(mut symbols, mut path, trees, env.owner, mut call, name, function_type.params, bound)?
     let .Found(selected) = resolution else {
         let kind = if constructor { "kindname.constructor" } else { "kindname.method" }
         if resolution is .Ambiguous(left, right) {
@@ -308,6 +308,8 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         }
         if super_call { check_super_method(mut symbols, mut path, mut log, env.owner, chosen, pos, pos)? }
     }
+    check_identity(mut log, symbols, expression(trees, receiver).pos, target)
+    if selected.id is .Some(chosen) { check_identity_call(mut log, symbols, trees, chosen, id, call.explicit) }
     let adapter = super_call || needs_adapter(symbols, env.owner, selected, function_type.params, constructor)
     let arg: Option<ExprId> = .None
     if bound && !super_call {

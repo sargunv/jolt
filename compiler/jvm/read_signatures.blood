@@ -150,7 +150,8 @@ priv fn SignatureReader.method(mut r: SignatureReader, mut names: Names, mut typ
 }
 
 priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.ClassFile, mut input: classpath.Input,
-    mut symbol: ClassSymbol, mut nests: Nests, signatures: [(bool, u64, u16)], budget: u64, enclosing: [Parameters]) fails { Malformed } {
+    mut symbol: ClassSymbol, mut nests: Nests, signatures: [(bool, u64, u16)], budget: u64, enclosing: [Parameters], internal: bool) fails { Malformed } {
+    let identity: Vec<IdentityParameter> = []
     let remaining = budget
     for _ in 0..input.u2()?.to_u64() {
         let (attr, data) = input.attribute()?
@@ -166,7 +167,8 @@ priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.Clas
                     continue
                 }
                 match entry {
-                    "Ljdk/internal/ValueBased;" | "Ljdk/internal/ValueBased+Annotation;" => symbol.value_based = true
+                    "Ljdk/internal/ValueBased;" if internal => symbol.value_based = true
+                    "Ljdk/internal/ValueBased+Annotation;" => symbol.value_based = true
                     "Ljava/lang/annotation/Repeatable;" => symbol.repeatability = .Invalid
                     "Ljava/lang/annotation/Documented;" => symbol.documented = true
                     "Ljava/lang/annotation/Inherited;" => symbol.inherited = true
@@ -196,6 +198,10 @@ priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.Clas
                 }
             }
             data.end()?
+        }
+        if kind == "RuntimeVisibleTypeAnnotations" || kind == "RuntimeInvisibleTypeAnnotations" {
+            read_identity_types(file, mut data, mut identity, 0x00, internal)?
+            continue
         }
         if kind == "InnerClasses" {
             read_members(mut names, mut nests, file, mut data, symbol.name)?
@@ -234,6 +240,7 @@ priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.Clas
             symbol.bases.push(ty)
         }
     }
+    if !identity.is_empty() { types.identity.insert(.Class(symbol.name), move identity) }
     for (method, index, signature) in signatures {
         let text = file.text(signature)?
         if text.len() > remaining { fail Malformed { at: 0 } }
@@ -264,6 +271,37 @@ priv fn skip_element(mut data: classpath.Input, depth: u64) fails { Malformed } 
         'B' | 'C' | 'D' | 'F' | 'I' | 'J' | 'S' | 'Z' | 's' | 'c' => data.skip(2)?
         _ => fail Malformed { at: 0 }
     }
+}
+
+priv fn read_identity_annotation(file: classpath.ClassFile, mut data: classpath.Input, internal: bool) -> bool fails { Malformed } {
+    let name = file.text(data.u2()?)?
+    for _ in 0..data.u2()?.to_u64() {
+        data.skip(2)?
+        skip_element(mut data, 0)?
+    }
+    internal && name == "Ljdk/internal/RequiresIdentity;" || name == "Ljdk/internal/RequiresIdentity+Annotation;"
+}
+
+// JVMS 4.7.20. Only declaration attributes reach this reader. Code
+// targets have a separate attribute nested inside Code.
+priv fn read_identity_types(file: classpath.ClassFile, mut data: classpath.Input,
+    mut parameters: Vec<IdentityParameter>, parameter_target: u8, internal: bool) fails { Malformed } {
+    for _ in 0..data.u2()?.to_u64() {
+        let target = data.u1()?
+        let index = 0u8
+        match target {
+            0x00 | 0x01 | 0x16 => index = data.u1()?
+            0x10 | 0x11 | 0x12 | 0x17 => data.skip(2)?
+            0x13 | 0x14 | 0x15 => {}
+            _ => fail Malformed { at: 0 }
+        }
+        let depth = data.u1()?.to_u64()
+        data.skip(depth * 2)?
+        if read_identity_annotation(file, mut data, internal)? && target == parameter_target {
+            parameters.push(.Type(index.to_u32()))
+        }
+    }
+    data.end()?
 }
 
 // Deprecated is a zero-length attribute, independent of the runtime

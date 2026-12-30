@@ -83,7 +83,8 @@ priv fn pattern_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
     if v.inferred { return source }
     let pos = Position { file: v.pos.file, offset: v.type_offset }
     let ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, v.ty, pos)?
-    if p.record.is_none() || ty.form != 0 { return ty }
+    if p.record.is_none() { check_identity(mut log, symbols, pos, ty); return ty }
+    if ty.form != 0 { return ty }
     let .Class(owner) = ty.base else { return ty }
     let params = applied_parameters(symbols, owner)
     if params.start == params.end { return ty }

@@ -107,8 +107,8 @@ priv fn binary_name(mut names: Names, file: classpath.ClassFile, index: u16) -> 
     names.intern(text)
 }
 
-priv fn read_binary(mut names: Names, mut types: Types, mut nests: Nests, expected: Name, bytes: [u8], enclosing: [Parameters]) -> ClassSymbol fails { Malformed } {
-    let file = classpath.ClassFile.read(bytes)?
+priv fn read_binary(mut names: Names, mut types: Types, mut nests: Nests, expected: Name, binary: classpath.Binary, enclosing: [Parameters]) -> ClassSymbol fails { Malformed } {
+    let file = classpath.ClassFile.read(binary.bytes)?
     let input = file.declarations()
     let flags = input.u2()?
     let name = binary_name(mut names, file, input.u2()?)?
@@ -133,6 +133,7 @@ priv fn read_binary(mut names: Names, mut types: Types, mut nests: Nests, expect
             remaining -= id.len() + text.len()
             let member = names.intern(id)
             if method {
+                let identity: Vec<IdentityParameter> = []
                 let entry = binary_method(mut names, access, member, text)?
                 // ClassReader.readMethod. Source signatures omit the
                 // enclosing instance. Lowering restores it at the call.
@@ -150,6 +151,19 @@ priv fn read_binary(mut names: Names, mut types: Types, mut nests: Nests, expect
                         continue
                     }
                     if kind == "AnnotationDefault" { entry.has_default = true }
+                    if kind == "RuntimeVisibleParameterAnnotations" || kind == "RuntimeInvisibleParameterAnnotations" {
+                        for i in 0..data.u1()?.to_u64() {
+                            for _ in 0..data.u2()?.to_u64() {
+                                if read_identity_annotation(file, mut data, binary.internal_annotations)? { identity.push(.Argument(i.to_u32())) }
+                            }
+                        }
+                        data.end()?
+                        continue
+                    }
+                    if kind == "RuntimeVisibleTypeAnnotations" || kind == "RuntimeInvisibleTypeAnnotations" {
+                        read_identity_types(file, mut data, mut identity, 0x01, binary.internal_annotations)?
+                        continue
+                    }
                     if kind != "Exceptions" {
                         read_member_annotations(file, mut data, kind, mut entry.deprecation)?
                         continue
@@ -159,6 +173,7 @@ priv fn read_binary(mut names: Names, mut types: Types, mut nests: Nests, expect
                     }
                     data.end()?
                 }
+                if !identity.is_empty() { types.identity.insert(.Method(name, symbol.methods.len()), move identity) }
                 symbol.methods.push(move entry)
             } else {
                 let field = binary_field(mut names, name, access, member, text)?
@@ -191,7 +206,7 @@ priv fn read_binary(mut names: Names, mut types: Types, mut nests: Nests, expect
             }
         }
     }
-    read_signatures(mut names, mut types, file, mut input, mut symbol, mut nests, signatures, remaining, enclosing)?
+    read_signatures(mut names, mut types, file, mut input, mut symbol, mut nests, signatures, remaining, enclosing, binary.internal_annotations)?
     input.end()?
     symbol
 }
@@ -238,7 +253,7 @@ priv fn read_class(mut symbols: Symbols, mut path: classpath.ClassPath, name: Na
         enclosing.push(applied_parameters(symbols, outer))
         scope = outer
     }
-    let symbol = read_binary(mut symbols.names, mut symbols.types, mut symbols.nests, name, data.bytes, enclosing) catch {
+    let symbol = read_binary(mut symbols.names, mut symbols.types, mut symbols.nests, name, data, enclosing) catch {
         Malformed { at } => fail classpath.Error { message: "bad class file $binary.class at byte $at" }
     }
     symbol.proprietary = data.proprietary

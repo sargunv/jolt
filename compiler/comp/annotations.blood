@@ -187,6 +187,15 @@ priv fn enter_annotations(mut ctx: Context, mut path: classpath.ClassPath) needs
             prepare_annotations(mut ctx.symbols, mut path, mut ctx.log, mut ctx.trees.annotations, site)?
         }
     }
+    if ctx.trees.annotations.entries.any({ ann => ctx.symbols.names.text(ann.name) == "jdk/internal/RequiresIdentity" }) {
+        for decl in ctx.classes {
+            enter_identity(mut ctx.symbols, ctx.trees.annotations, .Class(decl.binary), decl.type_params, [])
+            for i in 0..decl.methods.len() {
+                let method = decl.methods[i]
+                enter_identity(mut ctx.symbols, ctx.trees.annotations, .Method(decl.binary, i), method.type_params, method.params)
+            }
+        }
+    }
     finish_validation(mut ctx.log, mut ctx.trees.annotations)
     // TypeAnnotations.validateTypeAnnotationsSignatures is queued
     // after MemberEnter has queued the class's declaration checks.
@@ -202,6 +211,25 @@ priv fn enter_annotations(mut ctx: Context, mut path: classpath.ClassPath) needs
         }
         start = end
     }
+}
+
+priv fn requires_identity(names: Names, store: Annotations, list: u32) -> bool {
+    if list == 0 { return false }
+    store.lists[list.to_u64() - 1].any({ id => names.text(store.entries[id.to_u64()].name) == "jdk/internal/RequiresIdentity" })
+}
+
+priv fn enter_identity(mut symbols: Symbols, store: Annotations, owner: IdentityOwner, params: Parameters, args: [Parameter]) {
+    let identity: Vec<IdentityParameter> = []
+    for i in params.start..params.end {
+        let pos = symbols.types.variables[i.to_u64()].pos
+        if store.locations.get_view(pos) is .Some(loc) && loc.uses.any({ item => requires_identity(symbols.names, store, item.list) }) {
+            identity.push(.Type(i - params.start))
+        }
+    }
+    for i in 0..args.len() {
+        if requires_identity(symbols.names, store, args[i].annotations) { identity.push(.Argument(i.to_u32())) }
+    }
+    if !identity.is_empty() { symbols.types.identity.insert(owner, move identity) }
 }
 
 @derive(Copy)

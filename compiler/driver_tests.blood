@@ -211,7 +211,7 @@ test "invalid programs match javac diagnostics in order and location" {
 
 test "warnings, mandatory notes and suppression match javac" {
     provide { std.sys.Host } {
-        for fixture in ["Unchecked", "RawArguments", "Monitors", "Quiet", "Deprecation"] { check_diagnostics(["tests/compiler/warnings/$fixture.java"], true)? }
+        for fixture in ["Unchecked", "RawArguments", "Monitors", "Identity", "Quiet", "Deprecation"] { check_diagnostics(["tests/compiler/warnings/$fixture.java"], true)? }
     }
 }
 

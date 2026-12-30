@@ -362,6 +362,7 @@ priv fn attr_cast(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     place_code_type(symbols, mut trees.annotations, expr.pos, to)
     let target_type = if deferred(expression(trees, operand).kind) { to } else { ERROR }
     let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand, .Cast(to), target_type)?
+    check_identity(mut log, symbols, Position { file: expr.pos.file, offset }, to)
     if source == ERROR || to == ERROR { return ERROR }
     let conversion = cast_conversion(mut symbols, mut path, source, to)?
     expr.ty = to
@@ -848,7 +849,7 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     call.super_call = anonymous.is_some() || target is .Super(_)
     let pos = if target is .New(_, _, _) { expr.pos } else { expression_start(expr) }
     let argument = call.argument
-    if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, pos, params, move call, false, diamond_open)? is .Some(method) {
+    if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, pos, params, mut call, false, diamond_open)? is .Some(method) {
         if anonymous.is_none() { record_throws(mut env, method.thrown, expr.pos) }
         let actual = method.args
         let descriptor = method.descriptor
@@ -878,6 +879,10 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
                 method.result
             } else { site }
         } else { VOID }
+        if target is .New(_, _, offset) {
+            check_identity(mut log, symbols, Position { file: expr.pos.file, offset }, expr.ty)
+        }
+        check_identity_call(mut log, symbols, trees, method.id, id, call.explicit, args, params)
         if anonymous is .Some(child) {
             attr_anonymous(mut symbols, mut path, mut trees, mut log, mut env, child, mut expr, method.id, implements, diamond, target is .New(_, .Some(_), _))?
             if target is .EnumConstant { expr.ty = site }
@@ -924,7 +929,8 @@ priv fn attr_apply(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     call.super_call = target is .Some(receiver) && expression(trees, receiver).kind is .Super(_)
     let super_call = call.super_call
     let implicit = call.explicit.is_empty()
-    if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, expr.pos, params, move call, target.is_none(), .Some(open))? is .Some(method) {
+    if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, expr.pos, params, mut call, target.is_none(), .Some(open))? is .Some(method) {
+        check_identity_call(mut log, symbols, trees, method.id, id, call.explicit, args, params)
         let receiver = target
         if super_call {
             check_super_method(mut symbols, mut path, mut log, env.owner, method.id, expr.pos, Position { file: expr.pos.file, offset: open })?
@@ -1022,8 +1028,12 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     let .Some(class_index) = symbols.classes.index_of_opt(decl.binary) else { return }
     let bases = symbols.classes.values_view()[class_index].bases
     for i in 0..decl.bases.len() {
-        if i < bases.len() { check_type_use(mut log, symbols, decl.bases[i].pos, decl.binary, bases[i]) }
+        if i < bases.len() {
+            check_type_use(mut log, symbols, decl.bases[i].pos, decl.binary, bases[i])
+            check_identity(mut log, symbols, decl.bases[i].pos, bases[i])
+        }
     }
+    check_identity_bounds(mut log, symbols, decl.type_params)
     // A member class inside a local class can capture method locals.
     // Its constructor descriptor is needed even by a field initializer.
     let captured = !symbols.nests.scopes.is_empty()
@@ -1056,17 +1066,22 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 let at = Position { file: variable.pos.file, offset: variable.type_offset }
                 check_type_use(mut log, symbols, at, decl.binary, field.ty)
                 validate_type(mut symbols, mut path, mut log, at)?
-                let .Some(id) = decl.fields[i].init else { continue }
-                if constant_type(symbols.names, field.ty) && field.flags & FINAL != 0 {
-                    let _ = field_constant(mut symbols, mut path, mut trees, mut log, field)?
-                    if trees.initializer_throws.remove(id) is .Some(thrown) {
-                        initializers.push((field.flags & STATIC != 0, move thrown))
+                if decl.fields[i].init is .Some(id) {
+                    if constant_type(symbols.names, field.ty) && field.flags & FINAL != 0 {
+                        let _ = field_constant(mut symbols, mut path, mut trees, mut log, field)?
+                        if trees.initializer_throws.remove(id) is .Some(thrown) {
+                            initializers.push((field.flags & STATIC != 0, move thrown))
+                        }
+                    } else {
+                        let env = Env { declarations, owner: decl.binary, package: decl.package, initializing: .Some(field.offset), pending_var: .Some(field.name), result: field.ty, is_static: field.flags & STATIC != 0 }
+                        attr_init(mut symbols, mut path, mut trees, mut log, mut env, id, field.ty)?
+                        if !env.thrown.is_empty() { initializers.push((env.is_static, move env.thrown)) }
                     }
-                } else {
-                    let env = Env { declarations, owner: decl.binary, package: decl.package, initializing: .Some(field.offset), pending_var: .Some(field.name), result: field.ty, is_static: field.flags & STATIC != 0 }
-                    attr_init(mut symbols, mut path, mut trees, mut log, mut env, id, field.ty)?
-                    if !env.thrown.is_empty() { initializers.push((env.is_static, move env.thrown)) }
                 }
+                // The initializer inherits the variable's suppression.
+                // Attr.visitVarDef checks its type in the enclosing lint.
+                log.suppressed = class_lint
+                check_identity(mut log, symbols, at, field.ty)
                 continue
             }
             .Initializer(is_static, body) => {
@@ -1122,8 +1137,12 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             check_type_use(mut log, symbols, Position { file: method.pos.file, offset: method.result_offset }, decl.binary, signature.result)
             for j in 0..method.params.len() {
                 let param = method.params[j]
-                check_type_use(mut log, symbols, Position { file: param.pos.file, offset: param.type_offset }, decl.binary, signature.params[j])
+                let at = Position { file: param.pos.file, offset: param.type_offset }
+                check_type_use(mut log, symbols, at, decl.binary, signature.params[j])
+                check_identity(mut log, symbols, at, signature.params[j])
             }
+            check_identity_bounds(mut log, symbols, method.type_params)
+            check_identity(mut log, symbols, Position { file: method.pos.file, offset: method.result_offset }, signature.result)
             for exception in method.exceptions {
                 check_type_use(mut log, symbols, exception.pos, decl.binary, exception.ty)
             }
@@ -1274,6 +1293,7 @@ priv fn attr_local(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     }
     env.pending_var = pending
     log.suppressed = lint
+    check_identity(mut log, symbols, Position { file: v.pos.file, offset: v.type_offset }, ty)
     if local.finality is .Initialized && constant_type(symbols.names, ty) && var.init is .Some(init) &&
         expression(trees, init).kind is .Literal(value) {
         check_string_limit(mut log, symbols.names, expression(trees, init).pos, value)

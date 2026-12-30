@@ -565,6 +565,7 @@ priv fn parse_unit(mut ctx: Context, file: u32, unit: Unit) {
 priv fn Parser.declared_type(p: Parser, mut ctx: Context, item: jolt.Element, pos: Position) -> Type {
     if p.tree.kind(item) != .ArrayType { return p.ty(mut ctx, item) }
     let base = p.ty(mut ctx, p.tree.child(item, .ElementType))
+    if base.form != 0 { ctx.symbols.types.tree_offsets.insert(p.type_position(item), p.type_site(item).tree) }
     p.dimensions(mut ctx.log, base, item, pos)
 }
 
@@ -674,6 +675,10 @@ priv fn Parser.ty(p: Parser, mut ctx: Context, item: jolt.Element, at: Option<Po
                     let where = p.position(if i == 0 { part.name } else { part.dot })
                     required = .Some((ctx.symbols.names.intern(text), where))
                 }
+            }
+            if form != 0 && !parts.is_empty() {
+                let list = parts[parts.len() - 1].arguments
+                if list != .Empty { ctx.symbols.types.tree_offsets.insert(pos, p.position(list).offset) }
             }
             return p.named_type(mut ctx, item, text, form, required, parts)
         }
@@ -1793,16 +1798,18 @@ priv fn Parser.type_arguments(p: Parser, mut ctx: Context, list: jolt.Element, m
 priv fn Parser.witnesses(p: Parser, mut ctx: Context, id: ExprId, list: jolt.Element, pos: Position, constructor: bool, ref: bool = false) {
     if list == .Empty { return }
     let t = p.tree
+    let args: Vec<(Type, TypePosition)> = []
     let (a, b) = t.bounds(t.child(list, .Arguments))
     for i in a..b {
         let arg = t.slots[i].child
         if t.kind(arg) != .TypeArgument { continue }
         let index = ((i - a) / 2).to_u8()
         let target: CodeTarget = if ref { .ReferenceArgument(constructor, index) } else { .InvocationArgument(constructor, index) }
-        code_location(p, mut ctx, pos, target, t.child(arg, .Type), t.child(arg, .Annotations))
+        let child = t.child(arg, .Type)
+        let annotations = t.child(arg, .Annotations)
+        code_location(p, mut ctx, pos, target, child, annotations)
+        args.push((p.ty(mut ctx, child, .None, t.first(annotations).is_some()), p.type_site(child)))
     }
-    let site = ArgumentSite { open: p.position(list) }
-    let args = p.type_arguments(mut ctx, list, mut site)
     ctx.trees.witnesses.insert(id, move args)
 }
 

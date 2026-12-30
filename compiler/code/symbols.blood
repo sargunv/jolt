@@ -44,6 +44,12 @@ priv struct FieldSymbol {
     priv initialized: bool = false
 }
 
+@derive(Copy, Eq, Hash)
+priv enum IdentityOwner { Class(Name), Method(Name, u64) }
+
+@derive(Copy, Eq)
+priv enum IdentityParameter { Type(u32), Argument(u32) }
+
 priv struct MethodSymbol {
     priv deprecation: Deprecation = .None
     priv thrown: Vec<Type> = []

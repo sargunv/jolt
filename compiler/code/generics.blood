@@ -124,6 +124,11 @@ priv struct TypeUse {
 }
 
 priv struct Types {
+    // Most declarations have no identity requirements.
+    priv identity: Map<IdentityOwner, Vec<IdentityParameter>> = Map.new()
+    // Type names resolve at an identifier or dot. Diagnostics on the
+    // complete type point at the outermost argument list or dimension.
+    priv tree_offsets: Map<Position, u32> = Map.new()
     priv selections: Vec<u32> = []
     priv uses: Map<Position, TypeUse> = Map.new()
     // Recursive bounds can mention their capture. Keep bounds outside

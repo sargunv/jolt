@@ -580,8 +580,9 @@ priv fn call_site(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: 
     needs { std.sys.Fs } fails { classpath.Error } {
     let call = CallSite { receiver, expected }
     if trees.witnesses.get_view(id) is .Some(args) {
-        for arg in args {
-            call.explicit.push(resolve_type(mut symbols, mut path, mut log, env.owner, env.package, arg, pos)?)
+        for (arg, site) in args {
+            let at = Position { file: pos.file, offset: site.name }
+            call.explicit.push(resolve_type(mut symbols, mut path, mut log, env.owner, env.package, arg, at)?)
         }
     }
     call
