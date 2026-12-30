@@ -113,13 +113,13 @@ test "a foreign specialization cannot implement a package-private abstract metho
 
 test "invalid programs match javac diagnostics in order and location" {
     provide { std.sys.Host } {
-        for fixture in ["Assignment", "Attribution", "BlankCapture", "WriteTargets", "Boxed", "Inference", "Invocation", "Exceptions", "PreciseRethrow", "InitializerFailure", "Capture", "CaptureFlow", "Ambiguous", "Erasure", "Wildcards", "References", "Deferred", "Annotations", "AnnotationMembers", "TypeQualifiers", "AnnotatedLiterals", "Functional", "Records", "Conditional", "Component", "Header", "Unrelated", "EnumClashes", "RestrictedBases", "Iteration", "Bounds", "MemberTypes", "NameLookup", "NestedNames", "HiddenTypes", "Hierarchy", "Contracts", "Recursive", "UnsafeTest", "Overlapping", "Dominated", "Disjoint", "Receivers", "CodeTargets", "BridgeClash", "OverrideRules", "Inherited"] { check_diagnostics(["tests/compiler/errors/$fixture.java"], false)? }
+        for fixture in ["Assignment", "RawResult", "Attribution", "BlankCapture", "WriteTargets", "Boxed", "Inference", "Invocation", "Exceptions", "PreciseRethrow", "InitializerFailure", "Capture", "CaptureFlow", "Ambiguous", "Erasure", "Wildcards", "References", "Deferred", "Annotations", "AnnotationMembers", "TypeQualifiers", "AnnotatedLiterals", "Functional", "Records", "Conditional", "Component", "Header", "Unrelated", "EnumClashes", "RestrictedBases", "Iteration", "Bounds", "MemberTypes", "NameLookup", "NestedNames", "HiddenTypes", "Hierarchy", "Contracts", "Recursive", "UnsafeTest", "Overlapping", "Dominated", "Disjoint", "Receivers", "CodeTargets", "BridgeClash", "OverrideRules", "Inherited"] { check_diagnostics(["tests/compiler/errors/$fixture.java"], false)? }
     }
 }
 
 test "warnings, mandatory notes and suppression match javac" {
     provide { std.sys.Host } {
-        for fixture in ["Unchecked", "Quiet", "Deprecation"] { check_diagnostics(["tests/compiler/warnings/$fixture.java"], true)? }
+        for fixture in ["Unchecked", "RawArguments", "Quiet", "Deprecation"] { check_diagnostics(["tests/compiler/warnings/$fixture.java"], true)? }
     }
 }
 

@@ -68,6 +68,7 @@ priv fn exact_reference(mut symbols: Symbols, mut path: classpath.ClassPath, sit
 // Array creation and array clone have function types, but neither
 // corresponds to a declaration in a class file.
 priv struct ReferenceTarget {
+    priv unchecked: bool = false
     priv id: Option<MethodId>
     priv ty: MethodType
     priv expanded: bool = false
@@ -144,7 +145,7 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, tr
     let .Some(selected) = (try candidates.swap_remove(i)).ok() else { return .None }
     let method = method_at(symbols.classes.values_view(), selected.id)
     let variables = method.type_params
-    if call.expected != ERROR && call.expected != VOID && call.explicit.is_empty() && !selected.raw &&
+    if call.expected != ERROR && call.expected != VOID && call.explicit.is_empty() && !selected.raw && !selected.unchecked &&
         (selected.diamond || variables.start != variables.end) {
         let unbound = !bound && method.flags & STATIC == 0 && !constructor
         if !constructor { call.receiver = if unbound { unbound_site } else { site } }
@@ -152,12 +153,13 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, tr
         selected = candidate(mut symbols, mut path, selected.id, call, actual, [], expanded, call.expected)?
         if !(selected.failure is .Applicable) { return .None }
     }
+    if selected.unchecked { erase_invocation(mut selected) }
     let declaring = symbols.classes.keys_view()[selected.id.class]
     if constructor && !selected.diamond { selected.ty.result = site }
     if symbols.names.text(name) == "getClass" && symbols.names.text(declaring) == "java/lang/Object" {
         selected.ty.result = get_class_result(mut symbols.types, site, declaring, selected.ty.result)
     }
-    .Some(ReferenceTarget { id: .Some(selected.id), ty: move selected.ty, expanded })
+    .Some(ReferenceTarget { unchecked: selected.unchecked, id: .Some(selected.id), ty: move selected.ty, expanded })
 }
 
 priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env,
@@ -211,6 +213,7 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         } else { log.error(pos, "prob.found.req", "invalid method reference") }
         return error
     }
+    if selected.unchecked { note_unchecked(mut log, pos) }
     let result = selected.ty.result
     if constructor && site.form == 0 && selected.id is .Some(chosen) &&
         diamond_conflict(mut symbols, mut path, chosen, result)? is .Some(conflict) {

@@ -271,6 +271,7 @@ priv struct CallSite {
 }
 
 priv struct Candidate {
+    priv unchecked: bool = false
     priv problem: Option<InferenceError> = .None
     priv partial: Option<ArgumentKind> = .None
     priv raw: bool = false
@@ -434,7 +435,7 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
     let (variables, ty) = open_method(mut symbols, id, diamond, mut bindings, implicit)
     let problem: Option<InferenceError> = .None
     let solution = Bindings {}
-    let partial = infer_inputs(mut symbols, mut path, ty, variables, actual, kinds, mut solution, target, call, expanded, mut problem)?
+    let (partial, unchecked) = infer_inputs(mut symbols, mut path, ty, variables, actual, kinds, mut solution, target, call, expanded, mut problem)?
     apply_solution(mut symbols.types, mut ty, solution)
     // Class arguments are checked at the creation or reference site,
     // where a diamond failure has its own diagnostic.
@@ -443,7 +444,15 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
         failure = invocation_bounds(mut symbols, mut path, Parameters { start: first, end: variables.end }, solution)?
     }
     if problem.is_some() { failure = .Inference }
-    Candidate { id, ty: move ty, failure, diamond, partial: move partial, problem: move problem }
+    Candidate { id, ty: move ty, failure, diamond, unchecked, partial: move partial, problem: move problem }
+}
+
+// JLS 15.12.2.6. Keep the instantiated parameter types for checking
+// the arguments. Erase only the result and the declared exceptions.
+priv fn erase_invocation(mut entry: Candidate) {
+    entry.ty.result.form = 0
+    for ty in mut entry.ty.thrown { ty.form = 0 }
+    entry.partial = .None
 }
 
 priv fn invocation_bounds(mut symbols: Symbols, mut path: classpath.ClassPath, params: Parameters, bindings: Bindings)
@@ -545,13 +554,9 @@ priv fn unchecked_bound(mut symbols: Symbols, mut path: classpath.ClassPath, bin
     needs { std.sys.Fs } fails { classpath.Error } {
     for index in params.start..params.end {
         let .Some(actual) = bindings.values.lookup(index) else { continue }
-        if actual.form != 0 || actual.rank != 0 || !(actual.base is .Class(_)) { continue }
         for j in 0..symbols.types.variables[index.to_u64()].bounds.len() {
             let bound = symbols.types.variables[index.to_u64()].bounds[j]
-            if type_arguments(symbols.types, bound).is_none() || reifiable(symbols, bound) { continue }
-            let .Class(owner) = bound.base else { continue }
-            let projected = as_super(mut symbols, mut path, actual, owner)?
-            if projected != ERROR && projected.form == 0 { return true }
+            if unchecked_conversion(mut symbols, mut path, actual, bound)? { return true }
         }
     }
     false

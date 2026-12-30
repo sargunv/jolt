@@ -300,11 +300,13 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let (params, open) = open_method(mut symbols, chosen.id, chosen.diamond, mut site)
     let bindings = Bindings {}
     let context = inference_context(params)
+    context.unchecked = chosen.unchecked
     constrain_inputs(mut context, mut symbols, mut path, open.params, actual, kinds, expanded, call.functions)?
     // For a primitive target, the descriptor body may first supply a
     // wrapper bound that can unbox and widen (JLS 18.5.2.1).
     let primitive = call.expected != ERROR && call.expected != VOID && !reference(call.expected)
     if !primitive { return_constraints(mut context, mut symbols, mut path, open.result, call.expected)? }
+    let argument = call.argument && !context.unchecked
     let pending: Vec<Deferred> = []
     for i in 0..actual.len() {
         if actual[i] != ERROR { continue }
@@ -326,7 +328,7 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     for i in 0..bindings.values.len() {
         initial.values.insert(bindings.values.keys_view()[i], bindings.values.values_view()[i])
     }
-    solve_bounds(mut context, mut symbols, mut path, mut initial, if call.argument { .Constrained } else { .All }, inputs.items_view())?
+    solve_bounds(mut context, mut symbols, mut path, mut initial, if argument { .Constrained } else { .All }, inputs.items_view())?
     for index in params.start..params.end {
         if outputs.contains(index) || !inputs.contains(index) { continue }
         if initial.values.lookup(index) is .Some(ty) { bindings.values.insert(index, ty) }
@@ -368,16 +370,16 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         pending = move next
     }
     if primitive { return_constraints(mut context, mut symbols, mut path, open.result, call.expected)? }
-    if call.argument {
+    if argument {
         for index in params.start..params.end {
             if symbols.types.variables[index.to_u64()].throws { let _ = outputs.insert(index) }
         }
     }
-    solve_bounds(mut context, mut symbols, mut path, mut bindings, if call.argument { .Constrained } else { .All }, outputs.items_view())?
+    solve_bounds(mut context, mut symbols, mut path, mut bindings, if argument { .Constrained } else { .All }, outputs.items_view())?
     chosen.problem = check_solution(mut symbols, mut path, context, bindings)?
     if chosen.problem.is_some() { chosen.failure = .Inference; return }
-    if unchecked_bound(mut symbols, mut path, bindings, params)? { note_unchecked(mut log, pos) }
-    if call.argument { chosen.partial = partial_call(mut symbols, mut path, context, open.result)? }
+    chosen.unchecked = context.unchecked || unchecked_bound(mut symbols, mut path, bindings, params)?
+    if argument { chosen.partial = partial_call(mut symbols, mut path, context, open.result)? }
     apply_solution(mut symbols.types, mut open, bindings)
     chosen.ty = move open
 }

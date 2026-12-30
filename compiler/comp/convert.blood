@@ -225,6 +225,17 @@ priv fn report_conversion(mut log: Diagnostics, symbols: Symbols, problem: Conve
     log.error(problem.pos, "prob.found.req", "incompatible types: $source cannot be converted to $target", conversion_reason(symbols, problem))
 }
 
+// Types.isSubtypeUncheckedInternal. A raw projection onto a reifiable
+// target (such as List<?>) is silent. Arrays use their component types.
+priv fn unchecked_conversion(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, target: Type)
+    -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    if source.rank != target.rank || source == target || !(source.base is .Class(_)) ||
+        type_arguments(symbols.types, target).is_none() || reifiable(symbols, target) { return false }
+    let .Class(owner) = target.base else { return false }
+    let site = as_super(mut symbols, mut path, source, owner)?
+    site != ERROR && site.form == 0
+}
+
 priv fn assignment(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols, mut path: classpath.ClassPath, id: ExprId, to: Type) -> Option<ConversionFailure>
     needs { std.sys.Fs } fails { classpath.Error } {
     let expr = expression(trees, id)
@@ -232,11 +243,7 @@ priv fn assignment(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols,
     if expr.kind is .Type(_) {
         log.error(expr.pos, "cant.resolve.location", "expected a value")
     } else if convertible(mut symbols, mut path, expr.ty, to)? || fits(expr, to) {
-        if expr.ty.form == 0 && expr.ty.base is .Class(_) && to.base is .Class(owner) &&
-            type_arguments(symbols.types, to).is_some() && !reifiable(symbols, to) {
-            let base = as_super(mut symbols, mut path, expr.ty, owner)?
-            if base != ERROR && base.form == 0 { note_unchecked(mut log, expr.pos) }
-        }
+        if unchecked_conversion(mut symbols, mut path, expr.ty, to)? { note_unchecked(mut log, expr.pos) }
         convert_reference(mut symbols, mut path, mut trees, id, to)?
     } else if boxing_conversion(mut symbols, mut path, expr.ty, to)? {
         adapt(mut trees, mut symbols.names, id, to)

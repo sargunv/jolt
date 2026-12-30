@@ -91,6 +91,7 @@ priv struct Bound {
 // The ordered set is also the incorporation queue. Declared upper bounds
 // stay on TypeVariable and need no per-invocation copy.
 priv struct InferenceContext {
+    priv unchecked: bool = false
     priv variables: Map<u32, Vec<u64>> = Map.new()
     priv bounds: Set<Bound> = Set.new()
     priv processed: u64 = 0
@@ -185,6 +186,10 @@ priv fn reduce_constraint(mut context: InferenceContext, mut symbols: Symbols, m
     if kind != .Equal && formal.base is .Class(owner) { actual = as_super(mut symbols, mut path, actual, owner)? }
     let relation: InferenceBound = if kind == .Equal { .Equal } else { .Lower }
     if formal.base != actual.base || formal == ERROR { return }
+    if actual.form == 0 {
+        if kind != .Equal && !reifiable(symbols, formal) { context.unchecked = true }
+        return
+    }
     let parent = enclosing_argument(symbols.types, formal)
     if parent.form != 0 {
         let outer = enclosing_argument(symbols.types, actual)

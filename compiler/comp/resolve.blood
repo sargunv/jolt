@@ -367,6 +367,7 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: T
     if !(entry.failure is .Applicable) { return entry.failure }
     let n = entry.ty.params.len()
     if !expanded && n != actual.len() { return .Arity }
+    let unchecked = entry.unchecked
     for i in 0..actual.len() {
         let formal = invocation_parameter(entry.ty.params, i, expanded)
         if actual[i] == ERROR {
@@ -383,6 +384,7 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: T
             }
             if kinds.is_empty() || !(kinds[i] is .Branches(_)) { continue }
         }
+        if !unchecked && unchecked_conversion(mut symbols, mut path, actual[i], formal)? { unchecked = true }
         if !kinds.is_empty() {
             if argument_matches(mut symbols, mut path, kinds[i], actual[i], formal, phase)? { continue }
         } else if convertible(mut symbols, mut path, actual[i], formal)? ||
@@ -399,6 +401,7 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: T
         if !call.super_call && (symbols.names.text(method_at(symbols.classes.values_view(), id).name) == "<init>" ||
             protected_scope(mut symbols, mut path, caller, owner, id.site, flags)?.is_none()) { return .Hidden }
     }
+    entry.unchecked = unchecked
     .Applicable
 }
 
@@ -579,7 +582,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         // after the overload and the invocation phase are known.
         if functional {
             infer_deferred(mut symbols, mut path, mut trees, mut log, mut env, pos, args, call, actual, kinds, mut candidates[winner], expanded)?
-        } else if call.expected != ERROR && call.expected != VOID && (candidates[winner].diamond || params.start != params.end) {
+        } else if !candidates[winner].unchecked && call.expected != ERROR && call.expected != VOID && (candidates[winner].diamond || params.start != params.end) {
             candidates[winner] = candidate(mut symbols, mut path, chosen, call, actual, kinds, expanded, call.expected)?
         }
         let failure = candidates[winner].failure
@@ -602,6 +605,10 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
                 message: "nested invocation type expansion exceeds supported limit" })
             return .None
         }
+    }
+    if candidates[winner].unchecked {
+        note_unchecked(mut log, pos)
+        erase_invocation(mut candidates[winner])
     }
     // Resolve checks accessibility of the varargs element after selecting
     // the most specific overload and solving inference variables.
