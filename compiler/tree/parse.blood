@@ -28,6 +28,13 @@ namespace jolt_compiler
 
 @derive(Copy)
 priv struct Parser {
+    // Only count constructs whose recursive descent can outlive the
+    // shared parser's own nesting limit. Each child gets its own copy.
+    priv classes: u8 = 0
+    priv locals: u8 = 0
+    priv lambdas: u8 = 0
+    priv assignments: u8 = 0
+    priv arrays: u8 = 0
     priv enclosing: Option<(Name, Name, Name)> = .None
     priv tree: view jolt.Tree
     priv file: u32
@@ -70,6 +77,15 @@ priv fn Parser.unsupported(p: Parser, mut log: Diagnostics, item: jolt.Element) 
         key: "jolt.unsupported"
         arguments: "$kind"
         message: "unsupported Java construct: $kind"
+    })
+}
+
+priv fn nesting_error(mut log: Diagnostics, pos: Position, what: str) {
+    log.report(Diagnostic {
+        severity: .Unsupported
+        position: .Some(pos)
+        key: "jolt.unsupported"
+        message: "$what nesting exceeds maximum supported depth"
     })
 }
 
@@ -188,7 +204,10 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
     let boundary = ctx.static_boundary
     if flags & STATIC != 0 { ctx.static_boundary = scope }
     let type_params = parser.type_parameters(mut ctx, item)
-    let p = Parser { tree: t, file: parser.file, enclosing: .Some((binary, package, source)) }
+    let p = parser
+    p.enclosing = .Some((binary, package, source))
+    p.classes += 1
+    if local { p.locals += 1 }
     let decl = ClassDecl { start: parser.position(item), pos, simple, binary, package, flags, source, type_params, annotations }
     decl.target |= ON_TYPE_USE
     if annotation { decl.target |= ON_ANNOTATION }
@@ -227,7 +246,9 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
             }
         }
     }
-    p.class_body(mut ctx, mut decl, t.child(t.child(item, .Body), .Members), false)
+    if p.locals > 16 { nesting_error(mut ctx.log, pos, "local class") }
+    else if p.classes > 32 { nesting_error(mut ctx.log, pos, "type declaration") }
+    else { p.class_body(mut ctx, mut decl, t.child(t.child(item, .Body), .Members), false) }
     if enumeration && decl.sealing == .Sealed {
         if decl.methods.any({ method => method.flags & ABSTRACT != 0 }) { decl.flags |= ABSTRACT }
     }
@@ -319,7 +340,8 @@ priv fn Parser.anonymous_class(p: Parser, mut ctx: Context, body: jolt.Element, 
     if constant.is_some() {
         decl.bases.push(Supertype { pos, ty: Type { base: .BoundClass(owner) }, interface: false })
     }
-    let nested = Parser { tree: p.tree, file: p.file, enclosing: .Some((binary, package, source)) }
+    let nested = p
+    nested.enclosing = .Some((binary, package, source))
     nested.class_body(mut ctx, mut decl, p.tree.child(body, .Members), true)
     let at = expression(ctx.trees, id).pos
     if constant.is_none() && ctx.trees.annotations.code.index_of_opt(at) is .Some(site) {
@@ -573,7 +595,24 @@ priv fn Parser.ty(p: Parser, mut ctx: Context, item: jolt.Element, at: Option<Po
 
 priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element, negated: bool = false) -> ExprId {
     let pos = p.position(item)
-    let id = p.expression_tree(mut ctx, item, negated, pos)
+    let nested = p
+    match p.tree.kind(item) {
+        .LambdaExpression => nested.lambdas += 1
+        .AssignmentExpression | .ConditionalExpression => nested.assignments += 1
+        .ArrayCreationExpression => nested.arrays += 1
+        _ => {}
+    }
+    if nested.lambdas > 32 || nested.assignments > 80 || nested.arrays > 32 {
+        let what = match p.tree.kind(item) {
+            .LambdaExpression => "lambda"
+            .ArrayCreationExpression => "array creation"
+            .AssignmentExpression => "assignment expression"
+            _ => "conditional expression"
+        }
+        nesting_error(mut ctx.log, pos, what)
+        return add_expr(mut ctx.trees, Expr { pos, start: pos.offset, kind: .Error })
+    }
+    let id = nested.expression_tree(mut ctx, item, negated, pos)
     ctx.trees.expressions[id.index.to_u64()].start = pos.offset
     id
 }
@@ -774,26 +813,8 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             } else { code_location(p, mut ctx, pos, .Cast(0), target) }
             .Cast(ty, p.expr(mut ctx, t.child(item, .Expression)), p.type_position(t.child(item, .Type)).offset)
         }
-        .FieldAccessExpression => {
-            let receiver = p.expr(mut ctx, t.child(item, .Receiver))
-            let name = p.identifier(t.child(item, .Name), mut ctx.symbols.names)
-            return add_expr(mut ctx.trees, Expr { pos: p.position(t.child(item, .Dot)), kind: .Select(receiver, name) })
-        }
-        .ArrayAccessExpression => {
-            let source = t.child(item, .Array)
-            // A sized dimension following an empty one parses as a
-            // subscript. Only a parenthesized creation or an initializer
-            // can be the primary of an array access (JLS 15.10.3).
-            if t.kind(source) == .ArrayCreationExpression && t.child(source, .Initializer) == .Empty &&
-                t.first(t.child(item, .OpenBracket)) is .Some(open) {
-                let end = Position { file: p.file, offset: t.token(open).span.end.to_u32() }
-                ctx.log.error(end, "expected", "']' expected", "']'")
-            }
-            let array = p.expr(mut ctx, source)
-            let index = p.expr(mut ctx, t.child(item, .Index))
-            let at = p.position(t.child(item, .OpenBracket))
-            return add_expr(mut ctx.trees, Expr { pos: at, kind: .Index(array, index) })
-        }
+        .FieldAccessExpression | .ArrayAccessExpression | .MethodInvocationExpression =>
+            return p.receiver_chain(mut ctx, item, pos)
         .ArrayInitializer => .Array(.Elements, p.expr_list(mut ctx, t.child(item, .Values)), .None)
         .ArrayCreationExpression => {
             code_location(p, mut ctx, pos, .New, t.child(item, .Type), .Empty, item)
@@ -847,24 +868,70 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             ctx.trees.expressions[id.index.to_u64()].kind = .Constructor(.New(ty, outer, p.type_position(t.child(item, .Type)).offset), args)
             return id
         }
-        .MethodInvocationExpression => {
-            let form = t.child(item, .Form)
-            let receiver = t.child(form, .Receiver)
-            let target: Option<ExprId> = if receiver == .Empty { .None } else { .Some(p.expr(mut ctx, receiver)) }
-            let name = p.identifier(t.child(form, .Name), mut ctx.symbols.names)
-            let at = if receiver == .Empty { pos } else { p.position(t.child(form, .Dot)) }
-            let args = p.args(mut ctx, form)
-            let open = p.position(t.child(t.child(form, .Arguments), .OpenParen))
-            let id = add_expr(mut ctx.trees, Expr { pos: at, kind: .Call(target, name, args, open.offset) })
-            p.witnesses(mut ctx, id, t.child(form, .TypeArguments), open, false)
-            return id
-        }
         _ => {
             p.unsupported(mut ctx.log, item)
             .Error
         }
     }
     add_expr(mut ctx.trees, Expr { pos, kind })
+}
+
+priv fn Parser.call(p: Parser, mut ctx: Context, form: jolt.Element, pos: Position, target: Option<ExprId>) -> ExprId {
+    let t = p.tree
+    let name = p.identifier(t.child(form, .Name), mut ctx.symbols.names)
+    let at = if target.is_none() { pos } else { p.position(t.child(form, .Dot)) }
+    let args = p.args(mut ctx, form)
+    let open = p.position(t.child(t.child(form, .Arguments), .OpenParen))
+    let id = add_expr(mut ctx.trees, Expr { pos: at, start: pos.offset, kind: .Call(target, name, args, open.offset) })
+    p.witnesses(mut ctx, id, t.child(form, .TypeArguments), open, false)
+    id
+}
+
+// A chain can be arbitrarily long even with bounded parser nesting.
+// Peel off the receiver steps first, then build them from left to right.
+priv fn Parser.receiver_chain(p: Parser, mut ctx: Context, item: jolt.Element, pos: Position) -> ExprId {
+    let t = p.tree
+    let steps: Vec<jolt.Element> = []
+    let node = item
+    let value = loop {
+        let next = match t.kind(node) {
+            .FieldAccessExpression => t.child(node, .Receiver)
+            .ArrayAccessExpression => t.child(node, .Array)
+            .MethodInvocationExpression => {
+                let form = t.child(node, .Form)
+                let receiver = t.child(form, .Receiver)
+                if receiver == .Empty { break p.call(mut ctx, form, pos, .None) }
+                receiver
+            }
+            _ => break p.expr(mut ctx, node)
+        }
+        steps.push(node)
+        node = next
+    }
+    while (try steps.pop()).ok() is .Some(step) {
+        match t.kind(step) {
+            .FieldAccessExpression => {
+                let name = p.identifier(t.child(step, .Name), mut ctx.symbols.names)
+                let at = p.position(t.child(step, .Dot))
+                value = add_expr(mut ctx.trees, Expr { pos: at, start: pos.offset, kind: .Select(value, name) })
+            }
+            .ArrayAccessExpression => {
+                let source = t.child(step, .Array)
+                // JLS 15.10.3. A sized dimension after an empty one is
+                // parsed as a subscript of an invalid array creation.
+                if t.kind(source) == .ArrayCreationExpression && t.child(source, .Initializer) == .Empty &&
+                    t.first(t.child(step, .OpenBracket)) is .Some(open) {
+                    let end = Position { file: p.file, offset: t.token(open).span.end.to_u32() }
+                    ctx.log.error(end, "expected", "']' expected", "']'")
+                }
+                let index = p.expr(mut ctx, t.child(step, .Index))
+                let at = p.position(t.child(step, .OpenBracket))
+                value = add_expr(mut ctx.trees, Expr { pos: at, start: pos.offset, kind: .Index(value, index) })
+            }
+            _ => value = p.call(mut ctx, t.child(step, .Form), pos, .Some(value))
+        }
+    }
+    value
 }
 
 priv fn finish_block(mut trees: Trees, move items: Vec<Statement>, open: Position, end: Position) -> Block {
@@ -950,10 +1017,21 @@ priv fn Parser.statement(p: Parser, mut ctx: Context, mut items: Vec<Statement>,
             .Return(if value == .Empty { .None } else { .Some(p.expr(mut ctx, value)) })
         }
         .IfStatement => {
-            let cond = p.expr(mut ctx, t.child(node, .Condition))
-            let yes = p.block(mut ctx, t.child(node, .ThenBranch))
-            let no = p.block(mut ctx, t.child(node, .ElseBranch))
-            .If(cond, yes, no)
+            let frames: Vec<(Position, ExprId, Block)> = []
+            let current = node
+            let no = loop {
+                let cond = p.expr(mut ctx, t.child(current, .Condition))
+                let yes = p.block(mut ctx, t.child(current, .ThenBranch))
+                frames.push((p.position(current), cond, yes))
+                current = t.child(current, .ElseBranch)
+                if t.kind(current) != .IfStatement { break p.block(mut ctx, current) }
+            }
+            while (try frames.pop()).ok() is .Some((at, cond, yes)) {
+                let stmt = Statement { pos: at, kind: .If(cond, yes, no) }
+                if frames.is_empty() { items.push(stmt); return }
+                no = finish_block(mut ctx.trees, [stmt], at, at)
+            }
+            return
         }
         .ForStatement => {
             let form = t.child(node, .Form)

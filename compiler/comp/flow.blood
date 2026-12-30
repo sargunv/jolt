@@ -190,8 +190,13 @@ priv fn Flow.condition(mut f: Flow, mut log: Diagnostics, id: ExprId) -> Vec<Ass
             return std.mem.replace(mut f.state, move other)
         }
         .Binary(op, a, b) if op is .AndAnd | .OrOr => {
-            let skip = f.condition(mut log, a)
-            if op == .OrOr { skip = std.mem.replace(mut f.state, move skip) }
+            let operands = short_circuit_prefix(f.trees, a, op == .OrOr)
+            let skip: Vec<Assignment> = []
+            while (try operands.pop()).ok() is .Some(operand) {
+                let edge = f.condition(mut log, operand)
+                if op == .OrOr { edge = std.mem.replace(mut f.state, move edge) }
+                if skip.is_empty() { skip = move edge } else { join_assignments(mut skip, edge) }
+            }
             let other = f.condition(mut log, b)
             if op == .OrOr { join_assignments(mut f.state, skip) }
             else { join_assignments(mut other, skip) }
@@ -272,6 +277,24 @@ priv fn Flow.store(mut f: Flow, mut log: Diagnostics, dest: Expr) {
 }
 
 priv fn Flow.value(mut f: Flow, mut log: Diagnostics, id: ExprId) {
+    // Evaluate the receiver or left operand before its selector,
+    // argument list, index or right operand. Keep scopes at their sites.
+    let steps: Vec<ExprId> = []
+    let current = id
+    loop {
+        let next = match expression(f.trees, current).kind {
+            .Field(.Some(x), _) | .Invoke(.Some(x), _, _) | .Index(x, _) | .Length(x) | .ErasedRead(x) | .Concat(x, _) => x
+            .Binary(op, x, _) if !(op is .AndAnd | .OrOr) => x
+            _ => { f.step(mut log, current); break }
+        }
+        steps.push(current)
+        if f.trees.pattern_scopes.contains(next) { f.expr(mut log, next); break }
+        current = next
+    }
+    while (try steps.pop()).ok() is .Some(step) { f.step(mut log, step) }
+}
+
+priv fn Flow.step(mut f: Flow, mut log: Diagnostics, id: ExprId) {
     let e = expression(f.trees, id)
     match e.kind {
         .Switch(index) => { let _ = f.switch_flow(mut log, index, true) }
@@ -291,27 +314,19 @@ priv fn Flow.value(mut f: Flow, mut log: Diagnostics, id: ExprId) {
                 f.lambda_body(mut log, method)
             }
         }
-        .Index(array, index) | .Concat(array, index) => {
-            f.expr(mut log, array)
-            f.expr(mut log, index)
-        }
+        .Index(_, index) | .Concat(_, index) => f.expr(mut log, index)
         .ErasedRead(value) => {
-            f.expr(mut log, value)
             let from = expression(f.trees, value).ty
             if (from.base != e.ty.base || from.rank != e.ty.rank) && e.ty.base is .Class(name) {
                 f.facts.casts.push((f.decl.binary, name, e.pos))
             }
         }
-        .RequireNonNull(value) | .Match(value, _) | .InstanceOf(value, _) | .QualifiedConstant(value, _, _) | .CheckCast(value, _) | .Length(value) | .Convert(value) | .Unary(_, value) => f.expr(mut log, value)
-        .Binary(op, left, right) => {
-            if op is .AndAnd | .OrOr {
-                let other = f.condition(mut log, id)
-                join_assignments(mut f.state, other)
-            } else {
-                f.expr(mut log, left)
-                f.expr(mut log, right)
-            }
+        .RequireNonNull(value) | .Match(value, _) | .InstanceOf(value, _) | .QualifiedConstant(value, _, _) | .CheckCast(value, _) | .Convert(value) | .Unary(_, value) => f.expr(mut log, value)
+        .Binary(op, _, _) if op is .AndAnd | .OrOr => {
+            let other = f.condition(mut log, id)
+            join_assignments(mut f.state, other)
         }
+        .Binary(_, _, right) => f.expr(mut log, right)
         .Let(defs, exec, value) => {
             for i in defs.start..defs.end {
                 let init = f.trees.arguments[i.to_u64()]
@@ -325,7 +340,6 @@ priv fn Flow.value(mut f: Flow, mut log: Diagnostics, id: ExprId) {
             if f.variable(target) is .Some(i) { f.read(mut log, target.pos, i) }
         }
         .Local(_) | .Field(_, _) => {
-            if e.kind is .Field(.Some(target), _) { f.expr(mut log, target) }
             if f.variable(e) is .Some(i) { f.read(mut log, e.pos, i) }
         }
         .Assign(_, left, right) => {
@@ -340,8 +354,7 @@ priv fn Flow.value(mut f: Flow, mut log: Diagnostics, id: ExprId) {
             let dest = expression(f.trees, value)
             f.store(mut log, dest)
         }
-        .Invoke(target, _, args) => {
-            if target is .Some(receiver) { f.expr(mut log, receiver) }
+        .Invoke(_, _, args) => {
             for i in args.start..args.end {
                 let arg = f.trees.arguments[i.to_u64()]
                 f.expr(mut log, arg)
@@ -359,6 +372,36 @@ priv fn Flow.value(mut f: Flow, mut log: Diagnostics, id: ExprId) {
         }
         _ => {}
     }
+}
+
+// Flow.visitIf. Only branches which complete normally contribute
+// assignments to the join. Keep one running intersection of those exits.
+priv fn Flow.if_chain(mut f: Flow, mut log: Diagnostics, first: ExprId, then_body: Block, else_body: Block) -> bool {
+    let keep = f.bind_patterns(first)
+    let exits: Option<Vec<Assignment>> = .None
+    let cond = first
+    let yes = then_body
+    let no = else_body
+    loop {
+        let entry = f.condition(mut log, cond)
+        let abrupt = f.block(mut log, yes)
+        if !abrupt {
+            if exits is .Some(previous) { join_assignments(mut f.state, previous) }
+            exits = .Some(std.mem.take(mut f.state))
+        }
+        f.state = move entry
+        let .Some((next, left, right)) = else_if(f.trees, no) else { break }
+        cond = next
+        yes = left
+        no = right
+    }
+    let abrupt = f.block(mut log, no)
+    if exits is .Some(previous) {
+        if abrupt { f.state = move previous } else { join_assignments(mut f.state, previous) }
+        abrupt = false
+    }
+    f.leave(keep)
+    abrupt
 }
 
 priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool = false) -> bool {
@@ -393,17 +436,7 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
                 f.state = move exit
                 f.leave(keep)
             }
-            .If(cond, yes, no) => {
-                let keep = f.bind_patterns(cond)
-                let entry = f.condition(mut log, cond)
-                let a = f.block(mut log, yes)
-                let then_state = std.mem.replace(mut f.state, move entry)
-                let b = f.block(mut log, no)
-                if !a && b { f.state = move then_state }
-                else if !a { join_assignments(mut f.state, then_state) }
-                f.leave(keep)
-                abrupt = a && b
-            }
+            .If(cond, yes, no) => abrupt = f.if_chain(mut log, cond, yes, no)
             .Try(index) => abrupt = f.try_flow(mut log, index.to_u64())
             .Switch(index) => abrupt = f.switch_flow(mut log, index, false).0
             .Throw(id) => { f.expr(mut log, id); abrupt = true }

@@ -216,6 +216,7 @@ priv fn attr_binary(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             log.error(expr.pos, "incomparable.types", "incomparable types: $x and $y", "$x, $y")
         }
         binary(mut trees, mut log, mut symbols, mut expr, op, left, right)
+        if expr.kind is .Binary(.AndAnd, _, _) | .Binary(.OrOr, _, _) { trees.logical.push(current) }
         if expr.kind is .Literal(_) && !trees.constant_refs.is_empty() { folded_references(mut trees, current) }
         trees.expressions[current.index.to_u64()] = expr
     }

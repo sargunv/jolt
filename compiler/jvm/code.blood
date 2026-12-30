@@ -292,6 +292,10 @@ priv fn merge_types(mut locals: Vec<Type>, other: [Type]) {
     }
 }
 
+priv fn reachable(code: Code) -> bool {
+    code.falls || code.pending_frame || !code.pending.is_empty()
+}
+
 // All jumps to an unconditional forward branch share its destination.
 priv fn forward(mut code: Code) -> Vec<u64> fails { Limit } {
     let exits = std.mem.replace(mut code.pending, [])

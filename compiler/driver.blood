@@ -243,6 +243,7 @@ priv fn analyze(mut ctx: Context, mut path: classpath.ClassPath, nest: Nest, mut
         }
     }
     if ctx.log.errors != 0 { return }
+    lower_logical(mut ctx.trees)
     let maps = lower_enum_switches(mut ctx.symbols, mut ctx.trees, ctx.classes[root].binary)
     if maps.helper.is_some() { helpers.insert(root, move maps) }
 }

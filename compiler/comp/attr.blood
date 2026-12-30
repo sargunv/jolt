@@ -104,7 +104,39 @@ priv fn missing_member(mut log: Diagnostics, names: Names, pos: Position, kind: 
 @derive(Copy, Eq)
 priv enum Use { Value, Cast(Type), Resource, Argument, Store, Update, Receiver, Discard }
 
-priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, id: ExprId, usage: Use = .Value, expected: Type = ERROR) -> Type
+// Attr.visitSelect / visitIndexed / visitApply. Visit call arguments
+// on the way down, then finish the receiver operations inside out.
+// Each intermediate result has its own capture and use context.
+priv fn receiver_step(kind: ExprKind) -> Option<ExprId> {
+    match kind {
+        .Select(id, _) | .Call(.Some(id), _, _, _) | .Index(id, _) => .Some(id)
+        _ => .None
+    }
+}
+
+priv fn attr_chain(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, root: ExprId, usage: Use, expected: Type) -> Type needs { std.sys.Fs } fails { classpath.Error } {
+    let steps: Vec<(ExprId, Use, Vec<Type>)> = []
+    let id = root
+    let use_at = usage
+    while receiver_step(expression(trees, id).kind) is .Some(receiver) {
+        let child = expression(trees, receiver).kind
+        if receiver_step(child).is_none() || trees.parenthesized.contains(receiver) ||
+            use_at == .Store && child is .Select(_, name) && symbols.names.text(name) == "this" { break }
+        let kind = expression(trees, id).kind
+        let values: Vec<Type> = if kind is .Call(_, _, args, _) { attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)? } else { [] }
+        steps.push((id, use_at, move values))
+        use_at = if kind is .Index(_, _) { .Value } else { .Receiver }
+        id = receiver
+    }
+    let ty = attr_tree(mut symbols, mut path, mut trees, mut log, mut env, id, use_at, if id == root { expected } else { ERROR })?
+    while (try steps.pop()).ok() is .Some((step, role, params)) {
+        ty = attr_tree(mut symbols, mut path, mut trees, mut log, mut env, step, role, if step == root { expected } else { ERROR }, .Some(ty), move params)?
+    }
+    ty
+}
+
+priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, id: ExprId, usage: Use = .Value, expected: Type = ERROR, site_type: Option<Type> = .None, move prepared: Vec<Type> = []) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     let write = usage == .Store
     let expr = expression(trees, id)
@@ -199,7 +231,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             expr.kind = .Array(form, args, class_name)
         }
         .Index(array, index) => {
-            let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, array)?
+            let ty = site_type ?? attr_expr(mut symbols, mut path, mut trees, mut log, mut env, array)?
             attr_init(mut symbols, mut path, mut trees, mut log, mut env, index, INT)?
             if ty == ERROR { return ERROR }
             if ty.rank == 0 {
@@ -542,7 +574,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let qualifier = expression(trees, receiver).kind
             let qualified_this = qualifier is .Select(_, part) && symbols.names.text(part) == "this"
             let self_write = write && (qualifier is .This | .Super(_) || qualified_this)
-            let site = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, if self_write { .Store } else { .Receiver })?
+            let site = site_type ?? attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, if self_write { .Store } else { .Receiver })?
             if expression(trees, receiver).kind is .Package(prefix) {
                 let full = qualified(mut symbols.names, prefix, name)
                 if package_class(mut symbols, mut path, full)? {
@@ -743,14 +775,12 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             }
         }
         .Call(target, name, args, open) => {
-            // Attr.visitApply attributes the arguments before resolving
-            // the method expression. Runtime evaluation still starts with
-            // the receiver.
-            let params = attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)?
+            let params = if site_type.is_some() { move prepared }
+                else { attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)? }
             let owner = env.owner
             let static_only = env.is_static
             if target is .Some(receiver) {
-                let site = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
+                let site = site_type ?? attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
                 if expression(trees, receiver).kind is .Package(prefix) {
                     missing_package(mut log, symbols.names, expr.pos, prefix)
                     return ERROR
@@ -1012,14 +1042,55 @@ priv fn attr_condition(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     assign(mut trees, mut log, mut symbols, mut path, id, BOOLEAN)?
 }
 
+priv fn attr_if(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, first: ExprId, then_body: Block, else_body: Block, nested: bool, labels: Option<u64>) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let start = env.patterns.len()
+    let saved = env.slot
+    let frames: Vec<(ExprId, u64, bool, bool)> = []
+    let cond = first
+    let yes = then_body
+    let no = else_body
+    env.collecting = true
+    let abrupt = loop {
+        let locals = env.locals.len()
+        attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
+        let discarded = env.discarded
+        let truth = constant_condition(trees, cond)
+        env.discarded = discarded || truth == .Some(false)
+        expose_patterns(mut env, trees, cond, true)
+        let exits = attr_block(mut symbols, mut path, mut trees, mut log, mut env, yes)?
+        leave_locals(mut env, locals)
+        frames.push((cond, locals, discarded, exits))
+        env.discarded = discarded || truth == .Some(true)
+        expose_patterns(mut env, trees, cond, false)
+        let .Some((next, left, right)) = else_if(trees, no) else {
+            break attr_block(mut symbols, mut path, mut trees, mut log, mut env, no)?
+        }
+        cond = next
+        yes = left
+        no = right
+    }
+    while (try frames.pop()).ok() is .Some((condition, locals, discarded, exits)) {
+        leave_locals(mut env, locals)
+        env.discarded = discarded
+        if constant_condition(trees, condition).is_some() { record_pruned(mut symbols, trees, env, condition) }
+        if exits != abrupt && (condition != first || !crossed_label(env, labels)) {
+            preserve_patterns(mut env, mut trees, condition, abrupt)
+        }
+        abrupt = exits && abrupt
+    }
+    if !nested { finish_patterns(mut env, mut trees, start, saved, first, true) }
+    abrupt
+}
+
 // A lexical block owns the tail of the local scope and its JVM slots.
 // Return true when control cannot fall through the end of the block.
 priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, body: Block, shared: bool = false, labels: Option<u64> = .None) -> bool
     needs { std.sys.Fs } fails { classpath.Error } {
     let types = symbols.nests.local_types.len()
     let outer = env.collecting
-    let nested = outer && body.open == body.end.offset && body.limit == body.start + 1 &&
-        trees.statements[body.start.to_u64()].kind is .If(_, _, _)
+    let nested = outer && else_if(trees, body).is_some()
     env.collecting = nested
     let base = env.locals.len()
     let slot = env.slot
@@ -1087,28 +1158,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
             .Assert(cond, message) => {
                 attr_assert(mut symbols, mut path, mut trees, mut log, mut env, i, cond, message)?
             }
-            .If(cond, yes, no) => {
-                let start = env.patterns.len()
-                let saved = env.slot
-                let locals = env.locals.len()
-                env.collecting = true
-                attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
-                let discarded = env.discarded
-                let truth = constant_condition(trees, cond)
-                env.discarded = discarded || truth == .Some(false)
-                expose_patterns(mut env, trees, cond, true)
-                let a = attr_block(mut symbols, mut path, mut trees, mut log, mut env, yes)?
-                leave_locals(mut env, locals)
-                env.discarded = discarded || truth == .Some(true)
-                expose_patterns(mut env, trees, cond, false)
-                let b = attr_block(mut symbols, mut path, mut trees, mut log, mut env, no)?
-                leave_locals(mut env, locals)
-                env.discarded = discarded
-                if truth.is_some() { record_pruned(mut symbols, trees, env, cond) }
-                if a != b && !crossed_label(env, labels) { preserve_patterns(mut env, mut trees, cond, b) }
-                if !nested { finish_patterns(mut env, mut trees, start, saved, cond, true) }
-                abrupt = a && b
-            }
+            .If(cond, yes, no) => abrupt = attr_if(mut symbols, mut path, mut trees, mut log, mut env, cond, yes, no, nested, labels)?
             .Switch(index) => abrupt = attr_switch(mut symbols, mut path, mut trees, mut log, mut env, index, false)?
             .Try(index) => abrupt = attr_try(mut symbols, mut path, mut trees, mut log, mut env, index, stmt.pos)?
             .Throw(id) => {

@@ -84,6 +84,8 @@ public class Main {
     System.out.println(Control.labeled("ab"));
     System.out.println(Control.labeled(null));
     System.out.println(Control.once(3));
+    assert Control.shortCircuit(true, true) == 3;
+    assert Control.shortCircuit(false, false) == -2;
     System.out.println(Switches.hash("Ea") + Switches.hash("FB") + Switches.hash("🚀"));
     System.out.println(Switches.nullable("yes") + Switches.nullable(null));
     System.out.println(Switches.guarded("abc", "ab") + Switches.guarded("abc", null));

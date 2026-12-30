@@ -73,7 +73,8 @@ priv fn emit_transfer(mut code: Code, mut pool: Pool, mut names: Names, trees: T
         }
         let no: Vec<u64> = []
         let other = branch_if(mut code, mut pool, mut names, trees, id, false, mut no)?
-        finish_transfer(mut code, mut pool, mut names, trees, stmt, result, level, VOID, .None, on_true)?
+        if reachable(code) { finish_transfer(mut code, mut pool, mut names, trees, stmt, result, level, VOID, .None, on_true)? }
+        if no.is_empty() { return }
         if !other.is_empty() { code.locals = move other }
         bind(mut code, no)
         finish_transfer(mut code, mut pool, mut names, trees, stmt, result, level, VOID, .None, !on_true)?

@@ -416,6 +416,7 @@ priv struct Trees {
     priv checked_lambdas: Map<u32, CheckedLambda> = Map.new()
     priv closures: Vec<Closure> = []
     priv initializer_throws: Map<ExprId, Vec<Thrown>> = Map.new()
+    priv logical: Vec<ExprId> = []
     priv constant_refs: Map<ExprId, Reference> = Map.new()
     priv tries: Vec<TryTree> = []
     priv switches: Vec<Switch> = []
@@ -441,4 +442,25 @@ priv fn null_checked(mut trees: Trees, id: ExprId) -> ExprId {
 
 priv fn arguments(trees: Trees, args: Arguments) -> [ExprId] from { trees } {
     trees.arguments.view_of()[args.start.to_u64()..args.end.to_u64()]
+}
+
+// A direct else-if shares the pattern region of its parent. A block
+// with braces starts a new region even when it contains a single if.
+priv fn else_if(trees: Trees, block: Block) -> Option<(ExprId, Block, Block)> {
+    if block.open == block.end.offset && block.limit == block.start + 1 &&
+        trees.statements[block.start.to_u64()].kind is .If(cond, yes, no) { return .Some((cond, yes, no)) }
+    .None
+}
+
+// Collect the left-associated prefix in reverse evaluation order.
+// All operands of && share a false edge, all operands of || a true edge.
+priv fn short_circuit_prefix(trees: Trees, left: ExprId, disjunction: bool) -> Vec<ExprId> {
+    let operands: Vec<ExprId> = []
+    let current = left
+    while expression(trees, current).kind is .Binary(op, a, b) && op == if disjunction { .OrOr } else { .AndAnd } {
+        operands.push(b)
+        current = a
+    }
+    operands.push(current)
+    move operands
 }

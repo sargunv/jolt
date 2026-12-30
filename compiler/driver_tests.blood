@@ -163,3 +163,50 @@ test "nested invocations distinguish repeated bounds from expanding results" {
         assert expanded.diagnostics.messages[0].message.contains("nested invocation type expansion")
     }
 }
+
+test "long else-if, receiver and operand chains compile without recursive descent" {
+    provide { std.sys.Host } {
+        let path = classpath.ClassPath.open(std.os.env("JAVA_HOME")?, [], [])?
+        defer classpath.ClassPath.close(move path)
+        let ladder = "if (b) {} else ".repeat(3000)
+        let selectors = ".next.children()[0]".repeat(1000)
+        let sum = " + n".repeat(1000)
+        let tests = " && n > 0".repeat(1000)
+        let text = "class Deep { void f(boolean b) { $ladder {} } Deep next;"
+        text.push("Deep[] children() { return new Deep[]{this}; } Deep walk() { return this$selectors; }")
+        text.push("int count(int n) { if (n > 0$tests) return n$sum; return 0; } }")
+        let result = compile([Source { path: "Deep.java", text }], mut path)?
+        assert result.diagnostics.errors == 0 && result.files.len() == 1
+    }
+}
+
+test "recursive constructs stop at their lexical limits with source diagnostics" {
+    provide { std.sys.Host } {
+        let path = classpath.ClassPath.open(std.os.env("JAVA_HOME")?, [], [])?
+        defer classpath.ClassPath.close(move path)
+        let factory = "interface Task<T> {T run();} <T extends Number> T step(Number key,Task<T> task){return null;} <T> T step(Object key,Task<T> task){return null;}"
+        let calls = "step(null, () -> ".repeat(32)
+        let ends = ")".repeat(32)
+        let text = "class Deep { $factory void run() { ${calls}\"leaf\"$ends; } }"
+        let result = compile([Source { path: "Deep.java", text }], mut path)?
+        assert result.diagnostics.errors == 0 && !result.files.is_empty()
+
+        let members: Vec<str> = ["$factory void run() { ${calls}step(null, () -> \"leaf\")$ends; }"]
+        for (prefix, suffix) in [("b ? n : ", ""), ("n = ", ""), ("new int[] {", "}[0]")] {
+            let depth: u64 = if suffix.is_empty() { 81 } else { 33 }
+            members.push("int f(int n, boolean b) {return ${prefix.repeat(depth)}n${suffix.repeat(depth)};}")
+        }
+        for (start, end, count) in [("", "}", 32u64), ("void f() {", "}}", 17u64)] {
+            let body = ""
+            for i in 0..count { body.push("$start class C$i {") }
+            body.push(end.repeat(count))
+            members.push(move body)
+        }
+        for body in members {
+            let rejected = compile([Source { path: "Deep.java", text: "class Deep { $body }" }], mut path)?
+            assert rejected.files.is_empty() && rejected.diagnostics.errors == 1
+            let error = rejected.diagnostics.messages[0]
+            assert error.severity == .Unsupported && error.position.is_some() && error.message.contains("nesting")
+        }
+    }
+}

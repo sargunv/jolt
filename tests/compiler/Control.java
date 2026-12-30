@@ -33,6 +33,14 @@ class Control {
     return score;
   }
 
+  static int shortCircuit(boolean a, boolean b) {
+    int count = 0;
+    boolean result = a && ++count > 0 && false && ++count > 0 || false || b;
+    if (b || true) count += 2;
+    else throw new AssertionError();
+    return result ? count : -count;
+  }
+
   static int once(int count) {
     final int initial;
     do {
