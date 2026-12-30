@@ -59,7 +59,7 @@ priv fn attr_resources(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             if expression(trees, init).kind is .Field(_, field) && field.flags & FINAL == 0 {
                 trees.captures.push(CaptureUse { pos: resource.pos, name: field.name, site: .Resource, access: .NonFinalField })
             }
-            project_type(mut symbols, ty)
+            project_type(mut symbols, mut path, ty)?
         } else if v.inferred {
             enter_local(mut env, symbols.names, v.name, Local { pos: v.pos, ty: ERROR, index: env.slot, inferring: true })
             infer_local(mut symbols, mut path, mut trees, mut log, mut env, var)?

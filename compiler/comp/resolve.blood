@@ -486,7 +486,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
                 else if trees.partial_calls.remove(id) is .Some(kind) { kind }
                 else if captured_argument(symbols.types, actual[i]) {
                     let upper = upper_bound(symbols.types, actual[i])
-                    .Captured(capture_type(mut symbols, upper))
+                    .Captured(capture_type(mut symbols, mut path, upper)?)
                 } else { .Standalone })
         }
     }

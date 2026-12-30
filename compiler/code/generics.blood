@@ -73,6 +73,7 @@ priv struct Parameters {
 }
 
 priv struct TypeVariable {
+    priv synthetic: bool = false
     priv interface_bound: bool = false
     priv throws: bool = false
     priv name: Name

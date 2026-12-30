@@ -260,3 +260,14 @@ class DependentBounds {
     System.out.println(cycle(3, 7));
   }
 }
+
+class IntersectCapture {
+ interface Mark { int code(); }
+ static class Value<T extends Number> { T n; }
+ static int read(Value<? extends Mark> v) {
+  var n = v.n;
+  return n.code() + n.intValue();
+ }
+ static class Pair<T extends Number, U extends T> { U item; }
+ static Number choose(Pair<Integer, ?> input) { return input.item; }
+}

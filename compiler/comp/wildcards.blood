@@ -28,11 +28,12 @@ namespace jolt_compiler
 
 // JLS 5.1.10. Capture the enclosing instance before its member.
 // Two reads of List<?> introduce different unknown element types.
-priv fn capture_type(mut symbols: Symbols, ty: Type) -> Type {
+priv fn capture_type(mut symbols: Symbols, mut path: classpath.ClassPath, ty: Type) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
     if ty.rank != 0 { return ty }
     let .Class(name) = ty.base else { return ty }
     let outer = enclosing_argument(symbols.types, ty)
-    let parent = if outer.form == 0 { outer } else { capture_type(mut symbols, outer) }
+    let parent = if outer.form == 0 { outer } else { capture_type(mut symbols, mut path, outer)? }
     let .Some(args) = type_arguments(symbols.types, ty) else { return ty }
     if parent == outer && !args.any({ t => t.form != 0 && generic(symbols.types, t) is .Wildcard(_, _) }) { return ty }
     let values = args.to_vec()
@@ -48,7 +49,6 @@ priv fn capture_type(mut symbols: Symbols, ty: Type) -> Type {
             else if i < (params.end - params.start).to_u64() {
                 Type { base: .Class(symbols.types.variables[params.start.to_u64() + i].erasure) }
             } else { Type { base: arg.base } }
-        if variance == .Super && upper == bound { values[i] = upper; continue }
         let id = symbols.types.capture_bounds.len().to_u32()
         symbols.types.capture_bounds.push(upper)
         let form = intern_form(mut symbols.types, .Capture(id, arg))
@@ -56,14 +56,24 @@ priv fn capture_type(mut symbols: Symbols, ty: Type) -> Type {
     }
     if symbols.types.capture_bounds.len() != start && values.len() == (params.end - params.start).to_u64() {
         let bindings = Bindings {}
+        if parent.form != 0 { bind_site(symbols, mut bindings, parent) }
         bind_arguments(mut bindings, params, values)
         for i in 0..values.len() {
             if values[i].form == 0 { continue }
             let .Capture(id, wildcard) = generic(symbols.types, values[i]) else { continue }
-            if id.to_u64() < start || generic(symbols.types, wildcard) is .Wildcard(.Extends, _) { continue }
+            if id.to_u64() < start { continue }
+            let .Wildcard(variance, arg) = generic(symbols.types, wildcard) else { continue }
             let bound = declared_bound(mut symbols.types, params.start + i.to_u32())
             let upper = substitute(mut symbols.types, bindings, bound)
+            if variance == .Extends {
+                upper = greatest_lower_bound(mut symbols, mut path, [arg, upper])?
+            }
             symbols.types.capture_bounds[id.to_u64()] = upper
+            if variance == .Super && upper == arg { values[i] = upper }
+            else {
+                values[i].base = upper.base
+                values[i].rank = upper.rank
+            }
         }
     }
     Type { base: ty.base, form: intern_form(mut symbols.types, .Applied(parent, move values)) }
@@ -89,51 +99,118 @@ priv fn captured_argument(types: Types, ty: Type) -> bool {
     ty.form != 0 && generic(types, ty) is .Capture(id, _) && types.capture_bounds[id.to_u64()].rank == ty.rank
 }
 
-// A local inferred with var cannot bind the fresh variable of a receiver
-// expression. Project it to a denotable type (JLS 4.10.5).
-priv fn project_type(mut symbols: Symbols, ty: Type) -> Type {
-    if ty.form == 0 { return ty }
-    let seen: Set<u32> = Set.new()
-    upward(mut symbols, ty, mut seen)
+// JLS 4.10.5. The type of a var declaration cannot name captures
+// or synthetic variables created by inference. Declared type variables
+// stay in scope and must retain their identity.
+priv fn project_type(mut symbols: Symbols, mut path: classpath.ClassPath, ty: Type) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if !restricted(symbols.types, ty) { return ty }
+    let active: Set<u32> = Set.new()
+    project(mut symbols, mut path, ty, true, mut active)?
 }
 
-priv fn upward(mut symbols: Symbols, ty: Type, mut seen: Set<u32>) -> Type {
+priv fn restricted(types: Types, ty: Type) -> bool {
+    if ty.form == 0 { return false }
+    match generic(types, ty) {
+        .Variable(index) => types.variables[index.to_u64()].synthetic
+        .Capture(_, _) => true
+        .Wildcard(_, bound) => restricted(types, bound)
+        .Applied(outer, args) => restricted(types, outer) || args.any({ arg => restricted(types, arg) })
+        .Intersection(parts) => parts.any({ part => restricted(types, part) })
+    }
+}
+
+// Types.TypeProjection. The null type denotes an undefined downward
+// projection. An array projects its element and retains the dimensions
+// outside that element, including when a capture has an array bound.
+priv fn project(mut symbols: Symbols, mut path: classpath.ClassPath, ty: Type, up: bool, mut active: Set<u32>) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
     if ty.form == 0 { return ty }
+    let bottom = Type { base: .Null }
     match generic(symbols.types, ty) {
-        .Capture(id, _) => {
-            if !seen.insert(id) { return Type { base: .Class(symbols.names.intern("java/lang/Object")) } }
-            let upper = upper_bound(symbols.types, ty)
-            let projected = upward(mut symbols, upper, mut seen)
-            let _ = seen.remove(id)
-            projected
+        .Capture(_, _) | .Variable(_) => {
+            if !restricted(symbols.types, ty) { return ty }
+            let additional = ty.rank
+            if generic(symbols.types, ty) is .Capture(id, _) {
+                let rank = symbols.types.capture_bounds[id.to_u64()].rank
+                if rank > additional { return ty }
+                additional -= rank
+            }
+            if !active.insert(ty.form) {
+                if !up { return bottom }
+                return Type { base: .Class(symbols.names.intern("java/lang/Object")), rank: additional }
+            }
+            let bound = match generic(symbols.types, ty) {
+                .Variable(index) => if up { declared_bound(mut symbols.types, index) } else { bottom }
+                .Capture(id, wildcard) => if up { symbols.types.capture_bounds[id.to_u64()] }
+                    else if generic(symbols.types, wildcard) is .Wildcard(.Super, lower) { lower } else { bottom }
+                _ => bottom
+            }
+            let value = project(mut symbols, mut path, bound, up, mut active)?
+            let _ = active.remove(ty.form)
+            if value == bottom || value.rank > 255 - additional { return bottom }
+            value.rank += additional
+            value
         }
         .Intersection(bounds) => {
             let parts = bounds.clone()
-            for i in 0..parts.len() { parts[i] = upward(mut symbols, parts[i], mut seen) }
+            for i in 0..parts.len() {
+                parts[i] = project(mut symbols, mut path, parts[i], up, mut active)?
+                if parts[i] == bottom { return bottom }
+            }
             Type { base: ty.base, rank: ty.rank, form: intern_form(mut symbols.types, .Intersection(move parts)) }
         }
         .Applied(outer, args) => {
             let values = args.clone()
-            let parent = upward(mut symbols, outer, mut seen)
+            let parent = project(mut symbols, mut path, outer, up, mut active)?
+            if parent == bottom { return bottom }
+            let params = if ty.base is .Class(name) { applied_parameters(symbols, name) } else { Parameters {} }
             for i in 0..values.len() {
                 let arg = values[i]
-                let upper = upward(mut symbols, arg, mut seen)
-                if upper == arg { continue }
-                let object = symbols.names.intern("java/lang/Object")
-                let variance: Variance = if upper.base == .Class(object) && upper.rank == 0 { .Any } else { .Extends }
-                let bound = upper
-                if variance == .Any && generic(symbols.types, arg) is .Capture(id, wildcard) && !seen.contains(id) &&
-                    generic(symbols.types, wildcard) is .Wildcard(.Super, lower) {
-                    variance = .Super
-                    bound = lower
-                }
-                let form = intern_form(mut symbols.types, .Wildcard(variance, bound))
-                values[i] = Type { base: .Class(object), form }
+                if !restricted(symbols.types, arg) { continue }
+                values[i] = project_argument(mut symbols, mut path, params, i.to_u32(), arg, up, mut active)?
+                if values[i] == bottom { return bottom }
             }
             Type { base: ty.base, rank: ty.rank, form: intern_form(mut symbols.types, .Applied(parent, move values)) }
         }
-        .Variable(_) | .Wildcard(_, _) => ty
+        .Wildcard(_, _) => ty
     }
+}
+
+// Wildcard lower bounds reverse the direction of projection. For an
+// invariant argument, prefer an upper bound only if it narrows the
+// declared bound, or the declaration mentions its own type parameters.
+priv fn project_argument(mut symbols: Symbols, mut path: classpath.ClassPath, params: Parameters, offset: u32,
+    arg: Type, up: bool, mut active: Set<u32>) -> Type needs { std.sys.Fs } fails { classpath.Error } {
+    let object = Type { base: .Class(symbols.names.intern("java/lang/Object")) }
+    let kind = Variance.Any
+    let bound = object
+    if generic(symbols.types, arg) is .Wildcard(variance, constraint) {
+        kind = variance
+        bound = project(mut symbols, mut path, constraint, if kind == .Super { !up } else { up }, mut active)?
+        if bound.base == .Null {
+            if kind != .Super { return bound }
+            kind = .Any
+            bound = object
+        }
+    } else {
+        if !up { return Type { base: .Null } }
+        let upper = project(mut symbols, mut path, arg, true, mut active)?
+        if upper != object {
+            let declared = if offset < params.end - params.start { declared_bound(mut symbols.types, params.start + offset) } else { object }
+            let free: Vec<u32> = []
+            free_variables(symbols.types, params, declared, mut free)
+            if !free.is_empty() || !convertible(mut symbols, mut path, declared, upper)? {
+                kind = .Extends
+                bound = upper
+            }
+        }
+        if kind == .Any {
+            let lower = project(mut symbols, mut path, arg, false, mut active)?
+            if lower.base != .Null { kind = .Super; bound = lower }
+        }
+    }
+    Type { base: object.base, form: intern_form(mut symbols.types, .Wildcard(kind, bound)) }
 }
 
 priv fn unbounded_argument(symbols: Symbols, arg: Type) -> bool {

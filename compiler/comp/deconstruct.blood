@@ -90,7 +90,7 @@ priv fn pattern_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
     let site = as_super(mut symbols, mut path, source, owner)?
     if site != ERROR { return site }
     let decl = self_type(mut symbols, owner)
-    let expected = capture_type(mut symbols, source)
+    let expected = capture_type(mut symbols, mut path, source)?
     let bindings = Bindings {}
     constrain_result(mut symbols, mut path, params, decl, expected, mut bindings)?
     let object = Type { base: .Class(symbols.names.intern("java/lang/Object")) }
@@ -100,7 +100,7 @@ priv fn pattern_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
         bindings.values.insert(index, Type { base: object.base, form })
     }
     let inferred = substitute(mut symbols.types, bindings, decl)
-    project_type(mut symbols, inferred)
+    project_type(mut symbols, mut path, inferred)?
 }
 
 // Keep the first test on the left so processCases can peel off
@@ -150,7 +150,7 @@ priv fn unroll_record(mut symbols: Symbols, mut path: classpath.ClassPath, mut t
     }
     let fields: Vec<FieldSymbol> = []
     for index in indices { fields.push(class.fields[index]) }
-    let captured = capture_type(mut symbols, ty)
+    let captured = capture_type(mut symbols, mut path, ty)?
     let bindings = member_bindings(mut symbols, mut path, captured, owner)?
     let receiver = add_expr(mut trees, Expr { pos, ty, kind: .Local(pattern.slot) })
     let count = trees.records[record.to_u64()].children.len()
@@ -160,7 +160,7 @@ priv fn unroll_record(mut symbols: Symbols, mut path: classpath.ClassPath, mut t
         let source = ERROR
         if i < fields.len() {
             let member = substitute(mut symbols.types, bindings, fields[i].ty)
-            source = project_type(mut symbols, member)
+            source = project_type(mut symbols, mut path, member)?
             expected.push(source)
         }
         if i >= count { continue }

@@ -319,54 +319,77 @@ priv fn solve_bounds(mut context: InferenceContext, mut symbols: Symbols, mut pa
     }
     if roots.is_empty() { return }
     if sets.len() == 1 {
-        let value = solve_variable(mut symbols, mut path, params, bindings, params.start, sets[0])?
-        bindings.values.insert(params.start, value)
+        solve_component(mut symbols, mut path, params, mut bindings, sets, roots)?
         return
     }
-    // Infer.GraphSolver. A component can depend only on previously
-    // solved components. Substitute those solutions before computing
-    // the GLB, and leave unresolved members of a cycle open together.
     let edges = dependencies(symbols.types, params, bindings)
     for group in components(edges, roots) {
-        for i in group {
-            if sets[i].lower.is_empty() { continue }
-            let value = least_upper_bound(mut symbols, mut path, sets[i].lower)?
-            bindings.values.insert(params.start + i.to_u32(), value)
-        }
-        let values: Vec<(u32, Type)> = []
-        for i in group {
-            let index = params.start + i.to_u32()
-            if bindings.values.contains(index) { continue }
-            let value = solve_variable(mut symbols, mut path, params, bindings, index, sets[i])?
-            values.push((index, value))
-        }
-        for (index, value) in values { bindings.values.insert(index, value) }
+        solve_component(mut symbols, mut path, params, mut bindings, sets, group)?
     }
 }
 
-// InferenceStep.THROWS and UPPER. A target can tighten the
-// declaration's bounds. It cannot replace a more restrictive one.
-priv fn solve_variable(mut symbols: Symbols, mut path: classpath.ClassPath, params: Parameters,
-    bindings: Bindings, index: u32, bounds: BoundSet) -> Type needs { std.sys.Fs } fails { classpath.Error } {
-    if !bounds.lower.is_empty() { return least_upper_bound(mut symbols, mut path, bounds.lower)? }
+// Infer.GraphSolver. Solve lower bounds as a group so subsequent
+// upper bounds see all those substitutions, regardless of DFS order.
+priv fn solve_component(mut symbols: Symbols, mut path: classpath.ClassPath, params: Parameters,
+    mut bindings: Bindings, sets: [BoundSet], group: [u64]) needs { std.sys.Fs } fails { classpath.Error } {
+    for i in group {
+        if sets[i].lower.is_empty() { continue }
+        let value = least_upper_bound(mut symbols, mut path, sets[i].lower)?
+        bindings.values.insert(params.start + i.to_u32(), value)
+    }
+    let fresh: Vec<(u32, u32)> = []
+    for i in group {
+        let index = params.start + i.to_u32()
+        if bindings.values.contains(index) { continue }
+        if solve_upper(mut symbols, mut path, params, bindings, index, sets[i].upper)? is .Some(value) {
+            bindings.values.insert(index, value)
+        } else {
+            let original = symbols.types.variables[index.to_u64()]
+            let variable = TypeVariable { synthetic: true, name: original.name, pos: original.pos, erasure: original.erasure }
+            let id = symbols.types.variables.len().to_u32()
+            symbols.types.variables.push(move variable)
+            fresh.push((index, id))
+        }
+    }
+    // Infer.instantiateAsUninferredVars. Allocate all the new variables
+    // before substituting any bound. For T extends Node<T> the member
+    // type is Node<Z> for this invocation's Z, never raw Node.
+    for (index, id) in fresh { bindings.values.insert(index, variable_type(mut symbols.types, id)) }
+    for (index, id) in fresh {
+        let slot = index.to_u64()
+        for j in 0..symbols.types.variables[slot].bounds.len() {
+            let bound = symbols.types.variables[slot].bounds[j]
+            let ty = substitute(mut symbols.types, bindings, bound)
+            symbols.types.variables[id.to_u64()].bounds.push(ty)
+        }
+    }
+}
+
+// InferenceStep.THROWS and UPPER. Only proper bounds can instantiate
+// the variable. A recursive declaration without a target needs a
+// fresh type variable to retain the recursive part of its bound.
+priv fn solve_upper(mut symbols: Symbols, mut path: classpath.ClassPath, params: Parameters,
+    bindings: Bindings, index: u32, inferred: [Type]) -> Option<Type> needs { std.sys.Fs } fails { classpath.Error } {
     let slot = index.to_u64()
-    let upper = bounds.upper.clone()
+    let upper = inferred.to_vec()
+    let cyclic = false
     for i in 0..symbols.types.variables[slot].bounds.len() {
         let bound = symbols.types.variables[slot].bounds[i]
         let ty = substitute(mut symbols.types, bindings, bound)
         let free: Vec<u32> = []
         free_variables(symbols.types, params, ty, mut free)
-        if free.is_empty() { upper.push(ty) }
+        if free.is_empty() { upper.push(ty) } else { cyclic = true }
     }
     if symbols.types.variables[slot].throws {
         let runtime = Type { base: .Class(symbols.names.intern("java/lang/RuntimeException")) }
         let applies = for bound in upper {
             if !convertible(mut symbols, mut path, runtime, bound)? { break false }
         } else { true }
-        if applies { return runtime }
+        if applies { return .Some(runtime) }
     }
-    if upper.is_empty() { return Type { base: .Class(symbols.types.variables[slot].erasure) } }
-    greatest_lower_bound(mut symbols, mut path, upper)?
+    if cyclic && inferred.is_empty() { return .None }
+    if upper.is_empty() { return .Some(Type { base: .Class(symbols.types.variables[slot].erasure) }) }
+    .Some(greatest_lower_bound(mut symbols, mut path, upper)?)
 }
 
 // Types.glbFlattened. Removing redundant supertypes from the combined
@@ -374,6 +397,12 @@ priv fn solve_variable(mut symbols: Symbols, mut path: classpath.ClassPath, para
 priv fn greatest_lower_bound(mut symbols: Symbols, mut path: classpath.ClassPath, bounds: [Type]) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     if bounds.len() == 1 { return bounds[0] }
+    if bounds.len() == 2 {
+        let a = bounds[0]
+        let b = bounds[1]
+        if convertible(mut symbols, mut path, a, b)? { return a }
+        if convertible(mut symbols, mut path, b, a)? { return b }
+    }
     let parts: Vec<Type> = []
     for ty in bounds {
         if ty.form != 0 && generic(symbols.types, ty) is .Intersection(items) {

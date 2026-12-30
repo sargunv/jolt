@@ -171,7 +171,7 @@ priv fn member_bindings(mut symbols: Symbols, mut path: classpath.ClassPath, sit
             let .Some(index) = type_variable(symbols.types, receiver) else { break }
             receiver = declared_bound(mut symbols.types, index)
         }
-        if receiver != site { receiver = capture_type(mut symbols, receiver) }
+        if receiver != site { receiver = capture_type(mut symbols, mut path, receiver)? }
         let ty = as_super(mut symbols, mut path, receiver, owner)?
         bind_site(symbols, mut bindings, ty)
     }

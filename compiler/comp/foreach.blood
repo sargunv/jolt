@@ -90,7 +90,7 @@ priv fn attr_foreach(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
             return loop_tree.body
         }
         let object = Type { base: .Class(symbols.names.intern("java/lang/Object")) }
-        let captured = capture_type(mut symbols, site)
+        let captured = capture_type(mut symbols, mut path, site)?
         let element = if type_arguments(symbols.types, captured) is .Some(args) && !args.is_empty() { upper_bound(symbols.types, args[0]) } else { object }
         let iterator = symbols.names.intern("java/util/Iterator")
         let ty = Type { base: .Class(iterator) }
@@ -124,7 +124,7 @@ priv fn attr_foreach(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
         }
         (condition, value)
     }
-    if v.inferred { target = project_type(mut symbols, expression(trees, value).ty) }
+    if v.inferred { target = project_type(mut symbols, mut path, expression(trees, value).ty)? }
     else { assign(mut trees, mut log, mut symbols, mut path, value, target)? }
     let index = slot + width
     if index > std.u16.MAX - slots(target) {

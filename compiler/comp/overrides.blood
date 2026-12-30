@@ -228,7 +228,7 @@ priv fn check_override(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let required = if erased { Type { base: expected.base, rank: expected.rank } } else { expected }
     let thrown = if method.exceptions.is_empty() { [] } else { instantiate(mut symbols.types, method, site).thrown }
     let allowed = if thrown.is_empty() { [] } else { instantiate(mut symbols.types, other, parent).thrown }
-    let captured = if actual == required { actual } else { capture_type(mut symbols, actual) }
+    let captured = if actual == required { actual } else { capture_type(mut symbols, mut path, actual)? }
     if actual != required && !(reference(actual) && reference(required) && convertible(mut symbols, mut path, captured, required)?) {
         let got = type_text(symbols, actual)
         let want = type_text(symbols, expected)

@@ -251,7 +251,7 @@ priv fn function_more_specific(mut symbols: Symbols, mut path: classpath.ClassPa
     let .Found(a) = function_descriptor(mut symbols, mut path, left)? else { return false }
     let .Found(b) = function_descriptor(mut symbols, mut path, right)? else { return false }
     if wildcard_target(symbols.types, left) {
-        let captured = capture_type(mut symbols, left)
+        let captured = capture_type(mut symbols, mut path, left)?
         let signature = function_type(mut symbols, mut path, captured, a.id)?
         if signature.params.len() != b.ty.params.len() { return false }
         for i in 0..signature.params.len() {

@@ -213,7 +213,7 @@ priv fn check_intersections(mut symbols: Symbols, mut path: classpath.ClassPath,
             let .Some(index) = symbols.classes.index_of_opt(name) else { continue }
             let class = symbols.classes.values_view()[index]
             if class.flags & INTERFACE == 0 { continue }
-            let ty = capture_type(mut symbols, bases.values_view()[j])
+            let ty = capture_type(mut symbols, mut path, bases.values_view()[j])?
             bases.insert(name, ty)
             let site = Bindings {}
             bind_site(symbols, mut site, ty)
