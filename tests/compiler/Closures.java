@@ -43,3 +43,27 @@ class Early {
         }
     }
 }
+
+class Functions {
+    interface Transform<T> { T apply(T value); }
+    interface Words extends Transform<String> {}
+    interface Trim { String apply(String value); }
+    interface Combined extends Words, Trim {}
+    interface Marker {}
+    interface Read { Object get() throws Exception; }
+    interface Value { Integer get(); }
+    interface Source extends Read, Value {}
+
+    static void check() {
+        Combined trim = String::trim;
+        Words words = trim;
+        Trim exact = trim;
+        assert words.apply(" left").equals(exact.apply("left "));
+        Object marked = (Marker & Words & Trim) String::trim;
+        assert marked instanceof Marker;
+        assert ((Words) marked).apply(" both ").equals(((Trim) marked).apply("both"));
+        Source source = () -> 42;
+        Value read = source;
+        assert source.get().equals(read.get());
+    }
+}

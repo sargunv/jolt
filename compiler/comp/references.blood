@@ -138,14 +138,15 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, ca
 priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env,
     id: ExprId, receiver: ExprId, name: Name, pos: Position, target: Type) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
     let error = Expr { pos, kind: .Error }
-    let .Some(sam) = function_method(mut symbols, mut path, target)? else {
+    let .Some(sam) = function_descriptor(mut symbols, mut path, target)? else {
         log.error(pos, "unexpected.mref", "method reference requires a functional interface")
         return error
     }
     let nonnull = direct_receiver(expression(trees, receiver))
     let site = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
     let bound = !(expression(trees, receiver).kind is .Type(_))
-    let function_type = function_type(mut symbols, mut path, target, sam)?
+    check_function(mut symbols, mut path, mut log, env, sam, pos)?
+    let function_type = sam.ty
     let constructor = symbols.names.text(name) == "<init>"
     let call = call_site(mut symbols, mut path, mut log, trees, env, id, pos, site, function_type.result)?
     call.super_call = expression(trees, receiver).kind is .Super(_)
@@ -236,8 +237,8 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         arg = .Some(value)
     }
     if adapter {
-        return reference_adapter(mut symbols, mut path, mut trees, mut log, mut env, pos, target, sam,
-            function_type, selected, receiver, arg, name, constructor)?
+        return reference_adapter(mut symbols, mut path, mut trees, mut log, mut env, pos, sam,
+            selected, receiver, arg, name, constructor)?
     }
     let .Some(chosen) = selected.id else { return error }
     let start = trees.arguments.len().to_u32()
@@ -247,7 +248,7 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         captured.push(expression(trees, value).ty)
     }
     let args = Arguments { start, end: trees.arguments.len().to_u32() }
-    let descriptor = method_descriptor(mut symbols.names, captured, target)
+    let descriptor = method_descriptor(mut symbols.names, captured, sam.primary)
     let owner = symbols.classes.values_view()[chosen.class]
     let method = owner.methods[chosen.index]
     let interface = owner.flags & INTERFACE != 0
@@ -257,8 +258,7 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         Constant.InterfaceLookup(chosen.site, name, method.descriptor, pos.offset, true)
     } else { Constant.Handle(owner.name, name, method.descriptor, kind, interface) }
     let instantiated = method_descriptor(mut symbols.names, function_type.params, required)
-    let function = method_at(symbols.classes.values_view(), sam)
     let ordinal = trees.closures.len().to_u32()
-    trees.closures.push(Closure { name: function.name, descriptor, instantiated, sam: function.descriptor, implementation })
-    Expr { pos, ty: target, kind: .Closure(ordinal, args) }
+    trees.closures.push(make_closure(symbols, sam, descriptor, instantiated, implementation))
+    Expr { pos, ty: sam.primary, kind: .Closure(ordinal, args) }
 }

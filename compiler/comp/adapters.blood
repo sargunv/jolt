@@ -80,9 +80,10 @@ priv fn adapter_parameter(mut trees: Trees, mut env: Env, mut params: Vec<Parame
 // receiver is evaluated once when creating the closure. An unbound
 // receiver instead takes the first parameter of the function type.
 priv fn reference_adapter(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut enclosing: Env, pos: Position, target: Type, sam: MethodId, function: MethodType, selected: ReferenceTarget,
+    mut enclosing: Env, pos: Position, sam: FunctionDescriptor, selected: ReferenceTarget,
     qualifier: ExprId, captured: Option<ExprId>, name: Name, constructor: bool) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
     enter_capture_scope(mut symbols.nests, mut enclosing, true)
+    let function = sam.ty
     let env = lambda_env(enclosing, function.result)
     let params: Vec<Parameter> = []
     let site = expression(trees, qualifier).ty
@@ -127,7 +128,7 @@ priv fn reference_adapter(mut symbols: Symbols, mut path: classpath.ClassPath, m
     let body = finish_block(mut trees, [Statement { pos, kind }], pos, pos)
     let checked = CheckedLambda { params: move params, returns: [], body, thrown: [], free: move env.free, instance: env.uses_this, problem: .None }
     leave_capture_scope(mut symbols.nests, mut enclosing)
-    finish_lambda(mut symbols, mut trees, mut log, mut enclosing, move checked, sam, function, target, pos, pos.offset, true)
+    finish_lambda(mut symbols, mut trees, mut log, mut enclosing, move checked, sam, pos, pos.offset, true)
 }
 
 priv fn adapter_expression(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env,

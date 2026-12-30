@@ -471,3 +471,21 @@ priv fn check_diamond(mut symbols: Symbols, mut path: classpath.ClassPath, mut l
         }
     }
 }
+
+// Unchecked subtyping can satisfy inference, but cannot establish a
+// proper bound on the ground target of a lambda (JLS 9.9).
+priv fn unchecked_bound(mut symbols: Symbols, mut path: classpath.ClassPath, bindings: Bindings, params: Parameters) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    for index in params.start..params.end {
+        let .Some(actual) = bindings.values.lookup(index) else { continue }
+        if actual.form != 0 || actual.rank != 0 || !(actual.base is .Class(_)) { continue }
+        for j in 0..symbols.types.variables[index.to_u64()].bounds.len() {
+            let bound = symbols.types.variables[index.to_u64()].bounds[j]
+            if type_arguments(symbols.types, bound).is_none() || reifiable(symbols, bound) { continue }
+            let .Class(owner) = bound.base else { continue }
+            let projected = as_super(mut symbols, mut path, actual, owner)?
+            if projected != ERROR && projected.form == 0 { return true }
+        }
+    }
+    false
+}

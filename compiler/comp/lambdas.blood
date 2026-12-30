@@ -50,36 +50,6 @@
 
 namespace jolt_compiler
 
-// JLS 9.8. Override-equivalent inherited declarations describe a single
-// function. An abstract redeclaration of an Object method doesn't count.
-priv fn function_method(mut symbols: Symbols, mut path: classpath.ClassPath, target: Type) -> Option<MethodId>
-    needs { std.sys.Fs } fails { classpath.Error } {
-    let .Class(site) = target.base else { return .None }
-    if target.rank != 0 || !complete(mut symbols, mut path, site)? { return .None }
-    let .Some(class) = symbols.classes.get_view(site) else { return .None }
-    if class.flags & INTERFACE == 0 || class.sealed { return .None }
-    let order = hierarchy_order(mut symbols, mut path, site)?
-    let classes = symbols.classes.values_view()
-    let seen: Set<(Name, Name)> = Set.new()
-    let found: Option<MethodId> = .None
-    for index in order {
-        let owner = classes[index]
-        if owner.flags & INTERFACE == 0 { continue }
-        for j in 0..owner.methods.len() {
-            let method = owner.methods[j]
-            if method.flags & (STATIC | PRIVATE | BRIDGE) != 0 { continue }
-            if !seen.insert((method.name, method.parameter_key)) || method.flags & ABSTRACT == 0 { continue }
-            let name = symbols.names.text(method.name)
-            let key = symbols.names.text(method.parameter_key)
-            if (name == "equals" && key == "(Ljava/lang/Object;)V") ||
-                ((name == "hashCode" || name == "toString") && key == "()V") { continue }
-            if found.is_some() { return .None }
-            found = .Some(MethodId { site, class: index, index: j })
-        }
-    }
-    found
-}
-
 // Once the function inputs are proper, attribution can resolve its
 // body. Keep the result expressions for conversion after inference.
 // Captures and checked exceptions belong to that same visit.
@@ -161,14 +131,25 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
 priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
     mut enclosing: Env, index: u32, pos: Position, target: Type, mut problem: Option<LambdaFailure>, recovery: bool = false) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
     let error = Expr { pos, kind: .Error }
-    let .Some(sam) = function_method(mut symbols, mut path, target)? else {
+    let .Some(sam) = function_descriptor(mut symbols, mut path, target)? else {
         if target.base is .Class(site) && symbols.classes.get_view(site) is .Some(class) && class.sealed {
             let text = type_text(symbols, target)
             log.error(pos, "prob.found.req", "$text is not a functional interface", "(compiler.misc.not.a.functional.intf: $text)")
         } else { log.error(pos, "unexpected.lambda", "lambda requires a functional interface") }
         return error
     }
-    let method = function_type(mut symbols, mut path, target, sam)?
+    if target.base is .Class(owner) && type_arguments(symbols.types, target).is_some() {
+        let bindings = Bindings {}
+        bind_site(symbols, mut bindings, target)
+        let params = applied_parameters(symbols, owner)
+        if unchecked_bound(mut symbols, mut path, bindings, params)? {
+            let text = type_text(symbols, target)
+            log.error(pos, "prob.found.req", "cannot infer functional interface descriptor for $text", "(compiler.misc.no.suitable.functional.intf.inst: $text)")
+            return error
+        }
+    }
+    check_function(mut symbols, mut path, mut log, enclosing, sam, pos)?
+    let method = sam.ty
     let result = method.result
     let lambda = trees.lambdas[index.to_u64()]
     if lambda.params.len() != method.params.len() {
@@ -187,7 +168,7 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     if !recovery { check_thrown(mut symbols, mut path, mut log, [], checked.thrown, false, method.thrown)? }
     if problem.is_some() { return error }
     let end = trees.lambdas[index.to_u64()].end
-    finish_lambda(mut symbols, mut trees, mut log, mut enclosing, move checked, sam, method, target, pos, end, false)
+    finish_lambda(mut symbols, mut trees, mut log, mut enclosing, move checked, sam, pos, end, false)
 }
 
 priv fn lambda_name(mut symbols: Symbols, enclosing: Env, class_index: u64, adapter: bool) -> Name {
@@ -207,7 +188,9 @@ priv fn lambda_name(mut symbols: Symbols, enclosing: Env, class_index: u64, adap
 // Both source lambdas and reference adapters capture their free
 // variables before the descriptor parameters of the synthetic method.
 priv fn finish_lambda(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut enclosing: Env,
-    move checked: CheckedLambda, sam: MethodId, method: MethodType, target: Type, pos: Position, end: u32, adapter: bool) -> Expr {
+    move checked: CheckedLambda, sam: FunctionDescriptor, pos: Position, end: u32, adapter: bool) -> Expr {
+    let method = sam.ty
+    let target = sam.primary
     let error = Expr { pos, kind: .Error }
     let owner = enclosing.owner
     let .Some(class_index) = symbols.classes.index_of_opt(owner) else { return error }
@@ -258,11 +241,10 @@ priv fn finish_lambda(mut symbols: Symbols, mut trees: Trees, mut log: Diagnosti
     let flags = PRIVATE | SYNTHETIC | if instance { 0 } else { STATIC }
     let interface = symbols.classes.values_view()[class_index].flags & INTERFACE != 0
     let implementation = Constant.Handle(owner, name, descriptor, if !instance { 6 } else if interface { 9 } else { 5 }, interface)
-    let method = method_at(symbols.classes.values_view(), sam)
     let bound_adapter = free_vars.keys_view().any({ source => source is .Receiver(_) })
-    let closure = Closure { bound_adapter, name: method.name, descriptor: factory, instantiated, sam: method.descriptor, implementation }
+    let closure = make_closure(symbols, sam, factory, instantiated, implementation, bound_adapter)
     let ordinal = trees.closures.len().to_u32()
-    trees.closures.push(closure)
+    trees.closures.push(move closure)
     let declaration = MethodDecl { pos, flags, name, result, params: move params, body: .Some(body) }
     let symbol = MethodSymbol {
         exceptions: move exceptions

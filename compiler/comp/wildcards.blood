@@ -81,6 +81,9 @@ priv fn project_type(mut symbols: Symbols, ty: Type) -> Type {
 
 priv fn contains_argument(types: Types, target: Type, source: Type, mut pending: Vec<ConversionStep>) -> bool {
     if target == source { return true }
+    // A recursive bound can mention its variable before the erasure
+    // of that same declaration has been resolved.
+    if target.rank == source.rank && target.form == source.form && type_variable(types, target).is_some() { return true }
     if target.form == 0 { return false }
     let .Wildcard(variance, bound) = generic(types, target) else { return false }
     if variance == .Any { return true }

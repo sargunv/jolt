@@ -296,8 +296,10 @@ priv struct Lambda {
 @derive(Copy)
 priv enum LambdaBody { Block(Block), Expression(ExprId, Position) }
 
-@derive(Copy)
 priv struct Closure {
+    priv bridges: Vec<Name> = []
+    priv markers: Vec<Name> = []
+    priv serializable: bool = false
     priv bound_adapter: bool = false
     priv name: Name
     priv descriptor: Name

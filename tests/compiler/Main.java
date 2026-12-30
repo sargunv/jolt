@@ -25,6 +25,7 @@ public class Main {
     System.out.println(new Early.Child(new Early()).get());
     System.out.println(Updates.compute());
     Updates.boxedUpdates();
+    Functions.check();
     System.out.println(Refs.compute("method"));
     System.out.println(new Adapter().test());
     System.out.println(Compound.read(true) + Compound.read(false));

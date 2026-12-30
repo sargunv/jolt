@@ -208,9 +208,9 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, caller: 
     for i in 0..actual.len() {
         let formal = parameter_type(entry.ty, i, expanded)
         if actual[i] == ERROR {
-            let .Some(sam) = function_method(mut symbols, mut path, formal)? else { return .Mismatch(ERROR, formal) }
+            let .Some(sam) = function_descriptor(mut symbols, mut path, formal)? else { return .Mismatch(ERROR, formal) }
             if !kinds.is_empty() && kinds[i] is .Lambda(count) &&
-                method_at(symbols.classes.values_view(), sam).params.len() != count { return .LambdaArity }
+                sam.ty.params.len() != count { return .LambdaArity }
             continue
         }
         let value = if kinds.is_empty() { actual[i] } else {
@@ -382,7 +382,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         return .None
     }
     if call.explicit.is_empty() && functional && !candidates[winner].raw {
-        infer_deferred(mut symbols, mut path, mut trees, mut log, mut env, args, call, actual, kinds, mut candidates[winner], expanded)?
+        infer_deferred(mut symbols, mut path, mut trees, mut log, mut env, pos, args, call, actual, kinds, mut candidates[winner], expanded)?
     }
     // Commit the nested invocation type used for applicability. When
     // the argument will be unboxed, TransTypes.retype first casts the

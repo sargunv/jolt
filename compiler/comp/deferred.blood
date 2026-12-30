@@ -84,8 +84,8 @@ priv fn deferred_constraints(mut symbols: Symbols, mut path: classpath.ClassPath
     arg: ExprId, formal: Type, mut context: InferenceContext, mut bindings: Bindings) -> Option<Deferred>
     needs { std.sys.Fs } fails { classpath.Error } {
     let params = context.params
-    let .Some(sam) = function_method(mut symbols, mut path, formal)? else { return .None }
-    let function = function_type(mut symbols, mut path, formal, sam)?
+    let .Some(sam) = function_descriptor(mut symbols, mut path, formal)? else { return .None }
+    let function = sam.ty
     let item = Deferred { arg, formal: function.result, variables: params }
     free_variables(symbols.types, params, function.result, mut item.outputs)
     for allowed in function.thrown {
@@ -262,7 +262,7 @@ priv fn default_inference(mut symbols: Symbols, mut path: classpath.ClassPath, m
 }
 
 priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env,
-    args: Arguments, call: CallSite, actual: [Type], kinds: [ArgumentKind], mut chosen: Candidate, expanded: bool) needs { std.sys.Fs } fails { classpath.Error } {
+    pos: Position, args: Arguments, call: CallSite, actual: [Type], kinds: [ArgumentKind], mut chosen: Candidate, expanded: bool) needs { std.sys.Fs } fails { classpath.Error } {
     let params = if chosen.diamond { symbols.classes.values_view()[chosen.id.class].type_params }
         else { method_at(symbols.classes.values_view(), chosen.id).type_params }
     if params.start == params.end { return }
@@ -341,6 +341,7 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         if call.argument && !outputs.contains(index) && !symbols.types.variables[index.to_u64()].throws { continue }
         default_inference(mut symbols, mut path, mut bindings, index)?
     }
+    if unchecked_bound(mut symbols, mut path, bindings, params)? { note_unchecked(mut log, pos) }
     chosen.ty = instantiate(mut symbols.types, method_at(symbols.classes.values_view(), chosen.id), bindings)
     if chosen.diamond { chosen.ty.result = substitute(mut symbols.types, bindings, open.result) }
 }
