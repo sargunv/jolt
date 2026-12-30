@@ -145,6 +145,11 @@ priv fn expression_position(expr: Expr) -> Position {
     if expr.kind is .Call(_, _, _, open) { Position { file: expr.pos.file, offset: open } } else { expr.pos }
 }
 
+priv fn diagnostic_position(trees: Trees, id: ExprId) -> Position {
+    let expr = expression(trees, id)
+    if trees.parenthesized.contains(id) { expression_start(expr) } else { expression_position(expr) }
+}
+
 priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, id: ExprId, usage: Use = .Value, expected: Type = ERROR, site_type: Option<Type> = .None, move prepared: Vec<Type> = []) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     let write = usage == .Store
@@ -253,7 +258,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         .Conditional(cond, yes, no, parens, _) =>
             return attr_conditional(mut symbols, mut path, mut trees, mut log, mut env, id, usage, cond, yes, no, parens, expected)?
         .Unary(op, operand) => {
-            let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
+            attr_operand(mut symbols, mut path, mut trees, mut log, mut env, operand)?
             unary(mut trees, mut log, mut symbols, mut expr, op, operand)
         }
         .Binary(_, _, _) => return attr_binary(mut symbols, mut path, mut trees, mut log, mut env, id)?
@@ -480,10 +485,13 @@ priv fn attr_assign(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     }
     let stable = if op == .Assign { StableAddress {} } else { stable_address(trees, env, symbols.names, left) }
     let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, left, if op == .Assign { .Store } else { .Update })?
-    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, right, .Value, ty)?
     let destination = expression(trees, left).kind
-    if ty == ERROR { return ERROR }
-    if !variable_target(mut log, symbols.names, original, expression(trees, left)) { return ERROR }
+    let valid = ty != ERROR && variable_target(mut log, symbols.names, original, expression(trees, left))
+    // Only simple assignment provides a target type. A compound
+    // assignment resolves the binary operator before converting back.
+    let expected = if valid && op == .Assign { ty } else { ERROR }
+    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, right, .Value, expected)?
+    if !valid { return ERROR }
     let operand = expression(trees, right)
     if destination is .Local(_) && op is .PlusEq | .MinusEq && ty == INT && operand.ty == INT && operand.kind is .Literal(.Integer(bits)) {
         let delta = if op == .PlusEq { bits } else { bits.wrapping_neg() }
@@ -521,7 +529,17 @@ priv fn attr_assign(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         let load = add_expr(mut trees, Expr { pos: expr.pos, ty, kind: .ReadTarget(left) })
         let operation = Expr { pos: expr.pos, kind: .Binary(operator, load, right) }
         binary(mut trees, mut log, mut symbols, mut operation, operator, load, right)
-        if access is .Some(plan) && operation.ty != ERROR {
+        if operation.ty == ERROR { return ERROR }
+        if operation.kind is .Concat(_, _) {
+            if !reference(ty) || !possible_cast(mut symbols, mut path, operation.ty, ty)? {
+                let at = diagnostic_position(trees, right)
+                report_conversion(mut log, symbols, ConversionFailure { pos: at, source: operation.ty, target: ty })
+                return ERROR
+            }
+            // StringConcat.makeConcat uses the type of the assignment.
+            operation.ty = ty
+        }
+        if access is .Some(plan) {
             let promoted = if operation.ty == BOOLEAN { INT } else { operation.ty }
             let rhs = if operator is .LShift | .RShift | .UnsignedRShift && operand.ty == LONG {
                 trees.expressions[right.index.to_u64()] = operand
@@ -534,8 +552,7 @@ priv fn attr_assign(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             return call.ty
         }
         let value = add_expr(mut trees, operation)
-        if numeric(ty) && numeric(operation.ty) { convert(mut trees, value, ty) }
-        else { assign(mut trees, mut log, mut symbols, mut path, value, ty)? }
+        convert(mut trees, value, ty)
         expr.kind = .Assign(.Assign, left, value)
     }
     expr.ty = ty
@@ -1435,8 +1452,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                     }
                     if value is .Some(id) {
                         if env.result == VOID {
-                            let expr = expression(trees, id)
-                            let at = if trees.parenthesized.contains(id) { expression_start(expr) } else { expression_position(expr) }
+                            let at = diagnostic_position(trees, id)
                             return_mismatch(mut env, mut log, symbols, at)
                         }
                         attr_return(mut symbols, mut path, mut trees, mut log, mut env, id)?

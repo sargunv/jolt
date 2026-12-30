@@ -103,8 +103,7 @@ priv fn attr_assert(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let discarded = env.discarded
     env.discarded = discarded || truth == .Some(true)
     if message is .Some(id) {
-        let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)?
-        if ty == VOID { log.error(expression(trees, id).pos, "void.not.allowed.here", "void type not allowed here") }
+        attr_operand(mut symbols, mut path, mut trees, mut log, mut env, id)?
     }
     env.discarded = discarded
     if discarded || truth == .Some(true) || log.errors != 0 {

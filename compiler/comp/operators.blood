@@ -46,7 +46,31 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Operators.java, comp/ConstFold.java
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Operators.java, comp/ConstFold.java, comp/Attr.java, comp/Check.java
 
 namespace jolt_compiler
 
@@ -161,6 +185,16 @@ priv fn unary(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols, mut 
     expr.kind = .Literal(folded)
 }
 
+// Attr checks unary and binary operands for void before resolution.
+// Compound assignments instead resolve both types directly.
+priv fn attr_operand(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees,
+    mut log: Diagnostics, mut env: Env, id: ExprId) needs { std.sys.Fs } fails { classpath.Error } {
+    if attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)? == VOID {
+        log.error(diagnostic_position(trees, id), "void.not.allowed.here", "void type not allowed here")
+        trees.expressions[id.index.to_u64()].ty = ERROR
+    }
+}
+
 // Evaluate a left-associative chain in source order without a recursive
 // attribution frame for each operator. Accumulate a constant string prefix
 // in one buffer instead of interning every intermediate concatenation.
@@ -172,7 +206,7 @@ priv fn attr_binary(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         spine.push(first)
         first = left
     }
-    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, first)?
+    attr_operand(mut symbols, mut path, mut trees, mut log, mut env, first)?
     let units: Vec<u16> = []
     let scope = env.locals.len()
     let previous: Option<jolt.Kind> = .None
@@ -189,7 +223,7 @@ priv fn attr_binary(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         previous = .Some(op)
         let discarded = env.discarded
         if op is .AndAnd | .OrOr && constant_condition(trees, left) == .Some(op == .OrOr) { env.discarded = true }
-        let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, right)?
+        attr_operand(mut symbols, mut path, mut trees, mut log, mut env, right)?
         env.discarded = discarded
         if op is .AndAnd | .OrOr && !env.patterns.is_empty() {
             check_split_bindings(trees, mut log, expr.pos, (left, op == .OrOr), (right, op == .OrOr))

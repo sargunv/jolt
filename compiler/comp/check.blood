@@ -286,7 +286,7 @@ priv fn variable_target(mut log: Diagnostics, names: Names, original: Expr, dest
     } else if dest.kind is .Local(_) | .Field(_, _) | .Index(_, _) | .CapturedTarget(_, _) {
         return true
     } else {
-        log.error(original.pos, "unexpected.type", "expected a variable, found a value", "kindname.variable, kindname.value")
+        log.error(expression_position(original), "unexpected.type", "expected a variable, found a value", "kindname.variable, kindname.value")
     }
     false
 }

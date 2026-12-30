@@ -846,7 +846,8 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
         .AssignmentExpression => {
             let left = p.expr(mut ctx, t.child(item, .Left))
             let right = p.expr(mut ctx, t.child(item, .Right))
-            .Assign(t.kind(t.child(item, .Operator)), left, right)
+            let op = t.child(item, .Operator)
+            return add_expr(mut ctx.trees, Expr { pos: p.position(op), kind: .Assign(t.kind(op), left, right) })
         }
         .BinaryExpression => {
             let spine: Vec<jolt.Element> = []

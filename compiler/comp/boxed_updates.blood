@@ -101,7 +101,7 @@ priv fn boxed_update(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostic
         .Some(bind_temp(mut trees, mut temps, value))
     } else { .None }
     let load = boxed_read(mut symbols, mut trees, mut log, mut env, expr, target, mut access)
-    let rhs_pos = expression(trees, right).pos
+    let rhs_pos = diagnostic_position(trees, right)
     let operation = Expr { pos, kind: .Binary(op, load, right) }
     binary(mut trees, mut log, mut symbols, mut operation, op, load, right)
     if operation.ty == ERROR { return operation }

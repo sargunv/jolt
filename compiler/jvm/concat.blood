@@ -58,6 +58,9 @@ priv fn eager_string(names: Names, ty: Type) -> bool {
 // for detached constants. An object conversion can have side effects and
 // must run before evaluating the following operand.
 priv fn emit_concat(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId, ty: Type) fails { Limit, Abrupt } {
+    // A compound assignment can have a wider result type. Its
+    // eager conversions still invoke String.valueOf and yield String.
+    let string = if is_string(names, ty) { ty } else { Type { base: .Class(names.intern("java/lang/String")) } }
     let pending: Vec<ExprId> = [id]
     let recipe = Recipe {}
     let chunks = 1u16
@@ -92,13 +95,13 @@ priv fn emit_concat(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
         emit_expr(mut code, mut pool, mut names, trees, arg)?
         let param = e.ty
         if eager_string(names, e.ty) {
-            let .Class(string) = ty.base else { fail .Code }
+            let .Class(owner) = string.base else { fail .Code }
             let name = names.intern("valueOf")
             let desc = names.intern("(Ljava/lang/Object;)Ljava/lang/String;")
-            let index = pool.put(names, .Method(string, name, desc))?
-            emit(mut code, 0xb8, 1, ty)?
+            let index = pool.put(names, .Method(owner, name, desc))?
+            emit(mut code, 0xb8, 1, string)?
             code.instructions.push_u16_be(index)
-            param = ty
+            param = string
         }
         recipe.units.push(1)
         recipe.params.push(param)
@@ -109,7 +112,7 @@ priv fn emit_concat(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
         let join = Recipe { width: chunks }
         for _ in 0..chunks {
             join.units.push(1)
-            join.params.push(ty)
+            join.params.push(string)
         }
         concat_call(mut code, mut pool, mut names, move join, ty)?
     }

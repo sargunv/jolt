@@ -20,6 +20,9 @@ class Updates {
         receiver(u).b *= 8;
         byte small = ++u.b;
         u.text += calls;
+        Object wideText = u;
+        wideText += u.text;
+        assert ((String) wideText).endsWith(u.text);
         int sum = (a[1] += 2);
         return old + next + (int)(before + after + pre + post) + small + sum + u.text.length() + calls;
     }
