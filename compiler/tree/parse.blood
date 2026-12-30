@@ -179,6 +179,9 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
         let host = nest_host(nests, owner)
         register_inner(mut ctx.symbols.nests, binary, Inner { owner, host, simple, flags, local })
     }
+    // Bind local types in source order. Their headers and member types
+    // are entered before attribution revisits the enclosing block.
+    if local { ctx.symbols.nests.local_types.push((simple, binary)) }
     let scope = ctx.variables.len()
     let boundary = ctx.static_boundary
     if flags & STATIC != 0 { ctx.static_boundary = scope }
@@ -715,6 +718,8 @@ priv fn finish_block(mut trees: Trees, move items: Vec<Statement>, open: Positio
 }
 
 priv fn Parser.block(p: Parser, mut ctx: Context, item: jolt.Element) -> Block {
+    let local_types = ctx.symbols.nests.local_types.len()
+    defer ctx.symbols.nests.local_types.truncate(local_types)
     let t = p.tree
     let items: Vec<Statement> = []
     let end = p.position(item)
@@ -974,6 +979,8 @@ priv fn implicit_super(mut trees: Trees, pos: Position) -> Statement {
 // An implicit constructor and an implicit super() use the same trees as
 // their source counterparts. In Java 25 the invocation may follow a prologue.
 priv fn Parser.constructor_body(p: Parser, mut ctx: Context, item: jolt.Element, pos: Position) -> Block {
+    let local_types = ctx.symbols.nests.local_types.len()
+    defer ctx.symbols.nests.local_types.truncate(local_types)
     let t = p.tree
     let items: Vec<Statement> = []
     let (start, end) = t.bounds(t.child(item, .Entries))
@@ -1030,6 +1037,8 @@ priv fn Parser.case_label(p: Parser, mut ctx: Context, mut arm: Case, label: jol
 }
 
 priv fn Parser.switch_tree(p: Parser, mut ctx: Context, item: jolt.Element, value: bool) -> u32 {
+    let local_types = ctx.symbols.nests.local_types.len()
+    defer ctx.symbols.nests.local_types.truncate(local_types)
     let t = p.tree
     let before = ctx.trees.tries.len()
     let selector = p.expr(mut ctx, t.child(item, .Selector))
@@ -1344,7 +1353,7 @@ priv fn Parser.named_type(p: Parser, mut ctx: Context, item: jolt.Element, text:
             }
         }
     }
-    return Type { base: .Class(name), form }
+    return Type { base: .Class(local_type(ctx.symbols.nests, name) ?? name), form }
 }
 
 // JLS 8.9.3. The constants and the two public methods take part in

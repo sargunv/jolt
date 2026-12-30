@@ -19,6 +19,7 @@ public class Main {
     System.out.println(Next.read());
     System.out.println(Index.run());
     System.out.println(Locals.f(36) + Locals.g(1L));
+    Forwarded.check("v", 2.0, 7, 4L);
     System.out.println(Closures.f(3) + Closures.test(4).getAsInt());
     new Closures().read().run();
     new Early().new Inner(7L);

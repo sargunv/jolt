@@ -21,3 +21,28 @@ class Locals {
         return new Point(2L).sum();
     }
 }
+
+class Forwarded {
+  static void check(String prefix, double fraction, int count, long id) {
+    class Base {
+      String name() {
+        return prefix + fraction + count;
+      }
+    }
+    class Child extends Base {
+      String label() {
+        return name() + id;
+      }
+    }
+    Runnable action = () -> {
+      String first = new Base() {
+        String label() {
+          return name() + id;
+        }
+      }.label();
+      assert first.equals(new Child().label());
+      assert first.equals("v2.074");
+    };
+    action.run();
+  }
+}

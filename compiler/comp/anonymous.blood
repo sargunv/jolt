@@ -114,7 +114,14 @@ priv fn attr_anonymous(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let inherited: Vec<Capture> = []
     for i in 0..symbols.classes.values_view()[selected.class].captures.len() {
         let capture = symbols.classes.values_view()[selected.class].captures[i]
-        inherited.push(capture_field(mut symbols, index, binary, capture.name, capture.ty, expr.pos))
+        inherited.push(capture)
+    }
+    // Lower.freevars caches a superclass's captures in reverse order.
+    // The super call still consumes arguments in its descriptor order.
+    for i in 0..inherited.len() {
+        let j = inherited.len() - i - 1
+        let capture = inherited[j]
+        inherited[j] = capture_field(mut symbols, index, binary, capture.name, capture.ty, expr.pos)
     }
     attr_local_class(mut symbols, mut path, mut trees, mut log, mut env, child)?
     let .Some(body) = env.declarations[child].methods[0].body else { return }

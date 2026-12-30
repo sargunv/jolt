@@ -61,6 +61,15 @@ priv fn register_inner(mut nests: Nests, name: Name, inner: Inner) {
     }
 }
 
+priv fn local_type(nests: Nests, name: Name) -> Option<Name> {
+    let locals = nests.local_types
+    for i in 0..locals.len() {
+        let (simple, binary) = locals[locals.len() - 1 - i]
+        if name == simple { return .Some(binary) }
+    }
+    .None
+}
+
 priv fn enclosing_type(nests: Nests, name: Name) -> Option<Name> {
     // A class declared before the constructor invocation has no
     // enclosing instance of the class under construction (JLS 8.1.3).

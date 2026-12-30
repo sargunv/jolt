@@ -119,15 +119,21 @@ priv fn capture_arguments(mut symbols: Symbols, mut trees: Trees, mut log: Diagn
     if n == 0 { return args }
     let start = trees.arguments.len().to_u32()
     for i in args.start..args.end { trees.arguments.push(trees.arguments[i.to_u64()]) }
+    // A previously declared local class contributes its cached free
+    // variables in reverse order. A nested declaration contributes them
+    // in source order. Constructor operands always follow the descriptor.
+    let forwarded = symbols.nests.inner.lookup(owner) is .Some(inner) && inner.owner != env.owner
+    let loads: Vec<ExprId> = []
     for i in 0..n {
-        let entry = symbols.classes.values_view()[index].captures[i]
+        let entry = symbols.classes.values_view()[index].captures[if forwarded { n - 1 - i } else { i }]
         let arg = if env.locals.lookup(entry.name) is .Some(local) {
             Expr { pos: if symbols.nests.inner.lookup(owner) is .Some(inner) && symbols.names.text(inner.simple).is_empty() { entry.pos } else { pos }, kind: .Local(local.index), ty: local.ty }
         } else if captured_local(mut symbols, mut trees, mut log, mut env, entry.name, pos) is .Some(expr) { expr }
         else { continue }
         let id = add_expr(mut trees, arg)
-        trees.arguments.push(id)
+        if forwarded { loads.push(id) } else { trees.arguments.push(id) }
     }
+    while (try loads.pop()).ok() is .Some(load) { trees.arguments.push(load) }
     Arguments { start, end: trees.arguments.len().to_u32() }
 }
 
