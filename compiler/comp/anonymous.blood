@@ -46,7 +46,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Attr.java, comp/TypeEnter.java, comp/Lower.java
+// OpenJDK 25.0.3: comp/Attr.java, comp/TypeEnter.java, comp/Lower.java, comp/Check.java
 
 namespace jolt_compiler
 
@@ -65,7 +65,12 @@ priv fn attr_local_class(mut symbols: Symbols, mut path: classpath.ClassPath, mu
     let context: CaptureContext = if symbols.names.text(decl.simple).is_empty() {
         .Anonymous(env.owner, decl.binary, env.initializing.is_some())
     } else {
-        symbols.nests.local_types.push((decl.simple, decl.binary))
+        if symbols.nests.local_types.lookup(decl.simple) is .Some(previous) &&
+            symbols.nests.inner.lookup(previous) is .Some(prior) && prior.owner == env.owner {
+            duplicate_in_body(mut log, symbols, env, decl.pos, decl.simple, class_kind(symbols, previous))
+            return
+        }
+        bind_local_type(mut symbols.nests, decl.simple, decl.binary)
         .Named
     }
     enter_capture_scope(mut symbols.nests, mut env, context, inner.flags & STATIC != 0)

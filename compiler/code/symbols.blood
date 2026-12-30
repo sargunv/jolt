@@ -168,7 +168,8 @@ priv struct Nests {
     priv member_names: Set<Name> = Set.new()
     priv reserved: Set<Name> = Set.new()
     priv numbering: Map<(Name, Name), u32> = Map.new()
-    priv local_types: Vec<(Name, Name)> = []
+    priv local_types: Map<Name, Name> = Map.new()
+    priv shadowed: Vec<(Name, Option<Name>)> = []
     priv scopes: Vec<CaptureScope> = []
     priv outer_fields: Map<Name, Member> = Map.new()
     priv inner: Map<Name, Inner> = Map.new()

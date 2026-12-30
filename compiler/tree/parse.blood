@@ -22,7 +22,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: parser/JavacParser.java, comp/Enter.java
+// OpenJDK 25.0.3: parser/JavacParser.java, comp/Enter.java, comp/Attr.java
 
 namespace jolt_compiler
 
@@ -196,7 +196,7 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
     }
     // Bind local types in source order. Their headers and member types
     // are entered before attribution revisits the enclosing block.
-    if local { ctx.symbols.nests.local_types.push((simple, binary)) }
+    if local { bind_local_type(mut ctx.symbols.nests, simple, binary) }
     let scope = ctx.variables.len()
     let boundary = ctx.static_boundary
     if flags & STATIC != 0 { ctx.static_boundary = scope }
@@ -1027,8 +1027,8 @@ priv fn finish_block(mut trees: Trees, move items: Vec<Statement>, open: Positio
 }
 
 priv fn Parser.block(p: Parser, mut ctx: Context, item: jolt.Element) -> Block {
-    let local_types = ctx.symbols.nests.local_types.len()
-    defer ctx.symbols.nests.local_types.truncate(local_types)
+    let local_types = ctx.symbols.nests.shadowed.len()
+    defer leave_types(mut ctx.symbols.nests, local_types)
     let t = p.tree
     let items: Vec<Statement> = []
     let end = p.position(item)
@@ -1389,8 +1389,8 @@ priv fn implicit_super(mut trees: Trees, pos: Position) -> Statement {
 // An implicit constructor and an implicit super() use the same trees as
 // their source counterparts. In Java 25 the invocation may follow a prologue.
 priv fn Parser.constructor_body(p: Parser, mut ctx: Context, item: jolt.Element, pos: Position) -> Block {
-    let local_types = ctx.symbols.nests.local_types.len()
-    defer ctx.symbols.nests.local_types.truncate(local_types)
+    let local_types = ctx.symbols.nests.shadowed.len()
+    defer leave_types(mut ctx.symbols.nests, local_types)
     let t = p.tree
     let items: Vec<Statement> = []
     let (start, end) = t.bounds(t.child(item, .Entries))
@@ -1444,8 +1444,6 @@ priv fn Parser.case_label(p: Parser, mut ctx: Context, mut arm: Case, label: jol
 }
 
 priv fn Parser.switch_tree(p: Parser, mut ctx: Context, item: jolt.Element, value: bool) -> u32 {
-    let local_types = ctx.symbols.nests.local_types.len()
-    defer ctx.symbols.nests.local_types.truncate(local_types)
     let t = p.tree
     let before = ctx.trees.tries.len()
     let selector = p.expr(mut ctx, t.child(item, .Selector))
@@ -1470,6 +1468,10 @@ priv fn Parser.switch_tree(p: Parser, mut ctx: Context, item: jolt.Element, valu
                 finish_block(mut ctx.trees, move statements, pos, pos)
             }
         } else {
+            // Attr.addVars carries variables across statement groups,
+            // but a local type belongs only to the current case.
+            let local_types = ctx.symbols.nests.shadowed.len()
+            defer leave_types(mut ctx.symbols.nests, local_types)
             let (start, end) = t.bounds(t.child(entry, .Statements))
             for j in start..end { p.statement(mut ctx, mut statements, t.child(t.slots[j].child, .Item)) }
             finish_block(mut ctx.trees, move statements, pos, pos)
@@ -1802,7 +1804,7 @@ priv fn identifier_use(mut ctx: Context, name: Name, pos: Position) -> ExprKind 
 
 priv fn Parser.named_type(p: Parser, mut ctx: Context, item: jolt.Element, text: str, form: u32, annotated_owner: Option<(Name, Position)> = .None) -> Type {
     let name = ctx.symbols.names.intern(text)
-    if local_type(ctx.symbols.nests, name) is .Some(local) { return Type { base: .BoundClass(local), form } }
+    if ctx.symbols.nests.local_types.lookup(name) is .Some(local) { return Type { base: .BoundClass(local), form } }
     let first = if (try text.find("/")).ok() is .Some(end) { ctx.symbols.names.intern(text[0..end]) } else { name }
     let qualifier: Option<u32> = .None
     let static_only = ctx.static_boundary != 0

@@ -61,13 +61,20 @@ priv fn register_inner(mut nests: Nests, name: Name, inner: Inner) {
     }
 }
 
-priv fn local_type(nests: Nests, name: Name) -> Option<Name> {
-    let locals = nests.local_types
-    for i in 0..locals.len() {
-        let (simple, binary) = locals[locals.len() - 1 - i]
-        if name == simple { return .Some(binary) }
+// A class boundary permits shadowing. A nested block or lambda
+// still has the same owner. Restore the previous binding on exit.
+priv fn bind_local_type(mut nests: Nests, simple: Name, binary: Name) {
+    nests.shadowed.push((simple, nests.local_types.lookup(simple)))
+    nests.local_types.insert(simple, binary)
+}
+
+priv fn leave_types(mut nests: Nests, start: u64) {
+    while nests.shadowed.len() > start {
+        let (simple, previous) = nests.shadowed[nests.shadowed.len() - 1]
+        if previous is .Some(binary) { nests.local_types.insert(simple, binary) }
+        else { let _ = nests.local_types.remove(simple) }
+        nests.shadowed.truncate(nests.shadowed.len() - 1)
     }
-    .None
 }
 
 priv fn enclosing_type(nests: Nests, name: Name) -> Option<Name> {

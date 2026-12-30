@@ -22,7 +22,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Attr.java
+// OpenJDK 25.0.3: comp/Attr.java, comp/Check.java
 
 namespace jolt_compiler
 
@@ -1013,7 +1013,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     let methods: Vec<(MethodId, Vec<Thrown>)> = []
     for def in decl.definitions {
         log.suppressed = class_lint
-        match def {
+        let i = match def {
             .Field(i) => {
                 log.suppressed |= suppressions(symbols.names, trees.annotations, decl.fields[i].variable.annotations)
                 let field = symbols.classes.values_view()[class_index].fields[i]
@@ -1031,22 +1031,20 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     attr_init(mut symbols, mut path, mut trees, mut log, mut env, id, field.ty)?
                     if !env.thrown.is_empty() { initializers.push((env.is_static, move env.thrown)) }
                 }
+                continue
             }
             .Initializer(is_static, body) => {
                 let env = Env { declarations, owner: decl.binary, package: decl.package, initializing: .Some(body.open), result: VOID, is_static, slot: if is_static { 0 } else { 1 } }
                 let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
                 if !env.thrown.is_empty() { initializers.push((is_static, move env.thrown)) }
+                continue
             }
-            .Member(_) | .Method(_) => {}
+            .Member(child) => {
+                if !captured { attribute(mut symbols, mut path, mut trees, mut log, declarations, child)? }
+                continue
+            }
+            .Method(index) => index
         }
-    }
-    for def in decl.definitions {
-        log.suppressed = class_lint
-        if def is .Member(child) {
-            if !captured { attribute(mut symbols, mut path, mut trees, mut log, declarations, child)? }
-            continue
-        }
-        let .Method(i) = def else { continue }
         let method = decl.methods[i]
         if method.role == .Anonymous { continue }
         log.suppressed |= suppressions(symbols.names, trees.annotations, method.annotations)
@@ -1174,7 +1172,7 @@ priv fn attr_if(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: 
 // Return true when control cannot fall through the end of the block.
 priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, body: Block, shared: bool = false, labels: Option<u64> = .None) -> bool
     needs { std.sys.Fs } fails { classpath.Error } {
-    let types = symbols.nests.local_types.len()
+    let types = symbols.nests.shadowed.len()
     let outer = env.collecting
     let nested = outer && else_if(trees, body).is_some()
     env.collecting = nested
@@ -1359,7 +1357,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
             .Empty => {}
         }
     }
-    symbols.nests.local_types.truncate(types)
+    leave_types(mut symbols.nests, types)
     env.collecting = outer
     if nested { leave_locals(mut env, base) }
     else if !shared { end_scope(mut env, slot, base) }
@@ -1402,14 +1400,30 @@ priv fn leave_locals(mut env: Env, base: u64) {
 }
 
 priv fn duplicate_variable(mut log: Diagnostics, symbols: Symbols, env: Env, variable: Parameter) {
-    let .Some(class) = symbols.classes.get_view(env.owner) else { return }
-    let method = class.methods[env.method]
-    let name = symbols.names.text(variable.name)
-    let signature = method_text(symbols, method)
-    log.error(variable.pos, "already.defined", "variable $name is already defined in method $signature",
-        "kindname.variable, $name, kindname.method, $signature")
+    duplicate_in_body(mut log, symbols, env, variable.pos, variable.name, "variable")
 }
 
+// Check.duplicateError distinguishes an initializer block from a
+// method. It has no method symbol in the source class's member list.
+priv fn duplicate_in_body(mut log: Diagnostics, symbols: Symbols, env: Env, pos: Position, simple: Name, kind: str) {
+    let name = symbols.names.text(simple)
+    if env.initializing.is_some() {
+        let owner = class_text(symbols, env.owner)
+        let tag = class_kind(symbols, env.owner)
+        let init = if env.is_static { "static.init" } else { "instance.init" }
+        log.error(pos, "already.defined.in.clinit", "$kind $name is already defined in an initializer of $tag $owner",
+            "kindname.$kind, $name, kindname.$init, kindname.$tag, $owner")
+        return
+    }
+    let .Some(class) = symbols.classes.get_view(env.owner) else { return }
+    let method = class.methods[env.method]
+    let constructor = symbols.names.text(method.name) == "<init>"
+    let tag = if constructor { "constructor" } else { "method" }
+    let signature = method_text(symbols, method)
+    if constructor { signature = signature.replace("<init>", class_text(symbols, env.owner)) }
+    log.error(pos, "already.defined", "$kind $name is already defined in $tag $signature",
+        "kindname.$kind, $name, kindname.$tag, $signature")
+}
 
 priv fn attr_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, args: Arguments) -> Vec<Type>
     needs { std.sys.Fs } fails { classpath.Error } {

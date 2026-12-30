@@ -360,7 +360,7 @@ priv fn class_location(symbols: Symbols, name: Name) -> str {
 
 priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, package: Name, name: Name, pos: Position) -> Option<(Name, Option<Type>)>
     needs { std.sys.Fs } fails { classpath.Error } {
-    if local_type(symbols.nests, name) is .Some(binary) { return .Some((binary, .None)) }
+    if symbols.nests.local_types.lookup(name) is .Some(binary) { return .Some((binary, .None)) }
     let scope = owner
     loop {
         if member_type(symbols, mut log, scope, name, pos) is .Some(binary) && complete(mut symbols, mut path, binary)? {

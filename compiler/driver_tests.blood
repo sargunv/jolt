@@ -98,6 +98,14 @@ test "explicit binary names take precedence over generated names across compilat
     }
 }
 
+test "local types share a method scope through blocks and lambdas but stop at class and case boundaries" {
+    provide { std.sys.Host } {
+        let dir = "tests/compiler/entry"
+        check_diagnostics(["$dir/Shadow.java"], true)?
+        check_diagnostics(["$dir/Overlaps.java"], false)?
+    }
+}
+
 test "member signatures queue sources early and superclasses are attributed before subclasses" {
     provide { std.sys.Host } {
         let dir = "tests/compiler/batch"
