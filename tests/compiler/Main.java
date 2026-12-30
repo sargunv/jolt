@@ -60,6 +60,7 @@ public class Main {
     System.out.println(words.echo("bridge"));
     System.out.println(Cleanup.nested("lock", 1) + Cleanup.calls);
     System.out.println(Constants.read(new Values()) + Constants.select(null) + Constants.call());
+    assert Constants.captured(Constants.SIZE) == 4;
     System.out.println(ProtectedYield.choose(2));
     System.out.println(Cleanup.divide(args, 0) + Cleanup.divide(args, 7) + Cleanup.count(8L));
     System.out.println(Switches.choose(32) + Switches.dense(2) + Switches.scan(7));

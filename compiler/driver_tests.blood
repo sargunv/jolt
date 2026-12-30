@@ -48,19 +48,28 @@ test "source compilation matches javac and passes JVM verification" {
 // JLS 8.10.4.2. The implicitly declared parameters of a compact
 // constructor have the component types, including their annotations.
 // JLS 10.2. Each declarator contributes its own array dimensions.
-test "reflection sees nested type annotations on compact constructor parameters and fields" {
+// JVMS 4.7.7. A local class in a field initializer has an enclosing
+// class and no enclosing method or constructor.
+test "reflection preserves type annotations and local class ownership" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = classpath.ClassPath.open(std.os.env("JAVA_HOME")?, [], [])?
         defer classpath.ClassPath.close(move path)
-        let source = "tests/compiler/runtime/RecordMetadata.java"
-        let result = compile([Source { path: source, text: std.sys.Fs.read_text(source)? }], mut path)?
+        let sources: Vec<Source> = []
+        let classes = ["RecordMetadata", "LocalMetadata"]
+        for name in classes {
+            let source = "tests/compiler/runtime/$name.java"
+            sources.push(Source { path: source, text: std.sys.Fs.read_text(source)? })
+        }
+        let result = compile(sources, mut path)?
         assert result.diagnostics.errors == 0
         for file in result.files { std.sys.Fs.write("${dir.path()}/${file.name}.class", file.bytes)? }
-        let run = std.sys.command("java")
-        run.args = ["-Xverify:all", "-ea", "-cp", dir.path(), "RecordMetadata"]
-        let _ = std.sys.Process.run(run)?
+        for name in classes {
+            let run = std.sys.command("java")
+            run.args = ["-Xverify:all", "-ea", "-cp", dir.path(), name.clone()]
+            let _ = std.sys.Process.run(run)?
+        }
     }
 }
 

@@ -33,6 +33,7 @@ priv enum Deprecation { None, Tag, Deprecated, Removal }
 
 @derive(Copy)
 priv struct FieldSymbol {
+    priv lazy: bool = false
     priv deprecation: Deprecation = .None
     priv constant: Option<Constant> = .None
     priv owner: Name

@@ -405,6 +405,26 @@ priv fn check_receiver(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     }
 }
 
+// MemberEnter.InitTreeVisitor. Only potential constant expressions can
+// be evaluated before their declaring class is attributed. Walk binary
+// and selection chains iteratively, just as the shared parser does.
+priv fn needs_lazy_constant(trees: Trees, root: ExprId) -> bool {
+    let pending: Vec<ExprId> = []
+    let id = root
+    loop {
+        id = match expression(trees, id).kind {
+            .Literal(_) | .Null | .Ident(_) | .This | .Super(_) => {
+                let .Some(next) = (try pending.pop()).ok() else { return true }
+                next
+            }
+            .Select(value, _) | .Cast(_, value, _) | .Unary(_, value) => value
+            .Binary(_, left, right) => { pending.push(left); right }
+            .Conditional(cond, yes, no, _, _) => { pending.push(cond); pending.push(yes); no }
+            _ => return false
+        }
+    }
+}
+
 priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut decl: ClassDecl)
     needs { std.sys.Fs } fails { classpath.Error } {
     if decl.target & ON_TYPE == 0 { return }
@@ -430,10 +450,14 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
                         duplicate_member(mut log, symbols, decl, first, "method", "$name()")
                     } else { duplicate_member(mut log, symbols, decl, var.pos, "variable", name) }
                 } else { variables.insert(var.name, decl.fields[i].start) }
-                if flags & FINAL != 0 && constant_type(symbols.names, ty) && decl.fields[i].init is .Some(expr) {
+                let lazy = false
+                if flags & FINAL != 0 && constant_type(symbols.names, ty) && decl.fields[i].init is .Some(expr) &&
+                    needs_lazy_constant(trees, expr) {
+                    lazy = true
                     symbols.constants.insert((decl.binary, var.name), Initializer { package: decl.package, index: i, expr })
                 }
                 fields.push(FieldSymbol {
+                    lazy
                     owner: decl.binary
                     name: var.name
                     flags

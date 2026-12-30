@@ -440,7 +440,6 @@ priv struct Trees {
     priv lambdas: Vec<Lambda> = []
     priv checked_lambdas: Map<u32, CheckedLambda> = Map.new()
     priv closures: Vec<Closure> = []
-    priv initializer_throws: Map<ExprId, Vec<Thrown>> = Map.new()
     priv logical: Vec<ExprId> = []
     priv constant_refs: Map<ExprId, Reference> = Map.new()
     priv tries: Vec<TryTree> = []
