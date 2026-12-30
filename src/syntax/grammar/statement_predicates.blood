@@ -31,7 +31,6 @@ priv fn starts_labeled_statement(p: Parser) -> bool {
 }
 
 priv fn starts_yield_statement(p: Parser) -> bool {
-    let position = p.pos
     if !p.at_contextual("yield") { return false }
     // In "yield ++n" the increment belongs to the operand. In "yield++;"
     // the identifier itself is the operand of a postfix increment.
@@ -41,9 +40,30 @@ priv fn starts_yield_statement(p: Parser) -> bool {
         next.bump()
         return next.starts_expression()
     }
-    !is_assignment_operator(p.nth(1))
-        && !(p.nth(1) is .LBracket | .Dot | .Semicolon)
-        && (p.nth(1) != .LParen || !tokens_touch(p, position))
+    // A parenthesized operand can touch the keyword. Empty or multiple
+    // arguments indicate an invocation unless they introduce a lambda.
+    if p.nth(1) == .LParen {
+        let after = p.table[p.pos + 1].bracket.to_u64()
+        if p.kind_at(after) == .Arrow { return true }
+        if p.nth(2) == .RParen { return false }
+        let i = p.pos + 2
+        let angles = 0u64
+        while i < after {
+            match p.kind_at(i) {
+                .LParen | .LBrace | .LBracket => {
+                    i = p.table[i].bracket.to_u64()
+                    continue
+                }
+                .Lt => angles += 1
+                .Gt if angles > 0 => angles -= 1
+                .Comma if angles == 0 => return false
+                _ => {}
+            }
+            i += 1
+        }
+        return true
+    }
+    !is_assignment_operator(p.nth(1)) && !(p.nth(1) is .LBracket | .Dot | .Semicolon)
 }
 
 /// Whether the statement at the current token is an explicit constructor

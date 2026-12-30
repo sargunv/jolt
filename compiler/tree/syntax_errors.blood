@@ -149,6 +149,7 @@ priv fn syntax_error(tree: jolt.Tree, file: u32, mut log: Diagnostics, d: jolt.D
         return
     }
     let key = match d.code {
+        "java.parse.unqualified_yield_method_invocation" => "invalid.yield"
         "java.parse.invalid_statement_expression" => "not.stmt"
         "java.parse.invalid_switch_guard" => "guard.not.allowed"
         "java.parse.invalid_switch_default" => "default.label.not.allowed"

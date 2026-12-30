@@ -46,7 +46,7 @@ class Switches {
       case -1, 1 -> 4;
       case 2 -> {
         int n = choose(value);
-        yield 2 * n;
+        yield(2 * n);
       }
       case 3 -> throw new IllegalArgumentException();
       default -> 0;
