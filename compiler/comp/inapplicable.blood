@@ -125,7 +125,7 @@ priv fn applicability_reason(symbols: Symbols, entry: Candidate, failure: Applic
         .TypeArity => "(compiler.misc.wrong.number.type.args: ${method.type_params.end - method.type_params.start})"
         .Bound(value, limit) => "(compiler.misc.explicit.param.do.not.conform.to.bounds: ${type_text(symbols, value)}, ${type_text(symbols, limit)})"
         .Arity => if vars.is_empty() { "(compiler.misc.arg.length.mismatch)" } else { "(compiler.misc.infer.arg.length.mismatch: $vars)" }
-        .LambdaArity => assignment_reason(vars, "(compiler.misc.incompatible.arg.types.in.lambda)", false)
+        .Function(kind, variable) => assignment_reason(vars, function_reason(symbols, kind), variable)
         .Mismatch(source, target) | .VarargMismatch(source, target) => {
             let a = display_type(symbols, upper_bound(symbols.types, source), mut captures)
             let b = display_type(symbols, target, mut captures)

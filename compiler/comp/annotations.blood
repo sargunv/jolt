@@ -636,15 +636,9 @@ priv fn check_functional_annotation(mut symbols: Symbols, mut path: classpath.Cl
         let ann = store.entries[id.to_u64()]
         if symbols.names.text(ann.name) != "java/lang/FunctionalInterface" { continue }
         let ty = self_type(mut symbols, decl.binary)
-        let reason = match function_descriptor(mut symbols, mut path, ty)? {
-            .Found(_) => continue
-            .Invalid | .Failed(_) => ""
-            .Empty => "no.abstracts"
-            .Incompatible => "incompatible.abstracts"
-        }
+        let .Failed(kind) = function_descriptor(mut symbols, mut path, ty)? else { continue }
         let text = class_text(symbols, decl.binary)
-        let detail = if reason.is_empty() { "(compiler.misc.not.a.functional.intf: $text)" }
-            else { "(compiler.misc.not.a.functional.intf.1: $text, (compiler.misc.$reason: kindname.interface, $text))" }
+        let detail = function_reason(symbols, kind)
         log.error(ann.pos, "bad.functional.intf.anno.1", "$text is not a functional interface", move detail)
     }
 }

@@ -13,4 +13,14 @@ class Deferred {
     var block = select((var x) -> { return text; });
     select((a, b) -> text);
   }
+
+  static <T> T identity(T value) { return value; }
+  static <T> void array(T[] values) {}
+
+  void targets() {
+    String text = identity(() -> "bad");
+    Runnable task = identity(x -> x);
+    var missing = identity(String::length);
+    array(() -> {});
+  }
 }

@@ -209,9 +209,9 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let descriptor = function_descriptor(mut symbols, mut path, target)?
     let sam = match move descriptor {
         .Found(value) => move value
-        .Failed(kind) => { problem = .Some(FunctionFailure { pos, kind }); return error }
-        _ => {
-            log.error(pos, "unexpected.mref", "method reference requires a functional interface")
+        .Failed(kind) => {
+            if target == ERROR { log.error(pos, "unexpected.mref", "method reference requires a functional interface") }
+            else { problem = .Some(FunctionFailure { pos, kind }) }
             return error
         }
     }
@@ -268,7 +268,7 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         } else if constructor && site.rank != 0 {
             let params = function_type.params
             let reason = if params.len() == 1 {
-                let why = conversion_reason(symbols, ConversionFailure { pos, source: params[0], target: INT })
+                let why = conversion_reason(symbols, params[0], INT)
                 "(compiler.misc.no.conforming.assignment.exists: $why)"
             } else { "(compiler.misc.arg.length.mismatch)" }
             let args = type_list(symbols, params)
@@ -286,7 +286,7 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     }
     let required = function_type.result
     if required != VOID && !convertible(mut symbols, mut path, result, required)? && !boxing_conversion(mut symbols, mut path, result, required)? {
-        let reason = conversion_reason(symbols, ConversionFailure { pos, source: result, target: required })
+        let reason = conversion_reason(symbols, result, required)
         log.error(pos, "prob.found.req", "incompatible return type in method reference", "(compiler.misc.incompatible.ret.type.in.mref: $reason)")
         return error
     }

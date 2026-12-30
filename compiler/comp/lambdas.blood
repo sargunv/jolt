@@ -145,12 +145,9 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let descriptor = function_descriptor(mut symbols, mut path, target, explicit)?
     let sam = match move descriptor {
         .Found(value) => move value
-        .Failed(kind) => { problems.push(FunctionFailure { pos, kind }); return error }
-        _ => {
-            if target.base is .Class(site) && symbols.classes.get_view(site) is .Some(class) && class.sealed {
-                let text = type_text(symbols, target)
-                log.error(pos, "prob.found.req", "$text is not a functional interface", "(compiler.misc.not.a.functional.intf: $text)")
-            } else { log.error(pos, "unexpected.lambda", "lambda requires a functional interface") }
+        .Failed(kind) => {
+            if target == ERROR { log.error(pos, "unexpected.lambda", "lambda requires a functional interface") }
+            else { problems.push(FunctionFailure { pos, kind }) }
             return error
         }
     }
@@ -399,6 +396,7 @@ priv enum ResultContext { Return, Conditional, Switch }
 
 @derive(Copy)
 priv enum FunctionFailureKind {
+    Descriptor(Type, DescriptorProblem)
     NoGround(Type)
     Inconvertible(Type, Type)
     Parameters
@@ -439,8 +437,9 @@ priv fn assign_result(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbo
     }
 }
 
-priv fn function_reason(symbols: Symbols, failure: FunctionFailure) -> str {
-    let reason = match failure.kind {
+priv fn function_reason(symbols: Symbols, kind: FunctionFailureKind) -> str {
+    let reason = match kind {
+        .Descriptor(target, problem) => return descriptor_reason(symbols, target, problem)
         .Bound(conflict) => {
             let name = symbols.names.text(conflict.variable)
             let value = type_text(symbols, conflict.value)
@@ -448,7 +447,7 @@ priv fn function_reason(symbols: Symbols, failure: FunctionFailure) -> str {
             "(compiler.misc.incompatible.bounds: $name, (compiler.misc.eq.bounds: $value), (compiler.misc.upper.bounds: $upper))"
         }
         .NoGround(target) => return "(compiler.misc.no.suitable.functional.intf.inst: ${type_text(symbols, target)})"
-        .Inconvertible(source, target) => return conversion_reason(symbols, ConversionFailure { pos: failure.pos, source, target })
+        .Inconvertible(source, target) => return conversion_reason(symbols, source, target)
         .Parameters => return "(compiler.misc.incompatible.arg.types.in.lambda)"
         .Unexpected => "(compiler.misc.unexpected.ret.val)"
         .Missing(ty) => "(compiler.misc.missing.ret.val: ${type_text(symbols, ty)})"
@@ -458,7 +457,7 @@ priv fn function_reason(symbols: Symbols, failure: FunctionFailure) -> str {
 }
 
 priv fn result_reason(symbols: Symbols, context: ResultContext, problem: ConversionFailure) -> str {
-    let why = conversion_reason(symbols, problem)
+    let why = conversion_reason(symbols, problem.source, problem.target)
     match context {
         .Return => why
         .Conditional => "(compiler.misc.incompatible.type.in.conditional: $why)"

@@ -407,3 +407,13 @@ class WildcardArguments {
     order(array, comparator);
   }
 }
+
+class FunctionalTarget {
+  static <T> T identity(T value) { return value; }
+
+  static int run() {
+    java.util.function.IntSupplier supplier = identity(() -> 7);
+    List<java.util.function.ToIntFunction<String>> functions = List.of(String::length, s -> s.indexOf('x'));
+    return supplier.getAsInt() + functions.get(0).applyAsInt("abc") + functions.get(1).applyAsInt("ax");
+  }
+}

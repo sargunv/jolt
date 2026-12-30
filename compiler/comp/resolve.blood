@@ -22,7 +22,31 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Resolve.java, code/Symbol.java
+// /*
+//  * Copyright (c) 2012, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Resolve.java, code/Symbol.java, comp/DeferredAttr.java
 
 namespace jolt_compiler
 
@@ -317,7 +341,7 @@ priv enum Applicability {
     Bound(Type, Type)
     Inference
     TypeArity
-    LambdaArity
+    Function(FunctionFailureKind, bool)
     Arity
     Mismatch(Type, Type)
     VarargMismatch(Type, Type)
@@ -394,6 +418,11 @@ priv fn argument_matches(mut symbols: Symbols, mut path: classpath.ClassPath, ki
         phase != .Strict && boxing_conversion(mut symbols, mut path, value, formal)?)
 }
 
+priv fn inference_target(types: Types, target: Type, variables: Parameters) -> bool {
+    target.rank == 0 && type_variable(types, target) is .Some(index) &&
+        index >= variables.start && index < variables.end
+}
+
 priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, functions: [FunctionArgument], caller: Name, mut entry: Candidate, actual: [Type], phase: Phase, kinds: [ArgumentKind], call: CallSite) -> Applicability
     needs { std.sys.Fs } fails { classpath.Error } {
     let id = entry.id
@@ -417,15 +446,20 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: T
             let explicit: [Type] = if !functions.is_empty() && !functions[i].method { functions[i].inputs.view_of() } else { [] }
             // Provisional solutions (notably the RuntimeException default
             // for a throws variable) must not constrain a deferred result.
-            let target = if call.explicit.is_empty() && !functions.is_empty() { signature_parameter(entry, i, expanded) } else { formal }
-            if type_variable(symbols.types, target) is .Some(index) && index >= entry.variables.start && index < entry.variables.end {
-                target = declared_bound(mut symbols.types, index)
+            let target = if call.explicit.is_empty() { signature_parameter(entry, i, expanded) } else { formal }
+            // DeferredAttr.StructuralStuckChecker. An inference variable
+            // can acquire a functional target from the enclosing call.
+            // An array of that variable still requires an array argument.
+            if inference_target(symbols.types, target, entry.variables) { continue }
+            let variable = expanded && i + 1 >= n
+            let sam = match function_descriptor(mut symbols, mut path, target, explicit)? {
+                .Found(value) => move value
+                .Failed(kind) => return .Function(kind, variable)
             }
-            let .Found(sam) = function_descriptor(mut symbols, mut path, target, explicit)? else { return .Mismatch(ERROR, formal) }
             if !kinds.is_empty() && kinds[i] is .Lambda(count) &&
-                sam.ty.params.len() != count { return .LambdaArity }
+                sam.ty.params.len() != count { return .Function(.Parameters, variable) }
             if !functions.is_empty() {
-                if !function_applicable(mut symbols, mut path, trees, functions[i], sam, entry.variables)? { return .LambdaArity }
+                if !function_applicable(mut symbols, mut path, trees, functions[i], sam, entry.variables)? { return .Function(.Parameters, variable) }
             }
             if kinds.is_empty() || !(kinds[i] is .Branches(_)) { continue }
         }

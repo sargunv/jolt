@@ -273,10 +273,10 @@ priv struct ConversionFailure {
     priv target: Type
 }
 
-priv fn conversion_reason(symbols: Symbols, problem: ConversionFailure) -> str {
-    let source = type_text(symbols, problem.source)
-    let target = type_text(symbols, problem.target)
-    let key = if numeric(problem.source) && numeric(problem.target) { "possible.loss.of.precision" } else { "inconvertible.types" }
+priv fn conversion_reason(symbols: Symbols, from: Type, to: Type) -> str {
+    let source = type_text(symbols, from)
+    let target = type_text(symbols, to)
+    let key = if numeric(from) && numeric(to) { "possible.loss.of.precision" } else { "inconvertible.types" }
     "(compiler.misc.$key: $source, $target)"
 }
 

@@ -100,9 +100,21 @@ priv fn matching_method(symbols: Symbols, owner: Name, method: MethodSymbol) -> 
 priv enum DescriptorLookup {
     Failed(FunctionFailureKind)
     Found(FunctionDescriptor)
-    Invalid
-    Empty
-    Incompatible
+}
+
+@derive(Copy)
+priv enum DescriptorProblem { Invalid, Empty, Incompatible }
+
+priv fn descriptor_reason(symbols: Symbols, target: Type, problem: DescriptorProblem) -> str {
+    let text = if target.rank != 0 { "Array" }
+        else if target.base is .Class(owner) { class_text(symbols, owner) }
+        else { type_text(symbols, target) }
+    let reason = match problem {
+        .Invalid => return "(compiler.misc.not.a.functional.intf: $text)"
+        .Empty => "no.abstracts"
+        .Incompatible => "incompatible.abstracts"
+    }
+    "(compiler.misc.not.a.functional.intf.1: $text, (compiler.misc.$reason: kindname.interface, $text))"
 }
 
 priv fn function_descriptor(mut symbols: Symbols, mut path: classpath.ClassPath, formal: Type, explicit: [Type] = []) -> DescriptorLookup
@@ -110,7 +122,7 @@ priv fn function_descriptor(mut symbols: Symbols, mut path: classpath.ClassPath,
     let target = if formal.rank == 0 && type_variable(symbols.types, formal) is .Some(index) {
         declared_bound(mut symbols.types, index)
     } else { formal }
-    if target.rank != 0 || !(target.base is .Class(_)) { return .Invalid }
+    if target.rank != 0 || !(target.base is .Class(_)) { return .Failed(.Descriptor(target, .Invalid)) }
     let intersection = target.form != 0 && generic(symbols.types, target) is .Intersection(_)
     let pending: Vec<Type> = []
     if intersection && generic(symbols.types, target) is .Intersection(parts) {
@@ -125,16 +137,16 @@ priv fn function_descriptor(mut symbols: Symbols, mut path: classpath.ClassPath,
     // MembersClosure visits the last direct superinterface first. Keep
     // this order to break ties between equivalent descriptor declarations.
     while (try pending.pop()).ok() is .Some(site) {
-        let .Class(owner) = site.base else { return .Invalid }
+        let .Class(owner) = site.base else { return .Failed(.Descriptor(target, .Invalid)) }
         if !seen.insert(owner) { continue }
         if owner == object {
-            if !intersection && seen.len() == 1 { return .Invalid }
+            if !intersection && seen.len() == 1 { return .Failed(.Descriptor(target, .Invalid)) }
             continue
         }
-        if !complete(mut symbols, mut path, owner)? { return .Invalid }
-        let .Some(index) = symbols.classes.index_of_opt(owner) else { return .Invalid }
+        if !complete(mut symbols, mut path, owner)? { return .Failed(.Descriptor(target, .Invalid)) }
+        let .Some(index) = symbols.classes.index_of_opt(owner) else { return .Failed(.Descriptor(target, .Invalid)) }
         let class = symbols.classes.values_view()[index]
-        if class.flags & (INTERFACE | ANNOTATION) != INTERFACE || class.sealed && seen.len() == 1 { return .Invalid }
+        if class.flags & (INTERFACE | ANNOTATION) != INTERFACE || class.sealed && seen.len() == 1 { return .Failed(.Descriptor(target, .Invalid)) }
         if symbols.names.text(owner) == "java/io/Serializable" { serializable = true }
         for parent in class.interfaces { pending.push(Type { base: .Class(parent) }) }
         for i in 0..class.methods.len() {
@@ -156,13 +168,13 @@ priv fn function_descriptor(mut symbols: Symbols, mut path: classpath.ClassPath,
     let declaration = if intersection {
         let bounds: Vec<Type> = []
         for i in 0..roots {
-            let .Intersection(parts) = generic(symbols.types, target) else { return .Invalid }
-            let .Class(name) = parts[i].base else { return .Invalid }
-            if symbols.classes.get_view(name) is .Some(class) && class.sealed { return .Invalid }
+            let .Intersection(parts) = generic(symbols.types, target) else { return .Failed(.Descriptor(target, .Invalid)) }
+            let .Class(name) = parts[i].base else { return .Failed(.Descriptor(target, .Invalid)) }
+            if symbols.classes.get_view(name) is .Some(class) && class.sealed { return .Failed(.Descriptor(target, .Invalid)) }
             bounds.push(self_type(mut symbols, name))
         }
         Type { base: target.base, form: intern_form(mut symbols.types, .Intersection(move bounds)) }
-    } else if target.base is .Class(owner) { self_type(mut symbols, owner) } else { return .Invalid }
+    } else if target.base is .Class(owner) { self_type(mut symbols, owner) } else { return .Failed(.Descriptor(target, .Invalid)) }
     let abstracts: Vec<MethodId> = []
     let derived: Map<(Name, Name), bool> = Map.new()
     for group in members.values_view() {
@@ -183,12 +195,12 @@ priv fn function_descriptor(mut symbols: Symbols, mut path: classpath.ClassPath,
             abstracts.push(id)
         }
     }
-    if abstracts.is_empty() { return .Empty }
+    if abstracts.is_empty() { return .Failed(.Descriptor(target, .Empty)) }
     let id = abstracts[0]
     let contracts: Vec<MethodId> = []
     let thrown: Vec<Type> = []
     if abstracts.len() > 1 {
-        let .Some((index, merged)) = merge_abstracts(mut symbols, mut path, declaration, abstracts, false)? else { return .Incompatible }
+        let .Some((index, merged)) = merge_abstracts(mut symbols, mut path, declaration, abstracts, false)? else { return .Failed(.Descriptor(target, .Incompatible)) }
         id = abstracts[index]
         contracts = move abstracts
         thrown = move merged
