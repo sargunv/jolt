@@ -172,10 +172,6 @@ priv fn diagnostic_position(trees: Trees, id: ExprId) -> Position {
     if trees.parenthesized.contains(id) { expression_start(expr) } else { expression_position(expr) }
 }
 
-priv fn standalone_qualifier(kind: ExprKind) -> bool {
-    kind is .Ident(_) | .Select(_, _) | .This | .Super(_) | .QualifiedThis(_) | .QualifiedSuper(_) | .Constructor(_, _) | .Call(_, _, _, _)
-}
-
 priv fn save_arm(mut trees: Trees, env: Env, id: ExprId) {
     if env.locals.len() <= env.argument_base { return }
     let locals: Vec<(Name, Local)> = []
@@ -192,7 +188,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     if usage == .Argument && deferred(expr.kind) {
         // A method reference's qualifier is standalone. Resolve it in
         // the lexical scope of the arm before deferring the descriptor.
-        if expr.kind is .MethodReference(receiver, _) && standalone_qualifier(expression(trees, receiver).kind) {
+        if expr.kind is .MethodReference(receiver, _) {
             let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
         }
         save_arm(mut trees, env, id)

@@ -128,9 +128,6 @@ priv fn function_argument(mut symbols: Symbols, mut path: classpath.ClassPath, m
                 site = Type { base: .Class(owner) }
                 unbound = true
             }
-        } else if !nested && standalone_qualifier(qualifier.kind) {
-            site = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
-            unbound = expression(trees, receiver).kind is .Type(_)
         }
         return exact_reference(mut symbols, mut path, trees, env.owner, site, name, unbound, expression(trees, receiver).kind is .Super(_))?
     }

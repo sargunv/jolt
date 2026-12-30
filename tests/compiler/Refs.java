@@ -18,6 +18,8 @@ class Refs {
     int read() { return 7; }
     IntSupplier supply() { return this::read; }
     static int compute(String value) {
+        assert java.util.stream.Stream.of((Object) value).map(String.class::cast)
+            .mapToInt(String::length).sum() == value.length();
         Supplier<Entry> supplier = Refs.Entry;
         assert supplier.get().getClass() == Refs.Entry.get().getClass();
         Supplier<Entry> bound = Refs.Entry::get;

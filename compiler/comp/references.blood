@@ -396,9 +396,13 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             return error
         }
     }
-    let site = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
-    // An argument's qualifier may already have been attributed during
-    // overload resolution. The instance receiver occupies slot zero.
+    // Argument attribution already resolved the qualifier in its own
+    // scope. A parsed type name or array creation can carry a written
+    // type before attribution changes it to a Type or Array expression.
+    let original = expression(trees, receiver)
+    let site = if original.ty == ERROR || original.kind is .Ident(_) | .NewArray(_, _, _) {
+        attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
+    } else { original.ty }
     let qualifier = expression(trees, receiver).kind
     let nonnull = !trees.parenthesized.contains(receiver) && (qualifier is .Construct(_, _) || !env.is_static && qualifier is .Local(0))
     let bound = !(qualifier is .Type(_))
