@@ -73,6 +73,7 @@ priv struct Parameters {
 }
 
 priv struct TypeVariable {
+    priv scope: Option<Name> = .None
     priv synthetic: bool = false
     priv interface_bound: bool = false
     priv throws: bool = false
@@ -93,7 +94,8 @@ priv struct TypePosition {
 
 priv struct ArgumentSite {
     priv diamond: bool = false
-    priv selection: Option<(Position, bool)> = .None
+    priv selection: Option<Position> = .None
+    priv member: Option<Name> = .None
     priv open: Position
     priv positions: Vec<TypePosition> = []
 }
@@ -112,15 +114,17 @@ priv struct TypeCheck {
 // are available. A static boundary restricts the first segment only.
 @derive(Copy)
 priv struct TypeUse {
+    priv first: u32 = 0
+    priv end: u32 = 0
     priv annotated_owner: Option<(Name, Position)> = .None
     priv application: Option<Position> = .None
-    priv package_pos: Option<Position> = .None
     priv start: Position
     priv static_only: bool
     priv qualifier: Option<u32>
 }
 
 priv struct Types {
+    priv selections: Vec<u32> = []
     priv uses: Map<Position, TypeUse> = Map.new()
     // Recursive bounds can mention their capture. Keep bounds outside
     // the interned forms so completing a capture never changes a key.

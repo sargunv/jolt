@@ -202,7 +202,7 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
     let scope = ctx.variables.len()
     let boundary = ctx.static_boundary
     if flags & STATIC != 0 { ctx.static_boundary = scope }
-    let type_params = parser.type_parameters(mut ctx, item)
+    let type_params = parser.type_parameters(mut ctx, item, .Some(binary))
     let p = parser
     p.enclosing = .Some((binary, package, source))
     p.classes += 1
@@ -639,21 +639,22 @@ priv fn Parser.ty(p: Parser, mut ctx: Context, item: jolt.Element, at: Option<Po
             let required: Option<(Name, Position)> = .None
             for i in 0..parts.len() {
                 let part = parts[i]
+                let name = p.identifier(part.name, mut ctx.symbols.names)
                 if part.arguments != .Empty || form != 0 {
                     let outer = if form == 0 { ERROR } else { Type { base: .Class(ctx.symbols.names.intern(text)), form } }
                     let applied = part.arguments != .Empty
                     let site = ArgumentSite { open: if applied { p.position(part.arguments) } else { pos } }
                     let args = if applied { p.type_arguments(mut ctx, part.arguments, mut site) } else { [] }
                     form = intern_form(mut ctx.symbols.types, .Applied(outer, move args))
+                    if outer != ERROR { site.member = .Some(name) }
                     // Check.Validator.visitTypeApply visits a direct
                     // selection, not one wrapped in an annotated type.
                     if part.dot != .Empty && (!applied || t.first(part.annotations).is_none()) {
-                        site.selection = .Some((p.position(part.dot), outer != ERROR))
+                        site.selection = .Some(p.position(part.dot))
                     }
                     site.diamond = applied && site.positions.is_empty()
                     ctx.symbols.types.sites.insert((at ?? pos, form), move site)
                 }
-                let name = p.identifier(part.name, mut ctx.symbols.names)
                 if !text.is_empty() { text.push("/") }
                 text.push(ctx.symbols.names.text(name))
                 if required.is_none() && i + 1 < parts.len() && ((i == 0 && annotated) || t.first(part.annotations).is_some()) {
@@ -661,7 +662,7 @@ priv fn Parser.ty(p: Parser, mut ctx: Context, item: jolt.Element, at: Option<Po
                     required = .Some((ctx.symbols.names.intern(text), where))
                 }
             }
-            return p.named_type(mut ctx, item, text, form, required)
+            return p.named_type(mut ctx, item, text, form, required, parts)
         }
         .IntersectionType => {
             let site = ArgumentSite { open: p.position(item) }
@@ -1253,7 +1254,8 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
     let scope = ctx.variables.len()
     let boundary = ctx.static_boundary
     if flags & STATIC != 0 { ctx.static_boundary = scope }
-    let type_params = p.type_parameters(mut ctx, item)
+    let owner: Option<Name> = if p.enclosing is .Some((binary, _, _)) { .Some(binary) } else { .None }
+    let type_params = p.type_parameters(mut ctx, item, owner)
     let element = t.kind(item) == .AnnotationElementDeclaration
     let result_node = t.child(item, if element { .Type } else { .ReturnType })
     let method = MethodDecl {
@@ -1561,13 +1563,6 @@ priv fn Parser.name_position(p: Parser, name: jolt.Element) -> Position {
     p.position(p.tree.child(name, .FirstDot))
 }
 
-priv fn Parser.owner_position(p: Parser, name: jolt.Element) -> Position {
-    let (a, b) = p.tree.bounds(p.tree.child(name, .RemainingSegments))
-    if b >= a + 5 { p.position(p.tree.slots[b - 4].child) }
-    else if b >= a + 3 { p.position(p.tree.child(name, .FirstDot)) }
-    else { p.position(name) }
-}
-
 priv fn Parser.type_site(p: Parser, item: jolt.Element) -> TypePosition {
     let t = p.tree
     let name = p.type_position(item).offset
@@ -1685,7 +1680,7 @@ priv fn Parser.bounds(p: Parser, bound: jolt.Element) -> Vec<jolt.Element> {
     parts
 }
 
-priv fn Parser.type_parameters(p: Parser, mut ctx: Context, item: jolt.Element) -> Parameters {
+priv fn Parser.type_parameters(p: Parser, mut ctx: Context, item: jolt.Element, scope: Option<Name>) -> Parameters {
     let t = p.tree
     let list = t.child(item, .TypeParameters)
     if list == .Empty { return Parameters {} }
@@ -1700,7 +1695,7 @@ priv fn Parser.type_parameters(p: Parser, mut ctx: Context, item: jolt.Element) 
         type_locations(p, mut ctx, p.position(id), param)
         let name = p.identifier(id, mut ctx.symbols.names)
         ctx.variables.push(ctx.symbols.types.variables.len().to_u32())
-        ctx.symbols.types.variables.push(TypeVariable { name, pos: p.position(id), erasure: object })
+        ctx.symbols.types.variables.push(TypeVariable { scope, name, pos: p.position(id), erasure: object })
         params.push(param)
     }
     for i in 0..params.len() {
@@ -1837,7 +1832,7 @@ priv fn identifier_use(mut ctx: Context, name: Name, pos: Position) -> ExprKind 
     .Ident(name)
 }
 
-priv fn Parser.named_type(p: Parser, mut ctx: Context, item: jolt.Element, text: str, form: u32, annotated_owner: Option<(Name, Position)> = .None) -> Type {
+priv fn Parser.named_type(p: Parser, mut ctx: Context, item: jolt.Element, text: str, form: u32, annotated_owner: Option<(Name, Position)> = .None, parts: [TypeSegment] = []) -> Type {
     let name = ctx.symbols.names.intern(text)
     if ctx.symbols.nests.local_types.lookup(name) is .Some(local) { return Type { base: .BoundClass(local), form } }
     let first = if (try text.find("/")).ok() is .Some(end) { ctx.symbols.names.intern(text[0..end]) } else { name }
@@ -1849,20 +1844,21 @@ priv fn Parser.named_type(p: Parser, mut ctx: Context, item: jolt.Element, text:
         if first != name { qualifier = .Some(index) }
         else if form == 0 { result = variable_type(mut ctx.symbols.types, index) }
     }
-    let package_pos: Option<Position> = .None
-    let application: Option<Position> = .None
-    if first != name && p.tree.kind(item) == .ClassType {
-        let (a, b) = p.tree.bounds(p.tree.child(item, .Segments))
-        if a < b {
-            package_pos = .Some(p.owner_position(p.tree.child(p.tree.slots[a].child, .Name)))
-            let list = p.tree.child(p.tree.slots[b - 1].child, .TypeArguments)
-            if list != .Empty { application = .Some(p.position(list)) }
-        }
-    }
-    if static_only || qualifier.is_some() || package_pos.is_some() {
+    if static_only || qualifier.is_some() || parts.len() > 1 {
         let start = p.position(item)
         let pos = if p.tree.kind(item) == .ClassType { p.type_position(item) } else { start }
-        ctx.symbols.types.uses.insert(pos, TypeUse { start, static_only, qualifier, package_pos, application, annotated_owner })
+        let first = ctx.symbols.types.selections.len().to_u32()
+        let application: Option<Position> = .None
+        if parts.len() > 1 {
+            for part in parts {
+                let token = if part.dot == .Empty { part.name } else { part.dot }
+                ctx.symbols.types.selections.push(p.position(token).offset)
+            }
+            let list = parts[parts.len() - 1].arguments
+            if list != .Empty { application = .Some(p.position(list)) }
+        }
+        let end = ctx.symbols.types.selections.len().to_u32()
+        ctx.symbols.types.uses.insert(pos, TypeUse { first, end, start, static_only, qualifier, application, annotated_owner })
     }
     result
 }

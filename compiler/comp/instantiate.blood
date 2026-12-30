@@ -419,12 +419,12 @@ priv fn validate_applications(mut symbols: Symbols, mut path: classpath.ClassPat
             log.error(Position { file: site.open.file, offset }, "not.within.bounds", "$text is not within bounds of $name", "$text, $name")
         }
         if check.arguments < next { validate_applications(mut symbols, mut path, mut log, checks, check.arguments, next)? }
-        let .Some((dot, parameterized_owner)) = site.selection else { continue }
+        let .Some(dot) = site.selection else { continue }
         let .Some(inner) = symbols.nests.inner.lookup(owner) else { continue }
         let outer = enclosing_argument(symbols.types, ty)
         let parent = applied_parameters(symbols, inner.owner)
         let applied = site.diamond || !site.positions.is_empty()
-        if parameterized_owner && inner.flags & STATIC != 0 {
+        if site.member.is_some() && inner.flags & STATIC != 0 {
             log.error(dot, "cant.select.static.class.from.param.type", "cannot select a static class from a parameterized type")
             continue
         }

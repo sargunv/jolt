@@ -200,11 +200,8 @@ priv fn resolve_type_tree(mut symbols: Symbols, mut path: classpath.ClassPath, m
                 return ty
             }
             .Variable(index) => {
-                // Resolve.findType considers a method variable before
-                // immediate members, and a class variable after them.
-                let params = applied_parameters(symbols, owner)
                 let simple = symbols.types.variables[index.to_u64()].name
-                if index >= params.start && index < params.end && symbols.nests.members.contains((owner, simple)) {
+                if !variable_visible(symbols, owner, index) {
                     let member = Type { base: .Class(simple), rank: ty.rank }
                     return resolve_type(mut symbols, mut path, mut log, owner, package, member, pos, defer_to, type_offset)?
                 }
@@ -247,6 +244,10 @@ priv fn resolve_type_tree(mut symbols: Symbols, mut path: classpath.ClassPath, m
     // member type. Its arguments still use the lexical scope.
     let resolved: Option<(Name, Option<Type>)> = if ty.base is .BoundClass(_) {
         if complete(mut symbols, mut path, name)? { .Some((name, receiver)) } else { .None }
+    } else if written && checks[slot].site.member is .Some(simple) {
+        let selected = enclosing_argument(symbols.types, Type { base: ty.base, form })
+        let .Some(binary) = select_type(mut symbols, mut path, mut log, selected, simple, pos)? else { return ERROR }
+        .Some((binary, .Some(selected)))
     } else { find_class(mut symbols, mut path, mut log, owner, package, name, pos)? }
     if resolved is .Some((binary, qualifier)) {
         // A static class has no enclosing type. Its source qualifier
@@ -313,6 +314,7 @@ priv fn resolve_type_tree(mut symbols: Symbols, mut path: classpath.ClassPath, m
         }
         return result
     }
+    if log.errors != before { return ERROR }
     missing_class(mut symbols, mut path, mut log, owner, name, pos)?
 }
 

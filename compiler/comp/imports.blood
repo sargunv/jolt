@@ -85,6 +85,28 @@ priv fn missing_package(mut log: Diagnostics, names: Names, pos: Position, packa
     log.error(pos, "doesnt.exist", "package $text does not exist", move text)
 }
 
+// Resolve.findType checks each lexical class before moving outward.
+// A method variable wins in its own class. A class variable wins over
+// inherited members, but an immediately declared member hides it.
+priv fn variable_visible(symbols: Symbols, owner: Name, index: u32) -> bool {
+    let variable = symbols.types.variables[index.to_u64()]
+    let .Some(scope) = variable.scope else { return true }
+    if !symbols.nests.member_names.contains(variable.name) { return true }
+    let current = owner
+    let shadowed = false
+    loop {
+        if current == scope {
+            if shadowed { return false }
+            let params = applied_parameters(symbols, scope)
+            return index < params.start || index >= params.end || !symbols.nests.members.contains((scope, variable.name))
+        }
+        // A class header starts outside the class it declares.
+        let .Some(inner) = symbols.nests.inner.lookup(current) else { return true }
+        if lookup_member(symbols, current, variable.name) is .Found(_) | .Ambiguous(_, _) { shadowed = true }
+        current = inner.owner
+    }
+}
+
 priv fn check_variable_access(mut log: Diagnostics, symbols: Symbols, pos: Position, index: u32) {
     if symbols.types.uses.lookup(pos) is .Some(site) && site.static_only {
         let text = symbols.names.text(symbols.types.variables[index.to_u64()].name)
@@ -101,6 +123,23 @@ priv fn package_class(mut symbols: Symbols, mut path: classpath.ClassPath, name:
     complete(mut symbols, mut path, name)? && !symbols.nests.inner.contains(name)
 }
 
+// Attr.selectSym follows a type variable to its upper bound for
+// lookup, but private members cannot be selected through the variable.
+priv fn select_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    site: Type, name: Name, pos: Position) -> Option<Name> needs { std.sys.Fs } fails { classpath.Error } {
+    let .Class(outer) = site.base else { return .None }
+    let .Some(binary) = member_type(symbols, mut log, outer, name, pos, site) else {
+        let target = if type_variable(symbols.types, site) is .Some(index) { declared_bound(mut symbols.types, index) } else { site }
+        let container = type_text(symbols, target)
+        let kind = class_kind(symbols, outer)
+        let part = symbols.names.text(name)
+        log.error(pos, "cant.resolve.location", "cannot find class $part in $container",
+            "kindname.class, $part, , , (compiler.misc.location: kindname.$kind, $container, null)")
+        return .None
+    }
+    if complete(mut symbols, mut path, binary)? { .Some(binary) } else { .None }
+}
+
 // The first segment of a type in a declaration can be a local name.
 // After a type prefix, each segment selects a member. Keep the
 // qualifying type as well as the declaration. A subclass can fix
@@ -108,36 +147,44 @@ priv fn package_class(mut symbols: Symbols, mut path: classpath.ClassPath, name:
 priv fn qualified_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
     name: Name, pos: Position, owner: Name, package: Name, mut qualifiers: Vec<u64>) -> Option<(Name, Option<Type>)>
     needs { std.sys.Fs } fails { classpath.Error } {
-    if package_class(mut symbols, mut path, name)? {
-        if symbols.classes.get_view(name) is .Some(class) && class.hidden {
-            let full = symbols.names.text(name)
-            let end = full.rfind("/") ?? 0
-            let at = if symbols.types.uses.lookup(pos) is .Some(site) { site.package_pos ?? pos } else { pos }
-            let _ = package_access(symbols, mut path, mut log, full[0..end], at)?
-        }
-        return .Some((name, .None))
-    }
+    let use_site = symbols.types.uses.lookup(pos)
     let text = symbols.names.text(name).to_owned()
     let site = ERROR
     let qualifier: Option<Type> = .None
     let prefix = ""
     let budget: u64 = 64 << 20
+    let part_index = 0u64
     for part in text.split("/") {
+        let at = if use_site is .Some(loc) && part_index < (loc.end - loc.first).to_u64() {
+            let offset = symbols.types.selections[loc.first.to_u64() + part_index]
+            Position { file: pos.file, offset }
+        } else { pos }
+        part_index += 1
         let segment = symbols.names.intern(part)
         if site.base is .Class(outer) {
             qualifier = .Some(site)
             if symbols.classes.get_view(outer) is .Some(symbol) && symbol.source_decl is .Some(index) {
                 qualifiers.push(index)
             }
-            let .Some(binary) = member_type(symbols, mut log, outer, segment, pos, site) else { return .None }
-            if !complete(mut symbols, mut path, binary)? { return .None }
+            let .Some(binary) = select_type(mut symbols, mut path, mut log, site, segment, at)? else { return .None }
             site = Type { base: .Class(binary) }
         } else if prefix.is_empty() {
-            if symbols.types.uses.lookup(pos) is .Some(loc) && loc.qualifier is .Some(index) &&
-                symbols.types.variables[index.to_u64()].name == segment {
+            if use_site is .Some(loc) && loc.qualifier is .Some(index) &&
+                symbols.types.variables[index.to_u64()].name == segment && variable_visible(symbols, owner, index) {
                 check_variable_access(mut log, symbols, pos, index)
                 site = variable_type(mut symbols.types, index)
-            } else if find_class(mut symbols, mut path, mut log, owner, package, segment, pos)? is .Some((binary, _)) { site = Type { base: .Class(binary) } }
+            } else if find_class(mut symbols, mut path, mut log, owner, package, segment, pos)? is .Some((binary, _)) {
+                site = Type { base: .Class(binary) }
+            } else if package_class(mut symbols, mut path, name)? {
+                if symbols.classes.get_view(name) is .Some(class) && class.hidden {
+                    let end = text.rfind("/") ?? 0
+                    let package_pos = if use_site is .Some(loc) && loc.end - loc.first >= 2 {
+                        Position { file: pos.file, offset: symbols.types.selections[loc.end.to_u64() - 2] }
+                    } else { pos }
+                    let _ = package_access(symbols, mut path, mut log, text[0..end], package_pos)?
+                }
+                return .Some((name, .None))
+            }
             prefix.push(part)
         } else {
             prefix.push("/")
@@ -227,7 +274,6 @@ priv fn import_accessible(symbols: Symbols, file: u64, owner: Name, flags: u16) 
 // methods. Resolve member types lazily so an inherited type is visible
 // as soon as the importing class's superclass has been entered.
 priv fn static_member_type(symbols: Symbols, owner: Name, name: Name, file: u32) -> Option<Name> {
-    if !symbols.nests.member_names.contains(name) { return .None }
     let .Found(binary) = lookup_member(symbols, owner, name) else { return .None }
     let .Some(inner) = symbols.nests.inner.lookup(binary) else { return .None }
     if inner.flags & STATIC == 0 || !import_accessible(symbols, file.to_u64(), inner.owner, inner.flags) { return .None }
@@ -431,8 +477,13 @@ priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
     needs { std.sys.Fs } fails { classpath.Error } {
     if symbols.nests.local_types.lookup(name) is .Some(binary) { return .Some((binary, .None)) }
     let scope = owner
+    let failure = MemberLookup.Missing
     loop {
-        if member_type(symbols, mut log, scope, name, pos) is .Some(binary) && complete(mut symbols, mut path, binary)? {
+        let member = lookup_member(symbols, scope, name)
+        if member is .Inaccessible(_) {
+            // An enclosing class or import can still supply the name.
+            if failure is .Missing { failure = member }
+        } else if selected_member(symbols, mut log, name, pos, member) is .Some(binary) && complete(mut symbols, mut path, binary)? {
             if symbols.types.uses.lookup(pos) is .Some(site) && site.static_only &&
                 enclosing_type(symbols.nests, binary) is .Some(parent) {
                 let here = applied_parameters(symbols, scope)
@@ -483,13 +534,15 @@ priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
             .Package(prefix) => qualified(mut symbols.names, prefix, name)
             .Members(site, static_only) => {
                 // Scope.SymbolImporter inspects supertypes for static imports only.
-                let found = if static_only { member_type(symbols, mut log, site, name, pos) }
-                    else { symbols.nests.members.lookup((site, name)) }
-                let .Some(member) = found else { continue }
-                let .Some(inner) = symbols.nests.inner.lookup(member) else { continue }
-                if static_only && inner.flags & STATIC == 0 { continue }
-                if !import_accessible(symbols, file, inner.owner, inner.flags) { continue }
-                member
+                if static_only {
+                    let .Some(member) = static_member_type(symbols, site, name, pos.file) else { continue }
+                    member
+                } else {
+                    let .Some(member) = symbols.nests.members.lookup((site, name)) else { continue }
+                    let .Some(inner) = symbols.nests.inner.lookup(member) else { continue }
+                    if !import_accessible(symbols, file, inner.owner, inner.flags) { continue }
+                    member
+                }
             }
         }
         if !complete(mut symbols, mut path, binary)? { continue }
@@ -505,7 +558,9 @@ priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
         }
         found = .Some(binary)
     }
-    if found is .Some(binary) { .Some((binary, .None)) } else { .None }
+    if found is .Some(binary) { return .Some((binary, .None)) }
+    let _ = selected_member(symbols, mut log, name, pos, failure)
+    .None
 }
 
 priv fn static_imports(symbols: Symbols, file: u32, name: Name) -> Vec<Name> {

@@ -121,6 +121,7 @@ test "local types share a method scope through blocks and lambdas but stop at cl
     provide { std.sys.Host } {
         let dir = "tests/compiler/entry"
         check_diagnostics(["$dir/Shadow.java"], true)?
+        check_diagnostics(["$dir/TypeScopes.java"], true)?
         check_diagnostics(["$dir/Overlaps.java"], false)?
     }
 }
@@ -157,7 +158,7 @@ test "imports see completed hierarchies and cycle checks visit all type qualifie
     }
 }
 
-test "package-private methods are not inherited across package boundaries" {
+test "package-private members are not inherited across package boundaries" {
     provide { std.sys.Host } {
         let dir = "tests/compiler/inheritance"
         check_diagnostics(["$dir/base/Parent.java", "$dir/Child.java"], false)?
@@ -167,7 +168,7 @@ test "package-private methods are not inherited across package boundaries" {
 
 test "invalid programs match javac diagnostics in order and location" {
     provide { std.sys.Host } {
-        for fixture in ["Assignment", "RawResult", "Attribution", "BlankCapture", "WriteTargets", "Boxed", "Inference", "Invocation", "Exceptions", "PreciseRethrow", "InitializerFailure", "Capture", "CaptureFlow", "Ambiguous", "Erasure", "Wildcards", "References", "Deferred", "Annotations", "AnnotationMembers", "ElementValues", "Containers", "RepeatTargets", "TypeQualifiers", "AnnotatedLiterals", "Functional", "Records", "Conditional", "Component", "Header", "Unrelated", "EnumClashes", "RestrictedBases", "Iteration", "Bounds", "IntersectionBounds", "BoundArguments", "MemberTypes", "NameLookup", "NestedNames", "HiddenTypes", "Hierarchy", "Contracts", "Recursive", "UnsafeTest", "Overlapping", "Dominated", "Disjoint", "Receivers", "CodeTargets", "BridgeClash", "OverrideRules", "OverrideIdentity", "MethodEntry", "Modifiers", "Results", "Inherited"] { check_diagnostics(["tests/compiler/errors/$fixture.java"], false)? }
+        for fixture in ["Assignment", "RawResult", "Attribution", "BlankCapture", "WriteTargets", "Boxed", "Inference", "Invocation", "Exceptions", "PreciseRethrow", "InitializerFailure", "Capture", "CaptureFlow", "Ambiguous", "Erasure", "Wildcards", "References", "Deferred", "Annotations", "AnnotationMembers", "ElementValues", "Containers", "RepeatTargets", "TypeQualifiers", "AnnotatedLiterals", "Functional", "Records", "Conditional", "Component", "Header", "Unrelated", "EnumClashes", "RestrictedBases", "Iteration", "Bounds", "IntersectionBounds", "BoundArguments", "MemberTypes", "NameLookup", "TypeScopes", "NestedNames", "HiddenTypes", "Hierarchy", "Contracts", "Recursive", "UnsafeTest", "Overlapping", "Dominated", "Disjoint", "Receivers", "CodeTargets", "BridgeClash", "OverrideRules", "OverrideIdentity", "MethodEntry", "Modifiers", "Results", "Inherited"] { check_diagnostics(["tests/compiler/errors/$fixture.java"], false)? }
     }
 }
 
