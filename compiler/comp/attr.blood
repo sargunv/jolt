@@ -446,6 +446,11 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 check_deprecated(mut log, symbols, expr.pos, .Some(env.owner), field.owner, field.deprecation, .Field(field.name))
                 expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, owner, field, .None, write)?
                 expr.ty = field.ty
+            } else if usage == .Receiver && symbols.types.uses.lookup(expr.pos) is .Some(use_site) &&
+                use_site.qualifier is .Some(index) && symbols.types.variables[index.to_u64()].name == name {
+                let variable = variable_type(mut symbols.types, index)
+                expr.ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, variable, expr.pos)?
+                if expr.ty.base is .Class(binary) { expr.kind = .Type(binary) }
             } else if find_class(mut symbols, mut path, mut log, env.owner, env.package, name, expr.pos)? is .Some((binary, _)) {
                 expr.kind = .Type(binary)
                 expr.ty = Type { base: .Class(binary) }
@@ -498,7 +503,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     trees.expressions[id.index.to_u64()] = expression(trees, outer)
                     return site
                 }
-                if member_type(symbols, mut log, owner, name, expr.pos) is .Some(binary) {
+                if member_type(symbols, mut log, owner, name, expr.pos, site) is .Some(binary) {
                     let ty = Type { base: .Class(binary) }
                     check_type_use(mut log, symbols, expr.pos, env.owner, ty)
                     trees.expressions[id.index.to_u64()] = Expr { pos: expr.pos, ty, kind: .Type(binary) }
@@ -510,7 +515,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 log.error(expression(trees, receiver).pos, "not.encl.class", "$text is not an enclosing class", move text)
                 return ERROR
             }
-            if find_field(mut symbols, mut path, mut log, owner, name, expr.pos)? is .Some(field) {
+            if find_field(mut symbols, mut path, mut log, owner, name, expr.pos, site)? is .Some(field) {
                 check_site(mut log, symbols, env.owner, owner, field.owner, expr.pos, symbols.names.text(name))
                 if self_write && env.early && (!qualified_this || owner == env.owner) {
                     check_field_access(mut log, symbols.names, env, field, expr.pos, true, qualified_this)
@@ -1243,7 +1248,7 @@ priv fn attr_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     if receiver is .Some(value) && expression(trees, value).kind is .Super(.Some(outer)) {
         access = .Some(access_site(mut symbols.nests, outer, true))
     }
-    if !accessible(symbols, env.owner, field.owner, field.flags) && !(direct && field.flags & PROTECTED != 0) {
+    if !member_accessible(symbols, env.owner, site, field.owner, field.flags) && !(direct && field.flags & PROTECTED != 0) {
         if field.flags & PROTECTED != 0 &&
             protected_scope(mut symbols, mut path, env.owner, field.owner, owner, field.flags)? is .Some(scope) {
             if scope != env.owner { access = .Some(access_site(mut symbols.nests, scope, false)) }
@@ -1255,7 +1260,10 @@ priv fn attr_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
         }
     }
     check_deprecated(mut log, symbols, pos, .Some(env.owner), field.owner, field.deprecation, .Field(field.name))
-    expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, owner, field, receiver, writing)?
+    // TransTypes.visitSelect uses the declaring class for a compound
+    // receiver. Its first bound need not provide the selected field.
+    let binary = if compound_bounds(symbols.types, site).is_some() { field.owner } else { owner }
+    expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, binary, field, receiver, writing)?
     check_enum_reference(mut log, symbols, env, field, expr)
     expr.ty = field.ty
     if access is .Some(plan) && expr.kind is .Field(_, _) {

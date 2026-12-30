@@ -10,6 +10,7 @@ public class Main {
 
   public static void main(String[] args) {
     System.out.println(widen(42));
+    System.out.println(new BoundSite<BoundSite.Item, BoundSite.Item>().read(new BoundSite.Item()));
     Assertions.run();
     System.out.println(new Anonymous().message("hello").read());
     System.out.println(Anonymous.run(7));

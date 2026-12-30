@@ -126,7 +126,7 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, tr
             if expanded && !variable_arity(method) { continue }
             let shared = method.flags & STATIC != 0
             let actual = if !bound && !shared && !constructor { params[1..params.len()] } else { params }
-            if !(applicable(mut symbols, mut path, trees, [], caller, entry, actual, phase, [], call.super_call)? is .Applicable) { continue }
+            if !(applicable(mut symbols, mut path, trees, [], caller, entry, actual, phase, [], call)? is .Applicable) { continue }
             if winner is .Some(previous) {
                 if (method_at(symbols.classes.values_view(), candidates[previous].id).flags & STATIC != 0) != shared { return .None }
                 if more_specific(mut symbols, mut path, trees, [], candidates[previous], entry, expanded)? { continue }

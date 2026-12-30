@@ -75,38 +75,35 @@ priv fn check_variable_access(mut log: Diagnostics, symbols: Symbols, pos: Posit
 // qualifying type as well as the declaration. A subclass can fix
 // the type arguments of an inherited member's enclosing instance.
 priv fn qualified_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
-    name: Name, pos: Position, scope: Option<(Name, Name)> = .None) -> Option<(Name, Option<Name>)>
+    name: Name, pos: Position, scope: Option<(Name, Name)> = .None) -> Option<(Name, Option<Type>)>
     needs { std.sys.Fs } fails { classpath.Error } {
     if complete(mut symbols, mut path, name)? { return .Some((name, .None)) }
     let text = symbols.names.text(name).to_owned()
-    let site: Option<Name> = .None
-    let qualifier: Option<Name> = .None
-    let variable: Option<u32> = .None
+    let site = ERROR
+    let qualifier: Option<Type> = .None
     let prefix = ""
     for part in text.split("/") {
         let segment = symbols.names.intern(part)
-        if site is .Some(outer) {
-            qualifier = site
-            site = member_type(symbols, mut log, outer, segment, pos, variable)
-            variable = .None
-            let .Some(binary) = site else { return .None }
+        if site.base is .Class(outer) {
+            qualifier = .Some(site)
+            let .Some(binary) = member_type(symbols, mut log, outer, segment, pos, site) else { return .None }
             if !complete(mut symbols, mut path, binary)? { return .None }
+            site = Type { base: .Class(binary) }
         } else if prefix.is_empty() && scope is .Some((owner, package)) {
             if symbols.types.uses.lookup(pos) is .Some(loc) && loc.qualifier is .Some(index) &&
                 symbols.types.variables[index.to_u64()].name == segment {
                 check_variable_access(mut log, symbols, pos, index)
-                site = .Some(symbols.types.variables[index.to_u64()].erasure)
-                variable = .Some(index)
-            } else if find_class(mut symbols, mut path, mut log, owner, package, segment, pos)? is .Some((binary, _)) { site = .Some(binary) }
+                site = variable_type(mut symbols.types, index)
+            } else if find_class(mut symbols, mut path, mut log, owner, package, segment, pos)? is .Some((binary, _)) { site = Type { base: .Class(binary) } }
             prefix.push(part)
         } else {
             if !prefix.is_empty() { prefix.push("/") }
             prefix.push(part)
             let full = symbols.names.intern(prefix)
-            if complete(mut symbols, mut path, full)? { site = .Some(full) }
+            if complete(mut symbols, mut path, full)? { site = Type { base: .Class(full) } }
         }
     }
-    if site is .Some(binary) { .Some((binary, qualifier)) } else { .None }
+    if site.base is .Class(binary) { .Some((binary, qualifier)) } else { .None }
 }
 
 priv fn enter_imports(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics)
@@ -166,7 +163,7 @@ priv fn class_location(symbols: Symbols, name: Name) -> str {
     "kindname.$tag, $text, $location"
 }
 
-priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, package: Name, name: Name, pos: Position) -> Option<(Name, Option<Name>)>
+priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, package: Name, name: Name, pos: Position) -> Option<(Name, Option<Type>)>
     needs { std.sys.Fs } fails { classpath.Error } {
     if symbols.classes.contains(name) && symbols.nests.inner.contains(name) { return .Some((name, .None)) }
     if local_type(symbols.nests, name) is .Some(binary) { return .Some((binary, .None)) }

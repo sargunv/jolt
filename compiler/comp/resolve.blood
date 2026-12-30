@@ -52,10 +52,16 @@ priv fn check_site(mut log: Diagnostics, symbols: Symbols, caller: Name, site: N
 
 // A declaration hides all fields above it on its own inheritance path.
 // Visit superclass first, then interfaces in source order, once per type.
-priv fn find_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, name: Name, pos: Position) -> Option<FieldSymbol>
+priv fn find_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, name: Name, pos: Position, site: Type = ERROR) -> Option<FieldSymbol>
     needs { std.sys.Fs } fails { classpath.Error } {
-    let pending: Vec<Name> = [owner]
+    let pending: Vec<Name> = []
+    if compound_bounds(symbols.types, site) is .Some(bounds) {
+        for i in 0..bounds.len() {
+            if bounds[bounds.len() - 1 - i].base is .Class(base) { pending.push(base) }
+        }
+    } else { pending.push(owner) }
     let seen: Set<Name> = Set.new()
+    let hidden: Option<FieldSymbol> = .None
     let found: Option<FieldSymbol> = .None
     while (try pending.pop()).ok() is .Some(current) {
         if !seen.insert(current) || !complete(mut symbols, mut path, current)? { continue }
@@ -64,7 +70,10 @@ priv fn find_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
         for field in symbol.fields {
             if field.name != name { continue }
             declared = true
-            if owner != current && field.flags & PRIVATE != 0 { break }
+            if field.flags & PRIVATE != 0 && (owner != current || type_variable(symbols.types, site).is_some()) {
+                if owner == current { hidden = .Some(field) }
+                break
+            }
             if found is .Some(other) {
                 let a = class_text(symbols, other.owner)
                 let b = class_text(symbols, current)
@@ -80,7 +89,7 @@ priv fn find_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
         for i in 0..symbol.interfaces.len() { pending.push(symbol.interfaces[symbol.interfaces.len() - i - 1]) }
         if symbol.parent is .Some(parent) { pending.push(parent) }
     }
-    found
+    if found.is_some() { found } else { hidden }
 }
 
 priv struct Selected {
@@ -117,6 +126,13 @@ priv fn accessible(symbols: Symbols, caller: Name, owner: Name, flags: u16) -> b
     let a = names.text(caller)
     let b = names.text(owner)
     a[0..a.rfind("/") ?? 0] == b[0..b.rfind("/") ?? 0]
+}
+
+// JLS 4.4. A variable inherits the accessible members of its
+// bounds. A private member is never inherited, even inside its nest.
+priv fn member_accessible(symbols: Symbols, caller: Name, site: Type, owner: Name, flags: u16) -> bool {
+    if flags & PRIVATE != 0 && type_variable(symbols.types, site).is_some() { return false }
+    accessible(symbols, caller, owner, flags)
 }
 
 priv fn methods_named(mut symbols: Symbols, mut path: classpath.ClassPath, owner: Name, name: Name) -> Vec<MethodId>
@@ -206,7 +222,7 @@ priv fn parameter_type(method: MethodType, i: u64, expanded: bool) -> Type {
 @derive(Copy)
 priv enum ArgumentKind { Standalone, Lambda(u64), Partial(Parameters), Poly(Parameters, Type) }
 
-priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, functions: [FunctionArgument], caller: Name, entry: Candidate, actual: [Type], phase: Phase = .Strict, kinds: [ArgumentKind] = [], super_call: bool = false, implicit: bool = true) -> Applicability
+priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, functions: [FunctionArgument], caller: Name, entry: Candidate, actual: [Type], phase: Phase, kinds: [ArgumentKind], call: CallSite) -> Applicability
     needs { std.sys.Fs } fails { classpath.Error } {
     let id = entry.id
     if !(entry.failure is .Applicable) { return entry.failure }
@@ -219,7 +235,7 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: T
             let explicit: [Type] = if !functions.is_empty() && !functions[i].method { functions[i].inputs.view_of() } else { [] }
             // Provisional solutions (notably the RuntimeException default
             // for a throws variable) must not constrain a deferred result.
-            let target = if implicit && !entry.raw && !functions.is_empty() { comparison_type(symbols, entry, i, expanded) } else { formal }
+            let target = if call.explicit.is_empty() && !entry.raw && !functions.is_empty() { comparison_type(symbols, entry, i, expanded) } else { formal }
             let .Some(sam) = function_descriptor(mut symbols, mut path, target, explicit)? else { return .Mismatch(ERROR, formal) }
             if !kinds.is_empty() && kinds[i] is .Lambda(count) &&
                 sam.ty.params.len() != count { return .LambdaArity }
@@ -245,9 +261,9 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: T
     let owner = symbols.classes.keys_view()[id.class]
     let flags = method_at(symbols.classes.values_view(), id).flags
     // JLS 6.6.2.2 permits super(...) even across package boundaries.
-    if !accessible(symbols, caller, owner, flags) {
+    if !member_accessible(symbols, caller, call.receiver, owner, flags) {
         if flags & PROTECTED == 0 { return .Hidden }
-        if !super_call && (symbols.names.text(method_at(symbols.classes.values_view(), id).name) == "<init>" ||
+        if !call.super_call && (symbols.names.text(method_at(symbols.classes.values_view(), id).name) == "<init>" ||
             protected_scope(mut symbols, mut path, caller, owner, id.site, flags)?.is_none()) { return .Hidden }
     }
     .Applicable
@@ -370,7 +386,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         for i in 0..candidates.len() {
             let id = candidates[i].id
             if expanded && !variable_arity(method_at(symbols.classes.values_view(), id)) { continue }
-            let result = applicable(mut symbols, mut path, trees, functions, caller, candidates[i], actual, phase, kinds, call.super_call, call.explicit.is_empty())?
+            let result = applicable(mut symbols, mut path, trees, functions, caller, candidates[i], actual, phase, kinds, call)?
             if phase == .Strict { failures.push(result) } else { failures[i] = result }
             if !(result is .Applicable) { continue }
             if best is .Some(previous) {

@@ -175,3 +175,23 @@ class RecursiveBound<T extends Number & Comparable<T>> {
     return n;
   }
 }
+
+class BoundSite<X extends BoundSite.Base<String> & BoundSite.Tag, Y extends X> {
+  static class Base<T> {
+    private int code;
+    T value;
+    class Entry<U> { U key; }
+  }
+
+  interface Tag { int code = 42; }
+  static class Item extends Base<String> implements Tag {}
+
+  Integer key(X.Entry<Integer> e) {
+    return e.key;
+  }
+
+  int read(Y item) {
+    item.value = "abc";
+    return item.value.length() + Y.code;
+  }
+}

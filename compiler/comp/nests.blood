@@ -243,11 +243,11 @@ priv fn lookup_member(symbols: Symbols, owner: Name, name: Name) -> MemberLookup
 }
 
 priv fn member_type(symbols: Symbols, mut log: Diagnostics, owner: Name, name: Name, pos: Position,
-    variable: Option<u32> = .None) -> Option<Name> {
+    site: Type = ERROR) -> Option<Name> {
     if !symbols.nests.member_names.contains(name) { return .None }
     let found = lookup_member(symbols, owner, name)
-    if variable is .Some(index) {
-        for bound in symbols.types.variables[index.to_u64()].bounds {
+    if compound_bounds(symbols.types, site) is .Some(bounds) {
+        for bound in bounds {
             if bound.base is .Class(base) && base != owner {
                 found = merge_members(found, lookup_member(symbols, base, name))
             }

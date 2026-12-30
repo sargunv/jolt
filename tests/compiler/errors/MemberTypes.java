@@ -14,3 +14,9 @@ class InvalidMembers {
 class Mixed<T> extends Outer<T> {
     class Conflict extends Item<Integer> implements Tag<String> {}
 }
+
+class BoundAccess<E extends BoundAccess<E>> {
+    private int x;
+    private int get() { return x; }
+    int read(E e) { return e.x + e.get(); }
+}

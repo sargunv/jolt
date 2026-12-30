@@ -220,7 +220,7 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
             let base = t.slots[i].child
             if base is .Node(_) {
                 let ty = p.ty(mut ctx, base)
-                decl.bases.push(Supertype { ty, pos: p.position(base), interface: interface || field == .Implements })
+                decl.bases.push(Supertype { ty, pos: p.type_position(base), interface: interface || field == .Implements })
             }
         }
     }
@@ -594,11 +594,15 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             }
             return left
         }
-        .NameExpression | .Name => .Ident(p.identifier(t.child(item, .Identifier), mut ctx.symbols.names))
+        .NameExpression | .Name => {
+            let name = p.identifier(t.child(item, .Identifier), mut ctx.symbols.names)
+            identifier_use(mut ctx, name, pos)
+        }
         .QualifiedName => {
             let first = t.child(item, .FirstSegment)
             let name = p.identifier(t.child(first, .Identifier), mut ctx.symbols.names)
-            let value = add_expr(mut ctx.trees, Expr { pos, kind: .Ident(name) })
+            let kind = identifier_use(mut ctx, name, pos)
+            let value = add_expr(mut ctx.trees, Expr { pos, kind })
             let dot = p.position(t.child(item, .FirstDot))
             let (a, b) = t.bounds(t.child(item, .RemainingSegments))
             for i in a..b {
@@ -1395,21 +1399,37 @@ priv fn Parser.annotation_value(p: Parser, mut ctx: Context, element: jolt.Eleme
     id
 }
 
-priv fn Parser.named_type(p: Parser, mut ctx: Context, item: jolt.Element, text: str, form: u32) -> Type {
-    let name = ctx.symbols.names.intern(text)
-    if local_type(ctx.symbols.nests, name) is .Some(local) { return Type { base: .Class(local), form } }
-    let first = if (try text.find_from("/", 0)).ok() is .Some(end) { ctx.symbols.names.intern(text[0..end]) } else { name }
-    let qualifier: Option<u32> = .None
-    let static_only = ctx.static_boundary != 0
-    let result = Type { base: .Class(name), form }
+// A name in an expression may denote a value or a type. Remember
+// the visible type variable until Attr has searched locals and fields.
+priv fn lexical_variable(ctx: Context, name: Name) -> Option<(u32, bool)> {
     for i in 0..ctx.variables.len() {
         let at = ctx.variables.len() - 1 - i
         let index = ctx.variables[at]
-        if ctx.symbols.types.variables[index.to_u64()].name != first { continue }
-        static_only = at < ctx.static_boundary
+        if ctx.symbols.types.variables[index.to_u64()].name == name {
+            return .Some((index, at < ctx.static_boundary))
+        }
+    }
+    .None
+}
+
+priv fn identifier_use(mut ctx: Context, name: Name, pos: Position) -> ExprKind {
+    if lexical_variable(ctx, name) is .Some((index, static_only)) {
+        ctx.symbols.types.uses.insert(pos, TypeUse { start: pos, static_only, qualifier: .Some(index) })
+    }
+    .Ident(name)
+}
+
+priv fn Parser.named_type(p: Parser, mut ctx: Context, item: jolt.Element, text: str, form: u32) -> Type {
+    let name = ctx.symbols.names.intern(text)
+    if local_type(ctx.symbols.nests, name) is .Some(local) { return Type { base: .Class(local), form } }
+    let first = if (try text.find("/")).ok() is .Some(end) { ctx.symbols.names.intern(text[0..end]) } else { name }
+    let qualifier: Option<u32> = .None
+    let static_only = ctx.static_boundary != 0
+    let result = Type { base: .Class(name), form }
+    if lexical_variable(ctx, first) is .Some((index, restricted)) {
+        static_only = restricted
         if first != name { qualifier = .Some(index) }
         else if form == 0 { result = variable_type(mut ctx.symbols.types, index) }
-        break
     }
     if static_only || qualifier.is_some() {
         let start = p.position(item)

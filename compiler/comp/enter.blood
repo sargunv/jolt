@@ -141,10 +141,14 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
         if enclosing_argument(symbols.types, result) == ERROR &&
             symbols.nests.inner.lookup(binary) is .Some(inner) && !inner.local && inner.flags & STATIC == 0 {
             let parent = inner.owner
-            let scope = qualifier ?? owner
+            let scope = owner
             loop {
-                let declared = if qualifier.is_some() { Type { base: .Class(scope) } } else { self_type(mut symbols, scope) }
-                let enclosing = if scope == parent { declared } else { as_super(mut symbols, mut path, declared, parent)? }
+                let declared = if qualifier is .Some(site) { site } else { self_type(mut symbols, scope) }
+                // Attr.visitTypeApply normalizes class qualifiers only.
+                // A variable stays the enclosing type, so its bound's
+                // arguments do not become arguments of the member type.
+                let enclosing = if type_variable(symbols.types, declared).is_some() { declared }
+                    else { as_super(mut symbols, mut path, declared, parent)? }
                 if enclosing != ERROR {
                     result = with_enclosing(mut symbols.types, result, enclosing)
                     break
