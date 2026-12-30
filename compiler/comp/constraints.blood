@@ -240,12 +240,17 @@ priv fn common_parameterizations(mut symbols: Symbols, mut path: classpath.Class
     move pairs
 }
 
-// Infer.CheckUpperBounds. A subtype cannot inherit two different
-// concrete arguments of the same generic declaration (JLS 18.3.1).
-priv fn compatible_uppers(mut symbols: Symbols, mut path: classpath.ClassPath, left: Type, right: Type)
-    -> bool needs { std.sys.Fs } fails { classpath.Error } {
-    if left.rank != right.rank || type_variable(symbols.types, left).is_some() ||
-        type_variable(symbols.types, right).is_some() { return true }
+// Infer.CheckUpperBounds (JLS 18.3.1). Project both bounds onto
+// common generic declarations, including enclosing type arguments.
+// A free argument yields an equality to solve, not a type mismatch.
+priv fn upper_equations(mut symbols: Symbols, mut path: classpath.ClassPath, left: Type, right: Type)
+    -> Vec<(Type, Type)> needs { std.sys.Fs } fails { classpath.Error } {
+    let pairs: Vec<(Type, Type)> = []
+    if left == right || left.rank != right.rank { return move pairs }
+    for ty in [left, right] {
+        let .Class(name) = ty.base else { return move pairs }
+        if symbols.names.text(name) == "java/lang/Object" || type_variable(symbols.types, ty).is_some() { return move pairs }
+    }
     for (a, b) in common_parameterizations(mut symbols, mut path, left, right)? {
         let x = a
         let y = b
@@ -258,13 +263,21 @@ priv fn compatible_uppers(mut symbols: Symbols, mut path: classpath.ClassPath, l
                 let q = ys[i]
                 if p == q || p.form != 0 && generic(symbols.types, p) is .Wildcard(_, _) ||
                     q.form != 0 && generic(symbols.types, q) is .Wildcard(_, _) { continue }
-                if !same_parameter(symbols.types, p, Parameters {}, q, Parameters {}) { return false }
+                pairs.push((p, q))
             }
             x = enclosing_argument(symbols.types, x)
             y = enclosing_argument(symbols.types, y)
         }
     }
-    true
+    move pairs
+}
+
+priv fn project_uppers(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath,
+    left: Type, right: Type) needs { std.sys.Fs } fails { classpath.Error } {
+    if proper(symbols.types, context, left) && proper(symbols.types, context, right) { return }
+    for (p, q) in upper_equations(mut symbols, mut path, left, right)? {
+        reduce_constraint(mut context, mut symbols, mut path, p, q, .Equal)?
+    }
 }
 
 // Infer.doIncorporation. From S <: alpha and alpha <: U infer S <: U.
@@ -281,11 +294,11 @@ priv fn incorporate(mut context: InferenceContext, mut symbols: Symbols, mut pat
             let bound = context.bounds.items_view()[context.processed]
             context.processed += 1
             let index = bound.index.to_u64()
-            if bound.kind != .Upper {
-                for j in 0..symbols.types.variables[index].bounds.len() {
-                    let upper = symbols.types.variables[index].bounds[j]
-                    reduce_constraint(mut context, mut symbols, mut path, upper, bound.value, .Lower)?
-                }
+            for j in 0..symbols.types.variables[index].bounds.len() {
+                let upper = symbols.types.variables[index].bounds[j]
+                if bound.kind == .Upper {
+                    project_uppers(mut context, mut symbols, mut path, upper, bound.value)?
+                } else { reduce_constraint(mut context, mut symbols, mut path, upper, bound.value, .Lower)? }
             }
             // Infer.CheckBounds and PropagateBounds. A pair of bounds
             // becomes actionable when its later member leaves the queue.
@@ -294,7 +307,12 @@ priv fn incorporate(mut context: InferenceContext, mut symbols: Symbols, mut pat
                 let offset = context.variables.values_view()[slot][j]
                 if offset + 1 >= context.processed { break }
                 let other = context.bounds.items_view()[offset]
-                if bound.kind == other.kind && bound.kind != .Equal { continue }
+                if bound.kind == other.kind && bound.kind != .Equal {
+                    if bound.kind == .Upper {
+                        project_uppers(mut context, mut symbols, mut path, bound.value, other.value)?
+                    }
+                    continue
+                }
                 let relation: InferenceBound = if bound.kind == other.kind { .Equal }
                     else if bound.kind == .Upper || other.kind == .Lower { .Lower } else { .Upper }
                 reduce_constraint(mut context, mut symbols, mut path, bound.value, other.value, relation)?
@@ -468,7 +486,11 @@ priv fn greatest_lower_bound(mut symbols: Symbols, mut path: classpath.ClassPath
                 let other = minimal[i]
                 if convertible(mut symbols, mut path, other, part)? { redundant = true }
                 else if convertible(mut symbols, mut path, part, other)? { continue }
-                else if !compatible_uppers(mut symbols, mut path, part, other)? { return ERROR }
+                else {
+                    for (p, q) in upper_equations(mut symbols, mut path, part, other)? {
+                        if !same_parameter(symbols.types, p, Parameters {}, q, Parameters {}) { return ERROR }
+                    }
+                }
                 minimal[n] = other
                 n += 1
             }

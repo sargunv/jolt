@@ -1,4 +1,5 @@
 import java.util.List;
+import java.util.function.Consumer;
 
 class Generics<T extends Number & Comparable<T>> {
   List<? extends T[]> values;
@@ -271,6 +272,21 @@ class DependentBounds {
     second.add(1);
     third.add(List.of(2));
     System.out.println(cycle(3, 7));
+  }
+}
+
+class UpperBounds {
+  interface Root<A> {}
+  interface Child<A> extends Root<A> {}
+  interface Nested<A> extends Root<List<A>> {}
+
+  static <A, B extends Root<A>> A read(Consumer<? super B> sink) { return null; }
+  static <B extends Root<List<A>>, A> A element(Consumer<? super B> sink) { return null; }
+
+  static int lengths(Consumer<Child<String>> a, Consumer<Nested<String>> b) {
+    var first = read(a);
+    var second = element(b);
+    return first.length() + second.length();
   }
 }
 
