@@ -986,6 +986,10 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             let ty = p.ty(mut ctx, t.child(item, .Type), .Some(p.position(t.child(item, .NewKeyword))))
             let at = p.position(t.child(item, .NewKeyword))
             let id = add_expr(mut ctx.trees, Expr { pos: at, kind: .Error })
+            if p.lambdas != 0 {
+                let close = p.position(t.child(t.child(item, .Arguments), .CloseParen))
+                ctx.trees.lambda_argument_end.insert(at, close.offset)
+            }
             p.witnesses(mut ctx, id, t.child(item, .ConstructorTypeArguments), at, true)
             let body = t.child(item, .Body)
             code_location(p, mut ctx, at, .New, t.child(item, .Type))

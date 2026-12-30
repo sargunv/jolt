@@ -79,6 +79,10 @@ priv fn attr_local_class(mut symbols: Symbols, mut path: classpath.ClassPath, mu
     let captures = inner.flags & STATIC == 0
     if captures { trees.pending_classes.insert(binary, .Open) }
     attribute(mut symbols, mut path, mut trees, mut log, env.declarations, child)?
+    if captures && symbols.classes.index_of_opt(binary) is .Some(index) {
+        let classes = symbols.classes.values_view_mut()
+        order_captures(mut classes[index].captures, trees.capture_slots)
+    }
     if outermost {
         if log.errors == 0 { complete_creations(mut symbols, mut trees) }
         trees.pending_classes.clear()
@@ -148,7 +152,6 @@ priv fn attr_anonymous(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     }
     // A local superclass can have captures of its own. Forward them
     // through this class, sharing a single slot for each captured local.
-    let before_super = capture_event(mut trees)
     let inherited: Vec<Capture> = []
     let count = known_captures(trees, symbols.classes.values_view()[selected.class])
     for i in 0..count {
@@ -209,7 +212,7 @@ priv fn attr_anonymous(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     trees.expressions[call.index.to_u64()] = Expr { pos, kind: .Construct(parent, args), ty: VOID }
     if pending_parent {
         let scope = Env { owner: binary, package: env.package, constructor: true, is_static: false, result: VOID }
-        defer_constructor(mut trees, symbols, scope, parent.owner, call, .Some(before_super))
+        defer_constructor(mut trees, symbols, scope, parent.owner, call)
     }
     if constant { enum_call(mut trees, mut symbols.names, call, .None) }
     let flags = (parent.flags & VARARGS) | (if constant { PRIVATE } else { 0 })

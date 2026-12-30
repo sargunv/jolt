@@ -460,8 +460,8 @@ priv struct Trees {
     priv captured_stores: Set<Position> = Set.new()
     priv flow_reads: Map<Position, Position> = Map.new()
     priv capture_slots: Vec<CaptureSlot> = []
+    priv lambda_argument_end: Map<Position, u32> = Map.new()
     priv pending_classes: Map<Name, CaptureState> = Map.new()
-    priv capture_sequence: u64 = 0
     priv pending_calls: Vec<CaptureCall> = []
     priv pending_lambdas: Vec<Option<PendingLambda>> = []
     priv initializer_sites: Map<Name, InitializerSites> = Map.new()

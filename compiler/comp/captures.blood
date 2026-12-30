@@ -46,7 +46,31 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Lower.java, comp/CaptureScanner.java, comp/Flow.java, comp/Resolve.java, comp/Attr.java
+// /*
+//  * Copyright (c) 2001, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Lower.java, comp/CaptureScanner.java, comp/Flow.java, comp/Resolve.java, comp/Attr.java, tree/TreeScanner.java
 
 namespace jolt_compiler
 
@@ -59,30 +83,31 @@ priv struct FreeSlot {
     priv pos: Position
 }
 
-// Lower establishes the order of free variables before assigning JVM
-// slots. A recursive creation can discover an earlier use of a variable
-// after its first explicit read has already been attributed.
+// CaptureScanner visits the receiver before the arguments, whereas Attr
+// checks arguments first and can defer an entire lambda. Order by first
+// source use within the class or lambda. Several synthetic reads at one
+// creation site use the captured declaration's parameter order.
 priv struct CaptureSlot {
-    priv first: (u64, u64)
+    priv first: (u32, u64)
     priv width: u16
     priv offset: u16 = 0
 }
 
-priv fn capture_event(mut trees: Trees) -> u64 {
-    trees.capture_sequence += 1
-    trees.capture_sequence
-}
-
-priv fn capture_slot(mut trees: Trees, ty: Type) -> u32 {
+priv fn capture_slot(mut trees: Trees, ty: Type, pos: Position) -> u32 {
     let next = trees.capture_slots.len()
-    let at = capture_event(mut trees)
-    trees.capture_slots.push(CaptureSlot { first: (at, 0), width: slots(ty) })
+    trees.capture_slots.push(CaptureSlot { first: (pos.offset, std.u64.MAX), width: slots(ty) })
     next.to_u32()
 }
 
 priv fn lambda_capture(mut trees: Trees, mut env: Env, source: FreeVariable, pos: Position, ty: Type) -> Expr {
-    let index = if env.free.lookup(source) is .Some(slot) { slot.index } else {
-        let index = capture_slot(mut trees, ty)
+    let index = if env.free.lookup(source) is .Some(slot) {
+        if pos.offset < slot.pos.offset {
+            earlier_capture(mut trees, slot.index, pos, std.u64.MAX)
+            env.free.insert(source, FreeSlot { index: slot.index, pos })
+        }
+        slot.index
+    } else {
+        let index = capture_slot(mut trees, ty, pos)
         env.free.insert(source, FreeSlot { index, pos })
         index
     }
@@ -192,13 +217,15 @@ priv fn captured_local(mut symbols: Symbols, mut trees: Trees, mut log: Diagnost
         }
         let .Some(index) = symbols.classes.index_of_opt(env.owner) else { return .None }
         let entry = capture_field(mut symbols, mut trees, index, env.owner, name, local.pos, ty, pos)
+        earlier_capture(mut trees, entry.slot, pos, std.u64.MAX)
         // CaptureScanner also visits declarations of nested classes,
         // even if the enclosing class never constructs them.
         let parent = env.owner
         while symbols.nests.inner.lookup(parent) is .Some(inner) && inner.owner != owner {
             parent = inner.owner
             let .Some(outer) = symbols.classes.index_of_opt(parent) else { break }
-            let _ = capture_field(mut symbols, mut trees, outer, parent, name, local.pos, ty, pos)
+            let proxy = capture_field(mut symbols, mut trees, outer, parent, name, local.pos, ty, pos)
+            earlier_capture(mut trees, proxy.slot, pos, std.u64.MAX)
         }
         let kind: ExprKind = if env.constructor { .CaptureParam(entry.slot) } else { .CaptureField(entry.read) }
         return .Some(Expr { pos, ty, kind })
@@ -214,10 +241,16 @@ priv fn capture_field(mut symbols: Symbols, mut trees: Trees, index: u64, owner:
     let base = "val\u{24}${symbols.names.text(name)}"
     let field = Member { owner, name: symbols.names.intern(base), descriptor: field_descriptor(mut symbols.names, ty), flags: FINAL | SYNTHETIC }
     let read = add_expr(mut trees, Expr { pos, ty, kind: .Field(.None, field) })
-    let entry = Capture { declaration, pos, name, ty, field, slot: capture_slot(mut trees, ty), read }
+    let entry = Capture { declaration, pos, name, ty, field, slot: capture_slot(mut trees, ty, pos), read }
     let classes = symbols.classes.values_view_mut()
     classes[index].captures.push(entry)
     entry
+}
+
+// A completed class supplies constructor operands to its enclosing
+// scope. Recursive creations can add more reads before field emission.
+priv fn order_captures(mut captures: Vec<Capture>, slots: [CaptureSlot]) {
+    if captures.len() > 1 { captures.sort_by_key { item => (slots[item.slot.to_u64()].first, item.slot) } }
 }
 
 // Lower.freevarDefs names proxies in reverse order of first use, then
@@ -226,8 +259,7 @@ priv fn capture_field(mut symbols: Symbols, mut trees: Trees, index: u64, owner:
 priv fn finish_capture_fields(mut symbols: Symbols, mut trees: Trees, index: u64) {
     let classes = symbols.classes.values_view_mut()
     if classes[index].captures.len() < 2 { return }
-    let slots = trees.capture_slots.view_of()
-    classes[index].captures.sort_by_key { item => (slots[item.slot.to_u64()].first, item.slot) }
+    order_captures(mut classes[index].captures, trees.capture_slots)
     let captures = classes[index].captures.view_of_mut()
     let offset = 0u16
     for capture in captures {
@@ -272,6 +304,12 @@ priv fn load_capture(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostic
     .Some(value)
 }
 
+// LambdaToMethod scans after Lower has appended the constructor's
+// synthetic arguments, so explicit arguments contribute captures first.
+priv fn lambda_argument_position(trees: Trees, pos: Position) -> Position {
+    Position { file: pos.file, offset: trees.lambda_argument_end.lookup(pos) ?? pos.offset }
+}
+
 priv fn capture_arguments(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env, owner: Name, pos: Position, args: Arguments) -> Arguments {
     let .Some(index) = symbols.classes.index_of_opt(owner) else { return args }
     let n = known_captures(trees, symbols.classes.values_view()[index])
@@ -285,7 +323,8 @@ priv fn capture_arguments(mut symbols: Symbols, mut trees: Trees, mut log: Diagn
     let loads: Vec<ExprId> = []
     for i in 0..n {
         let entry = symbols.classes.values_view()[index].captures[if forwarded { n - 1 - i } else { i }]
-        let at = if symbols.nests.inner.lookup(owner) is .Some(inner) && symbols.names.text(inner.simple).is_empty() {
+        let at = if env.lambda { lambda_argument_position(trees, pos) }
+        else if symbols.nests.inner.lookup(owner) is .Some(inner) && symbols.names.text(inner.simple).is_empty() {
             entry.pos
         } else { pos }
         let .Some(arg) = load_capture(mut symbols, mut trees, mut log, mut env, entry.name, entry.declaration, at) else { continue }
@@ -323,12 +362,11 @@ priv struct CaptureCall {
     priv id: ExprId
     priv caller: Name
     priv constructor: bool
-    priv at: u64
     priv target: CaptureTarget
     priv scope: Option<u64> = .None
 }
 
-priv fn defer_constructor(mut trees: Trees, symbols: Symbols, env: Env, owner: Name, id: ExprId, at: Option<u64> = .None) {
+priv fn defer_constructor(mut trees: Trees, symbols: Symbols, env: Env, owner: Name, id: ExprId) {
     let .Some(state) = trees.pending_classes.lookup(owner) else { return }
     let .Some(class) = symbols.classes.get_view(owner) else { return }
     let target: CaptureTarget = if state == .Open { .Enclosing } else { .Nested(class.captures.len()) }
@@ -338,8 +376,7 @@ priv fn defer_constructor(mut trees: Trees, symbols: Symbols, env: Env, owner: N
         let .Some(inner) = symbols.nests.inner.lookup(caller) else { break }
         caller = inner.owner
     }
-    let event = at ?? capture_event(mut trees)
-    trees.pending_calls.push(CaptureCall { id, caller: env.owner, constructor: env.constructor, at: event, target })
+    trees.pending_calls.push(CaptureCall { id, caller: env.owner, constructor: env.constructor, target })
 }
 
 priv fn defer_creation(mut trees: Trees, symbols: Symbols, mut env: Env, mut expr: Expr) {
@@ -379,7 +416,7 @@ priv fn complete_creations(mut symbols: Symbols, mut trees: Trees) {
                 for i in 0..captures.len() {
                     let c = captures[captures.len() - 1 - i]
                     let entry = capture_field(mut symbols, mut trees, index, current, c.name, c.declaration, c.ty, expr.pos)
-                    earlier_capture(mut trees, entry.slot, call.at, i)
+                    earlier_capture(mut trees, entry.slot, expr.pos, i)
                 }
                 current = parent
             }
@@ -407,16 +444,17 @@ priv fn append_captures(mut symbols: Symbols, mut trees: Trees, call: CaptureCal
     for i in 0..extra.len() {
         let source = extra[i]
         let kind: ExprKind = if call.scope is .Some(index) {
+            let at = lambda_argument_position(trees, pos)
             let .Some(plan) = trees.pending_lambdas[index].take() else { continue }
             let key = FreeVariable.Local(source.name, source.declaration)
             let slot = if plan.checked.free.lookup(key) is .Some(old) { old.index } else {
-                let slot = capture_slot(mut trees, source.ty)
-                plan.checked.free.insert(key, FreeSlot { index: slot, pos })
+                let slot = capture_slot(mut trees, source.ty, at)
+                plan.checked.free.insert(key, FreeSlot { index: slot, pos: at })
                 plan.extra.push(source)
                 slot
             }
             trees.pending_lambdas[index] = .Some(move plan)
-            earlier_capture(mut trees, slot, call.at, i)
+            earlier_capture(mut trees, slot, at, i)
             .CaptureParam(slot)
         } else {
             let entry = capture_field(mut symbols, mut trees, caller, call.caller, source.name, source.declaration, source.ty, pos)
@@ -428,9 +466,9 @@ priv fn append_captures(mut symbols: Symbols, mut trees: Trees, call: CaptureCal
     Arguments { start, end: trees.arguments.len().to_u32() }
 }
 
-priv fn earlier_capture(mut trees: Trees, slot: u32, at: u64, rank: u64) {
+priv fn earlier_capture(mut trees: Trees, slot: u32, pos: Position, rank: u64) {
     let i = slot.to_u64()
-    if (at, rank) < trees.capture_slots[i].first { trees.capture_slots[i].first = (at, rank) }
+    if (pos.offset, rank) < trees.capture_slots[i].first { trees.capture_slots[i].first = (pos.offset, rank) }
 }
 
 // A call's explicit arguments are followed by the free variables.

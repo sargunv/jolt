@@ -264,7 +264,6 @@ priv fn finish_lambda(mut symbols: Symbols, mut trees: Trees, mut log: Diagnosti
     let site = LambdaSite { owner, class, name: lambda_name(mut symbols, enclosing, class, adapter), end,
         method: if enclosing.initializing.is_some() { .None } else { .Some(enclosing.method) }, pending_var: enclosing.pending_var }
     let instance = checked.instance
-    let creation = capture_event(mut trees)
     let start = trees.arguments.len().to_u32()
     if instance {
         enclosing.uses_this = true
@@ -279,7 +278,7 @@ priv fn finish_lambda(mut symbols: Symbols, mut trees: Trees, mut log: Diagnosti
             .Receiver(id) => expression(trees, id)
             .Enclosing(outer) => {
                 let ty = Type { base: .Class(outer) }
-                if enclosing.lambda { lambda_capture(mut trees, mut enclosing, free, pos, ty) }
+                if enclosing.lambda { lambda_capture(mut trees, mut enclosing, free, at, ty) }
                 else { Expr { pos, ty, kind: .Local(1) } }
             }
             .Local(name, declaration) => {
@@ -292,6 +291,7 @@ priv fn finish_lambda(mut symbols: Symbols, mut trees: Trees, mut log: Diagnosti
     }
     let args = Arguments { start, end: trees.arguments.len().to_u32() }
     if checked.pending_calls.is_empty() {
+        order_lambda_captures(mut trees, mut checked, args)
         return emit_lambda(mut symbols, mut trees, site, move checked, sam, pos, args)
     }
     // Lower adds the arguments of a recursive constructor before
@@ -303,7 +303,7 @@ priv fn finish_lambda(mut symbols: Symbols, mut trees: Trees, mut log: Diagnosti
     trees.pending_lambdas.push(.Some(move pending))
     let id = add_expr(mut trees, error)
     if enclosing.lambda { enclosing.pending_calls.push(trees.pending_calls.len()) }
-    trees.pending_calls.push(CaptureCall { id, caller: owner, constructor: enclosing.constructor, at: creation, target: .Lambda(index) })
+    trees.pending_calls.push(CaptureCall { id, caller: owner, constructor: enclosing.constructor, target: .Lambda(index) })
     Expr { pos, ty: target, kind: .Deferred(id) }
 }
 

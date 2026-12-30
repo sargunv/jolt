@@ -115,6 +115,13 @@ class Forwarded {
   }
 
   static void check(String prefix, double fraction, int count, long id) {
+    java.util.function.IntSupplier direct = () -> prefix.indexOf(count);
+    var anonymous = new java.util.function.IntSupplier() {
+      public int getAsInt() {
+        return prefix.indexOf(count);
+      }
+    };
+    assert direct.getAsInt() == anonymous.getAsInt();
     discarded(count);
     assert lexical(40) == 42;
     assert shadowed(41) == 42;
