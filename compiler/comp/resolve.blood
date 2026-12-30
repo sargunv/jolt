@@ -322,10 +322,11 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     }
     if scope != owner && !ids.is_empty() { call.receiver = self_type(mut symbols, scope) }
     if ids.is_empty() && unqualified {
+        let seen: Set<(u64, u64)> = Set.new()
         for site in static_imports(symbols, pos.file, name) {
             let imported = methods_named(mut symbols, mut path, site, name)?
             for id in imported {
-                if method_at(symbols.classes.values_view(), id).flags & STATIC != 0 { ids.push(id) }
+                if method_at(symbols.classes.values_view(), id).flags & STATIC != 0 && seen.insert((id.class, id.index)) { ids.push(id) }
             }
         }
     }
@@ -354,23 +355,25 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         report_no_method(mut log, mut symbols, mut path, pos, owner, name, call, actual, candidates, failures, trees, args)?
         return .None
     }
-    let chosen = candidates[winner].id
+    let recovery = false
     // A later overload can dominate several earlier incomparable choices.
     // A unique winner must dominate every other applicable signature.
     for i in 0..candidates.len() {
         if !(failures[i] is .Applicable) { continue }
+        let chosen = candidates[winner].id
         let other = candidates[i].id
         if more_specific(mut symbols, mut path, candidates[winner], candidates[i], expanded)? {
             if chosen.site == other.site || chosen.class == other.class || !more_specific(mut symbols, mut path, candidates[i], candidates[winner], expanded)? { continue }
         }
         let (left, right) = ambiguous_pair(mut symbols, mut path, candidates, failures, winner, i, expanded)?
         report_ambiguity(mut log, symbols, pos, name, candidates[left].id, candidates[right].id)
-        // Attribute the recovery candidate so errors in a lambda body
-        // remain visible even when the invocation is ambiguous.
-        check_arguments(mut symbols, mut path, mut trees, mut log, mut env, args, actual, candidates[left],
-            pos, open, expanded, call, true)?
-        return .None
+        // Finalize the first reported candidate so diagnostics in both
+        // deferred arguments and the enclosing expression remain visible.
+        winner = left
+        recovery = true
+        break
     }
+    let chosen = candidates[winner].id
     if call.explicit.is_empty() && functional && !candidates[winner].raw {
         infer_deferred(mut symbols, mut path, mut trees, mut log, mut env, pos, args, call, actual, kinds, mut candidates[winner], expanded)?
     }
@@ -406,7 +409,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     }
     check_invocation_lint(mut log, mut symbols, mut path, trees, candidates[winner], args, actual, expanded, pos)?
     check_arguments(mut symbols, mut path, mut trees, mut log, mut env, args, actual, candidates[winner],
-        pos, open, expanded, call, false)?
+        pos, open, expanded, call, recovery)?
     check_method_use(mut log, symbols, pos, caller, chosen)
     let method = method_at(symbols.classes.values_view(), chosen)
     let .Some(site) = symbols.classes.get_view(chosen.site) else { return .None }

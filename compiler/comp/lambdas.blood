@@ -81,7 +81,7 @@ priv fn lambda_env(enclosing: Env, result: Type) -> Env {
 }
 
 priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut enclosing: Env, index: u32, pos: Position, inputs: [Type], result: Type, formal: Type = ERROR, variables: Parameters = Parameters {}) -> CheckedLambda
+    mut enclosing: Env, index: u32, pos: Position, inputs: [Type], result: Type, formal: Type = ERROR, variables: Parameters = Parameters {}, provisional: Type = ERROR) -> CheckedLambda
     needs { std.sys.Fs } fails { classpath.Error } {
     let owner = enclosing.owner
     let problem: Option<LambdaFailure> = .None
@@ -120,7 +120,7 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
         }
     }
     if !env.pending_returns.is_empty() {
-        complete_returns(mut symbols, mut path, mut trees, mut log, mut env, formal, variables)?
+        complete_returns(mut symbols, mut path, mut trees, mut log, mut env, formal, variables, provisional)?
     }
     if problem.is_none() { problem = env.rejected }
     let checked = CheckedLambda { params: move params, returns: move env.returns, body, thrown: move env.thrown,

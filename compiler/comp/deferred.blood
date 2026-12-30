@@ -178,7 +178,8 @@ priv fn complete_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, m
         .Lambda(index) => {
             let result = if item.outputs.any({ i => !bindings.values.contains(i) }) && item.formal != VOID { ERROR }
                 else { substitute(mut symbols.types, bindings, item.formal) }
-            let checked = check_lambda_body(mut symbols, mut path, mut trees, mut log, mut env, index, expr.pos, inputs, result, item.formal, item.variables)?
+            let provisional = substitute(mut symbols.types, initial, item.formal)
+            let checked = check_lambda_body(mut symbols, mut path, mut trees, mut log, mut env, index, expr.pos, inputs, result, item.formal, item.variables, provisional)?
             for value in checked.returns { item.values.push(expression(trees, value).ty) }
             for raised in checked.thrown { item.raised.push(raised.ty) }
             trees.checked_lambdas.insert(index, move checked)
@@ -215,14 +216,17 @@ priv struct DeferredReturn {
 priv fn attr_return(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
     mut env: Env, id: ExprId, pos: Position) needs { std.sys.Fs } fails { classpath.Error } {
     let result = env.result
-    if env.lambda && result == ERROR && expression(trees, id).kind is .Call(_, _, args, _) {
-        for i in args.start..args.end {
-            if functional_argument(trees, trees.arguments[i.to_u64()]) {
-                let locals: Map<Name, Local> = Map.new()
-                for j in 0..env.locals.len() { locals.insert(env.locals.keys_view()[j], env.locals.values_view()[j]) }
-                env.pending_returns.push(DeferredReturn { id, locals: move locals, slot: env.slot })
-                return
-            }
+    if env.lambda && result == ERROR {
+        let pending = if expression(trees, id).kind is .Call(_, _, args, _) {
+            for i in args.start..args.end {
+                if functional_argument(trees, trees.arguments[i.to_u64()]) { break true }
+            } else { false }
+        } else { functional_argument(trees, id) }
+        if pending {
+            let locals: Map<Name, Local> = Map.new()
+            for j in 0..env.locals.len() { locals.insert(env.locals.keys_view()[j], env.locals.values_view()[j]) }
+            env.pending_returns.push(DeferredReturn { id, locals: move locals, slot: env.slot })
+            return
         }
     }
     let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, .Value, result)?
@@ -231,19 +235,22 @@ priv fn attr_return(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
 }
 
 priv fn complete_returns(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut env: Env, formal: Type, params: Parameters) needs { std.sys.Fs } fails { classpath.Error } {
+    mut env: Env, formal: Type, params: Parameters, provisional: Type) needs { std.sys.Fs } fails { classpath.Error } {
     let bindings = Bindings {}
     let context = InferenceContext { params }
     for id in env.returns {
         constrain_argument(mut context, mut symbols.names, symbols.types, formal, expression(trees, id).ty, mut bindings)
     }
     solve_bounds(mut context, mut symbols, mut path, mut bindings)?
+    // Sibling arguments may have supplied the only target for a nested
+    // lambda or reference. A standalone invocation can still infer its own.
     let target = if bindings.values.is_empty() { ERROR } else { substitute(mut symbols.types, bindings, formal) }
     let returns = std.mem.take(mut env.pending_returns)
     for pending in move returns {
         env.locals = move pending.locals
         env.slot = pending.slot
-        let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, pending.id, .Value, target)?
+        let required = if target == ERROR && functional_argument(trees, pending.id) { provisional } else { target }
+        let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, pending.id, .Value, required)?
         env.returns.push(pending.id)
     }
 }

@@ -99,11 +99,13 @@ priv fn enter_imports(mut symbols: Symbols, mut path: classpath.ClassPath, mut l
     let core = symbols.names.intern("java/lang")
     for file in 0..symbols.imports.len() {
         symbols.imports[file].on_demand.push(.Package(core))
+        let stars: Set<Name> = Set.new()
         for i in 0..symbols.imports[file].clauses.len() {
             let item = symbols.imports[file].clauses[i]
             if item.is_static {
                 if qualified_type(mut symbols, mut path, mut log, item.owner, item.pos)? is .Some((owner, _)) {
                     symbols.imports[file].uses.push((owner, Position { file: item.pos.file, offset: item.owner_offset }, true))
+                    if item.member.is_none() && !stars.insert(owner) { continue }
                     item.owner = owner
                     symbols.imports[file].statics.push(item)
                     if item.member.is_none() { symbols.imports[file].on_demand.push(.Members(owner, true)) }
@@ -206,13 +208,17 @@ priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
 
 priv fn static_imports(symbols: Symbols, file: u32, name: Name) -> Vec<Name> {
     let candidates: Vec<Name> = []
-    let named = false
-    for item in symbols.imports[file.to_u64()].statics {
-        if item.member is .Some(member) {
-            if member != name { continue }
-            if !named { candidates.clear(); named = true }
-        } else if named { continue }
-        candidates.push(item.owner)
+    // NamedImportScope appends each import. StarImportScope prepends
+    // each distinct scope, so search on-demand imports in reverse order.
+    let imports = symbols.imports[file.to_u64()].statics
+    for item in imports {
+        if item.member == .Some(name) { candidates.push(item.owner) }
+    }
+    if candidates.is_empty() {
+        for i in 0..imports.len() {
+            let item = imports[imports.len() - 1 - i]
+            if item.member.is_none() { candidates.push(item.owner) }
+        }
     }
     candidates
 }
@@ -223,10 +229,11 @@ priv fn imported_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     for owner in static_imports(symbols, pos.file, name) {
         let .Some(field) = find_field(mut symbols, mut path, mut log, owner, name, pos)? else { continue }
         if field.flags & STATIC == 0 || !accessible(symbols, caller, owner, field.flags) { continue }
-        if selected is .Some((other, _)) && other != owner {
+        if selected is .Some((_, previous)) {
+            if previous.owner == field.owner { continue }
             let text = symbols.names.text(name)
-            let a = symbols.names.text(other).to_owned().replace("/", ".")
-            let b = symbols.names.text(owner).to_owned().replace("/", ".")
+            let a = class_text(symbols, previous.owner)
+            let b = class_text(symbols, field.owner)
             log.error(pos, "ref.ambiguous", "reference to $text is ambiguous",
                 "$text, kindname.variable, $text, $a, kindname.variable, $text, $b")
             break
