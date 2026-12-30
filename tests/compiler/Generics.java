@@ -284,3 +284,37 @@ class IntersectCapture {
  static class Pair<T extends Number, U extends T> { U item; }
  static Number choose(Pair<Integer, ?> input) { return input.item; }
 }
+
+class CommonTypes {
+  interface Root { int n(); }
+  interface Extra { int m(); }
+  record Box<T>(T value) {}
+
+  static <T> T choose(T a, T b) { return a; }
+
+  static <T extends Root & Extra, A extends T, B extends T> T narrow(A a, B b) {
+    var shared = choose(a, b);
+    shared.n();
+    shared.m();
+    return shared;
+  }
+
+  static <A extends Root & Extra, B extends Root & Extra> int interfaces(A a, B b) {
+    var shared = choose(a, b);
+    return shared.n() + shared.m();
+  }
+
+  static <T extends Number & Comparable<? extends Number>> int read(Box<T> box) {
+    return box.value().intValue();
+  }
+
+  static int run() {
+    var array = choose(new int[]{1}, new long[]{2L});
+    java.io.Serializable first = array;
+    Cloneable second = array;
+    var numbers = choose(new Integer[]{1}, new Double[]{2.0});
+    var i = new Box<>(3);
+    var d = new Box<>(4.0);
+    return numbers[0].intValue() + (first == second ? read(choose(i, d)) : 0);
+  }
+}

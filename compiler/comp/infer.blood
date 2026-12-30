@@ -80,6 +80,70 @@ priv fn least_upper_bound(mut symbols: Symbols, mut path: classpath.ClassPath, v
     lub(mut symbols, mut path, values, mut active)?
 }
 
+// Types.erasedSupertypes erases classes, but retains the identity
+// of each variable and capture. Visit every bound of an intersection
+// before computing the common declarations.
+priv fn erased_supertypes(mut symbols: Symbols, mut path: classpath.ClassPath, root: Type)
+    -> Set<Type> needs { std.sys.Fs } fails { classpath.Error } {
+    let closure: Set<Type> = Set.new()
+    let pending: Vec<Type> = [root]
+    while (try pending.pop()).ok() is .Some(ty) {
+        if ty.form != 0 {
+            match generic(symbols.types, ty) {
+                .Intersection(parts) => { for part in parts { pending.push(part) }; continue }
+                .Capture(id, _) => {
+                    if closure.insert(ty) { pending.push(symbols.types.capture_bounds[id.to_u64()]) }
+                    continue
+                }
+                .Variable(index) => {
+                    if !closure.insert(ty) { continue }
+                    let bounds = symbols.types.variables[index.to_u64()].bounds
+                    if !bounds.is_empty() {
+                        for bound in bounds { pending.push(bound) }
+                        continue
+                    }
+                }
+                _ => {}
+            }
+        }
+        let .Class(name) = ty.base else { continue }
+        if !closure.insert(Type { base: ty.base }) || !complete(mut symbols, mut path, name)? { continue }
+        let .Some(class) = symbols.classes.get_view(name) else { continue }
+        for iface in class.interfaces { pending.push(Type { base: .Class(iface) }) }
+        if class.parent is .Some(parent) { pending.push(Type { base: .Class(parent) }) }
+    }
+    move closure
+}
+
+// JLS 10.8. Distinct primitive arrays share both marker interfaces.
+// Reference arrays use the least upper bound of their components.
+priv fn array_lub(mut symbols: Symbols, mut path: classpath.ClassPath, values: [Type], mut active: Set<(Type, Type)>)
+    -> Type needs { std.sys.Fs } fails { classpath.Error } {
+    let arrays = values.all({ ty => ty.rank != 0 })
+    let parts: Vec<Type> = []
+    if arrays {
+        for ty in values {
+            let element = component_type(upper_bound(symbols.types, ty))
+            if !reference(element) { break }
+            parts.push(element)
+        }
+        if parts.len() == values.len() {
+            let result = lub(mut symbols, mut path, parts, mut active)?
+            if result == ERROR || result.rank == 255 { return ERROR }
+            result.rank += 1
+            return result
+        }
+        parts.clear()
+    }
+    let serial = Type { base: .Class(symbols.names.intern("java/io/Serializable")) }
+    let cloneable = Type { base: .Class(symbols.names.intern("java/lang/Cloneable")) }
+    let markers = Type { base: serial.base, form: intern_form(mut symbols.types, .Intersection([serial, cloneable])) }
+    if arrays { return markers }
+    parts.push(markers)
+    for ty in values { if ty.rank == 0 { parts.push(ty) } }
+    lub(mut symbols, mut path, parts, mut active)?
+}
+
 // Types.lub, JLS 4.10.4. Intersect the erased supertype closures, then
 // remove every strict supertype from the result. Each nonminimal type
 // is a direct parent of some other common type. Keep the class first,
@@ -87,24 +151,23 @@ priv fn least_upper_bound(mut symbols: Symbols, mut path: classpath.ClassPath, v
 priv fn lub(mut symbols: Symbols, mut path: classpath.ClassPath, values: [Type], mut active: Set<(Type, Type)>) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     if values.is_empty() { return ERROR }
-    if values.len() == 1 { return values[0] }
-    if values.any({ ty => ty.rank != 0 }) {
-        let result = values[0]
-        for i in 1..values.len() { result = reference_join(mut symbols, mut path, result, values[i])? }
-        return result
-    }
-    let counts: Map<u64, u64> = Map.new()
+    if values.all({ ty => ty == values[0] }) { return values[0] }
+    if values.any({ ty => ty.rank != 0 }) { return array_lub(mut symbols, mut path, values, mut active)? }
+    let counts: Map<Type, u64> = Map.new()
     for ty in values {
-        let .Class(name) = ty.base else { return ERROR }
-        for index in hierarchy_order(mut symbols, mut path, name)? {
-            let count = counts.lookup(index) ?? 0
-            counts.insert(index, count + 1)
+        let closure = erased_supertypes(mut symbols, mut path, ty)?
+        for candidate in closure.items_view() {
+            let count = counts.lookup(candidate) ?? 0
+            counts.insert(candidate, count + 1)
         }
     }
     let skip: Set<Name> = Set.new()
     for i in 0..counts.len() {
         if counts.values_view()[i] != values.len() { continue }
-        let class = symbols.classes.values_view()[counts.keys_view()[i]]
+        let candidate = counts.keys_view()[i]
+        if candidate.form != 0 { return candidate }
+        let .Class(name) = candidate.base else { continue }
+        let .Some(class) = symbols.classes.get_view(name) else { continue }
         if class.parent is .Some(parent) { let _ = skip.insert(parent) }
         for parent in class.interfaces { let _ = skip.insert(parent) }
     }
@@ -114,9 +177,9 @@ priv fn lub(mut symbols: Symbols, mut path: classpath.ClassPath, values: [Type],
     let best = symbols.names.intern("java/lang/Object")
     for i in 0..counts.len() {
         if counts.values_view()[i] != values.len() { continue }
-        let class = symbols.classes.values_view()[counts.keys_view()[i]]
-        let name = class.name
+        let .Class(name) = counts.keys_view()[i].base else { continue }
         if skip.contains(name) { continue }
+        let .Some(class) = symbols.classes.get_view(name) else { continue }
         let rank = if class.flags & INTERFACE != 0 { interface_rank(symbols, mut ranks, name) } else { std.u32.MAX }
         let ty = as_super(mut symbols, mut path, values[0], name)?
         for j in 1..values.len() {
@@ -194,9 +257,10 @@ priv fn merge_parameterized(mut symbols: Symbols, mut path: classpath.ClassPath,
 // inferred from its arguments until an enclosing overload supplies a
 // target. A candidate's return constraints never enter this snapshot.
 priv struct PartialCall {
-    priv variables: Vec<u32> = []
-    priv result: Type = ERROR
-    priv bounds: Vec<Bound> = []
+    priv variables: Vec<u32>
+    priv result: Type
+    priv bounds: Vec<Bound>
+    priv capture: bool
 }
 
 // JLS 18.5.1. In variable arity calls each trailing argument
@@ -248,7 +312,51 @@ priv fn partial_call(mut symbols: Symbols, mut path: classpath.ClassPath, contex
         }
     }
     let result = capture_type(mut symbols, mut path, open)?
-    .Some(.Poly(PartialCall { variables: move variables, result, bounds: move bounds }))
+    let capture = needs_result_capture(mut symbols, mut path, context, open)?
+    .Some(.Poly(PartialCall { variables: move variables, result, bounds: move bounds, capture }))
+}
+
+// Infer.needsEagerInstantiation, JLS 18.5.2.1. The lower bounds of a
+// single result variable may induce a wildcard. In that case the outer
+// constraint must see the capture of their least upper bound instead
+// of equating its type arguments with those of every lower bound.
+priv fn needs_result_capture(mut symbols: Symbols, mut path: classpath.ClassPath, context: InferenceContext,
+    result: Type) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    if result.rank != 0 { return false }
+    let .Some(index) = type_variable(symbols.types, result) else { return false }
+    let .Some(offsets) = context.variables.get_view(index) else { return false }
+    let lower: Vec<Type> = []
+    for offset in offsets {
+        let bound = context.bounds.items_view()[offset]
+        if bound.kind == .Upper { continue }
+        if wildcard_target(symbols.types, bound.value) { return true }
+        if bound.kind != .Lower || !proper(symbols.types, context, bound.value) { continue }
+        for other in lower {
+            for (a, b) in common_parameterizations(mut symbols, mut path, other, bound.value)? {
+                if !same_parameter(symbols.types, a, Parameters {}, b, Parameters {}) { return true }
+            }
+        }
+        lower.push(bound.value)
+    }
+    false
+}
+
+// Infer.shouldPropagate. The tree already carries the captured result
+// of solving the argument constraints. Use that same capture throughout
+// overload resolution when the target requires eager instantiation.
+priv fn propagate_result(mut symbols: Symbols, mut path: classpath.ClassPath, inner: PartialCall, target: Type)
+    -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    if inner.result.rank != 0 { return true }
+    let .Some(index) = type_variable(symbols.types, inner.result) else { return true }
+    if reference(target) && inner.capture && !wildcard_target(symbols.types, target) { return false }
+    if target.rank == 0 && target.base is .Class(owner) && type_arguments(symbols.types, target).is_some() {
+        for bound in inner.bounds {
+            if bound.index != index || bound.kind == .Upper { continue }
+            let base = as_super(mut symbols, mut path, bound.value, owner)?
+            if base != ERROR && base.form == 0 { return false }
+        }
+    }
+    true
 }
 
 // Infer.generateReturnConstraints (JLS 18.5.2.1). Record the
@@ -304,6 +412,10 @@ priv fn constrain_value(mut context: InferenceContext, mut symbols: Symbols, mut
             for arm in arms { constrain_value(mut context, mut symbols, mut path, formal, arm.ty, arm.kind)? }
         }
         .Poly(inner) => {
+            if !propagate_result(mut symbols, mut path, inner, formal)? {
+                constrain_argument(mut context, mut symbols, mut path, formal, actual)?
+                return
+            }
             adopt(mut context, inner)
             reduce_constraint(mut context, mut symbols, mut path, formal, inner.result, .Lower)?
         }
@@ -317,8 +429,9 @@ priv fn constrain_value(mut context: InferenceContext, mut symbols: Symbols, mut
 // ArgumentAttr.ResolvedMemberType.overloadCheck. Solve the same B2
 // snapshot independently for each target. The invocation expression
 // itself receives only the type selected by its enclosing call.
-priv fn complete_result(mut symbols: Symbols, mut path: classpath.ClassPath, inner: PartialCall, expected: Type) -> Type
+priv fn complete_result(mut symbols: Symbols, mut path: classpath.ClassPath, inner: PartialCall, actual: Type, expected: Type) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
+    if !propagate_result(mut symbols, mut path, inner, expected)? { return actual }
     let context = InferenceContext {}
     adopt(mut context, inner)
     context.processed = context.bounds.len()

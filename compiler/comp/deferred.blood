@@ -398,7 +398,7 @@ priv fn commit_argument(mut symbols: Symbols, mut path: classpath.ClassPath, mut
     let expr = expression(trees, arg)
     match kind {
         .Poly(inner) => {
-            let result = complete_result(mut symbols, mut path, inner, formal)?
+            let result = complete_result(mut symbols, mut path, inner, expr.ty, formal)?
             if result == ERROR || result == expr.ty { return }
             let erased = expression(trees, erased_operand(trees, arg))
             let resolved = specialized_read(mut trees, erased, result)

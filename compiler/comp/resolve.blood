@@ -344,7 +344,7 @@ priv fn argument_matches(mut symbols: Symbols, mut path: classpath.ClassPath, ki
             }
             return true
         }
-        .Poly(inner) => complete_result(mut symbols, mut path, inner, formal)?
+        .Poly(inner) => complete_result(mut symbols, mut path, inner, actual, formal)?
         _ => invocation_value(symbols.types, kind, actual, formal)
     }
     value != ERROR && (convertible(mut symbols, mut path, value, formal)? ||
