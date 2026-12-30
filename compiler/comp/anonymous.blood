@@ -77,16 +77,20 @@ priv fn attr_local_class(mut symbols: Symbols, mut path: classpath.ClassPath, mu
     enter_capture_scope(mut symbols.nests, mut env, context)
     let outermost = trees.pending_classes.is_empty()
     let start = trees.pending_calls.len()
-    trees.pending_classes.insert(binary, .Open)
+    // Implicitly static local types have no enclosing free variables.
+    // Enum constants receive their name and ordinal in lower_enum.
+    let captures = inner.flags & STATIC == 0
+    if captures { trees.pending_classes.insert(binary, .Open) }
     attribute(mut symbols, mut path, mut trees, mut log, env.declarations, child)?
     if outermost {
         if log.errors == 0 { complete_creations(mut symbols, mut trees) }
         trees.pending_classes.clear()
         trees.pending_calls.clear()
         trees.pending_lambdas.clear()
+    } else if captures {
+        if trees.pending_calls.len() == start { let _ = trees.pending_classes.remove(binary) }
+        else { trees.pending_classes.insert(binary, .Pending) }
     }
-    else if trees.pending_calls.len() == start { let _ = trees.pending_classes.remove(binary) }
-    else { trees.pending_classes.insert(binary, .Pending) }
     leave_capture_scope(mut symbols.nests, mut env)
 }
 

@@ -976,7 +976,7 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
     // Pool slots follow code generation order. The class file lists
     // record constructors first, in declaration order.
     let enumeration = decl.flags & ENUM != 0 && !names.text(decl.simple).is_empty()
-    let order = if enumeration { enum_code_order(decl) } else { record_code_order(decl) }
+    let order = if enumeration { enum_code_order(decl) } else { record_code_order(names, decl) }
     // Access methods are prepended to the definitions visited by
     // Gen but appended to the class members in allocation order.
     if decl.methods.any({ method => method.role == .AccessBridge }) {
@@ -1290,11 +1290,14 @@ priv fn record_object_method(mut pool: Pool, mut names: Names, class: ClassSymbo
 
 // The implicit constructor precedes source methods. Bridges are lowered
 // before the generated object methods and accessors.
-priv fn record_code_order(decl: ClassDecl) -> Vec<u64> {
+priv fn record_code_order(names: Names, decl: ClassDecl) -> Vec<u64> {
     if decl.components.is_none() { return [] }
     let order: Vec<u64> = []
+    // Gen.normalizeDefs appends the class initializer after all methods.
+    let end = decl.methods.len()
+    if end != 0 && names.text(decl.methods[end - 1].name) == "<clinit>" { end -= 1 }
     for phase in 0..3 {
-        for i in 0..decl.methods.len() {
+        for i in 0..end {
             let stage: u64 = match decl.methods[i].role {
                 .Implicit => 0
                 .ObjectMethod | .Accessor => 2
@@ -1303,6 +1306,7 @@ priv fn record_code_order(decl: ClassDecl) -> Vec<u64> {
             if stage == phase { order.push(i) }
         }
     }
+    if end != decl.methods.len() { order.push(end) }
     order
 }
 

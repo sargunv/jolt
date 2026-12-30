@@ -43,6 +43,15 @@ record Paint(Color color) implements Palette {
   }
 
   static int run() {
+    enum Shade {
+      LIGHT,
+      DARK {
+        int intensity() { return 1; }
+      };
+
+      int intensity() { return 0; }
+    }
+    assert Shade.LIGHT.intensity() == 0 && Shade.DARK.intensity() == 1;
     Color[] colors = Color.values();
     colors[0] = Color.BLUE;
     return Color.values()[0].code + Color.valueOf("BLUE").ordinal()
