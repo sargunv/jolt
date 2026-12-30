@@ -2,6 +2,12 @@ class Unnamed {
   record Box(Object item) {}
   record Pair(long left, double right) {}
 
+  record Nested(Box inner) {}
+
+  static Object unwrap(Object input) {
+    return input instanceof Nested(Box(var item)) ? item : null;
+  }
+
   static boolean pair(Object value) {
     return value instanceof Pair(var _, double _);
   }

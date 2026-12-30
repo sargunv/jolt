@@ -866,12 +866,12 @@ priv fn branch_if(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
             bind(mut code, otherwise)
             let taken = branch_if(mut code, mut pool, mut names, trees, no, on_true, mut exits)?
             if on_true {
-                merge_types(mut taken, when_true)
+                merge_branch(mut taken, move when_true)
                 if !left_false.is_empty() { merge_locals(mut code, when_false) }
                 exits.append_move(move left_true)
                 fall = move left_false
             } else {
-                if !left_false.is_empty() { merge_types(mut taken, when_false) }
+                if !left_false.is_empty() { merge_branch(mut taken, move when_false) }
                 merge_locals(mut code, when_true)
                 exits.append_move(move left_false)
                 fall = move left_true
@@ -919,6 +919,13 @@ priv fn branch_if(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
     save_locals(code)
 }
 
+// Only paths that jump to the destination contribute a frame. For
+// example, a total record component pattern has no failure branch.
+priv fn merge_branch(mut target: Vec<Type>, move incoming: Vec<Type>) {
+    if target.is_empty() { target = move incoming }
+    else { merge_types(mut target, incoming) }
+}
+
 priv fn branch_pair(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, left: ExprId, right: ExprId, disjunction: bool, on_true: bool, mut exits: Vec<u64>) -> Vec<Type>
     fails { Limit, Abrupt } {
     if constant_condition(trees, left) is .Some(value) {
@@ -929,13 +936,13 @@ priv fn branch_pair(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
         branch_if(mut code, mut pool, mut names, trees, left, disjunction, mut exits)?
     } else { branch_if(mut code, mut pool, mut names, trees, left, disjunction, mut skip)? }
     let taken = branch_if(mut code, mut pool, mut names, trees, right, on_true, mut exits)?
-    if on_true == disjunction { merge_types(mut taken, short) }
-    else {
+    if on_true == disjunction {
+        merge_branch(mut taken, move short)
+    } else {
         bind(mut code, skip)
         merge_locals(mut code, short)
     }
     move taken
-
 }
 
 priv fn constant_refs(mut pool: Pool, names: Names, trees: Trees, id: ExprId) fails { Limit } {
