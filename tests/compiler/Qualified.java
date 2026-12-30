@@ -15,6 +15,13 @@ class Next {
     static int read() { return Qualified.Factory.create(new Qualified()).total(); }
 }
 
+interface Directory {
+    java.util.List<Qualified.Inner> entries();
+    interface Store {
+        interface Handle {}
+    }
+}
+
 class Index<K> {
     class Entry<V> {
         K key;

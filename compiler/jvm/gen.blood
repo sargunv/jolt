@@ -886,7 +886,6 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
         if field.flags & STATIC != 0 && field.constant.is_some() && decl.fields[i].init is .Some(id) {
             constant_refs(mut pool, names, trees, trees.constant_refs.lookup(id))?
         }
-        signature_classes(mut info.declared_types, types, field.ty)
         let signature: Option<Name> = if field.ty.form != 0 {
             let text = ""
             type_signature(mut text, names, types, nests, field.ty)
@@ -894,6 +893,7 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
         } else { .None }
         let item = FieldInfo { annotations: decl.fields[i].variable.annotations, signature, name: field.name, flags: field.flags,
             descriptor: field.descriptor, value: field.constant }
+        if signature.is_some() { signature_classes(mut item.signature_types, types, field.ty) }
         if field.flags & ENUM == 0 {
             variable_locations(mut item.type_annotations, trees.annotations, decl.fields[i].variable, .Field)
             collect_type_annotations(mut item.type_annotations, trees.annotations, item.annotations, .Field, field.ty.rank)
@@ -914,10 +914,12 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
     }
     for i in 0..class.methods.len() {
         let method = class.methods[i]
-        signature_bounds(mut info.declared_types, types, method.type_params)
-        for ty in method.params { signature_classes(mut info.declared_types, types, ty) }
-        signature_classes(mut info.declared_types, types, method.result)
         let item = MethodInfo { signature: method.signature, exceptions: method.exceptions.clone(), name: method.name, flags: method.flags, descriptor: method.descriptor }
+        if method.signature.is_some() {
+            signature_bounds(mut item.signature_types, types, method.type_params)
+            for ty in method.params { signature_classes(mut item.signature_types, types, ty) }
+            signature_classes(mut item.signature_types, types, method.result)
+        }
         let declaration = decl.methods[i]
         item.annotations = declaration.annotations
         item.default_value = declaration.default_value
@@ -994,8 +996,8 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
         info.methods.push(move item)
     }
     if class.signature.is_some() {
-        signature_bounds(mut info.declared_types, types, class.type_params)
-        for ty in class.bases { signature_classes(mut info.declared_types, types, ty) }
+        signature_bounds(mut info.signature_types, types, class.type_params)
+        for ty in class.bases { signature_classes(mut info.signature_types, types, ty) }
     }
     // Pool slots follow code generation order. The class file lists
     // record constructors first, in declaration order.

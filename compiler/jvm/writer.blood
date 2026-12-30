@@ -75,6 +75,7 @@
 namespace jolt_compiler
 
 priv struct FieldInfo {
+    priv signature_types: Vec<Name> = []
     priv type_annotations: Vec<TypeAnnotation> = []
     priv annotations: u32 = 0
     priv signature: Option<Name> = .None
@@ -85,6 +86,7 @@ priv struct FieldInfo {
 }
 
 priv struct MethodInfo {
+    priv signature_types: Vec<Name> = []
     priv type_annotations: Vec<TypeAnnotation> = []
     priv default_value: Option<u32> = .None
     priv parameter_annotations: Vec<u32> = []
@@ -105,7 +107,7 @@ priv struct ClassInfo {
     priv components: Option<u64> = .None
     priv annotations: u32 = 0
     priv signature: Option<Name> = .None
-    priv declared_types: Vec<Name> = []
+    priv signature_types: Vec<Name> = []
     priv flags: u16
     priv name: Name
     priv parent: Option<Name>
@@ -116,7 +118,9 @@ priv struct ClassInfo {
 }
 
 priv struct Writer {
-    priv annotation_types: Set<Name> = Set.new()
+    priv nests: view Nests
+    priv inner: Map<Name, Inner> = Map.new()
+    priv scanned: u64 = 0
     priv pool: Pool
     priv body: std.bytes.Bytes = std.bytes.Bytes.new()
 }
@@ -181,7 +185,7 @@ priv fn Writer.members(mut w: Writer, mut names: Names, info: ClassInfo, annotat
     for field in info.fields {
         w.body.push_u16_be(field.flags)
         w.constant(names, .Utf8(field.name))?
-        w.constant(names, .Utf8(field.descriptor))?
+        w.descriptor(names, field.descriptor)?
         let count: u16 = if field.value.is_some() { 1 } else { 0 }
         if field.signature.is_some() { count += 1 }
         let count_at = w.body.len()
@@ -192,7 +196,7 @@ priv fn Writer.members(mut w: Writer, mut names: Names, info: ClassInfo, annotat
             w.finish(at)
         }
         count += w.deprecated(mut names, annotations, field.annotations)?
-        w.signature(mut names, field.signature)?
+        w.signature(mut names, field.signature, field.signature_types)?
         let target = if field.flags & ENUM == 0 { ON_FIELD } else { ON_FIELD | ON_TYPE_USE }
         count += w.annotations(mut names, annotations, field.annotations, target)?
         count += w.type_annotations(mut names, annotations, field.type_annotations)?
@@ -202,7 +206,7 @@ priv fn Writer.members(mut w: Writer, mut names: Names, info: ClassInfo, annotat
     for method in info.methods {
         w.body.push_u16_be(method.flags)
         w.constant(names, .Utf8(method.name))?
-        w.constant(names, .Utf8(method.descriptor))?
+        w.descriptor(names, method.descriptor)?
         let count: u16 = if method.code.is_some() { 1 } else { 0 }
         if method.signature.is_some() { count += 1 }
         if !method.exceptions.is_empty() { count += 1 }
@@ -233,7 +237,7 @@ priv fn Writer.members(mut w: Writer, mut names: Names, info: ClassInfo, annotat
             count += 1
         }
         if method.flags & BRIDGE == 0 { count += w.deprecated(mut names, annotations, method.annotations)? }
-        w.signature(mut names, method.signature)?
+        w.signature(mut names, method.signature, method.signature_types)?
         let target = if names.text(method.name) == "<init>" { ON_CONSTRUCTOR } else { ON_METHOD }
         count += w.annotations(mut names, annotations, method.annotations, target)?
         count += w.type_annotations(mut names, annotations, method.type_annotations)?
@@ -242,8 +246,10 @@ priv fn Writer.members(mut w: Writer, mut names: Names, info: ClassInfo, annotat
     }
 }
 
-priv fn Writer.signature(mut w: Writer, mut names: Names, signature: Option<Name>) fails { Limit } {
+priv fn Writer.signature(mut w: Writer, mut names: Names, signature: Option<Name>, types: [Name]) fails { Limit } {
     if signature is .Some(name) {
+        w.enter_pool(names)
+        for ty in types { enter_inner(w.nests, mut w.inner, ty) }
         let at = w.attribute(mut names, "Signature")?
         w.constant(names, .Utf8(name))?
         w.finish(at)
@@ -253,7 +259,7 @@ priv fn Writer.signature(mut w: Writer, mut names: Names, signature: Option<Name
 /// Instruction operands have already reserved their pool slots. Write
 /// the declarations next, then prepend the resulting constant pool.
 priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: Nests, annotations: Annotations, module: Option<SourceModule> = .None) -> Vec<u8> fails { Limit } {
-    let w = Writer { pool: move pool }
+    let w = Writer { nests, pool: move pool }
     w.body.push_u16_be(info.flags)
     w.constant(names, .Class(info.name))?
     if info.parent is .Some(parent) {
@@ -263,13 +269,18 @@ priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: N
     }
     w.count(info.interfaces.len())?
     for interface in info.interfaces { w.constant(names, .Class(interface))? }
-    let before_members = w.pool.indices.len()
+    // ClassWriter.writeClassFile enters the class scope between the
+    // bytecode and interfaces and the first field descriptor.
+    w.enter_pool(names)
+    let direct: Vec<Name> = []
+    push_children(nests, info.name, mut direct)
+    while (try direct.pop()).ok() is .Some(name) { enter_inner(nests, mut w.inner, name) }
     w.members(mut names, info, annotations)?
     let count_at = w.body.len()
     w.body.push_u16_be(0)
     let count = 1u16
     if info.signature.is_some() { count += 1 }
-    w.signature(mut names, info.signature)?
+    w.signature(mut names, info.signature, info.signature_types)?
     let at = w.attribute(mut names, "SourceFile")?
     w.constant(names, .Utf8(info.source))?
     w.finish(at)
@@ -295,11 +306,11 @@ priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: N
         w.count(n)?
         for field in info.fields[0..n] {
             w.constant(names, .Utf8(field.name))?
-            w.constant(names, .Utf8(field.descriptor))?
+            w.descriptor(names, field.descriptor)?
             let offset = w.body.len()
             w.body.push_u16_be(0)
             let attributes: u16 = if field.signature.is_some() { 1 } else { 0 }
-            w.signature(mut names, field.signature)?
+            w.signature(mut names, field.signature, field.signature_types)?
             attributes += w.annotations(mut names, annotations, field.annotations, ON_COMPONENT)?
             attributes += w.type_annotations(mut names, annotations, field.type_annotations)?
             w.body.put_u16_be(offset, attributes)
@@ -315,7 +326,7 @@ priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: N
         count += 1
     }
     if bootstrap { w.bootstrap_methods(mut names)?; count += 1 }
-    if w.inner_classes(mut names, nests, info, bootstrap, before_members)? { count += 1 }
+    if w.inner_classes(mut names, bootstrap)? { count += 1 }
     w.body.put_u16_be(count_at, count)
     let out = std.bytes.Bytes.new()
     out.push_u32_be(0xcafebabe)
@@ -511,32 +522,22 @@ priv fn enter_descriptor(names: Names, nests: Nests, mut entries: Map<Name, Inne
     while descriptor_class(names, descriptor, mut at) is .Some(name) { enter_inner(nests, mut entries, name) }
 }
 
-// JVMS 4.7.6. Record each referenced inner class once, in pool order,
-// with its enclosing class first. A descriptor can also be the sole
-// reference to an inner type.
-priv fn Writer.inner_classes(mut w: Writer, mut names: Names, nests: Nests, info: ClassInfo, bootstrap: bool, before_members: u64) -> bool fails { Limit } {
-    let entries: Map<Name, Inner> = Map.new()
-    if !nests.inner.is_empty() {
-        let keys = w.pool.indices.keys_view()
-        for key in keys[0..before_members] {
-            if key is .Class(name) { enter_inner(nests, mut entries, name) }
-            if key is .NameAndType(_, descriptor) { enter_descriptor(names, nests, mut entries, descriptor) }
-        }
-        // ClassWriter enters the class scope after emitting bytecode
-        // and interfaces, before writing any member annotations.
-        let direct: Vec<Name> = []
-        push_children(nests, info.name, mut direct)
-        while (try direct.pop()).ok() is .Some(name) { enter_inner(nests, mut entries, name) }
-        for key in keys[before_members..keys.len()] {
-            if key is .Class(name) { enter_inner(nests, mut entries, name) }
-            // EnclosingMethod adds a NameAndType after the members.
-            if key is .NameAndType(_, descriptor) { enter_descriptor(names, nests, mut entries, descriptor) }
-            if key is .Utf8(descriptor) && w.annotation_types.contains(descriptor) {
-                enter_descriptor(names, nests, mut entries, descriptor)
-            }
-        }
-        for name in info.declared_types { enter_inner(nests, mut entries, name) }
+// PoolWriter.enterInner. Interleave pool entries with the types that
+// occur only in descriptors and signatures. Each pool slot is visited once.
+priv fn Writer.enter_pool(mut w: Writer, names: Names) {
+    if w.nests.inner.is_empty() { return }
+    let end = w.pool.indices.len()
+    for i in w.scanned..end {
+        let key = w.pool.indices.keys_view()[i]
+        if key is .Class(name) { enter_inner(w.nests, mut w.inner, name) }
+        if key is .NameAndType(_, descriptor) { enter_descriptor(names, w.nests, mut w.inner, descriptor) }
     }
+    w.scanned = end
+}
+
+priv fn Writer.inner_classes(mut w: Writer, mut names: Names, bootstrap: bool) -> bool fails { Limit } {
+    w.enter_pool(names)
+    let entries = std.mem.replace(mut w.inner, Map.new())
     if bootstrap {
         let lookup = names.intern("java/lang/invoke/MethodHandles\u{24}Lookup")
         let owner = names.intern("java/lang/invoke/MethodHandles")
@@ -616,16 +617,19 @@ priv fn Writer.annotation_list(mut w: Writer, mut names: Names, store: Annotatio
     w.body.put_u16_be(at, count)
 }
 
-// Annotation types, enum values and class literals use UTF8 descriptors
-// directly, with no Class or NameAndType entry in the constant pool.
-priv fn Writer.annotation_type(mut w: Writer, names: Names, descriptor: Name) fails { Limit } {
-    let _ = w.annotation_types.insert(descriptor)
+// Member and annotation descriptors use UTF8 entries directly. The
+// descriptor can be the only reference to an inner class.
+priv fn Writer.descriptor(mut w: Writer, names: Names, descriptor: Name) fails { Limit } {
+    if !w.nests.inner.is_empty() && names.text(descriptor).contains("\u{24}") {
+        w.enter_pool(names)
+        enter_descriptor(names, w.nests, mut w.inner, descriptor)
+    }
     w.constant(names, .Utf8(descriptor))?
 }
 
 priv fn Writer.annotation(mut w: Writer, mut names: Names, store: Annotations, entry: Annotation) fails { Limit } {
     let descriptor = field_descriptor(mut names, Type { base: .Class(entry.name) })
-    w.annotation_type(names, descriptor)?
+    w.descriptor(names, descriptor)?
     w.count(entry.pairs.len())?
     for pair in entry.pairs {
         w.constant(names, .Utf8(pair.name))?
@@ -642,13 +646,13 @@ priv fn Writer.element(mut w: Writer, mut names: Names, store: Annotations, id: 
         }
         .Enum(descriptor, name, _) => {
             w.body.push_byte('e')
-            w.annotation_type(names, descriptor)?
+            w.descriptor(names, descriptor)?
             w.constant(names, .Utf8(name))?
         }
         .Class(ty) => {
             w.body.push_byte('c')
             let descriptor = field_descriptor(mut names, ty)
-            w.annotation_type(names, descriptor)?
+            w.descriptor(names, descriptor)?
         }
         .Nested(index) => {
             w.body.push_byte('@')
