@@ -62,8 +62,13 @@ priv fn attr_local_class(mut symbols: Symbols, mut path: classpath.ClassPath, mu
         inner.method = .Some((method.name, method.descriptor))
     }
     symbols.nests.inner.insert(decl.binary, inner)
-    if !symbols.names.text(decl.simple).is_empty() { symbols.nests.local_types.push((decl.simple, decl.binary)) }
-    enter_capture_scope(mut symbols.nests, mut env, false, inner.flags & STATIC != 0)
+    let context: CaptureContext = if symbols.names.text(decl.simple).is_empty() {
+        .Anonymous(env.owner, decl.binary, env.initializing.is_some())
+    } else {
+        symbols.nests.local_types.push((decl.simple, decl.binary))
+        .Named
+    }
+    enter_capture_scope(mut symbols.nests, mut env, context, inner.flags & STATIC != 0)
     attribute(mut symbols, mut path, mut trees, mut log, env.declarations, child)?
     leave_capture_scope(mut symbols.nests, mut env)
 }

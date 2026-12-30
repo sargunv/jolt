@@ -86,7 +86,7 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
     let owner = enclosing.owner
     let problem: Option<FunctionFailure> = .None
     let lambda = trees.lambdas[index.to_u64()]
-    enter_capture_scope(mut symbols.nests, mut enclosing, true)
+    enter_capture_scope(mut symbols.nests, mut enclosing)
     let env = lambda_env(enclosing, result)
     let params: Vec<Parameter> = []
     for i in 0..lambda.params.len() {

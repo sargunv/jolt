@@ -406,6 +406,7 @@ priv struct Trees {
     priv annotations: Annotations = Annotations {}
     priv partial_calls: Map<ExprId, ArgumentKind> = Map.new()
     priv witnesses: Map<ExprId, Vec<Type>> = Map.new()
+    priv enclosing_reads: Map<Name, Vec<(Name, Position)>> = Map.new()
     priv captures: Vec<CaptureUse> = []
     priv exceptions: Diagnostics = Diagnostics {}
     priv missing_returns: Vec<Position> = []

@@ -46,16 +46,19 @@ priv fn lambda_capture(mut env: Env, source: FreeVariable, pos: Position, ty: Ty
     Expr { pos, ty, kind: .CaptureParam(offset) }
 }
 
+@derive(Copy)
+priv enum CaptureContext { Lambda, Named, Anonymous(Name, Name, bool) }
+
 priv struct CaptureScope {
     priv boundary: bool
-    priv lambda: bool
+    priv context: CaptureContext
     priv locals: Map<Name, Local>
     priv is_static: bool
 }
 
-priv fn enter_capture_scope(mut nests: Nests, mut env: Env, lambda: bool = false, boundary: bool = false) {
+priv fn enter_capture_scope(mut nests: Nests, mut env: Env, context: CaptureContext = .Lambda, boundary: bool = false) {
     let locals = std.mem.replace(mut env.locals, Map.new())
-    nests.scopes.push(CaptureScope { boundary, lambda, locals: move locals, is_static: env.is_static && !env.lambda })
+    nests.scopes.push(CaptureScope { boundary, context, locals: move locals, is_static: env.is_static && !env.lambda })
 }
 
 priv fn leave_capture_scope(mut nests: Nests, mut env: Env) {
@@ -68,10 +71,31 @@ priv fn duplicate_local(nests: Nests, env: Env, name: Name) -> bool {
     if env.locals.contains(name) { return true }
     for i in 0..nests.scopes.len() {
         let scope = nests.scopes[nests.scopes.len() - 1 - i]
-        if !scope.lambda { break }
+        if !(scope.context is .Lambda) { break }
         if scope.locals.contains(name) { return true }
     }
     false
+}
+
+// Flow.visitClassDef retains the enclosing assignment context for
+// anonymous initializers. Named classes and ordinary methods start
+// fresh. Save the read before lowering synthesizes the receiver.
+priv fn capture_final_read(scopes: [CaptureScope], mut trees: Trees, field: FieldSymbol, pos: Position) {
+    if field.flags & FINAL == 0 || field.initialized { return }
+    for i in 0..scopes.len() {
+        let scope = scopes[scopes.len() - 1 - i]
+        if scope.context is .Lambda { continue }
+        let .Anonymous(owner, child, initializing) = scope.context else { return }
+        if owner == field.owner {
+            if !trees.enclosing_reads.contains(child) { trees.enclosing_reads.insert(child, []) }
+            if trees.enclosing_reads.index_of_opt(child) is .Some(index) {
+                let reads = trees.enclosing_reads.values_view_mut()
+                reads[index].push((field.name, pos))
+            }
+            return
+        }
+        if !initializing { return }
+    }
 }
 
 // Free variables are recorded in first-use order. A nested class that

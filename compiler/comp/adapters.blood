@@ -82,7 +82,7 @@ priv fn adapter_parameter(mut trees: Trees, mut env: Env, mut params: Vec<Parame
 priv fn reference_adapter(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
     mut enclosing: Env, pos: Position, sam: FunctionDescriptor, selected: ReferenceTarget,
     qualifier: ExprId, captured: Option<ExprId>, name: Name, constructor: bool) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
-    enter_capture_scope(mut symbols.nests, mut enclosing, true)
+    enter_capture_scope(mut symbols.nests, mut enclosing)
     let function = sam.ty
     let env = lambda_env(enclosing, function.result)
     let params: Vec<Parameter> = []

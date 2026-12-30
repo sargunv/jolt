@@ -217,16 +217,42 @@ priv fn Flow.expr(mut f: Flow, mut log: Diagnostics, id: ExprId) {
 // methods have a separate local namespace and no enclosing jump targets.
 priv fn Flow.lambda_body(mut f: Flow, mut log: Diagnostics, index: u64) {
     let reassigned = std.mem.replace(mut f.reassigned, Set.new())
-    let method = f.decl.methods[index]
-    let .Some(body) = method.body else { f.reassigned = move reassigned; return }
-    let inner = Flow { names: f.names, trees: f.trees, decl: f.decl, reassigned: move reassigned }
+    let .Some(body) = f.decl.methods[index].body else { f.reassigned = move reassigned; return }
+    let fields = std.mem.replace(mut f.fields, Map.new())
+    let inner = Flow { names: f.names, trees: f.trees, decl: f.decl, fields: move fields, reassigned: move reassigned }
+    // JLS 16.1.10. Definite assignment is visible at the lambda
+    // expression, definite unassignment is not. Keep the field prefix
+    // of the state vector, leaving the enclosing locals out of scope.
+    let count = inner.fields.len()
+    if count != 0 {
+        inner.variables = f.variables.slice(0, count)
+        inner.state = f.state.slice(0, count)
+        for i in 0..count {
+            if inner.state[i] == .Unassigned { inner.state[i] = .Maybe }
+        }
+    }
     let slot = 1u16
-    for param in method.params {
+    for param in f.decl.methods[index].params {
         inner.bind_local(slot, param, true, .Parameter)
         slot += slots(param.ty)
     }
     let _ = inner.block(mut log, body)
+    f.fields = move inner.fields
     f.reassigned = move inner.reassigned
+}
+
+priv fn Flow.class_reads(mut f: Flow, mut log: Diagnostics, child: Name) {
+    let .Some(at) = f.trees.enclosing_reads.index_of_opt(child) else { return }
+    // Each anonymous body has its own error recovery state.
+    let reported: Vec<u64> = []
+    for i in 0..f.trees.enclosing_reads.values_view()[at].len() {
+        let (name, pos) = f.trees.enclosing_reads.values_view()[at][i]
+        let .Some(index) = f.fields.lookup(name) else { continue }
+        if f.variables[index].reported { continue }
+        f.read(mut log, pos, index)
+        if f.variables[index].reported { reported.push(index) }
+    }
+    for index in reported { f.variables[index].reported = false }
 }
 
 priv fn Flow.store(mut f: Flow, mut log: Diagnostics, dest: Expr) {
@@ -314,6 +340,7 @@ priv fn Flow.value(mut f: Flow, mut log: Diagnostics, id: ExprId) {
                 let arg = f.trees.arguments[i.to_u64()]
                 f.expr(mut log, arg)
             }
+            if !f.fields.is_empty() { f.class_reads(mut log, ctor.owner) }
             if e.ty == VOID && ctor.owner == f.decl.binary {
                 for i in 0..f.fields.len() { f.write(mut log, e.pos, i) }
             }
