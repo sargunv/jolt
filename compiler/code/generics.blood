@@ -61,6 +61,7 @@ priv enum Generic {
     Applied(Vec<Type>)
     Wildcard(Variance, Type)
     Capture(u32, Type, Type)
+    Intersection(Vec<Type>)
 }
 
 @derive(Copy)
@@ -160,7 +161,7 @@ priv fn same_parameter(types: Types, a: Type, left: Parameters, b: Type, right: 
     if a == b { return true }
     if a.rank != b.rank || a.form == 0 || b.form == 0 { return false }
     match generic(types, a) {
-        .Capture(_, _, _) => false
+        .Capture(_, _, _) | .Intersection(_) => false
         .Variable(x) => {
             let .Variable(y) = generic(types, b) else { return false }
             x >= left.start && x < left.end && y >= right.start && y < right.end && x - left.start == y - right.start

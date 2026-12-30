@@ -46,3 +46,20 @@ class Inferred {
     return one[0].intValue() + both[0].intValue() + head(List.of("yes")).length();
   }
 }
+
+class Producers {
+  static <T> T choose(java.util.function.Supplier<T> source, T alternative) {
+    return source.get();
+  }
+
+  static <T> T both(java.util.function.Supplier<T> a, java.util.function.Supplier<T> b) {
+    return b.get();
+  }
+
+  static Object run() {
+    Object text = choose(String::new, 1);
+    Number wide = choose(() -> 3L, 1);
+    Object result = both(() -> "a", () -> 2);
+    return text.toString() + wide + result;
+  }
+}

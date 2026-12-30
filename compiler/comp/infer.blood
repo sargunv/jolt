@@ -1,0 +1,239 @@
+// /*
+//  * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2015, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2003, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Infer.java, comp/InferenceContext.java, code/Types.java
+
+namespace jolt_compiler
+
+// JLS 18.4. Equality bounds fix an inference variable. Each argument
+// passed to a parameter of type T supplies a lower bound instead, and
+// those bounds survive until all producers have contributed.
+priv struct InferenceContext {
+    priv params: Parameters
+    priv lower: Set<(u32, Type)> = Set.new()
+}
+
+priv fn constrain_argument(mut context: InferenceContext, mut names: Names, types: Types, formal: Type, actual: Type, mut bindings: Bindings) {
+    if formal.form == 0 || actual == ERROR || actual.base == .Null { return }
+    let .Some(index) = type_variable(types, formal) else {
+        infer_type(mut names, types, context.params, formal, actual, mut bindings)
+        return
+    }
+    if index < context.params.start || index >= context.params.end || actual.rank < formal.rank { return }
+    let value = actual
+    value.rank -= formal.rank
+    if !reference(value) {
+        if formal.rank != 0 { return }
+        value = wrapper(mut names, actual)
+    }
+    if value != ERROR { let _ = context.lower.insert((index, value)) }
+}
+
+// Incorporate S <: T by forwarding the lower bounds of S to T. The
+// queue contains each (variable, bound) at most once, even for cycles.
+priv fn solve_bounds(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath, mut bindings: Bindings)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let params = context.params
+    for i in 0..bindings.values.len() {
+        let index = bindings.values.keys_view()[i]
+        if index >= params.start && index < params.end {
+            let _ = context.lower.insert((index, bindings.values.values_view()[i]))
+        }
+    }
+    let i = 0u64
+    while i < context.lower.len() {
+        let (index, value) = context.lower.items_view()[i]
+        i += 1
+        for bound in symbols.types.variables[index.to_u64()].bounds {
+            if type_variable(symbols.types, bound) is .Some(other) && other >= params.start && other < params.end {
+                let _ = context.lower.insert((other, value))
+            }
+        }
+    }
+    let lower: Map<u32, Vec<Type>> = Map.new()
+    for (index, value) in context.lower.items_view() {
+        if bindings.values.contains(index) { continue }
+        if lower.index_of_opt(index) is .Some(slot) {
+            let entries = lower.values_view_mut()
+            entries[slot].push(value)
+        } else { lower.insert(index, [value]) }
+    }
+    for j in 0..lower.len() {
+        let ty = least_upper_bound(mut symbols, mut path, lower.values_view()[j])?
+        bindings.values.insert(lower.keys_view()[j], ty)
+    }
+    incorporate(mut symbols, mut path, params, mut bindings)?
+}
+
+// Types.lub, JLS 4.10.4. Intersect the erased supertype closures, then
+// remove every strict supertype from the result. Each nonminimal type
+// is a direct parent of some other common type. Keep the class first,
+// then interfaces by rank and binary name, for deterministic erasure.
+priv fn least_upper_bound(mut symbols: Symbols, mut path: classpath.ClassPath, values: [Type]) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if values.is_empty() { return ERROR }
+    if values.len() == 1 { return values[0] }
+    if values.any({ ty => ty.rank != 0 }) {
+        let result = values[0]
+        for i in 1..values.len() { result = reference_join(mut symbols, mut path, result, values[i])? }
+        return result
+    }
+    let counts: Map<u64, u64> = Map.new()
+    for ty in values {
+        let .Class(name) = ty.base else { return ERROR }
+        for index in hierarchy_order(mut symbols, mut path, name)? {
+            let count = counts.lookup(index) ?? 0
+            counts.insert(index, count + 1)
+        }
+    }
+    let skip: Set<Name> = Set.new()
+    for i in 0..counts.len() {
+        if counts.values_view()[i] != values.len() { continue }
+        let class = symbols.classes.values_view()[counts.keys_view()[i]]
+        if class.parent is .Some(parent) { let _ = skip.insert(parent) }
+        for parent in class.interfaces { let _ = skip.insert(parent) }
+    }
+    let bounds: Vec<Type> = []
+    let ranks: Map<Name, u32> = Map.new()
+    let depth = 0u32
+    let best = symbols.names.intern("java/lang/Object")
+    for i in 0..counts.len() {
+        if counts.values_view()[i] != values.len() { continue }
+        let class = symbols.classes.values_view()[counts.keys_view()[i]]
+        let name = class.name
+        if skip.contains(name) { continue }
+        let rank = if class.flags & INTERFACE != 0 { interface_rank(symbols, mut ranks, name) } else { std.u32.MAX }
+        let ty = as_super(mut symbols, mut path, values[0], name)?
+        if ty.form != 0 {
+            for j in 1..values.len() {
+                if as_super(mut symbols, mut path, values[j], name)? != ty { ty = Type { base: .Class(name) }; break }
+            }
+        }
+        bounds.push(ty)
+        if rank > depth || rank == depth && symbols.names.text(name) < symbols.names.text(best) {
+            best = name
+            depth = rank
+            let first = bounds[0]
+            bounds[bounds.len() - 1] = first
+            bounds[0] = ty
+        }
+    }
+    if bounds.is_empty() { return Type { base: .Class(best) } }
+    if bounds.len() == 1 { return bounds[0] }
+    Type { base: .Class(best), form: intern_form(mut symbols.types, .Intersection(move bounds)) }
+}
+
+// JLS 18.5.1. In variable arity calls each trailing argument
+// constrains the element, including arguments beyond the formal list.
+priv fn infer_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, id: MethodId, params: Parameters, actual: [Type], mut bindings: Bindings)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let context = InferenceContext { params }
+    constrain_inputs(mut context, mut symbols.names, symbols.types, method_at(symbols.classes.values_view(), id), actual, mut bindings)
+    solve_bounds(mut context, mut symbols, mut path, mut bindings)?
+}
+
+priv fn constrain_inputs(mut context: InferenceContext, mut names: Names, types: Types, method: MethodSymbol, actual: [Type], mut bindings: Bindings) {
+    let count = method.params.len()
+    let spread = variable_arity(method) && actual.len() >= count &&
+        (actual.len() != count || actual[count - 1].rank < method.params[count - 1].rank)
+    let fixed = if spread { count - 1 } else { std.num.min(count, actual.len()) }
+    for i in 0..fixed {
+        constrain_argument(mut context, mut names, types, method.params[i], actual[i], mut bindings)
+    }
+    if spread {
+        let element = component_type(method.params[fixed])
+        for ty in actual[fixed..actual.len()] { constrain_argument(mut context, mut names, types, element, ty, mut bindings) }
+    }
+}
+
+// A bound of C can constrain another variable directly (C extends B)
+// or via a supertype (C extends List<D>). Enqueue each new binding once.
+priv fn incorporate(mut symbols: Symbols, mut path: classpath.ClassPath, params: Parameters, mut bindings: Bindings)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let next = 0u64
+    while next < bindings.values.len() {
+        let index = bindings.values.keys_view()[next]
+        let value = bindings.values.values_view()[next]
+        next += 1
+        if index < params.start || index >= params.end { continue }
+        for i in 0..symbols.types.variables[index.to_u64()].bounds.len() {
+            let bound = symbols.types.variables[index.to_u64()].bounds[i]
+            if bound.form == 0 { continue }
+            let arg = value
+            if generic(symbols.types, bound) is .Applied(_) && bound.base is .Class(owner) {
+                arg = as_super(mut symbols, mut path, value, owner)?
+            }
+            infer_arguments(symbols.types, params, bound, arg, mut bindings)
+        }
+    }
+}
+

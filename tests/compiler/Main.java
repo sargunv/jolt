@@ -28,6 +28,7 @@ public class Main {
     System.out.println(Varargs.run());
     System.out.println(Uses.run());
     System.out.println(Inferred.run());
+    System.out.println(Producers.run());
     Row<String> row = new Row<>("id");
     System.out.println(row.key() + row.count());
     System.out.println(new Range(4, 2).equals(new Range(4, 4)));

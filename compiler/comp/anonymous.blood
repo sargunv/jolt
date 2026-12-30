@@ -185,7 +185,7 @@ priv fn interface_diamond(mut symbols: Symbols, site: Type, expected: Type) -> T
 priv fn non_denotable(types: Types, ty: Type) -> bool {
     if ty.form == 0 { return false }
     match generic(types, ty) {
-        .Capture(_, _, _) => true
+        .Capture(_, _, _) | .Intersection(_) => true
         .Applied(args) => args.any({ arg => non_denotable(types, arg) })
         .Wildcard(_, bound) => non_denotable(types, bound)
         .Variable(_) => false

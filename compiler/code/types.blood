@@ -120,6 +120,14 @@ priv fn type_text(symbols: Symbols, ty: Type) -> str {
 priv fn display_type(symbols: Symbols, ty: Type, mut captures: Map<u32, u64>) -> str {
     let text = if ty.form == 0 { erased_text(symbols, ty.base) } else {
         match generic(symbols.types, ty) {
+            .Intersection(bounds) => {
+                let result = ""
+                for bound in bounds {
+                    if !result.is_empty() { result.push("&") }
+                    result.push(display_type(symbols, bound, mut captures))
+                }
+                result
+            }
             .Capture(id, wildcard, _) => {
                 let number = captures.lookup(id) ?? (captures.len() + 1)
                 captures.insert(id, number)

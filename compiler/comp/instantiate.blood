@@ -71,7 +71,7 @@ priv fn substitute(mut types: Types, bindings: Bindings, ty: Type) -> Type {
     if ty.form == 0 || bindings.values.is_empty() { return ty }
     let result = ty
     match generic(types, ty) {
-        .Capture(_, _, _) => return ty
+        .Capture(_, _, _) | .Intersection(_) => return ty
         .Variable(index) => {
             let .Some(bound) = bindings.values.lookup(index) else { return ty }
             if ty.rank > 255 - bound.rank { return ERROR }
@@ -142,11 +142,15 @@ priv fn member_bindings(mut symbols: Symbols, mut path: classpath.ClassPath, sit
 priv fn as_super(mut symbols: Symbols, mut path: classpath.ClassPath, site: Type, owner: Name) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     let receiver = upper_bound(symbols.types, site)
-    if receiver.base == .Class(owner) && type_variable(symbols.types, receiver).is_none() { return receiver }
+    if receiver.base == .Class(owner) && receiver.form == 0 { return receiver }
     let seen: Set<Name> = Set.new()
     let variables: Set<u32> = Set.new()
     let pending: Vec<Type> = [receiver]
     while (try pending.pop()).ok() is .Some(ty) {
+        if ty.form != 0 && generic(symbols.types, ty) is .Intersection(bounds) {
+            for bound in bounds { pending.push(bound) }
+            continue
+        }
         if type_variable(symbols.types, ty) is .Some(index) {
             if !variables.insert(index) { continue }
             let bounds = symbols.types.variables[index.to_u64()].bounds
@@ -217,7 +221,7 @@ priv struct Candidate {
 priv fn infer_arguments(types: Types, params: Parameters, formal: Type, actual: Type, mut values: Bindings) {
     if actual == ERROR || actual.base == .Null || formal.form == 0 || actual.rank < formal.rank { return }
     match generic(types, formal) {
-        .Capture(_, _, _) => {}
+        .Capture(_, _, _) | .Intersection(_) => {}
         .Variable(index) => {
             if index < params.start || index >= params.end || values.values.contains(index) { return }
             let item = actual
@@ -281,62 +285,6 @@ priv fn check_type_bounds(mut symbols: Symbols, mut path: classpath.ClassPath, m
     }
 }
 
-// JLS 18.5.1. In variable arity calls each trailing argument
-// constrains the element, including arguments beyond the formal list.
-priv fn infer_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, id: MethodId, params: Parameters, actual: [Type], mut bindings: Bindings)
-    needs { std.sys.Fs } fails { classpath.Error } {
-    let method = method_at(symbols.classes.values_view(), id)
-    let count = method.params.len()
-    let spread = variable_arity(method) && actual.len() >= count &&
-        (actual.len() != count || actual[count - 1].rank < method.params[count - 1].rank)
-    let fixed = if spread { count - 1 } else { std.num.min(count, actual.len()) }
-    for i in 0..fixed {
-        infer_type(mut symbols.names, symbols.types, params, method.params[i], actual[i], mut bindings)
-    }
-    if !spread { return }
-    let element = component_type(method.params[fixed])
-    let .Some(index) = type_variable(symbols.types, element) else {
-        for ty in actual[fixed..actual.len()] { infer_type(mut symbols.names, symbols.types, params, element, ty, mut bindings) }
-        return
-    }
-    if index < params.start || index >= params.end || bindings.values.contains(index) { return }
-    let lower = ERROR
-    for arg in actual[fixed..actual.len()] {
-        if arg == ERROR || arg.base == .Null || arg.rank < element.rank { continue }
-        let value = arg
-        value.rank -= element.rank
-        if !reference(value) {
-            if element.rank != 0 { continue }
-            value = wrapper(mut symbols.names, value)
-        }
-        if lower == ERROR { lower = value }
-        else if value != lower { lower = reference_join(mut symbols, mut path, lower, value)? }
-    }
-    if lower != ERROR { bindings.values.insert(index, lower) }
-}
-
-// A bound of C can constrain another variable directly (C extends B)
-// or via a supertype (C extends List<D>). Enqueue each new binding once.
-priv fn incorporate(mut symbols: Symbols, mut path: classpath.ClassPath, params: Parameters, mut bindings: Bindings)
-    needs { std.sys.Fs } fails { classpath.Error } {
-    let next = 0u64
-    while next < bindings.values.len() {
-        let index = bindings.values.keys_view()[next]
-        let value = bindings.values.values_view()[next]
-        next += 1
-        if index < params.start || index >= params.end { continue }
-        for i in 0..symbols.types.variables[index.to_u64()].bounds.len() {
-            let bound = symbols.types.variables[index.to_u64()].bounds[i]
-            if bound.form == 0 { continue }
-            let arg = value
-            if generic(symbols.types, bound) is .Applied(_) && bound.base is .Class(owner) {
-                arg = as_super(mut symbols, mut path, value, owner)?
-            }
-            infer_arguments(symbols.types, params, bound, arg, mut bindings)
-        }
-    }
-}
-
 priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: MethodId, call: CallSite, actual: [Type]) -> Candidate
     needs { std.sys.Fs } fails { classpath.Error } {
     let owner = symbols.classes.keys_view()[id.class]
@@ -354,7 +302,6 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
     // Diamond leaves the class variables open to constructor arguments.
     let diamond = type_arguments(symbols.types, call.receiver) is .Some(args) && args.is_empty()
     let result = method.result
-    let inputs_first = variable_arity(method) || !reference(call.expected)
     if diamond {
         let variables = symbols.classes.values_view()[id.class].type_params
         infer_inputs(mut symbols, mut path, id, variables, actual, mut bindings)?
@@ -365,10 +312,8 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
             if call.explicit.len() != (params.end - params.start).to_u64() { failure = .TypeArity }
             bind_arguments(mut bindings, params, call.explicit)
         } else {
-            if !inputs_first { infer_type(mut symbols.names, symbols.types, params, result, call.expected, mut bindings) }
             infer_inputs(mut symbols, mut path, id, params, actual, mut bindings)?
-            incorporate(mut symbols, mut path, params, mut bindings)?
-            if inputs_first { infer_type(mut symbols.names, symbols.types, params, result, call.expected, mut bindings) }
+            infer_type(mut symbols.names, symbols.types, params, result, call.expected, mut bindings)
         }
         for index in params.start..params.end {
             let .Some(value) = bindings.values.lookup(index) else { continue }
@@ -433,7 +378,6 @@ priv fn diamond_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
         }
     }
     infer_inputs(mut symbols, mut path, id, params, actual, mut bindings)?
-    incorporate(mut symbols, mut path, params, mut bindings)?
     for index in params.start..params.end {
         let .Some(value) = bindings.values.lookup(index) else {
             bindings.values.insert(index, Type { base: .Class(symbols.types.variables[index.to_u64()].erasure) })

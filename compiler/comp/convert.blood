@@ -279,6 +279,14 @@ priv struct ConversionStep {
 priv fn conversion_step(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, target: Type, mut pending: Vec<ConversionStep>) -> bool
     needs { std.sys.Fs } fails { classpath.Error } {
     if widens(source, target) { return true }
+    if target.form != 0 && generic(symbols.types, target) is .Intersection(bounds) {
+        for bound in bounds {
+            let part = bound
+            part.rank = target.rank
+            pending.push(ConversionStep { source, target: part })
+        }
+        return true
+    }
     if target.form != 0 && generic(symbols.types, target) is .Capture(_, wildcard, _) {
         let .Wildcard(.Super, bound) = generic(symbols.types, wildcard) else { return false }
         if target.rank > 255 - bound.rank { return false }
@@ -296,7 +304,8 @@ priv fn conversion_step(mut symbols: Symbols, mut path: classpath.ClassPath, sou
     }
     let .Class(start) = source.base else { return false }
     if symbols.names.text(to) == "java/lang/Object" { return true }
-    if type_variable(symbols.types, source).is_some() || target.form != 0 && generic(symbols.types, target) is .Applied(_) {
+    if source.form != 0 && generic(symbols.types, source) is .Variable(_) | .Intersection(_) ||
+        target.form != 0 && generic(symbols.types, target) is .Applied(_) {
         let site = as_super(mut symbols, mut path, source, to)?
         return site != ERROR && compatible_arguments(symbols.types, site, target, mut pending)
     }
