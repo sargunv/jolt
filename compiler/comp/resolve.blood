@@ -223,14 +223,10 @@ priv fn class_access_error(mut log: Diagnostics, symbols: Symbols, binary: Name,
     }
 }
 
-// Resolve.accessibilityChecker visits the descriptor as well as the
-// interface. Do not follow type variables back into recursive bounds.
-priv fn check_function_access(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
-    caller: Name, descriptor: FunctionDescriptor, pos: Position) needs { std.sys.Fs } fails { classpath.Error } {
-    let pending: Vec<Type> = [descriptor.target]
-    for ty in descriptor.ty.thrown { pending.push(ty) }
-    pending.push(descriptor.ty.result)
-    for ty in descriptor.ty.params { pending.push(ty) }
+// Resolve.accessibilityChecker visits inferred types, including nested
+// arguments. Do not follow type variables back into recursive bounds.
+priv fn check_accessible_types(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    caller: Name, move pending: Vec<Type>, pos: Position) needs { std.sys.Fs } fails { classpath.Error } {
     let seen: Set<Type> = Set.new()
     while (try pending.pop()).ok() is .Some(ty) {
         let .Class(name) = ty.base else { continue }

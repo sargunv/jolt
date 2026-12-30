@@ -281,7 +281,11 @@ priv fn check_function(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         log.error(pos, "override.weaker.access", "implementation has weaker access than public",
             "${cannot_override(symbols, base, method)}, public")
     }
-    check_function_access(mut symbols, mut path, mut log, env.owner, descriptor, pos)?
+    let types: Vec<Type> = [descriptor.target]
+    for ty in descriptor.ty.thrown { types.push(ty) }
+    types.push(descriptor.ty.result)
+    for ty in descriptor.ty.params { types.push(ty) }
+    check_accessible_types(mut symbols, mut path, mut log, env.owner, move types, pos)?
     if descriptor.contracts.is_empty() || descriptor.ty.thrown.is_empty() { return }
     for id in descriptor.contracts {
         let method = function_type(mut symbols, mut path, descriptor.target, id)?

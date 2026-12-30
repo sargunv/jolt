@@ -91,6 +91,7 @@ priv fn attr_local_class(mut symbols: Symbols, mut path: classpath.ClassPath, mu
     leave_capture_scope(mut symbols.nests, mut env)
 }
 
+@derive(Copy)
 priv struct AnonymousBody {
     priv child: u64
     priv selected: MethodId
@@ -129,6 +130,9 @@ priv fn attr_anonymous(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
                     "$target, (compiler.misc.diamond.invalid.$key: $arg, $target)")
                 return
             }
+            let at = Position { file: expr.pos.file, offset: env.scope_offset }
+            let inferred = args.to_vec()
+            check_accessible_types(mut symbols, mut path, mut log, env.owner, move inferred, at)?
         }
         let _ = symbols.nests.diamonds.insert(binary)
     }

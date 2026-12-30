@@ -631,6 +631,9 @@ priv struct ArgumentFailure {
 priv fn check_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
     mut env: Env, args: Arguments, actual: [Type], kinds: [ArgumentKind], mut candidate: Candidate, pos: Position, open: Option<u32>,
     expanded: bool, call: CallSite, recovery: bool, polymorphic: bool) needs { std.sys.Fs } fails { classpath.Error } {
+    let scope = env.scope_offset
+    env.scope_offset = open ?? pos.offset
+    defer env.scope_offset = scope
     for i in 0..actual.len() {
         let arg = trees.arguments[args.start.to_u64() + i]
         let formal = if polymorphic { actual[i] } else { invocation_parameter(candidate.ty.params, i, expanded) }

@@ -122,6 +122,7 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
     let form = trees.lambdas[index.to_u64()].body
     enter_capture_scope(mut symbols.nests, mut enclosing)
     let env = lambda_env(enclosing, result)
+    env.scope_offset = pos.offset
     let params: Vec<Parameter> = []
     for i in 0..trees.lambdas[index.to_u64()].params.len() {
         let param = trees.lambdas[index.to_u64()].params[i]
