@@ -156,10 +156,12 @@ priv fn methods_named(mut symbols: Symbols, mut path: classpath.ClassPath, owner
             let id = MethodId { site: owner, class, index }
             if declared.lookup(method.parameter_key) is .Some(first) {
                 // A concrete implementation or a declaration on the site
-                // hides the inherited method. Independent abstract contracts
+                // hides the inherited method. Abstract contracts, including
+                // a default inherited alongside an abstract class method,
                 // need their instantiated returns and throws clauses merged.
-                if method.flags & ABSTRACT == 0 || first.class == class || symbols.classes.keys_view()[first.class] == owner ||
+                if first.class == class || symbols.classes.keys_view()[first.class] == owner ||
                     method_at(symbols.classes.values_view(), first).flags & ABSTRACT == 0 { continue }
+                if method.flags & ABSTRACT == 0 && symbol.flags & INTERFACE == 0 { continue }
             } else { declared.insert(method.parameter_key, id) }
             result.push(id)
         }
@@ -289,11 +291,25 @@ priv fn more_specific(mut symbols: Symbols, mut path: classpath.ClassPath, trees
     let m = b.ty.params.len()
     if !expanded && n != m { return false }
     let variables = method_at(symbols.classes.values_view(), b.id).type_params
+    let equivalent = n == m
     for i in 0..std.num.max(std.num.max(n, m), functions.len()) {
         let left = comparison_type(symbols, a, i, expanded)
         let right = comparison_type(symbols, b, i, expanded)
+        if left == right { continue }
+        equivalent = false
         if convertible(mut symbols, mut path, left, right)? { continue }
         if i >= functions.len() || !function_more_specific(mut symbols, mut path, trees, functions[i], left, right, variables)? { return false }
+    }
+    // Resolve.mostSpecific. Substitution can make different overloads
+    // of the same class equally specific. Neither overrides the other.
+    // A unique concrete method wins, otherwise the call is ambiguous.
+    if equivalent && a.id.class == b.id.class && a.id.index != b.id.index && a.ty.params == b.ty.params {
+        let classes = symbols.classes.values_view()
+        let x = method_at(classes, a.id)
+        let y = method_at(classes, b.id)
+        if x.parameter_key != y.parameter_key {
+            return classes[a.id.class].flags & INTERFACE == 0 && x.flags & ABSTRACT == 0 && y.flags & ABSTRACT != 0
+        }
     }
     true
 }

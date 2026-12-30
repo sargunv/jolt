@@ -192,7 +192,9 @@ priv fn function_descriptor(mut symbols: Symbols, mut path: classpath.ClassPath,
 priv fn add_candidate(mut symbols: Symbols, mut path: classpath.ClassPath, mut candidates: Vec<Candidate>,
     mut contracts: Map<(Name, Name), u64>, move entry: Candidate) needs { std.sys.Fs } fails { classpath.Error } {
     let method = method_at(symbols.classes.values_view(), entry.id)
-    if method.flags & ABSTRACT != 0 && entry.failure is .Applicable {
+    let contract = method.flags & ABSTRACT != 0 ||
+        symbols.classes.values_view()[entry.id.class].flags & INTERFACE != 0 && method.flags & (PRIVATE | STATIC) == 0
+    if contract && entry.failure is .Applicable {
         let key = (entry.id.site, method.parameter_key)
         if contracts.lookup(key) is .Some(i) {
             let prev = candidates[i].ty

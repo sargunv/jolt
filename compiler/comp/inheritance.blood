@@ -230,3 +230,45 @@ priv fn check_intersections(mut symbols: Symbols, mut path: classpath.ClassPath,
         let _ = interface_defaults(mut symbols, mut path, mut log, decl, pos, sites, bases, members, Map.new())?
     }
 }
+
+// Check.checkCompatibleConcretes. Two overloads can coincide after
+// specialization without either overriding the other at its declaration.
+// Compare at the nearer declaration before using the subclass's view.
+priv fn concrete_conflict(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    decl: ClassDecl, bases: Map<Name, Type>, sites: [Bindings], nearer: SuperMethod, farther: SuperMethod) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let same = nearer.id.class == farther.id.class
+    if !same {
+        let origin = self_type(mut symbols, nearer.id.site)
+        let bindings = member_bindings(mut symbols, mut path, origin, farther.id.site)?
+        let classes = symbols.classes.values_view()
+        let method = method_at(classes, nearer.id)
+        let base = method_at(classes, farther.id)
+        if override_key(mut symbols.types, mut symbols.names, base, bindings) == method.parameter_key { return false }
+    }
+    let classes = symbols.classes.values_view()
+    let a = method_at(classes, nearer.id)
+    let b = method_at(classes, farther.id)
+    let changed = a.parameter_key != nearer.params
+    if same && (a.flags ^ b.flags) & ABSTRACT != 0 {
+        let x = substitute(mut symbols.types, sites[nearer.level], a.result)
+        let y = substitute(mut symbols.types, sites[farther.level], b.result)
+        let concrete = if a.flags & ABSTRACT == 0 { x } else { y }
+        let required = if a.flags & ABSTRACT == 0 { y } else { x }
+        if concrete == required || reference(concrete) && reference(required) &&
+            convertible(mut symbols, mut path, concrete, required)? { return false }
+    }
+    let left = if changed { nearer } else { farther }
+    let right = if changed { farther } else { nearer }
+    let classes = symbols.classes.values_view()
+    let .Some(parent) = symbols.classes.get_view(decl.binary) else { return false }
+    let .Some(name) = parent.parent else { return false }
+    let .Some(supertype) = bases.lookup(name) else { return false }
+    let .Some(l) = bases.lookup(left.id.site) else { return false }
+    let .Some(r) = bases.lookup(right.id.site) else { return false }
+    let first = method_text(symbols, method_at(classes, left.id))
+    let second = method_text(symbols, method_at(classes, right.id))
+    log.error(decl.pos, "concrete.inheritance.conflict", "conflicting inherited methods $first and $second",
+        "$first, ${type_text(symbols, l)}, $second, ${type_text(symbols, r)}, ${type_text(symbols, supertype)}")
+    true
+}

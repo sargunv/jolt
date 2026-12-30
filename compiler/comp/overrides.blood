@@ -330,6 +330,7 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
     let owner = classes[order[0]]
     let hidden: Vec<SuperMethod> = []
     let checks: Vec<(MethodId, SuperMethod)> = []
+    let collapsed: Vec<(SuperMethod, SuperMethod)> = []
     let levels: Map<u64, u64> = Map.new()
     let declared: Map<(Name, Name), MethodId> = Map.new()
     let inherited_methods: Vec<SuperMethod> = []
@@ -373,8 +374,16 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
             if index == order[0] || class.flags & INTERFACE == 0 {
                 // Types.implementation stops at the nearest declaring class.
                 // Substitution can give two of its methods the same signature.
-                if implementations.lookup(key) is .Some(prior) &&
-                    (prior.class != index || method_at(classes, prior).flags & ABSTRACT == 0) { continue }
+                if implementations.lookup(key) is .Some(prior) {
+                    let previous = method_at(classes, prior)
+                    if prior.class != order[0] && previous.parameter_key != method.parameter_key &&
+                        (previous.flags & method.flags & ABSTRACT) == 0 &&
+                        (prior.class == index || (previous.flags | method.flags) & ABSTRACT == 0) {
+                        let first = SuperMethod { id: prior, level: levels.lookup(prior.class) ?? j, params: key.1 }
+                        collapsed.push((first, SuperMethod { id, level: j, params: key.1 }))
+                    }
+                    if prior.class != index || previous.flags & ABSTRACT == 0 { continue }
+                }
                 implementations.insert(key, id)
                 if method.type_params.start != method.type_params.end {
                     if generic_methods.index_of_opt(method.name) is .Some(slot) {
@@ -384,6 +393,9 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
                 }
             }
         }
+    }
+    for (nearer, farther) in collapsed {
+        if concrete_conflict(mut symbols, mut path, mut log, decl, bases, substitutions, nearer, farther)? { break }
     }
     let defaults = interface_defaults(mut symbols, mut path, mut log, decl, decl.pos, substitutions, bases, inherited_methods, implementations)?
     let classes = symbols.classes.values_view()
@@ -468,6 +480,10 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
                 checks.push((id, member))
             }
         }
+        // MethodSymbol.overrides requires a concrete implementation
+        // for an inherited method. A redeclaration here can itself
+        // be abstract and still need a covariant bridge.
+        if id.class != order[0] && target.flags & ABSTRACT != 0 { continue }
         // Reflection needs a public declaring class to invoke a method
         // inherited unchanged from a package-private superclass.
         let same = id.class == index && id.index == n

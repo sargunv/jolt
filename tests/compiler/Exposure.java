@@ -57,3 +57,29 @@ class Dispatch {
     <T extends java.io.Serializable & Appendable> void append(T item) {}
   }
 }
+
+interface Named {
+  default String name() { return ""; }
+}
+
+abstract class NameSource {
+  public abstract Object name();
+}
+
+abstract class NamedSource extends NameSource implements Named {
+  int length() {
+    return name().length();
+  }
+}
+
+abstract class Pair<T> {
+  abstract String join(T arg);
+
+  String join(String arg) {
+    return arg;
+  }
+
+  static String run(Pair<String> pair) {
+    return pair.join("first");
+  }
+}

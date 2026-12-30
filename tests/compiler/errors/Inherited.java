@@ -45,3 +45,24 @@ class Inherited {
     class Failure extends Exception {}
   }
 }
+
+class SpecializedOverloads {
+  static class Base<T> {
+    void put(String value) {}
+  }
+
+  static class Parent<T> extends Base<T> {
+    void put(T value) {}
+  }
+
+  static class Child extends Parent<String> {}
+
+  interface Pick<T> {
+    void select(T value);
+    void select(String value);
+  }
+
+  void ambiguous(Pick<String> receiver) {
+    receiver.select("abc");
+  }
+}
