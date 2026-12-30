@@ -19,7 +19,12 @@ class Ambiguous {
     return 2;
   }
 
+  void choose(String value) {}
+  void choose(CharSequence value) {}
+  void choose(Integer value) {}
+
   void test() {
+    choose(null);
     accept(String::length);
     String text = read(null);
   }

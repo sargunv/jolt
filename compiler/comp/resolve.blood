@@ -436,28 +436,85 @@ priv fn more_specific(mut symbols: Symbols, mut path: classpath.ClassPath, trees
         if context.unchecked || check_solution(mut symbols, mut path, context, solution)?.is_some() ||
             !(invocation_bounds(mut symbols, mut path, b.variables, solution)? is .Applicable) { return false }
     }
-    let equivalent = n == m
     for i in 0..count {
         let left = signature_parameter(a, i, expanded)
         let formal = signature_parameter(b, i, expanded)
         if left == formal { continue }
-        equivalent = false
         let right = substitute(mut symbols.types, solution, formal)
         if convertible(mut symbols, mut path, left, right)? && !unchecked_conversion(mut symbols, mut path, left, right)? { continue }
         if i >= functions.len() || !function_more_specific(mut symbols, mut path, trees, functions[i], left, formal, b.variables)? { return false }
     }
-    // Resolve.mostSpecific. Substitution can make different overloads
-    // of the same class equally specific. Neither overrides the other.
-    // A unique concrete method wins, otherwise the call is ambiguous.
-    if equivalent && a.id.class == b.id.class && a.id.index != b.id.index && a.ty.params == b.ty.params {
-        let classes = symbols.classes.values_view()
-        let x = method_at(classes, a.id)
-        let y = method_at(classes, b.id)
-        if x.parameter_key != y.parameter_key {
-            return classes[a.id.class].flags & INTERFACE == 0 && x.flags & ABSTRACT == 0 && y.flags & ABSTRACT != 0
-        }
-    }
     true
+}
+
+@derive(Copy, Eq)
+priv enum Preference { Left, Right, Neither }
+
+// Resolve.mostSpecific. Mutual specificity is a tie only an overriding
+// declaration or a concrete implementation can break. Inherited abstract
+// contracts with compatible signatures are merged by add_candidate.
+priv fn preferred(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, functions: [FunctionArgument],
+    a: Candidate, b: Candidate, expanded: bool) -> Preference needs { std.sys.Fs } fails { classpath.Error } {
+    if a.id.class == b.id.class && a.id.index == b.id.index { return .Left }
+    let left = more_specific(mut symbols, mut path, trees, functions, a, b, expanded)?
+    let right = more_specific(mut symbols, mut path, trees, functions, b, a, expanded)?
+    if left != right { return if left { .Left } else { .Right } }
+    if !left { return .Neither }
+    let classes = symbols.classes.values_view()
+    let x = method_at(classes, a.id)
+    let y = method_at(classes, b.id)
+    if x.parameter_key != y.parameter_key && a.ty.params != b.ty.params { return .Neither }
+    let concrete_x = x.flags & ABSTRACT == 0
+    let concrete_y = y.flags & ABSTRACT == 0
+    if a.id.class != b.id.class {
+        let owner_x = classes[a.id.class].name
+        let owner_y = classes[b.id.class].name
+        let interface_x = classes[a.id.class].flags & INTERFACE != 0
+        let interface_y = classes[b.id.class].flags & INTERFACE != 0
+        if (!interface_x || interface_y) && as_super(mut symbols, mut path, Type { base: .Class(owner_x) }, owner_y)? != ERROR { return .Left }
+        if (!interface_y || interface_x) && as_super(mut symbols, mut path, Type { base: .Class(owner_y) }, owner_x)? != ERROR { return .Right }
+    }
+    if concrete_x != concrete_y { return if concrete_x { .Left } else { .Right } }
+    .Neither
+}
+
+// Resolve.selectBest visits declarations in reverse order within each
+// scope. Once two overloads tie, a later method must beat every member
+// of the ambiguity. Preserve the original pair for diagnostics.
+priv fn select_best(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, functions: [FunctionArgument],
+    candidates: [Candidate], results: [Applicability], expanded: bool) -> Option<(u64, Option<u64>)>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let best: Option<u64> = .None
+    let ties: Vec<u64> = []
+    let start = 0u64
+    while start < candidates.len() {
+        let end = start + 1
+        while end < candidates.len() && candidates[end].id.class == candidates[start].id.class { end += 1 }
+        for j in 0..end - start {
+            let i = end - 1 - j
+            if !(results[i] is .Applicable) { continue }
+            let .Some(previous) = best else { best = .Some(i); continue }
+            let choice = preferred(mut symbols, mut path, trees, functions, candidates[i], candidates[previous], expanded)?
+            if ties.is_empty() {
+                if choice == .Neither { ties.push(previous) }
+                if choice != .Right { best = .Some(i) }
+                continue
+            }
+            let wins = choice == .Left
+            let loses = choice == .Right
+            for other in ties {
+                if !wins && !loses { break }
+                let result = preferred(mut symbols, mut path, trees, functions, candidates[i], candidates[other], expanded)?
+                wins = wins && result == .Left
+                loses = loses && result == .Right
+            }
+            if wins { best = .Some(i); ties.clear() }
+            else if !loses { ties.push(i) }
+        }
+        start = end
+    }
+    let .Some(index) = best else { return .None }
+    .Some((index, if ties.is_empty() { .None } else { .Some(ties[0]) }))
 }
 
 priv fn site_methods(mut symbols: Symbols, mut path: classpath.ClassPath, owner: Name, name: Name, receiver: Type) -> Vec<MethodId>
@@ -546,7 +603,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         add_candidate(mut symbols, mut path, mut candidates, mut contracts, move entry)?
     }
     let failures: Vec<Applicability> = []
-    let best: Option<u64> = .None
+    let best: Option<(u64, Option<u64>)> = .None
     let expanded = false
     for phase in [Phase.Strict, .Loose, .Variable] {
         expanded = phase == .Variable
@@ -555,38 +612,18 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             if expanded && !variable_arity(method_at(symbols.classes.values_view(), id)) { continue }
             let result = applicable(mut symbols, mut path, trees, functions, caller, mut candidates[i], actual, phase, kinds, call)?
             if phase == .Strict { failures.push(result) } else { failures[i] = result }
-            if !(result is .Applicable) { continue }
-            if best is .Some(previous) {
-                if more_specific(mut symbols, mut path, trees, functions, candidates[previous], candidates[i], expanded)? { continue }
-                if !more_specific(mut symbols, mut path, trees, functions, candidates[i], candidates[previous], expanded)? { continue }
-            }
-            best = .Some(i)
         }
+        best = select_best(mut symbols, mut path, trees, functions, candidates, failures, expanded)?
         if best.is_some() { break }
     }
-    let .Some(winner) = best else {
+    let .Some((winner, other)) = best else {
         report_no_method(mut log, mut symbols, mut path, pos, owner, name, call, actual, candidates, failures, trees, args)?
         return .None
     }
-    let recovery = false
-    // A later overload can dominate several earlier incomparable choices.
-    // A unique winner must dominate every other applicable signature.
-    for i in 0..candidates.len() {
-        if !(failures[i] is .Applicable) { continue }
-        let chosen = candidates[winner].id
-        let other = candidates[i].id
-        if more_specific(mut symbols, mut path, trees, functions, candidates[winner], candidates[i], expanded)? {
-            let same = candidates[winner].ty.params == candidates[i].ty.params || method_at(symbols.classes.values_view(), chosen).parameter_key == method_at(symbols.classes.values_view(), other).parameter_key
-            if same && (chosen.site == other.site || chosen.class == other.class) || !more_specific(mut symbols, mut path, trees, functions, candidates[i], candidates[winner], expanded)? { continue }
-        }
-        let (left, right) = ambiguous_pair(mut symbols, mut path, trees, functions, candidates, failures, winner, i, expanded)?
-        report_ambiguity(mut log, symbols, pos, name, candidates[left].id, candidates[right].id)
-        // Finalize the first reported candidate so diagnostics in both
-        // deferred arguments and the enclosing expression remain visible.
-        winner = left
-        recovery = true
-        break
-    }
+    // Finalize the first reported candidate so diagnostics in deferred
+    // arguments and the enclosing expression remain visible.
+    let recovery = other.is_some()
+    if other is .Some(i) { report_ambiguity(mut log, symbols, pos, name, candidates[winner].id, candidates[i].id) }
     let chosen = candidates[winner].id
     if call.explicit.is_empty() && !candidates[winner].raw {
         let params = method_at(symbols.classes.values_view(), chosen).type_params
@@ -674,33 +711,6 @@ priv fn display_types(symbols: Symbols, types: [Type], mut captures: Map<u32, u6
         text.push(display_type(symbols, ty, mut captures))
     }
     text
-}
-
-// javac searches each declaring scope in reverse declaration order.
-// Only an ambiguous overload set needs the full maximal-candidate scan.
-priv fn ambiguous_pair(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, functions: [FunctionArgument], candidates: [Candidate],
-    failures: [Applicability], chosen: u64, other: u64, expanded: bool) -> (u64, u64) needs { std.sys.Fs } fails { classpath.Error } {
-    let first: Option<u64> = .None
-    let start = 0u64
-    while start < candidates.len() {
-        let end = start + 1
-        while end < candidates.len() && candidates[end].id.class == candidates[start].id.class { end += 1 }
-        for j in 0..end - start {
-            let i = end - 1 - j
-            if !(failures[i] is .Applicable) { continue }
-            let dominated = for k in 0..candidates.len() {
-                if k == i || !(failures[k] is .Applicable) { continue }
-                if more_specific(mut symbols, mut path, trees, functions, candidates[k], candidates[i], expanded)? && !more_specific(mut symbols, mut path, trees, functions, candidates[i], candidates[k], expanded)? {
-                    break true
-                }
-            } else { false }
-            if dominated { continue }
-            if first is .Some(previous) { return (i, previous) }
-            first = .Some(i)
-        }
-        start = end
-    }
-    (chosen, other)
 }
 
 priv fn report_ambiguity(mut log: Diagnostics, symbols: Symbols, pos: Position, name: Name, a: MethodId, b: MethodId) {

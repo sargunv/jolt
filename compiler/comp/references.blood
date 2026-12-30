@@ -119,9 +119,11 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, tr
         let entry = candidate(mut symbols, mut path, id, call, actual)?
         add_candidate(mut symbols, mut path, mut candidates, mut contracts, move entry)?
     }
+    let results: Vec<Applicability> = []
     let winner: Option<u64> = .None
     for phase in [Phase.Strict, .Loose, .Variable] {
         expanded = phase == .Variable
+        let mode: Option<bool> = .None
         for i in 0..candidates.len() {
             let id = candidates[i].id
             let method = method_at(symbols.classes.values_view(), id)
@@ -130,16 +132,17 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, tr
             let unbound = !bound && !shared && !constructor
             if !constructor { call.receiver = if unbound { unbound_site } else { site } }
             let actual = if unbound { params[1..params.len()] } else { params }
-            if !(applicable(mut symbols, mut path, trees, [], caller, mut candidates[i], actual, phase, [], call)? is .Applicable) { continue }
-            let entry = candidates[i]
-            if winner is .Some(previous) {
-                if (method_at(symbols.classes.values_view(), candidates[previous].id).flags & STATIC != 0) != shared { return .None }
-                if more_specific(mut symbols, mut path, trees, [], candidates[previous], entry, expanded)? { continue }
-                if !more_specific(mut symbols, mut path, trees, [], entry, candidates[previous], expanded)? { return .None }
-            }
-            winner = .Some(i)
+            let result = applicable(mut symbols, mut path, trees, [], caller, mut candidates[i], actual, phase, [], call)?
+            if phase == .Strict { results.push(result) } else { results[i] = result }
+            if !(result is .Applicable) { continue }
+            if mode == .Some(!shared) { return .None }
+            mode = .Some(shared)
         }
-        if winner.is_some() { break }
+        if select_best(mut symbols, mut path, trees, [], candidates, results, expanded)? is .Some((index, other)) {
+            if other.is_some() { return .None }
+            winner = .Some(index)
+            break
+        }
     }
     let .Some(i) = winner else { return .None }
     let .Some(selected) = (try candidates.swap_remove(i)).ok() else { return .None }

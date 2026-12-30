@@ -78,7 +78,13 @@ class GenericSpecificity {
   static <T> int rank(T value) { return 5; }
   static int rank(CharSequence value) { return 6; }
 
+  static int select(String value) { return 7; }
+  static int select(java.io.Serializable value) { return 8; }
+  static int select(CharSequence value) { return 9; }
+
   static void check() {
+    java.util.function.ToIntFunction<String> fn = GenericSpecificity::select;
+    assert fn.applyAsInt("x") == 7;
     assert read(java.util.List.of("a")) == 2;
     assert pick(java.util.List.of(2), 1) == 4;
     assert GenericSpecificity.<String>rank("x") == 6;
