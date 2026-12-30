@@ -1,4 +1,15 @@
 class Switches {
+  static long skippedDeclaration(int n) {
+    switch (n) {
+      case 0:
+        if (true) return 0;
+        long value = 1;
+      default:
+        value = n;
+        return value;
+    }
+  }
+
   static long sharedLocal(int n) {
     switch (n) {
       case 0:

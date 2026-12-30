@@ -209,7 +209,8 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
                 if emit_case_test(mut code, mut pool, mut names, trees, arm, ty, base.to_u16(), restart, ordinal)? { retried = true }
             }
         }
-        abrupt = emit_block(mut code, mut pool, mut names, trees, result, arm.body, !arm.rule)?
+        let locals: LocalScope = if arm.rule { .Block } else { .SwitchGroup }
+        abrupt = emit_block(mut code, mut pool, mut names, trees, result, arm.body, locals)?
         if !abrupt && arm.rule && i + 1 < tree.cases.len() {
             mark_line(mut code, line_number(trees, arm.body.end))
             let exits = forward(mut code)?

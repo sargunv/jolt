@@ -569,7 +569,7 @@ priv fn method_code(mut pool: Pool, mut names: Names, trees: Trees, owner: Name,
     for capture in captures { reserve_local(mut code, capture.ty, true) }
     code.initial_locals = frame_locals(code)
     if !trees.deconstructors.is_empty() { code.pattern_entry = code.locals.clone() }
-    let abrupt = emit_block(mut code, mut pool, mut names, trees, method.result, body, true)?
+    let abrupt = emit_block(mut code, mut pool, mut names, trees, method.result, body, .Shared)?
     method_pattern_handler(mut code, mut pool, mut names, abrupt)?
     if !abrupt {
         mark_line(mut code, line_number(trees, body.end))
@@ -662,19 +662,40 @@ priv fn emit_if(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, 
     abrupt
 }
 
-priv fn emit_block(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, result: Type, body: Block, keep_locals: bool = false) -> bool fails { Limit } {
+@derive(Copy, Eq)
+priv enum LocalScope { Block, Shared, SwitchGroup }
+
+priv fn allocate_local(mut code: Code, ty: Type) -> u16 fails { Limit } {
+    if code.locals.len() + slots(ty).to_u64() > 65535 { fail .Code }
+    let slot = code.locals.len().to_u16()
+    code.max_locals = std.num.max(code.max_locals, slot + slots(ty))
+    for _ in 0..slots(ty) { code.locals.push(ERROR) }
+    slot
+}
+
+priv fn emit_block(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, result: Type, body: Block, scope: LocalScope = .Block) -> bool fails { Limit } {
     let base = code.locals.len()
     let mapping = code.mapping.changes.len()
     let abrupt = false
     for i in body.start.to_u64()..body.limit.to_u64() {
-        if abrupt { break }
         let stmt = trees.statements[i]
+        if abrupt {
+            // Gen.genStat reserves slots for declarations in a colon
+            // group even when a constant branch skips their bytecode.
+            // Later labels can still assign and read those variables.
+            if scope != .SwitchGroup { break }
+            if stmt.kind is .Declare(var, index) {
+                let slot = allocate_local(mut code, var.variable.ty)?
+                map_slot(mut code, index, slot)
+            }
+            continue
+        }
         abrupt = emit_statement(mut code, mut pool, mut names, trees, result, stmt) catch {
             Abrupt {} => true
             error => fail error
         }
     }
-    if keep_locals { return abrupt }
+    if scope != .Block { return abrupt }
     if code.locals.len() != base {
         if !abrupt || !code.pending.is_empty() { mark_line(mut code, line_number(trees, body.end)) }
         fix_position(mut code)?
@@ -713,10 +734,7 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
         }
         .Declare(var, index) => {
             let ty = var.variable.ty
-            if code.locals.len() + slots(ty).to_u64() > 65535 { fail .Code }
-            let slot = code.locals.len().to_u16()
-            code.max_locals = std.num.max(code.max_locals, slot + slots(ty))
-            for _ in 0..slots(ty) { code.locals.push(ERROR) }
+            let slot = allocate_local(mut code, ty)?
             if var.init is .Some(init) {
                 emit_expr(mut code, mut pool, mut names, trees, init)?
                 local_access(mut code, ty, slot, true)?
@@ -747,7 +765,7 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
         }
         .Label(name, inner, _) => {
             code.labels.push(LabelTarget { name, level: code.regions.len() })
-            let stopped = emit_block(mut code, mut pool, mut names, trees, result, inner, true)?
+            let stopped = emit_block(mut code, mut pool, mut names, trees, result, inner, .Shared)?
             let label = code.labels.pop() catch { NotFound {} => fail .Code }
             join_branches(mut code, label.breaks, !stopped)
             join_here(mut code, label.breaks.jumps)
@@ -762,7 +780,7 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
         .Loop(condition, block, update, kind) => {
             let base = code.locals.len()
             let mapping = code.mapping.changes.len()
-            if kind is .For(init) { let _ = emit_block(mut code, mut pool, mut names, trees, result, init, true)? }
+            if kind is .For(init) { let _ = emit_block(mut code, mut pool, mut names, trees, result, init, .Shared)? }
             let post = kind is .Do(_)
             let levels = (code.break_level, code.continue_level)
             code.break_level = code.regions.len()
