@@ -84,7 +84,7 @@ priv fn outer_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log
 }
 
 priv fn enclosing_instance(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env, target: Name, pos: Position, variable: Option<Name> = .None) -> ExprId {
-    let capture = env.early && env.lambda
+    let capture = env.outer_parameter && env.lambda && env.owner != target
     if !capture { env.uses_this = true }
     let scope = env.owner
     if env.early && scope == target { early_reference(mut log, pos, "this") }
@@ -259,4 +259,12 @@ priv fn enclosing_subclass(mut symbols: Symbols, mut path: classpath.ClassPath, 
         scope = outer
     }
     target
+}
+
+priv fn outer_argument(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, outer: Name, pos: Position) -> ExprId needs { std.sys.Fs } fails { classpath.Error } {
+    let scope = if convertible(mut symbols, mut path, Type { base: .Class(env.owner) }, Type { base: .Class(outer) })? {
+        env.owner
+    } else { enclosing_subclass(mut symbols, mut path, env.owner, outer)? }
+    enclosing_instance(mut symbols, mut trees, mut log, mut env, scope, pos)
 }

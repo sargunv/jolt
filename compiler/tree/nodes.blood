@@ -296,6 +296,7 @@ priv enum LambdaBody { Block(Block), Expression(ExprId, Position) }
 
 @derive(Copy)
 priv struct Closure {
+    priv bound_adapter: bool = false
     priv name: Name
     priv descriptor: Name
     priv sam: Name

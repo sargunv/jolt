@@ -441,6 +441,26 @@ priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element, negated: bo
     id
 }
 
+// A class literal or parameterized reference uses a type name in
+// the expression grammar's dotted-name representation.
+priv fn Parser.type_name(p: Parser, target: jolt.Element, mut names: Names) -> str {
+    let t = p.tree
+    if t.kind(target) == .QualifiedName { return names.text(p.qualified_name(target, mut names)).to_owned() }
+    let current = target
+    let parts: Vec<Name> = []
+    while t.kind(current) == .FieldAccessExpression {
+        parts.push(p.identifier(t.child(current, .Name), mut names))
+        current = t.child(current, .Receiver)
+    }
+    let first = p.identifier(t.child(current, .Identifier), mut names)
+    let text = names.text(first).to_owned()
+    while (try parts.pop()).ok() is .Some(part) {
+        text.push("/")
+        text.push(names.text(part))
+    }
+    text
+}
+
 priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, negated: bool, pos: Position) -> ExprId {
     let t = p.tree
     let kind: ExprKind = match t.kind(item) {
@@ -448,33 +468,41 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             let target = t.child(item, .Target)
             let ty = if t.kind(target) is .PrimitiveType | .VoidType { p.ty(mut ctx, target) }
                 else {
-                    let current = target
-                    let parts: Vec<Name> = []
-                    while t.kind(current) == .FieldAccessExpression {
-                        parts.push(p.identifier(t.child(current, .Name), mut ctx.symbols.names))
-                        current = t.child(current, .Receiver)
-                    }
-                    let first = p.identifier(t.child(current, .Identifier), mut ctx.symbols.names)
-                    let text = ctx.symbols.names.text(first).to_owned()
-                    while (try parts.pop()).ok() is .Some(part) {
-                        text.push("/")
-                        text.push(ctx.symbols.names.text(part))
-                    }
+                    let text = p.type_name(target, mut ctx.symbols.names)
                     p.named_type(mut ctx, target, text, 0)
                 }
             .ClassLiteral(p.dimensions(mut ctx.log, ty, item))
         }
         .MethodReferenceExpression => {
             let qualifier = t.child(item, .Receiver)
-            let receiver = if t.kind(qualifier) == .ClassType {
+            let list = t.child(item, .ReceiverTypeArguments)
+            let receiver = if list != .Empty {
+                let at = p.position(list)
+                let site = ArgumentSite { open: at }
+                let args = p.type_arguments(mut ctx, list, mut site)
+                let form = intern_form(mut ctx.symbols.types, .Applied(ERROR, move args))
+                ctx.symbols.types.sites.insert((at, form), move site)
+                let spelling = p.type_name(qualifier, mut ctx.symbols.names)
+                let binary = ctx.symbols.names.intern(spelling)
+                let ty = Type { base: .Class(binary), form }
+                add_expr(mut ctx.trees, Expr { pos: at, kind: .Ident(binary), ty })
+            } else if t.kind(qualifier) is .ClassType | .ArrayType {
                 let ty = p.ty(mut ctx, qualifier)
-                let .Class(binary) = ty.base else { return add_expr(mut ctx.trees, Expr { pos, kind: .Error }) }
-                add_expr(mut ctx.trees, Expr { pos, kind: .Ident(binary), ty })
+                let binary = if ty.base is .Class(name) { name } else { field_descriptor(mut ctx.symbols.names, ty) }
+                let at = if ty.rank == 0 { pos } else { p.position(t.child(qualifier, .Dimensions)) }
+                add_expr(mut ctx.trees, Expr { pos: at, kind: .Ident(binary), ty })
             } else { p.expr(mut ctx, qualifier) }
+            if t.kind(qualifier) == .NameExpression && list == .Empty && expression(ctx.trees, receiver).kind is .Ident(name) {
+                let text = ctx.symbols.names.text(name).to_owned()
+                let ty = p.named_type(mut ctx, qualifier, text, 0)
+                if ty.form != 0 { ctx.trees.expressions[receiver.index.to_u64()].ty = ty }
+            }
             let token = t.child(item, .Target)
             let name = if t.kind(token) == .NewKw { ctx.symbols.names.intern("<init>") }
                 else { p.identifier(token, mut ctx.symbols.names) }
-            .MethodReference(receiver, name)
+            let id = add_expr(mut ctx.trees, Expr { pos, kind: .MethodReference(receiver, name) })
+            p.witnesses(mut ctx, id, t.child(item, .TargetTypeArguments))
+            return id
         }
         .LambdaExpression => {
             let body = t.child(item, .Body)

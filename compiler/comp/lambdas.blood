@@ -93,6 +93,22 @@ priv struct CheckedLambda {
     priv problem: Option<LambdaFailure>
 }
 
+priv fn lambda_env(enclosing: Env, result: Type) -> Env {
+    Env {
+        declarations: enclosing.declarations
+        owner: enclosing.owner
+        package: enclosing.package
+        is_static: enclosing.is_static
+        method: enclosing.method
+        initializing: enclosing.initializing
+        early: enclosing.early
+        outer_parameter: enclosing.constructor || enclosing.outer_parameter
+        lambda: true
+        slot: 1
+        result
+    }
+}
+
 priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
     mut enclosing: Env, index: u32, pos: Position, inputs: [Type], result: Type, formal: Type = ERROR, variables: Parameters = Parameters {}) -> CheckedLambda
     needs { std.sys.Fs } fails { classpath.Error } {
@@ -100,18 +116,7 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
     let problem: Option<LambdaFailure> = .None
     let lambda = trees.lambdas[index.to_u64()]
     enter_capture_scope(mut symbols.nests, mut enclosing, true)
-    let env = Env {
-        declarations: enclosing.declarations
-        owner
-        package: enclosing.package
-        is_static: enclosing.is_static
-        method: enclosing.method
-        initializing: enclosing.initializing
-        early: enclosing.early
-        lambda: true
-        slot: 1
-        result
-    }
+    let env = lambda_env(enclosing, result)
     let params: Vec<Parameter> = []
     for i in 0..lambda.params.len() {
         let param = lambda.params[i]
@@ -146,10 +151,11 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
     if !env.pending_returns.is_empty() {
         complete_returns(mut symbols, mut path, mut trees, mut log, mut env, formal, variables)?
     }
-    leave_capture_scope(mut symbols.nests, mut enclosing)
     if problem.is_none() { problem = env.rejected }
-    CheckedLambda { params: move params, returns: move env.returns, body, thrown: move env.thrown,
+    let checked = CheckedLambda { params: move params, returns: move env.returns, body, thrown: move env.thrown,
         free: move env.free, instance: env.uses_this, problem }
+    leave_capture_scope(mut symbols.nests, mut enclosing)
+    checked
 }
 
 priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
@@ -162,21 +168,12 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         } else { log.error(pos, "unexpected.lambda", "lambda requires a functional interface") }
         return error
     }
-    let owner = enclosing.owner
-    let .Some(class_index) = symbols.classes.index_of_opt(owner) else { return error }
     let method = function_type(mut symbols, mut path, target, sam)?
-    let instantiated = method_descriptor(mut symbols.names, method.params, method.result)
     let result = method.result
     let lambda = trees.lambdas[index.to_u64()]
     if lambda.params.len() != method.params.len() {
         problem = .Some(LambdaFailure { pos, kind: .Parameters })
         return error
-    }
-    let name = if enclosing.initializing.is_some() {
-        symbols.names.intern(if enclosing.is_static { "static" } else { "new" })
-    } else {
-        let method = symbols.classes.values_view()[class_index].methods[enclosing.method].name
-        if symbols.names.text(method) == "<init>" { symbols.names.intern("new") } else { method }
     }
     let checked = if trees.checked_lambdas.remove(index) is .Some(saved) { move saved } else {
         check_lambda_body(mut symbols, mut path, mut trees, mut log, mut enclosing, index, pos, method.params, result)?
@@ -188,6 +185,35 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         }
     }
     if !recovery { check_thrown(mut symbols, mut path, mut log, [], checked.thrown, false, method.thrown)? }
+    if problem.is_some() { return error }
+    let end = trees.lambdas[index.to_u64()].end
+    finish_lambda(mut symbols, mut trees, mut log, mut enclosing, move checked, sam, method, target, pos, end, false)
+}
+
+priv fn lambda_name(mut symbols: Symbols, enclosing: Env, class_index: u64, adapter: bool) -> Name {
+    if enclosing.initializing is .Some(offset) {
+        if adapter {
+            for field in symbols.classes.values_view()[class_index].fields {
+                if field.offset == offset { return field.name }
+            }
+        }
+        symbols.names.intern(if enclosing.is_static { "static" } else { "new" })
+    } else {
+        let method = symbols.classes.values_view()[class_index].methods[enclosing.method].name
+        if symbols.names.text(method) == "<init>" { symbols.names.intern("new") } else { method }
+    }
+}
+
+// Both source lambdas and reference adapters capture their free
+// variables before the descriptor parameters of the synthetic method.
+priv fn finish_lambda(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut enclosing: Env,
+    move checked: CheckedLambda, sam: MethodId, method: MethodType, target: Type, pos: Position, end: u32, adapter: bool) -> Expr {
+    let error = Expr { pos, kind: .Error }
+    let owner = enclosing.owner
+    let .Some(class_index) = symbols.classes.index_of_opt(owner) else { return error }
+    let name = lambda_name(mut symbols, enclosing, class_index, adapter)
+    let instantiated = method_descriptor(mut symbols.names, method.params, method.result)
+    let result = method.result
     let exceptions: Vec<Name> = []
     for ty in method.thrown {
         if ty.base is .Class(name) { exceptions.push(name) }
@@ -196,7 +222,6 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let body = checked.body
     let params = move checked.params
     let free_vars = move checked.free
-    if problem.is_some() { return error }
     let start = trees.arguments.len().to_u32()
     let types: Vec<Type> = []
     let captured: Vec<Type> = []
@@ -209,6 +234,7 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     }
     for free in free_vars.keys_view() {
         let value = match free {
+            .Receiver(id) => expression(trees, id)
             .Enclosing(outer) => {
                 let ty = Type { base: .Class(outer) }
                 if enclosing.lambda { lambda_capture(mut enclosing, free, pos, ty) }
@@ -233,7 +259,8 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let interface = symbols.classes.values_view()[class_index].flags & INTERFACE != 0
     let implementation = Constant.Handle(owner, name, descriptor, if !instance { 6 } else if interface { 9 } else { 5 }, interface)
     let method = method_at(symbols.classes.values_view(), sam)
-    let closure = Closure { name: method.name, descriptor: factory, instantiated, sam: method.descriptor, implementation }
+    let bound_adapter = free_vars.keys_view().any({ source => source is .Receiver(_) })
+    let closure = Closure { bound_adapter, name: method.name, descriptor: factory, instantiated, sam: method.descriptor, implementation }
     let ordinal = trees.closures.len().to_u32()
     trees.closures.push(closure)
     let declaration = MethodDecl { pos, flags, name, result, params: move params, body: .Some(body) }
@@ -247,7 +274,6 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         name
         result
     }
-    let end = trees.lambdas[index.to_u64()].end
 
     let classes = symbols.classes.values_view_mut()
     classes[class_index].lambdas.push(LambdaMethod { closure: ordinal, end, declaration: move declaration, symbol: move symbol })

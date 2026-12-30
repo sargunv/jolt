@@ -112,7 +112,10 @@ priv fn deferred_constraints(mut symbols: Symbols, mut path: classpath.ClassPath
             for ty in function.params { free_variables(symbols.types, params, ty, mut item.inputs) }
             if !item.inputs.is_empty() {
                 let site = expression(trees, receiver).ty
-                if exact_reference(mut symbols, mut path, site, name)? is .Some(id) {
+                if array_operation(symbols.names, site, name) {
+                    item.inputs.clear()
+                    item.values.push(site)
+                } else if exact_reference(mut symbols, mut path, site, name)? is .Some(id) {
                     let owner = symbols.classes.keys_view()[id.class]
                     let substitutions = member_bindings(mut symbols, mut path, site, owner)?
                     let method = instantiate(mut symbols.types, method_at(symbols.classes.values_view(), id), substitutions)
@@ -188,7 +191,9 @@ priv fn complete_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, m
                 let bound = upper
                 target = substitute(mut symbols.types, initial, bound)
             }
-            if reference_method(mut symbols, mut path, env.owner, qualifier.ty, name, inputs, bound, target)? is .Some(selected) {
+            let speculative = Diagnostics {}
+            let call = call_site(mut symbols, mut path, mut speculative, trees, env, item.arg, expr.pos, qualifier.ty, target)?
+            if reference_method(mut symbols, mut path, env.owner, move call, name, inputs, bound)? is .Some(selected) {
                 item.values.push(selected.ty.result)
                 for ty in selected.ty.thrown { item.raised.push(ty) }
             }

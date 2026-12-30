@@ -404,11 +404,11 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
     Candidate { id, ty: move ty, failure, diamond }
 }
 
-priv fn call_site(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, mut trees: Trees,
+priv fn call_site(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, trees: Trees,
     env: Env, id: ExprId, pos: Position, receiver: Type, expected: Type) -> CallSite
     needs { std.sys.Fs } fails { classpath.Error } {
     let call = CallSite { receiver, expected }
-    if trees.witnesses.remove(id) is .Some(args) {
+    if trees.witnesses.get_view(id) is .Some(args) {
         for arg in args {
             call.explicit.push(resolve_type(mut symbols, mut path, mut log, env.owner, env.package, arg, pos)?)
         }

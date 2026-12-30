@@ -27,7 +27,7 @@
 namespace jolt_compiler
 
 @derive(Copy, Eq, Hash)
-priv enum FreeVariable { Local(Name), Enclosing(Name) }
+priv enum FreeVariable { Local(Name), Enclosing(Name), Receiver(ExprId) }
 
 // Capture the enclosing parameter just like a local, in order of first
 // use. It can be forwarded through any number of nested lambdas.

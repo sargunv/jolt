@@ -267,24 +267,10 @@ priv fn more_specific(mut symbols: Symbols, mut path: classpath.ClassPath, a: Ca
     true
 }
 
-priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut env: Env, owner: Name, name: Name, args: Arguments, pos: Position, actual: [Type], call: CallSite, unqualified: bool = false, open: Option<u32> = .None) -> Option<Selected>
+priv fn site_methods(mut symbols: Symbols, mut path: classpath.ClassPath, owner: Name, name: Name, receiver: Type) -> Vec<MethodId>
     needs { std.sys.Fs } fails { classpath.Error } {
-    let caller = env.owner
-    let kinds: Vec<ArgumentKind> = []
-    let functional = actual.any({ ty => ty == ERROR })
-    if functional || !trees.partial_calls.is_empty() {
-        for i in 0..actual.len() {
-            let id = trees.arguments[args.start.to_u64() + i]
-            let arg = expression(trees, id)
-            if actual[i] == ERROR && !functional_argument(trees, id) { return .None }
-            kinds.push(if arg.kind is .Lambda(index) { .Lambda(trees.lambdas[index.to_u64()].params.len()) }
-                else if trees.partial_calls.remove(id) is .Some(kind) { kind }
-                else { .Standalone })
-        }
-    }
     let ids = methods_named(mut symbols, mut path, owner, name)?
-    if !unqualified && type_variable(symbols.types, call.receiver) is .Some(index) {
+    if type_variable(symbols.types, receiver) is .Some(index) {
         let n = symbols.types.variables[index.to_u64()].bounds.len()
         if n > 1 && symbols.classes.get_view(owner) is .Some(class) && class.flags & INTERFACE != 0 {
             // An intersection of interfaces has Object as its superclass.
@@ -309,6 +295,29 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             }
         }
     }
+    ids
+}
+
+priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, owner: Name, name: Name, args: Arguments, pos: Position, actual: [Type], call: CallSite, unqualified: bool = false, open: Option<u32> = .None) -> Option<Selected>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let caller = env.owner
+    let kinds: Vec<ArgumentKind> = []
+    let functional = actual.any({ ty => ty == ERROR })
+    if functional || !trees.partial_calls.is_empty() {
+        for i in 0..actual.len() {
+            let id = trees.arguments[args.start.to_u64() + i]
+            let arg = expression(trees, id)
+            if actual[i] == ERROR && !functional_argument(trees, id) { return .None }
+            kinds.push(if arg.kind is .Lambda(index) { .Lambda(trees.lambdas[index.to_u64()].params.len()) }
+                else if arg.kind is .MethodReference(receiver, name) && array_operation(symbols.names, expression(trees, receiver).ty, name) {
+                    .Lambda(if expression(trees, receiver).kind is .Type(_) { 1 } else { 0 })
+                }
+                else if trees.partial_calls.remove(id) is .Some(kind) { kind }
+                else { .Standalone })
+        }
+    }
+    let ids = site_methods(mut symbols, mut path, owner, name, if unqualified { ERROR } else { call.receiver })?
     let scope = owner
     while unqualified && ids.is_empty() && symbols.nests.inner.lookup(scope) is .Some(inner) {
         scope = inner.owner

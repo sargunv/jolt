@@ -65,43 +65,82 @@ priv fn exact_reference(mut symbols: Symbols, mut path: classpath.ClassPath, sit
     .Some(ids[0])
 }
 
+// Array creation and array clone have function types, but neither
+// corresponds to a declaration in a class file.
+priv struct ReferenceTarget {
+    priv id: Option<MethodId>
+    priv ty: MethodType
+    priv expanded: bool = false
+}
+
+priv fn array_operation(names: Names, site: Type, name: Name) -> bool {
+    site.rank != 0 && (names.text(name) == "<init>" || names.text(name) == "clone")
+}
+
 // A type-qualified reference may be a static call or an unbound
 // instance call. Only the latter consumes the first function parameter
 // as a receiver. A bound receiver is evaluated at the capture site.
-priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, caller: Name, site: Type, name: Name, params: [Type], bound: bool, expected: Type)
-    -> Option<Candidate> needs { std.sys.Fs } fails { classpath.Error } {
-    let .Class(owner) = site.base else { return .None }
+priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, caller: Name, move call: CallSite, name: Name, params: [Type], bound: bool)
+    -> Option<ReferenceTarget> needs { std.sys.Fs } fails { classpath.Error } {
+    let site = call.receiver
     let constructor = symbols.names.text(name) == "<init>"
-    let candidates = methods_named(mut symbols, mut path, owner, name)?
+    if array_operation(symbols.names, site, name) {
+        if constructor {
+            if bound || params.len() != 1 || (!convertible(mut symbols, mut path, params[0], INT)? &&
+                !boxing_conversion(mut symbols, mut path, params[0], INT)?) { return .None }
+            return .Some(ReferenceTarget { id: .None, ty: MethodType { params: [INT], result: site } })
+        }
+        if bound && !params.is_empty() || !bound && (params.len() != 1 || !convertible(mut symbols, mut path, params[0], site)?) { return .None }
+        return .Some(ReferenceTarget { id: .None, ty: MethodType { result: site } })
+    }
+    let owner = if site.rank != 0 { symbols.names.intern("java/lang/Object") }
+        else if site.base is .Class(binary) { binary } else { return .None }
+    let candidates = site_methods(mut symbols, mut path, owner, name, site)?
     let best: Option<Candidate> = .None
-    let call = CallSite { receiver: site, expected }
+    let expanded = false
     // A raw constructor reference infers class arguments from the SAM.
     if constructor && site.form == 0 { call.receiver.form = intern_form(mut symbols.types, .Applied(ERROR, [])) }
-    for phase in [Phase.Strict, .Loose] {
+    for phase in [Phase.Strict, .Loose, .Variable] {
+        expanded = phase == .Variable
         for id in candidates {
             let method = method_at(symbols.classes.values_view(), id)
-            let shared = method.flags & STATIC != 0
+            if expanded && !variable_arity(method) { continue }
+            let flags = method.flags
+            let shared = flags & STATIC != 0
             if bound && shared { continue }
             let unbound = !bound && !shared && !constructor
             if unbound && (params.is_empty() || !convertible(mut symbols, mut path, params[0], site)?) { continue }
             let start = if unbound { 1u64 } else { 0u64 }
-            let entry = candidate(mut symbols, mut path, id, call, params[start..params.len()])?
-            if !(applicable(mut symbols, mut path, caller, entry, params[start..params.len()], phase)? is .Applicable) { continue }
+            let actual = params[start..params.len()]
+            if unbound && site.form == 0 && params[0].form != 0 {
+                call.receiver = as_super(mut symbols, mut path, params[0], owner)?
+            } else if !constructor { call.receiver = site }
+            let entry = candidate(mut symbols, mut path, id, call, actual)?
+            let declaring = symbols.classes.keys_view()[id.class]
+            let caller_type = Type { base: .Class(caller) }
+            let protected_access = flags & PROTECTED != 0 && !constructor &&
+                convertible(mut symbols, mut path, caller_type, Type { base: .Class(declaring) })? &&
+                (shared || call.super_call || convertible(mut symbols, mut path, site, caller_type)?)
+            if !(applicable(mut symbols, mut path, caller, entry, actual, phase, [], protected_access)? is .Applicable) { continue }
             if best is .Some(previous) {
-                if previous.ty.params.len() != params.len() - start { return .None }
-                if more_specific(mut symbols, mut path, previous, entry)? { continue }
-                if !more_specific(mut symbols, mut path, entry, previous)? { return .None }
+                if (method_at(symbols.classes.values_view(), previous.id).flags & STATIC != 0) != shared { return .None }
+                if more_specific(mut symbols, mut path, previous, entry, expanded)? { continue }
+                if !more_specific(mut symbols, mut path, entry, previous, expanded)? { return .None }
             }
             if constructor && !entry.diamond { entry.ty.result = site }
+            if symbols.names.text(name) == "getClass" && symbols.names.text(declaring) == "java/lang/Object" {
+                entry.ty.result = get_class_result(mut symbols.types, site, declaring, entry.ty.result)
+            }
             best = .Some(move entry)
         }
         if best.is_some() { break }
     }
-    best
+    let .Some(selected) = best else { return .None }
+    .Some(ReferenceTarget { id: .Some(selected.id), ty: move selected.ty, expanded })
 }
 
 priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env,
-    receiver: ExprId, name: Name, pos: Position, target: Type) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
+    id: ExprId, receiver: ExprId, name: Name, pos: Position, target: Type) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
     let error = Expr { pos, kind: .Error }
     let .Some(sam) = function_method(mut symbols, mut path, target)? else {
         log.error(pos, "unexpected.mref", "method reference requires a functional interface")
@@ -111,17 +150,48 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let site = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
     let bound = !(expression(trees, receiver).kind is .Type(_))
     let function_type = function_type(mut symbols, mut path, target, sam)?
-    let .Some(selected) = reference_method(mut symbols, mut path, env.owner, site, name, function_type.params, bound, function_type.result)? else {
-        log.error(pos, "invalid.mref", "invalid method reference")
+    let constructor = symbols.names.text(name) == "<init>"
+    let call = call_site(mut symbols, mut path, mut log, trees, env, id, pos, site, function_type.result)?
+    call.super_call = expression(trees, receiver).kind is .Super
+    let super_call = call.super_call
+    if constructor && site.rank != 0 && !reifiable(symbols, site) {
+        log.error(expression(trees, receiver).pos, "generic.array.creation", "generic array creation")
         return error
     }
-    let constructor = symbols.names.text(name) == "<init>"
-    let chosen = selected.id
-    check_method_use(mut log, symbols, pos, env.owner, chosen)
+    if constructor && site.rank == 0 && site.base is .Class(owner) {
+        let variables = applied_parameters(symbols, owner)
+        if site.form == 0 && variables.start != variables.end && !call.explicit.is_empty() {
+            log.error(pos, "invalid.mref", "cannot infer class arguments with explicit constructor arguments",
+                "kindname.constructor, (compiler.misc.mref.infer.and.explicit.params)")
+            return error
+        }
+        if type_arguments(symbols.types, site) is .Some(args) {
+            for arg in args {
+                if arg.form != 0 && generic(symbols.types, arg) is .Wildcard(_, _) {
+                    log.error(expression(trees, receiver).pos, "type.found.req", "constructor requires exact type arguments", "${type_text(symbols, arg)}, (compiler.misc.type.req.exact)")
+                    return error
+                }
+            }
+        }
+    }
+    let .Some(selected) = reference_method(mut symbols, mut path, env.owner, move call, name, function_type.params, bound)? else {
+        if constructor && site.rank != 0 {
+            let params = function_type.params
+            let reason = if params.len() == 1 {
+                let why = conversion_reason(symbols, ConversionFailure { pos, source: params[0], target: INT })
+                "(compiler.misc.no.conforming.assignment.exists: $why)"
+            } else { "(compiler.misc.arg.length.mismatch)" }
+            let args = type_list(symbols, params)
+            log.error(pos, "prob.found.req", "array constructor requires one int argument",
+                "(compiler.misc.invalid.mref: kindname.constructor, (compiler.misc.cant.apply.array.ctor: int, $args, $reason))")
+        } else { log.error(pos, "prob.found.req", "invalid method reference") }
+        return error
+    }
     let result = selected.ty.result
     let required = function_type.result
     if required != VOID && !convertible(mut symbols, mut path, result, required)? && !boxing_conversion(mut symbols, mut path, result, required)? {
-        log.error(pos, "prob.found.req", "incompatible return type in method reference")
+        let reason = conversion_reason(symbols, ConversionFailure { pos, source: result, target: required })
+        log.error(pos, "prob.found.req", "incompatible return type in method reference", "(compiler.misc.incompatible.ret.type.in.mref: $reason)")
         return error
     }
     for ty in selected.ty.thrown {
@@ -134,11 +204,39 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         log.error(pos, "incompatible.thrown.types.in.mref", "incompatible thrown types in method reference: $list", move list)
         return error
     }
+    if selected.id is .Some(chosen) {
+        check_method_use(mut log, symbols, pos, env.owner, chosen)
+        let method = method_at(symbols.classes.values_view(), chosen)
+        // A type variable only inherits non-private members of its bound.
+        if method.flags & PRIVATE != 0 && type_variable(symbols.types, site).is_some() {
+            let signature = method_text(symbols, method)
+            let owner = class_text(symbols, symbols.classes.keys_view()[chosen.class])
+            log.error(pos, "report.access", "$signature has private access in $owner", "$signature, private, $owner")
+            return error
+        }
+        if method.flags & STATIC != 0 && type_arguments(symbols.types, site).is_some() {
+            log.error(expression(trees, receiver).pos, "invalid.mref", "static method reference with type arguments", "kindname.method, (compiler.misc.static.mref.with.targs)")
+            return error
+        }
+        if super_call && method.flags & ABSTRACT != 0 {
+            let signature = method_text(symbols, method)
+            let owner = class_text(symbols, symbols.classes.keys_view()[chosen.class])
+            log.error(pos, "abstract.cant.be.accessed.directly", "cannot call abstract method $signature directly", "kindname.method, $signature, $owner")
+            return error
+        }
+    }
+    let arg: Option<ExprId> = if !bound || super_call { .None }
+        else if nonnull { .Some(receiver) }
+        else { .Some(add_expr(mut trees, Expr { pos, kind: .RequireNonNull(receiver), ty: site })) }
+    if super_call || needs_adapter(symbols, env.owner, selected, function_type.params, constructor) {
+        return reference_adapter(mut symbols, mut path, mut trees, mut log, mut env, pos, target, sam,
+            function_type, selected, receiver, arg, name, constructor)?
+    }
+    let .Some(chosen) = selected.id else { return error }
     let start = trees.arguments.len().to_u32()
     let captured: Vec<Type> = []
-    if bound {
-        let arg = if nonnull { receiver } else { add_expr(mut trees, Expr { pos, kind: .RequireNonNull(receiver), ty: site }) }
-        trees.arguments.push(arg)
+    if arg is .Some(value) {
+        trees.arguments.push(value)
         captured.push(site)
     }
     let args = Arguments { start, end: trees.arguments.len().to_u32() }
