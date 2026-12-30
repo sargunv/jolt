@@ -191,6 +191,7 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
                     "(compiler.misc.inconvertible.types: $text, java.lang.Throwable)")
             } else { valid = true }
             place_locations(symbols, mut trees.annotations, item.pos, ty)
+            finish_validation(mut log, mut trees.annotations)
             if k == 0 {
                 place_modifiers(mut log, symbols, mut trees.annotations, param.annotations, ON_PARAMETER | ON_TYPE_USE, at, param.ty, ty)
             }

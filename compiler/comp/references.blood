@@ -214,7 +214,7 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     }
     let nonnull = direct_receiver(expression(trees, receiver))
     let site = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
-    place_code_type(symbols, mut trees.annotations, pos, site)
+    place_code_type(mut log, symbols, mut trees.annotations, pos, site)
     let bound = !(expression(trees, receiver).kind is .Type(_))
     check_function(mut symbols, mut path, mut log, env, sam, pos)?
     let function_type = sam.ty

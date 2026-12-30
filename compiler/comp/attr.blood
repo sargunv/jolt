@@ -249,7 +249,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         .InstanceOf(operand, target) => {
             let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
             let ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, target, expr.pos)?
-            place_code_type(symbols, mut trees.annotations, expr.pos, ty)
+            place_code_type(mut log, symbols, mut trees.annotations, expr.pos, ty)
             check_instanceof(mut symbols, mut path, mut log, diagnostic_position(trees, operand), expr.pos, source, ty)?
             expr.ty = BOOLEAN
             expr.kind = .InstanceOf(erased_operand(trees, operand), ty)
@@ -329,7 +329,7 @@ priv fn attr_array(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     if offset is .Some(start) {
         let at = Position { file: expr.pos.file, offset: start }
         expr.ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, expr.ty, at)?
-        place_code_type(symbols, mut trees.annotations, expr.pos, expr.ty)
+        place_code_type(mut log, symbols, mut trees.annotations, expr.pos, expr.ty)
     } else if expected.rank != 0 { expr.ty = expected }
     else if expected != ERROR && !env.invalid_initializer {
         let text = type_text(symbols, expected)
@@ -359,7 +359,7 @@ priv fn attr_cast(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     needs { std.sys.Fs } fails { classpath.Error } {
     let expr = expression(trees, id)
     let to = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, target, expr.pos, .None, .Some(offset))?
-    place_code_type(symbols, mut trees.annotations, expr.pos, to)
+    place_code_type(mut log, symbols, mut trees.annotations, expr.pos, to)
     let target_type = if deferred(expression(trees, operand).kind) { to } else { ERROR }
     let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand, .Cast(to), target_type)?
     check_identity(mut log, symbols, Position { file: expr.pos.file, offset }, to)
@@ -809,7 +809,7 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             return ERROR
         }
     }
-    if target is .New(_, _, _) { place_code_type(symbols, mut trees.annotations, expr.pos, site) }
+    if target is .New(_, _, _) { place_code_type(mut log, symbols, mut trees.annotations, expr.pos, site) }
     let anonymous = trees.anonymous.lookup(id)
     if target is .New(_, _, _) | .EnumConstant && symbols.classes.get_view(owner) is .Some(class) {
         if target is .New(_, _, _) && class.flags & ENUM != 0 {

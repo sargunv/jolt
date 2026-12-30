@@ -183,7 +183,7 @@ priv fn place_declaration_annotations(mut log: Diagnostics, symbols: Symbols, mu
                 if i != 0 && decl.fields[i - 1].start == field.start { continue }
                 let targets = field_targets(decl, i)
                 if i < class.fields.len() {
-                    place_variable(mut log, symbols, mut store, field.variable, class.fields[i].ty, targets)
+                    place_variable(mut log, symbols, mut store, field.variable, class.fields[i].ty, targets, true)
                 }
             }
             .Method(i) => {
@@ -204,12 +204,14 @@ priv fn place_declaration_annotations(mut log: Diagnostics, symbols: Symbols, mu
                 }
                 if method.role == .Compact { continue }
                 for j in 0..method.params.len() {
-                    place_variable(mut log, symbols, mut store, method.params[j], signature.params[j], ON_PARAMETER | ON_TYPE_USE)
+                    place_variable(mut log, symbols, mut store, method.params[j], signature.params[j], ON_PARAMETER | ON_TYPE_USE, true)
                 }
             }
             .Member(_) | .Initializer(_, _) => {}
         }
     }
+    // Annotate.afterTypes organizes modifiers before Attr validates nested types.
+    finish_validation(mut log, mut store)
     // TypeEnter copies component annotations only to generated accessors.
     // They never have a varargs parameter, even for a varargs component.
     if decl.components.is_some() {
@@ -227,12 +229,13 @@ priv fn place_declaration_annotations(mut log: Diagnostics, symbols: Symbols, mu
     }
 }
 
-priv fn place_variable(mut log: Diagnostics, symbols: Symbols, mut store: Annotations, variable: Parameter, ty: Type, targets: u16) {
+priv fn place_variable(mut log: Diagnostics, symbols: Symbols, mut store: Annotations, variable: Parameter, ty: Type, targets: u16, signature: bool = false) {
     if variable.inferred || (variable.annotations == 0 && store.locations.is_empty()) { return }
     let at = Position { file: variable.pos.file, offset: variable.type_offset }
     place_locations(symbols, mut store, variable.pos, ty)
     place_locations(symbols, mut store, at, ty)
     place_modifiers(mut log, symbols, mut store, variable.annotations, targets, at, variable.ty, ty)
+    if !signature { finish_validation(mut log, mut store) }
 }
 
 priv fn check_targets(mut log: Diagnostics, symbols: Symbols, store: Annotations, list: u32, allowed: u16, receiver: bool = false) {
