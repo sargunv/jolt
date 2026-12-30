@@ -707,8 +707,8 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
 
 priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, class: ClassSymbol, nests: Nests) -> Vec<u8> fails { Limit } {
     let pool = Pool {}
-    let flags = decl.flags & (PUBLIC | FINAL | ABSTRACT | INTERFACE | ANNOTATION | ENUM)
-    let info = ClassInfo { components: decl.components, annotations: decl.annotations, signature: class.signature, name: decl.binary, flags, source: decl.source, parent: class.parent }
+    let flags = decl.flags & (PUBLIC | FINAL | ABSTRACT | INTERFACE | ANNOTATION | ENUM | SYNTHETIC)
+    let info = ClassInfo { target: decl.target, components: decl.components, annotations: decl.annotations, signature: class.signature, name: decl.binary, flags, source: decl.source, parent: class.parent }
     if flags & INTERFACE == 0 { info.flags |= SUPER }
     if decl.flags & PROTECTED != 0 { info.flags |= PUBLIC }
     for interface in class.interfaces { info.interfaces.push(interface) }

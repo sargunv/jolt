@@ -289,7 +289,9 @@ priv fn check_annotation(mut symbols: Symbols, mut path: classpath.ClassPath, mu
             if method.name == pair.name { break method.result }
         } else { ERROR }
         if result == ERROR {
-            missing_member(mut log, symbols.names, pair.pos, "method", pair.name, name)
+            let key = symbols.names.text(pair.name)
+            log.error(pair.pos, "cant.resolve.location.args", "cannot find annotation element $key()",
+                "kindname.method, $key, , , (compiler.misc.location: kindname.annotation, $text, null)")
             continue
         }
         check_element(mut symbols, mut path, mut trees, mut log, mut env, pair.value, result)?

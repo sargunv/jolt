@@ -110,7 +110,17 @@ priv struct Import {
 @derive(Copy)
 priv enum ImportScope { Package(Name), Members(Name, bool) }
 
+@derive(Copy)
+priv struct PackageDecl {
+    priv name: Name
+    priv pos: Position
+    priv name_pos: Position
+    priv info: bool
+    priv annotated: bool
+}
+
 priv struct Imports {
+    priv package: Option<PackageDecl> = .None
     priv modules: Vec<(Name, Position)> = []
     priv module_packages: Set<Name> = Set.new()
     priv uses: Vec<(Name, Position, bool)> = []
@@ -170,7 +180,7 @@ priv struct Symbols {
     priv nests: Nests = Nests {}
     priv constants: Map<(Name, Name), Initializer> = Map.new()
     priv imports: Vec<Imports> = []
-    priv packages: Set<Name> = Set.new()
+    priv packages: Map<Name, Position> = Map.new()
     priv names: Names = Names {}
     priv classes: Map<Name, ClassSymbol> = Map.new()
 }

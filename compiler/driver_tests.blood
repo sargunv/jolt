@@ -64,6 +64,14 @@ priv fn check_diagnostics(files: [str], valid: bool) needs { std.sys.Fs, std.sys
     assert result.diagnostics.draw(sources, result.lines) == expected.stderr
 }
 
+test "package descriptors use the package import scope and emit only annotated packages" {
+    provide { std.sys.Host } {
+        let dir = "tests/compiler/packages"
+        check_diagnostics(["$dir/api/package-info.java", "$dir/empty/package-info.java"], true)?
+        check_diagnostics(["$dir/errors/package-info.java"], false)?
+    }
+}
+
 test "compact sources import java.base and the transitive exports of explicit module imports" {
     provide { std.sys.Host } {
         check_diagnostics(["tests/compiler/compact/Launch.java"], true)?

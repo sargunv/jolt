@@ -190,6 +190,8 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
     let type_params = parser.type_parameters(mut ctx, item)
     let p = Parser { tree: t, file: parser.file, enclosing: .Some((binary, package, source)) }
     let decl = ClassDecl { start: parser.position(item), pos, simple, binary, package, flags, source, type_params, annotations }
+    decl.target |= ON_TYPE_USE
+    if annotation { decl.target |= ON_ANNOTATION }
     if t.kind(item) is .ClassDeclaration | .InterfaceDeclaration { p.sealing(mut ctx, mut decl, item) }
     if annotation {
         let base = ctx.symbols.names.intern("java/lang/annotation/Annotation")
@@ -345,7 +347,28 @@ priv fn parse_unit(mut ctx: Context, file: u32, source: Source) {
             .PackageDeclaration => {
                 if compact {
                     ctx.log.error(p.position(item), "implicit.class.should.not.have.package.declaration", "compact source file should not have a package declaration")
-                } else { package = p.qualified_name(tree.child(item, .Name), mut ctx.symbols.names) }
+                } else {
+                    let node = tree.child(item, .Name)
+                    package = p.qualified_name(node, mut ctx.symbols.names)
+                    let at = p.position(tree.child(item, .PackageKeyword))
+                    let annotations = p.annotations(mut ctx, item)
+                    let info = filename == "package-info.java"
+                    ctx.symbols.imports[file.to_u64()].package = .Some(PackageDecl {
+                        name: package, pos: at, name_pos: p.name_position(node), info, annotated: annotations != 0
+                    })
+                    if annotations == 0 { continue }
+                    if !info {
+                        ctx.log.error(p.position(item), "pkg.annotations.sb.in.package-info.java", "package annotations should be in file package-info.java")
+                        continue
+                    }
+                    let simple = ctx.symbols.names.intern("package-info")
+                    let binary = qualified(mut ctx.symbols.names, package, simple)
+                    ctx.order.push(ctx.classes.len())
+                    ctx.classes.push(ClassDecl {
+                        start: p.position(item), pos: at, simple, binary, package, flags: SYNTHETIC | INTERFACE | ABSTRACT,
+                        source: name, annotations, target: ON_PACKAGE
+                    })
+                }
             }
             .ImportDeclaration => {
                 let node = tree.child(item, .Name)
@@ -1426,7 +1449,7 @@ priv fn Parser.witnesses(p: Parser, mut ctx: Context, id: ExprId, list: jolt.Ele
 
 priv fn Parser.annotations(p: Parser, mut ctx: Context, item: jolt.Element) -> u32 {
     let t = p.tree
-    let list: jolt.Field = if t.kind(item) is .EnumConstant | .ReceiverParameter { .Annotations } else { .Modifiers }
+    let list: jolt.Field = if t.kind(item) is .EnumConstant | .ReceiverParameter | .PackageDeclaration | .ModuleDeclaration { .Annotations } else { .Modifiers }
     let (a, b) = t.bounds(t.child(item, list))
     let ids: Vec<u32> = []
     for i in a..b {

@@ -151,9 +151,7 @@ priv fn check_class_bounds(mut symbols: Symbols, mut log: Diagnostics, decl: Cla
 // been attributed. A record component can contribute annotations to
 // its field, accessor and constructor parameter. Check it only once.
 priv fn check_declaration_targets(mut log: Diagnostics, symbols: Symbols, store: Annotations, decl: ClassDecl) {
-    let allowed = ON_TYPE | ON_TYPE_USE
-    if decl.flags & ANNOTATION != 0 { allowed |= ON_ANNOTATION }
-    check_targets(mut log, symbols, store, decl.annotations, allowed)
+    check_targets(mut log, symbols, store, decl.annotations, decl.target)
     for def in decl.definitions {
         match def {
             .Field(i) => {

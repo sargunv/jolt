@@ -51,6 +51,7 @@ priv struct MethodInfo {
 }
 
 priv struct ClassInfo {
+    priv target: u16 = ON_TYPE
     priv type_annotations: Vec<TypeAnnotation> = []
     priv permitted: Vec<Name> = []
     priv components: Option<u64> = .None
@@ -224,8 +225,8 @@ priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: N
     let at = w.attribute(mut names, "SourceFile")?
     w.constant(names, .Utf8(info.source))?
     w.finish(at)
-    count += w.deprecated(mut names, annotations, info.annotations)?
-    count += w.annotations(mut names, annotations, info.annotations, ON_TYPE | ON_ANNOTATION | ON_TYPE_USE)?
+    if info.target & ON_TYPE != 0 { count += w.deprecated(mut names, annotations, info.annotations)? }
+    count += w.annotations(mut names, annotations, info.annotations, info.target)?
     count += w.type_annotations(mut names, annotations, info.type_annotations)?
     let bootstrap = !w.pool.bootstraps.is_empty()
     if nests.inner.lookup(info.name) is .Some(inner) && inner.local {

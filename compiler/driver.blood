@@ -52,7 +52,6 @@ priv struct Context {
 priv fn enter(mut ctx: Context) {
     for i in ctx.order {
         let decl = ctx.classes[i]
-        let _ = ctx.symbols.packages.insert(decl.package)
         if decl.flags & PUBLIC != 0 && !ctx.symbols.nests.inner.contains(decl.binary) {
             let simple = ctx.symbols.names.text(decl.simple)
             if ctx.symbols.names.text(decl.source) != "$simple.java" {
@@ -105,7 +104,9 @@ pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation 
         ctx.trees.lines.push(Lines.of(sources[i].text))
         parse_unit(mut ctx, i.to_u32(), sources[i])
     }
+    if ctx.log.errors == 0 { enter_packages(mut ctx, mut path)? }
     if ctx.log.errors == 0 { enter(mut ctx) }
+    if ctx.log.errors == 0 { check_packages(mut ctx) }
     let files: Vec<ClassFile> = []
     if ctx.log.errors == 0 && !ctx.classes.is_empty() {
         let object = ctx.symbols.names.intern("java/lang/Object")

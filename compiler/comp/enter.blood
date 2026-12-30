@@ -251,6 +251,7 @@ priv fn check_receiver(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
 
 priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut decl: ClassDecl)
     needs { std.sys.Fs } fails { classpath.Error } {
+    if decl.target & ON_TYPE == 0 { return }
     let fields: Vec<FieldSymbol> = []
     let methods: Vec<MethodSymbol> = []
     let interface = decl.flags & INTERFACE != 0
