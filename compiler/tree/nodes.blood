@@ -369,6 +369,10 @@ priv struct CaptureUse {
 }
 
 priv struct Trees {
+    // The root TreeMaker is shared by null checks and initializer
+    // lowering within a top-level declaration. Its position supplies
+    // the end of a generated constructor with no closing brace.
+    priv maker_pos: Position = Position { file: 0, offset: 0 }
     priv records: Vec<RecordPattern> = []
     priv deconstructors: Map<ExprId, Option<u32>> = Map.new()
     priv field_accesses: Map<ExprId, AccessSite> = Map.new()
@@ -406,6 +410,12 @@ priv fn add_expr(mut trees: Trees, expr: Expr) -> ExprId {
 }
 
 priv fn expression(trees: Trees, id: ExprId) -> Expr { trees.expressions[id.index.to_u64()] }
+
+priv fn null_checked(mut trees: Trees, id: ExprId) -> ExprId {
+    let operand = expression(trees, id)
+    trees.maker_pos = operand.pos
+    add_expr(mut trees, Expr { pos: operand.pos, ty: operand.ty, kind: .RequireNonNull(id) })
+}
 
 priv fn arguments(trees: Trees, args: Arguments) -> [ExprId] from { trees } {
     trees.arguments.view_of()[args.start.to_u64()..args.end.to_u64()]

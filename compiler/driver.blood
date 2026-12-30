@@ -201,6 +201,7 @@ priv fn analyze(mut ctx: Context, mut path: classpath.ClassPath, nest: Nest, mut
     ctx.trees.missing_returns.clear()
     ctx.trees.interface_assertion = .None
     ctx.trees.enum_switches.clear()
+    ctx.trees.maker_pos = Position { file: ctx.classes[root].pos.file, offset: 0 }
     ctx.symbols.nests.access_number = 0
     attribute(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, ctx.classes, root)?
     // Exception analysis runs after definite assignment. Keep

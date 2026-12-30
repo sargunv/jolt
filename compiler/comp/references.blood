@@ -251,7 +251,7 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         }
         // Gen.genExpr loads a constant string directly at both the
         // capture site and the deserialization site.
-        if !nonnull && !(expression(trees, value).kind is .Literal(.String(_)) | .Literal(.StringUnits(_))) { value = add_expr(mut trees, Expr { pos, kind: .RequireNonNull(value), ty }) }
+        if !nonnull && !(expression(trees, value).kind is .Literal(.String(_)) | .Literal(.StringUnits(_))) { value = null_checked(mut trees, value) }
         arg = .Some(value)
     }
     if adapter {

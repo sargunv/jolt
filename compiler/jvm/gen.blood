@@ -227,6 +227,7 @@ priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
         .RequireNonNull(operand) => {
             emit_expr(mut code, mut pool, mut names, trees, operand)?
             emit(mut code, 0x59, 0, expr.ty)?
+            mark_line(mut code, line_number(trees, expr.pos))
             require_non_null(mut code, mut pool, mut names, expr.ty)?
             drop_value(mut code, expr.ty)?
         }
@@ -255,6 +256,7 @@ priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
             emit_expr(mut code, mut pool, mut names, trees, receiver)?
             let ty = expression(trees, receiver).ty
             if !is_static {
+                mark_line(mut code, line_number(trees, expression(trees, receiver).pos))
                 require_non_null(mut code, mut pool, mut names, ty)?
             }
             drop_value(mut code, ty)?
@@ -335,7 +337,12 @@ priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
             }
             let consumed = 1 + emit_arguments(mut code, mut pool, mut names, trees, args)?
             let index = pool.put(names, .Method(method.owner, method.name, method.descriptor))?
-            if expr.ty == VOID { method_pattern_handler(mut code, mut pool, mut names, false)? }
+            if expr.ty == VOID {
+                // Explicit this(...) and super(...) are invocations. The
+                // arguments may have advanced the line since the call began.
+                mark_line(mut code, line_number(trees, expr.pos))
+                method_pattern_handler(mut code, mut pool, mut names, false)?
+            }
             emit(mut code, 0xb7, consumed, VOID)?
             code.instructions.push_u16_be(index)
             if expr.ty == VOID {

@@ -155,7 +155,7 @@ priv fn attr_anonymous(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     for ty in params {
         let arg = add_expr(mut trees, Expr { pos, kind: .Local(slot), ty })
         if qualified && trees.arguments.len() == start.to_u64() {
-            arg = add_expr(mut trees, Expr { pos, kind: .RequireNonNull(arg), ty })
+            arg = null_checked(mut trees, arg)
         }
         trees.arguments.push(arg)
         slot += slots(ty)

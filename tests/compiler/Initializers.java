@@ -17,3 +17,25 @@ class WithParameters {
     value = value + inc;
   }
 }
+
+class CallLines extends WithParameters {
+  final int code = 7;
+
+  CallLines(int n) {
+    super(1,
+        Math.abs(n));
+  }
+
+  int read(CallLines other) {
+    return
+        other.code;
+  }
+
+  static Object nested = new Object() {
+    { System.out.println("created"); }
+    java.util.function.Supplier<String> text(Object value) {
+      return
+          value::toString;
+    }
+  };
+}

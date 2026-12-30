@@ -33,7 +33,6 @@ priv fn lower_initializers(mut symbols: Symbols, mut trees: Trees, mut decl: Cla
     if decl.components is .Some(n) { lower_record(mut trees, mut decl, symbols.classes.values_view()[index], n) }
     let instance: Vec<Statement> = []
     let shared: Vec<Statement> = []
-    let last_assignment = Position { file: decl.pos.file, offset: 0 }
     for def in decl.definitions {
         let (is_static, stmt) = match def {
             .Initializer(is_static, block) => (is_static, Statement { pos: opening(block), kind: .Block(block) })
@@ -44,7 +43,7 @@ priv fn lower_initializers(mut symbols: Symbols, mut trees: Trees, mut decl: Cla
                 if is_static && field.constant.is_some() { continue }
                 let member = Member { owner: decl.binary, name: field.name, descriptor: field.descriptor, flags: field.flags }
                 let pos = if is_static && field.flags & ENUM == 0 { decl.fields[i].variable.pos } else { decl.fields[i].start }
-                last_assignment = pos
+                trees.maker_pos = pos
                 let left = add_expr(mut trees, Expr { pos, kind: .Field(.None, member), ty: field.ty })
                 let id = add_expr(mut trees, Expr { pos, kind: .Assign(.Assign, left, right), ty: field.ty })
                 (is_static, Statement { pos, kind: .Exec(id) })
@@ -69,13 +68,12 @@ priv fn lower_initializers(mut symbols: Symbols, mut trees: Trees, mut decl: Cla
                     items.push(Statement { pos: opening(block), kind: .Initializer(block) })
                 }
             }
-            // A synthesized constructor has no closing brace. javac uses
-            // the position of the last field assignment built for the class.
-            let end = if method.pos == decl.pos { last_assignment } else { body.end }
+            let end = if method.pos == decl.pos { trees.maker_pos } else { body.end }
             decl.methods[i].body = .Some(finish_block(mut trees, move items, opening(body), end))
         }
     }
     if !shared.is_empty() {
+        trees.maker_pos = shared[0].pos
         let last = shared[shared.len() - 1]
         let end = if last.kind is .Block(block) { block.end } else { last.pos }
         let body = finish_block(mut trees, move shared, decl.pos, end)

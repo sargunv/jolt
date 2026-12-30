@@ -185,7 +185,7 @@ priv fn lower_enclosing(mut symbols: Symbols, mut trees: Trees, mut decl: ClassD
                 let .Some(name) = outer else { items.push(stmt); continue }
                 let ty = Type { base: .Class(name) }
                 let arg = add_expr(mut trees, Expr { pos, kind: .Local(1), ty })
-                let checked = add_expr(mut trees, Expr { pos, kind: .RequireNonNull(arg), ty })
+                let checked = null_checked(mut trees, arg)
                 let init = if symbols.nests.outer_fields.lookup(decl.binary) is .Some(field) {
                     let lhs = add_expr(mut trees, Expr { pos, kind: .Field(.None, field), ty })
                     add_expr(mut trees, Expr { pos, kind: .Assign(.Assign, lhs, checked), ty })
