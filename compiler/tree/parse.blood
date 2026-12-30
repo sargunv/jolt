@@ -1348,8 +1348,7 @@ priv fn Parser.method(parser: Parser, mut ctx: Context, item: jolt.Element) -> M
     }
     let body = t.child(item, .Body)
     if constructor {
-        let pos = if t.kind(item) == .CompactConstructorDeclaration { p.position(body) } else { method.pos }
-        method.body = .Some(p.constructor_body(mut ctx, body, pos))
+        method.body = .Some(p.constructor_body(mut ctx, body, method.pos))
     }
     else if t.kind(body) == .Block { method.body = .Some(p.block(mut ctx, body)) }
     let (a, b) = t.bounds(t.child(t.child(item, .Throws), .Exceptions))
@@ -1507,12 +1506,14 @@ priv fn implicit_super(mut trees: Trees, pos: Position) -> Statement {
 
 // An implicit constructor and an implicit super() use the same trees as
 // their source counterparts. In Java 25 the invocation may follow a prologue.
-priv fn Parser.constructor_body(p: Parser, mut ctx: Context, item: jolt.Element, pos: Position) -> Block {
+priv fn Parser.constructor_body(p: Parser, mut ctx: Context, item: jolt.Element, declaration: Position) -> Block {
     let local_types = ctx.symbols.nests.shadowed.len()
     defer leave_types(mut ctx.symbols.nests, local_types)
     let t = p.tree
     let items: Vec<Statement> = []
     let (start, end) = t.bounds(t.child(item, .Entries))
+    // Attr.visitMethodDef places the implicit super() at the opening brace.
+    let pos = if item == .Empty { declaration } else { p.position(item) }
     if !p.has_entry(start, end, .ConstructorInvocation) {
         items.push(implicit_super(mut ctx.trees, pos))
     }
@@ -1534,7 +1535,7 @@ priv fn Parser.constructor_body(p: Parser, mut ctx: Context, item: jolt.Element,
         } else { p.statement(mut ctx, mut items, t.child(entry, .Item)) }
     }
     let close = if item == .Empty { pos } else { p.position(t.child(item, .CloseBrace)) }
-    finish_block(mut ctx.trees, move items, if item == .Empty { pos } else { p.position(item) }, close)
+    finish_block(mut ctx.trees, move items, pos, close)
 }
 
 priv fn Parser.case_label(p: Parser, mut ctx: Context, mut arm: Case, label: jolt.Element) {

@@ -20,7 +20,8 @@ class WithParameters {
     value = start;
   }
 
-  WithParameters(long n, int inc) {
+  WithParameters(long n,
+      int inc) {
     value = value + inc;
   }
 }
