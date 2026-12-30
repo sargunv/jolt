@@ -11,5 +11,6 @@ test "diagnostic columns count UTF-16 units, expand tabs and treat CRLF as one b
     let pos = Position { file: 0, offset }
     log.error(pos, "expected", "';' expected", "';'")
     log.error(pos, "illegal.start.of.expr", "illegal start of expression")
-    assert log.draw([source], [lines]) == "Example.java:3:12: compiler.err.expected: ';'\n1 error\n"
+    let newline = if std.path.host_flavor() == .Windows { "\r\n" } else { "\n" }
+    assert log.draw([source], [lines]) == "Example.java:3:12: compiler.err.expected: ';'${newline}1 error$newline"
 }

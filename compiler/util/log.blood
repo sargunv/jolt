@@ -134,6 +134,12 @@ priv fn primitive_pattern(mut log: Diagnostics, pos: Position) {
         "(compiler.misc.feature.primitive.patterns)")
 }
 
+// Log.printRawLines uses PrintWriter.println on the host platform.
+priv fn end_line(mut out: str) {
+    if std.path.host_flavor() == .Windows { out.push("\r") }
+    out.push("\n")
+}
+
 priv fn draw_message(mut out: str, d: Diagnostic, sources: [Source], lines: [Lines]) {
     if d.position is .Some(pos) {
         let file = pos.file.to_u64()
@@ -146,19 +152,21 @@ priv fn draw_message(mut out: str, d: Diagnostic, sources: [Source], lines: [Lin
     }
     out.push(d.key)
     if !d.arguments.is_empty() { out.push(": ${d.arguments}") }
-    out.push("\n")
+    end_line(mut out)
 }
 
 priv fn draw_count(mut out: str, kind: str, total: u64) {
     if total == 0 { return }
     let shown = std.num.min(total, MAX_DIAGNOSTICS)
     let suffix = if shown == 1 { "" } else { "s" }
-    out.push("$shown $kind$suffix\n")
+    out.push("$shown $kind$suffix")
+    end_line(mut out)
 }
 
 priv fn draw_limit(mut out: str, kind: str, total: u64, option: str) {
     if total > MAX_DIAGNOSTICS {
-        out.push("only showing the first $MAX_DIAGNOSTICS ${kind}s, of $total total; use $option if you would like to see more\n")
+        out.push("only showing the first $MAX_DIAGNOSTICS ${kind}s, of $total total; use $option if you would like to see more")
+        end_line(mut out)
     }
 }
 
