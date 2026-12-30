@@ -71,6 +71,7 @@ priv fn lambda_env(enclosing: Env, result: Type) -> Env {
         is_static: enclosing.is_static
         method: enclosing.method
         initializing: enclosing.initializing
+        pending_var: enclosing.pending_var
         early: enclosing.early
         outer_parameter: enclosing.constructor || enclosing.outer_parameter
         lambda: true
@@ -243,15 +244,17 @@ priv fn finish_lambda(mut symbols: Symbols, mut trees: Trees, mut log: Diagnosti
     }
     let args = Arguments { start, end: trees.arguments.len().to_u32() }
     for param in params { types.push(param.ty) }
+    if sam.serializable {
+        name = serialized_name(mut symbols, enclosing, class_index, name, sam.id, free_vars, types, trees, args, instance)
+    }
     let descriptor = method_descriptor(mut symbols.names, types, result)
     let factory = method_descriptor(mut symbols.names, captured, target)
     let flags = PRIVATE | SYNTHETIC | if instance { 0 } else { STATIC }
     let interface = symbols.classes.values_view()[class_index].flags & INTERFACE != 0
-    let implementation = Constant.Handle(owner, name, descriptor, if !instance { 6 } else if interface { 9 } else { 5 }, interface)
+    let implementation = Implementation { owner, name, descriptor, kind: if !instance { 6 } else if interface { 9 } else { 5 }, interface }
     let bound_adapter = free_vars.keys_view().any({ source => source is .Receiver(_) })
-    let closure = make_closure(symbols, sam, factory, instantiated, implementation, bound_adapter)
-    let ordinal = trees.closures.len().to_u32()
-    trees.closures.push(move closure)
+    let closure = make_closure(symbols, sam, factory, instantiated, implementation)
+    let ordinal = register_closure(mut symbols, mut trees, owner, target, args, move closure)
     let declaration = MethodDecl { pos, flags, name, result, params: move params, body: .Some(body) }
     let symbol = MethodSymbol {
         exceptions: move exceptions
@@ -266,7 +269,18 @@ priv fn finish_lambda(mut symbols: Symbols, mut trees: Trees, mut log: Diagnosti
 
     let classes = symbols.classes.values_view_mut()
     classes[class_index].lambdas.push(LambdaMethod { closure: ordinal, end, declaration: move declaration, symbol: move symbol })
-    Expr { pos, ty: target, kind: .Closure(ordinal, args) }
+    let call = Expr { pos, ty: target, kind: .Closure(ordinal, args) }
+    if !bound_adapter { return call }
+    // A bound reference evaluates and null-checks the receiver once
+    // when created. Deserialization already has the captured value.
+    let receiver = arguments(trees, args)[0]
+    let ty = expression(trees, receiver).ty
+    let temp = add_expr(mut trees, Expr { pos, ty, kind: .Temp(0) })
+    let offset = trees.arguments.len().to_u32()
+    trees.arguments.push(temp)
+    call.kind = .Closure(ordinal, Arguments { start: offset, end: offset + 1 })
+    let value = add_expr(mut trees, call)
+    Expr { pos, ty: target, kind: .Let(args, .None, value) }
 }
 
 // Number lambdas by first appearance under their source method name.
@@ -274,23 +288,27 @@ priv fn finish_lambda(mut symbols: Symbols, mut trees: Trees, mut log: Diagnosti
 // prepending each completed lambda, so outer bodies precede nested ones.
 priv fn lower_lambdas(mut symbols: Symbols, mut trees: Trees, mut decl: ClassDecl) {
     let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
-    if symbols.classes.values_view()[index].lambdas.is_empty() { return }
+    if symbols.classes.values_view()[index].lambdas.is_empty() && symbols.classes.values_view()[index].serialized.is_empty() { return }
     let classes = symbols.classes.values_view_mut()
     let pending = std.mem.replace(mut classes[index].lambdas, [])
+    let serialized = std.mem.take(mut classes[index].serialized)
     let numbers: Map<Name, u64> = Map.new()
     pending.sort_by_key { method => method.declaration.pos.offset }
     for i in 0..pending.len() {
         let base = pending[i].symbol.name
-        let number = numbers.lookup(base) ?? 0
+        let first = if trees.closures[pending[i].closure.to_u64()].serializable { 1u64 } else { 0u64 }
+        let number = numbers.lookup(base) ?? first
         numbers.insert(base, number + 1)
         let text = "lambda\u{24}${symbols.names.text(base)}\u{24}$number"
         let name = symbols.names.intern(text)
         pending[i].declaration.name = name
         pending[i].symbol.name = name
         let j = pending[i].closure.to_u64()
-        if trees.closures[j].implementation is .Handle(owner, _, desc, kind, interface) {
-            trees.closures[j].implementation = .Handle(owner, name, desc, kind, interface)
-        }
+        trees.closures[j].implementation.name = name
+    }
+    if !serialized.is_empty() {
+        let method = make_deserializer(mut symbols.names, mut trees, mut decl, serialized)
+        classes[index].methods.push(move method)
     }
     pending.sort_by_key { method => (method.end, method.closure) }
     while (try pending.pop()).ok() is .Some(method) {

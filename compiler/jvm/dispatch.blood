@@ -61,9 +61,19 @@ priv fn string_hash(names: Names, value: Constant, mut units: Vec<u16>) -> i32 f
         }
         _ => fail .Code
     }
+    hash_units(units).cast_signed()
+}
+
+priv fn java_hash(text: str) -> u32 {
+    let units: Vec<u16> = []
+    std.utf16.utf8_to_utf16_into(text, mut units)
+    hash_units(units)
+}
+
+priv fn hash_units(units: [u16]) -> u32 {
     let hash = 0u32
     for unit in units { hash = hash.wrapping_mul(31).wrapping_add(unit.to_u32()) }
-    hash.cast_signed()
+    hash
 }
 
 // The first switch narrows the search by hash. Equality guards against

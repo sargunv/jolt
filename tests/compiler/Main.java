@@ -26,6 +26,7 @@ public class Main {
     System.out.println(Updates.compute());
     Updates.boxedUpdates();
     Functions.check();
+    Persisted.check(40);
     System.out.println(Refs.compute("method"));
     System.out.println(new Adapter().test());
     System.out.println(Compound.read(true) + Compound.read(false));

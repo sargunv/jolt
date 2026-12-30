@@ -68,6 +68,7 @@ priv struct LambdaMethod {
 }
 
 priv struct ClassSymbol {
+    priv serialized: Vec<SerializedSite> = []
     priv source_file: Option<u32> = .None
     priv proprietary: bool = false
     priv deprecation: Deprecation = .None

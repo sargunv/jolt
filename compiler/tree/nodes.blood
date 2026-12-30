@@ -296,16 +296,27 @@ priv struct Lambda {
 @derive(Copy)
 priv enum LambdaBody { Block(Block), Expression(ExprId, Position) }
 
+// An interface lookup of an inherited Object method uses a distinct
+// bootstrap handle. Serialization exposes the underlying declaration.
+@derive(Copy)
+priv struct Implementation {
+    priv owner: Name
+    priv name: Name
+    priv descriptor: Name
+    priv kind: u8
+    priv interface: bool
+    priv lookup: Option<(Name, u32)> = .None
+}
+
 priv struct Closure {
     priv bridges: Vec<Name> = []
     priv markers: Vec<Name> = []
     priv serializable: bool = false
-    priv bound_adapter: bool = false
     priv name: Name
     priv descriptor: Name
     priv sam: Name
     priv instantiated: Name
-    priv implementation: Constant
+    priv implementation: Implementation
 }
 
 @derive(Copy)

@@ -233,7 +233,9 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
                 convert_reference(mut symbols, mut path, mut trees, receiver, ty)?
             }
         }
-        if !nonnull { value = add_expr(mut trees, Expr { pos, kind: .RequireNonNull(value), ty }) }
+        // Gen.genExpr loads a constant string directly at both the
+        // capture site and the deserialization site.
+        if !nonnull && !(expression(trees, value).kind is .Literal(.String(_)) | .Literal(.StringUnits(_))) { value = add_expr(mut trees, Expr { pos, kind: .RequireNonNull(value), ty }) }
         arg = .Some(value)
     }
     if adapter {
@@ -253,12 +255,13 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let method = owner.methods[chosen.index]
     let interface = owner.flags & INTERFACE != 0
     let kind: u8 = if constructor { 8 } else if method.flags & STATIC != 0 { 6 } else if interface { 9 } else { 5 }
-    let implementation = if symbols.names.text(owner.name) == "java/lang/Object" &&
+    let implementation = Implementation { owner: owner.name, name, descriptor: method.descriptor, kind, interface }
+    if symbols.names.text(owner.name) == "java/lang/Object" &&
         symbols.classes.get_view(chosen.site) is .Some(qualifier) && qualifier.flags & INTERFACE != 0 {
-        Constant.InterfaceLookup(chosen.site, name, method.descriptor, pos.offset, true)
-    } else { Constant.Handle(owner.name, name, method.descriptor, kind, interface) }
+        implementation.lookup = .Some((chosen.site, pos.offset))
+    }
     let instantiated = method_descriptor(mut symbols.names, function_type.params, required)
-    let ordinal = trees.closures.len().to_u32()
-    trees.closures.push(make_closure(symbols, sam, descriptor, instantiated, implementation))
+    let closure = make_closure(symbols, sam, descriptor, instantiated, implementation)
+    let ordinal = register_closure(mut symbols, mut trees, env.owner, sam.primary, args, move closure)
     Expr { pos, ty: sam.primary, kind: .Closure(ordinal, args) }
 }

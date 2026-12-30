@@ -54,7 +54,11 @@ priv fn emit_closure(mut code: Code, mut pool: Pool, mut names: Names, closure: 
     let factory = names.intern("java/lang/invoke/LambdaMetafactory")
     let name = names.intern("metafactory")
     let signature = names.intern("(Ljava/lang/invoke/MethodHandles\u{24}Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;")
-    let args: Vec<Constant> = [.MethodType(closure.sam), closure.implementation, .MethodType(closure.instantiated)]
+    let impl = closure.implementation
+    let handle: Constant = if impl.lookup is .Some((owner, pos)) {
+        .InterfaceLookup(owner, impl.name, impl.descriptor, pos, true)
+    } else { .Handle(impl.owner, impl.name, impl.descriptor, impl.kind, impl.interface) }
+    let args: Vec<Constant> = [.MethodType(closure.sam), handle, .MethodType(closure.instantiated)]
     if closure.serializable || !closure.markers.is_empty() || !closure.bridges.is_empty() {
         name = names.intern("altMetafactory")
         signature = names.intern("(Ljava/lang/invoke/MethodHandles\u{24}Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;")

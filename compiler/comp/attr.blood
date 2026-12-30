@@ -67,6 +67,7 @@ priv struct Env {
     priv owner: Name
     priv package: Name
     priv locals: Map<Name, Local> = Map.new()
+    priv pending_var: Option<Name> = .None
     priv initializing: Option<u32> = .None
     priv early: bool = false
     priv outer_parameter: bool = false
@@ -784,7 +785,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                         initializers.push((field.flags & STATIC != 0, move thrown))
                     }
                 } else {
-                    let env = Env { declarations, owner: decl.binary, package: decl.package, initializing: .Some(field.offset), result: field.ty, is_static: field.flags & STATIC != 0 }
+                    let env = Env { declarations, owner: decl.binary, package: decl.package, initializing: .Some(field.offset), pending_var: .Some(field.name), result: field.ty, is_static: field.flags & STATIC != 0 }
                     attr_init(mut symbols, mut path, mut trees, mut log, mut env, id, field.ty)?
                     if !env.thrown.is_empty() { initializers.push((env.is_static, move env.thrown)) }
                 }
@@ -916,6 +917,8 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 env.locals.insert(v.name, local)
                 let lint = log.suppressed
                 log.suppressed |= suppressions(symbols.names, trees.annotations, v.annotations)
+                let pending = env.pending_var
+                env.pending_var = .Some(v.name)
                 if v.inferred {
                     ty = infer_local(mut symbols, mut path, mut trees, mut log, mut env, var)?
                     local.inferring = false
@@ -923,6 +926,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 } else if var.init is .Some(init) {
                     attr_init(mut symbols, mut path, mut trees, mut log, mut env, init, ty)?
                 }
+                env.pending_var = pending
                 log.suppressed = lint
                 if local.readonly && constant_type(symbols.names, ty) && var.init is .Some(init) &&
                     expression(trees, init).kind is .Literal(value) {

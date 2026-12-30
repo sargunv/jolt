@@ -78,3 +78,28 @@ class Functions {
         assert source.get().equals(read.get());
     }
 }
+
+class Persisted {
+    interface Op extends java.io.Serializable, IntUnaryOperator {}
+    static int twice(int n) { return n * 2; }
+
+    static void check(int offset) {
+        Op plus = n -> offset + n;
+        Op times = Persisted::twice;
+        try {
+            var buffer = new java.io.ByteArrayOutputStream();
+            try (var out = new java.io.ObjectOutputStream(buffer)) {
+                out.writeObject(plus);
+                out.writeObject(times);
+            }
+            try (var in = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(buffer.toByteArray()))) {
+                Op first = (Op) in.readObject();
+                Op second = (Op) in.readObject();
+                assert first.applyAsInt(2) == offset + 2;
+                assert second.applyAsInt(21) == 42;
+            }
+        } catch (java.io.IOException | ClassNotFoundException failure) {
+            throw new AssertionError(failure);
+        }
+    }
+}

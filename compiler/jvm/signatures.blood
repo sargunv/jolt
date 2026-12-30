@@ -136,3 +136,28 @@ priv fn class_signature(symbols: Symbols, class: ClassSymbol) -> str {
     for ty in class.bases { type_signature(mut text, symbols.names, symbols.types, ty) }
     text
 }
+
+// PoolWriter.putSignature also enters classes mentioned solely in
+// a type argument, where the erased descriptor cannot name them.
+priv fn signature_classes(mut entries: Vec<Name>, types: Types, ty: Type) {
+    if ty.form != 0 {
+        match generic(types, ty) {
+            .Applied(outer, args) => {
+                if outer != ERROR { signature_classes(mut entries, types, outer) }
+                if ty.base is .Class(name) { entries.push(name) }
+                for arg in args { signature_classes(mut entries, types, arg) }
+                return
+            }
+            .Wildcard(_, bound) => { signature_classes(mut entries, types, bound); return }
+            .Capture(_, wildcard, _) => { signature_classes(mut entries, types, wildcard); return }
+            .Intersection(_) | .Variable(_) => {}
+        }
+    }
+    if ty.base is .Class(name) { entries.push(name) }
+}
+
+priv fn signature_bounds(mut entries: Vec<Name>, types: Types, params: Parameters) {
+    for i in params.start..params.end {
+        for bound in types.variables[i.to_u64()].bounds { signature_classes(mut entries, types, bound) }
+    }
+}

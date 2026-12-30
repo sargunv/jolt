@@ -238,10 +238,10 @@ priv fn check_function(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
 
 // LambdaToMethod.makeMetafactoryIndyCall. The runtime needs one entry
 // point per distinct erased descriptor, in member-closure order.
-priv fn make_closure(symbols: Symbols, function: FunctionDescriptor, descriptor: Name, instantiated: Name, implementation: Constant, bound_adapter: bool = false) -> Closure {
+priv fn make_closure(symbols: Symbols, function: FunctionDescriptor, descriptor: Name, instantiated: Name, implementation: Implementation) -> Closure {
     let classes = symbols.classes.values_view()
     let method = method_at(classes, function.id)
-    let closure = Closure { name: method.name, descriptor, instantiated, sam: method.descriptor, implementation, bound_adapter, serializable: function.serializable }
+    let closure = Closure { name: method.name, descriptor, instantiated, sam: method.descriptor, implementation, serializable: function.serializable }
     for id in function.contracts {
         let bridge = method_at(classes, id).descriptor
         if bridge != method.descriptor && !closure.bridges.contains(bridge) { closure.bridges.push(bridge) }
