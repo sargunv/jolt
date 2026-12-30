@@ -341,11 +341,21 @@ priv fn is_string(names: Names, ty: Type) -> bool {
     ty.rank == 0 && ty.base is .Class(name) && names.text(name) == "java/lang/String"
 }
 
+priv fn java_float(bits: u32) -> str {
+    let value = std.f32.from_bits(bits)
+    java_decimal("$value", value.to_f64(), bits & 0x7f800000 == 0)
+}
+
+priv fn java_double(bits: u64) -> str {
+    let value = std.f64.from_bits(bits)
+    java_decimal("$value", value, bits & 0x7ff0000000000000 == 0)
+}
+
 // JLS 5.1.11. Blood supplies the shortest round-tripping decimal at
 // the operand's own precision. Java uses a different exponent window,
 // always prints a fraction and chooses at least two significant digits
 // when more than one short decimal represents a tiny subnormal.
-priv fn java_decimal(text: str, value: f64) -> str {
+priv fn java_decimal(text: str, value: f64, subnormal: bool) -> str {
     if value.is_nan() { return "NaN" }
     let negative = text.starts_with("-")
     let out = if negative { "-" } else { "" }
@@ -369,7 +379,7 @@ priv fn java_decimal(text: str, value: f64) -> str {
     let size = digits.len()
     while size > 1 && digits.byte(size - 1) == '0' { size -= 1 }
     if exponent < -3 || exponent >= 7 {
-        if size == 1 && exponent < -37 {
+        if size == 1 && subnormal {
             // A one-digit subnormal can round across a power of ten.
             // Rescale from the exact binary value before rounding to
             // two digits. At most 325 steps for the smallest double.
@@ -412,14 +422,8 @@ priv fn append_constant(mut units: Vec<u16>, names: Names, expr: Expr) -> bool {
         .Literal(.StringUnits(i)) => {
             for unit in names.isolated.keys_view()[i.to_u64()] { units.push(unit) }
         }
-        .Literal(.Float(bits)) => {
-            let value = std.f32.from_bits(bits)
-            std.utf16.utf8_to_utf16_into(java_decimal("$value", value.to_f64()), mut units)
-        }
-        .Literal(.Double(bits)) => {
-            let value = std.f64.from_bits(bits)
-            std.utf16.utf8_to_utf16_into(java_decimal("$value", value), mut units)
-        }
+        .Literal(.Float(bits)) => std.utf16.utf8_to_utf16_into(java_float(bits), mut units)
+        .Literal(.Double(bits)) => std.utf16.utf8_to_utf16_into(java_double(bits), mut units)
         .Literal(.Integer(n)) if expr.ty.base == .Char => units.push(n.to_u16())
         .Literal(.Integer(n)) if expr.ty == BOOLEAN => std.utf16.utf8_to_utf16_into(if n == 0 { "false" } else { "true" }, mut units)
         .Literal(.Integer(n)) => std.utf16.utf8_to_utf16_into("${n.cast_signed()}", mut units)
