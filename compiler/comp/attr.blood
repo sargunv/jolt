@@ -78,6 +78,7 @@ priv struct Env {
     priv package: Name
     priv locals: Map<Name, Local> = Map.new()
     priv pending_var: Option<Name> = .None
+    priv invalid_initializer: bool = false
     priv initializing: Option<u32> = .None
     priv early: bool = false
     priv outer_parameter: bool = false
@@ -165,6 +166,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         return ERROR
     }
+    if env.invalid_initializer && expected == ERROR && expr.kind is .Lambda(_) | .MethodReference(_, _) { return ERROR }
     if !trees.annotations.code.is_empty() && expr.kind is .Cast(_, _, _) | .InstanceOf(_, _) | .Array(_, _, _) | .Constructor(_, _) | .Call(_, _, _, _) {
         let at = if expr.kind is .Call(_, _, _, open) { Position { file: expr.pos.file, offset: open } } else { expr.pos }
         check_code_annotations(mut symbols, mut path, mut trees, mut log, mut env, at)?
@@ -1520,9 +1522,21 @@ priv fn infer_local(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         inference_error(mut log, symbols.names, v.pos, v.name, "missing.init")
         return ERROR
     }
-    let expr = expression(trees, init)
-    if expr.kind is .Array(.Elements, _, _) && expr.ty.rank == 0 {
-        inference_error(mut log, symbols.names, v.pos, v.name, "array.missing.target")
+    if var.missing_target is .Some(target) {
+        let reason = match target {
+            .Lambda => "lambda.missing.target"
+            .Reference => "mref.missing.target"
+            .Array => "array.missing.target"
+        }
+        inference_error(mut log, symbols.names, v.pos, v.name, reason)
+        // Continue checking independent expressions and declarations
+        // in the initializer without reporting the missing target twice.
+        if target != .Array {
+            let previous = env.invalid_initializer
+            env.invalid_initializer = true
+            let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, init)?
+            env.invalid_initializer = previous
+        }
         return ERROR
     }
     let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, init)?
@@ -1574,6 +1588,28 @@ priv fn field_access_error(mut log: Diagnostics, symbols: Symbols, field: FieldS
     }
 }
 
+// Attr.checkInit (JLS 8.3.3, 8.9.2). A simple assignment is not a
+// read. Qualification permits forward references except to static
+// enum fields that are not constant variables.
+priv fn check_field_init(mut log: Diagnostics, symbols: Symbols, env: Env, field: FieldSymbol,
+    expr: Expr, qualified: bool, store: bool) {
+    if env.initializing.is_none() && !env.constructor && !env.outer_parameter { return }
+    let is_static = field.flags & STATIC != 0
+    let enum_static = is_static && !(expr.kind is .Literal(_) | .QualifiedConstant(_, _, _)) &&
+        symbols.classes.get_view(field.owner) is .Some(owner) && owner.flags & ENUM != 0
+    if !store && (!qualified || enum_static) && is_static == env.is_static && field.owner == env.owner &&
+        env.initializing is .Some(here) {
+        if here == field.offset { log.error(expr.pos, "illegal.self.ref", "self-reference in initializer") }
+        else if expr.pos.offset < field.offset { log.error(expr.pos, "illegal.forward.ref", "illegal forward reference") }
+    }
+    // A lambda preserves its enclosing initialization context. An enum
+    // constant with a class body is a direct subclass of the enum.
+    if enum_static && !env.is_static && (env.owner == field.owner ||
+        symbols.classes.get_view(env.owner) is .Some(class) && class.parent == .Some(field.owner)) {
+        log.error(expr.pos, "illegal.enum.static.ref", "illegal reference to static field from enum initializer")
+    }
+}
+
 // The expression retains the declared storage type for writes. The
 // caller checks the assigned value against the type viewed at the site.
 priv fn attr_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
@@ -1601,7 +1637,7 @@ priv fn attr_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     // receiver. Its first bound need not provide the selected field.
     let binary = if compound_bounds(symbols.types, site).is_some() { field.owner } else { owner }
     expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, binary, field, receiver, writing)?
-    check_enum_reference(mut log, symbols, env, field, expr)
+    check_field_init(mut log, symbols, env, field, expr, receiver.is_some(), usage == .Store)
     expr.ty = field.ty
     if access is .Some(plan) && expr.kind is .Field(_, _) {
         if writing { trees.field_accesses.insert(id, plan) }

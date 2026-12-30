@@ -330,10 +330,6 @@ priv fn check_field_access(mut log: Diagnostics, names: Names, env: Env, field: 
         } else if field.initialized {
             log.error(pos, "cant.assign.initialized.before.ctor.called", "cannot assign initialized field $name before supertype constructor has been called", name.to_owned())
         }
-    } else if !write && is_static == env.is_static && env.initializing is .Some(here) && field.owner == env.owner {
-        let decl = field.offset
-        if here == decl { log.error(pos, "illegal.self.ref", "self-reference in initializer") }
-        else if here < decl { log.error(pos, "illegal.forward.ref", "illegal forward reference") }
     }
 }
 

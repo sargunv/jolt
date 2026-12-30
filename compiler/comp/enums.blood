@@ -185,14 +185,3 @@ priv fn enum_api(mut names: Names, mut trees: Trees, mut decl: ClassDecl, field:
     let result = add_expr(mut trees, Expr { pos, kind: .CheckCast(found, owner), ty })
     decl.methods[1].body = .Some(return_body(mut trees, pos, result))
 }
-
-// The constants are constructed before the enum's other static fields
-// have been initialized. JLS 8.9.2 excludes constant variables.
-priv fn check_enum_reference(mut log: Diagnostics, symbols: Symbols, env: Env, field: FieldSymbol, expr: Expr) {
-    if env.is_static || env.lambda || !(env.constructor || env.initializing.is_some()) ||
-        field.flags & STATIC == 0 || expr.kind is .Literal(_) { return }
-    let .Some(class) = symbols.classes.get_view(env.owner) else { return }
-    if class.flags & ENUM != 0 && (env.owner == field.owner || class.parent == .Some(field.owner)) {
-        log.error(expr.pos, "illegal.enum.static.ref", "illegal reference to static field from enum initializer")
-    }
-}

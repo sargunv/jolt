@@ -1136,6 +1136,7 @@ priv fn Parser.statement(p: Parser, mut ctx: Context, mut items: Vec<Statement>,
                 let id = t.child(param, .Name)
                 let inferred = t.kind(ty) == .Identifier
                 let base = if inferred { ERROR } else { p.declared_type(mut ctx, ty, p.position(id)) }
+                p.check_variable_type(mut ctx.log, ctx.symbols.names, ty, base, param)
                 let variable = Parameter {
                     annotations: p.annotations(mut ctx, param),
                     pos: p.position(id), type_offset: p.type_position(ty).offset,
@@ -1322,6 +1323,45 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
     method
 }
 
+// Attr.LocalInitScanner. A cast, invocation or explicit array
+// creation supplies its own target. Visit siblings right to left to
+// find the last expression needing a target, including switch blocks.
+// Nested declarations are bounded by the shared parser nesting limit.
+priv fn Parser.local_target(p: Parser, value: jolt.Element) -> Option<InitTarget> {
+    let .Node(root) = value else { return .None }
+    let pending: Vec<u32> = [root]
+    while (try pending.pop()).ok() is .Some(id) {
+        match p.tree.node(id).kind {
+            .LambdaExpression => return .Some(.Lambda)
+            .MethodReferenceExpression => return .Some(.Reference)
+            .ArrayInitializer => return .Some(.Array)
+            .CastExpression | .MethodInvocationExpression | .ObjectCreationExpression | .ArrayCreationExpression => continue
+            _ => {
+                for child in p.tree.children(id) {
+                    if child.child is .Node(index) { pending.push(index) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+// JavacParser.variableDeclaratorRest checks both dimensions on
+// the type and dimensions following the declarator name.
+priv fn Parser.check_variable_type(p: Parser, mut log: Diagnostics, names: Names, node: jolt.Element, ty: Type,
+    declarator: jolt.Element, local: bool = true) {
+    let name: view str = if p.tree.kind(node) == .Identifier { "var" }
+        else if ty.base is .Class(binary) && ty.form == 0 { names.text(binary) }
+        else { return }
+    if name == "var" && local {
+        if ty.rank != 0 || p.tree.child(declarator, .Dimensions) != .Empty {
+            log.error(p.position(node), "restricted.type.not.allowed.array", "var cannot be an array element type", "var")
+        }
+    } else if name is "var" | "yield" | "record" | "sealed" | "permits" {
+        log.error(p.type_position(node), "restricted.type.not.allowed.here", "$name is not allowed here", name.to_owned())
+    }
+}
+
 priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut vars: Vec<VarDecl>, implicit_static: bool = false) {
     let t = p.tree
     let flags = p.modifiers(mut ctx.log, item)
@@ -1336,6 +1376,9 @@ priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut va
         p.declared_type(mut ctx, type_node, pos)
     }
     if !inferred { type_locations(p, mut ctx, p.type_position(type_node), type_node) }
+    if start < end {
+        p.check_variable_type(mut ctx.log, ctx.symbols.names, type_node, ty, t.slots[start].child, t.kind(item) == .LocalVariableDeclaration)
+    }
     if inferred && end > start + 1 {
         ctx.log.error(p.position(type_node), "restricted.type.not.allowed.compound", "var is not allowed in a compound declaration", "var")
     }
@@ -1366,7 +1409,8 @@ priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut va
         }
         let value = t.child(t.child(var, .Initializer), .Value)
         let init: Option<ExprId> = if value == .Empty { .None } else { .Some(p.expr(mut ctx, value)) }
-        vars.push(VarDecl { start: p.position(item), variable, init })
+        let missing_target: Option<InitTarget> = if inferred { p.local_target(value) } else { .None }
+        vars.push(VarDecl { start: p.position(item), variable, init, missing_target })
     }
     ctx.static_boundary = boundary
 }
@@ -1619,7 +1663,9 @@ priv fn Parser.try_tree(p: Parser, mut ctx: Context, item: jolt.Element) -> u32 
             flags: if declared { FINAL } else { FINAL | SYNTHETIC }
             ty: if inferred { ERROR } else { p.ty(mut ctx, type_node) }
         }
-        tree.resources.push(VarDecl { resource: true, start: p.position(node), variable, init: .Some(id) })
+        if declared { p.check_variable_type(mut ctx.log, ctx.symbols.names, type_node, variable.ty, node) }
+        let missing_target: Option<InitTarget> = if declared && inferred { p.local_target(init) } else { .None }
+        tree.resources.push(VarDecl { resource: true, start: p.position(node), variable, init: .Some(id), missing_target })
     }
     let (a, b) = t.bounds(t.child(item, .Catches))
     for i in a..b {

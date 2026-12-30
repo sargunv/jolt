@@ -79,7 +79,7 @@ priv fn parse_local_variable_declaration_until(mut p: Parser, stops: TokenSet) {
 }
 
 priv fn parse_local_variable_type(mut p: Parser) {
-    if p.at_contextual("var") && p.nth(1) != .Dot {
+    if inferred_variable_type(p.lookahead()) {
         p.bump()
     } else {
         let _ = parse_type(mut p)

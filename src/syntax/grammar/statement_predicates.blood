@@ -1,5 +1,11 @@
 namespace jolt
 
+// In compiler mode retain illegal array dimensions on an inferred
+// local so the declaration can report the restricted element type.
+priv fn inferred_variable_type(a: Lookahead) -> bool {
+    a.at_contextual("var") && a.nth(1) != .Dot && !(a.parser.mode == .Compiler && a.nth(1) is .LBracket | .At)
+}
+
 priv fn starts_local_variable_declaration(p: Parser) -> bool {
     let lookahead = p.lookahead()
     lookahead.skip_variable_modifiers()
@@ -8,7 +14,7 @@ priv fn starts_local_variable_declaration(p: Parser) -> bool {
         return false
     }
 
-    if lookahead.at_contextual("var") && lookahead.nth(1) != .Dot {
+    if inferred_variable_type(lookahead) {
         return (lookahead.nth(1) is .Identifier | .UnderscoreKw) && !(lookahead.nth(2) is .LParen | .Dot)
     }
 

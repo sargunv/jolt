@@ -80,8 +80,12 @@ priv struct Parameter {
     priv inferred: bool = false
 }
 
+@derive(Copy, Eq)
+priv enum InitTarget { Lambda, Reference, Array }
+
 @derive(Copy)
 priv struct VarDecl {
+    priv missing_target: Option<InitTarget> = .None
     priv resource: bool = false
     priv start: Position
     priv variable: Parameter
