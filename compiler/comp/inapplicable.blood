@@ -74,21 +74,27 @@ priv fn assignment_reason(vars: str, detail: str, variable: bool) -> str {
     else { "(compiler.misc.infer.$key: $vars, $detail)" }
 }
 
-priv fn applicability_reason(symbols: Symbols, method: MethodSymbol, failure: Applicability, infer: bool, mut captures: Map<u32, u64>) -> str {
+priv fn inference_reason(symbols: Symbols, error: InferenceError, mut captures: Map<u32, u64>) -> str {
+    let name = symbols.names.text(symbols.types.variables[error.index.to_u64()].name)
+    let groups = ""
+    for kind in [error.first, error.second] {
+        let key = match kind { .Equal => "eq", .Upper => "upper", .Lower => "lower" }
+        let values: Vec<Type> = []
+        for bound in error.bounds {
+            if bound.kind == kind { values.push(bound.value) }
+        }
+        let types = display_types(symbols, values, mut captures)
+        if error.first == error.second { return "(compiler.misc.incompatible.$key.bounds: $name, $types)" }
+        groups.push(", (compiler.misc.$key.bounds: $types)")
+    }
+    "(compiler.misc.incompatible.bounds: $name$groups)"
+}
+
+priv fn applicability_reason(symbols: Symbols, entry: Candidate, failure: Applicability, infer: bool, mut captures: Map<u32, u64>) -> str {
+    let method = method_at(symbols.classes.values_view(), entry.id)
     let vars = if infer { type_parameter_list(symbols, method.type_params) } else { "" }
     match failure {
-        .UpperBounds(index, target) => {
-            let variable = symbols.types.variables[index.to_u64()]
-            let name = symbols.names.text(variable.name)
-            let bounds = type_list(symbols, variable.bounds)
-            "(compiler.misc.incompatible.upper.bounds: $name, ${type_text(symbols, target)},$bounds)"
-        }
-        .IncompatibleBounds(index, upper, lower) => {
-            let variable = symbols.types.variables[index.to_u64()]
-            let name = symbols.names.text(variable.name)
-            let bounds = if variable.bounds.is_empty() { "java.lang.Object" } else { type_list(symbols, variable.bounds) }
-            "(compiler.misc.incompatible.bounds: $name, (compiler.misc.upper.bounds: ${type_text(symbols, upper)},$bounds), (compiler.misc.lower.bounds: ${type_text(symbols, lower)}))"
-        }
+        .Inference => if entry.problem is .Some(problem) { inference_reason(symbols, problem, mut captures) } else { "" }
         .TypeArity => "(compiler.misc.wrong.number.type.args: ${method.type_params.end - method.type_params.start})"
         .Bound(value, limit) => "(compiler.misc.explicit.param.do.not.conform.to.bounds: ${type_text(symbols, value)}, ${type_text(symbols, limit)})"
         .Arity => if vars.is_empty() { "(compiler.misc.arg.length.mismatch)" } else { "(compiler.misc.infer.arg.length.mismatch: $vars)" }
@@ -120,7 +126,7 @@ priv fn report_call_failure(mut log: Diagnostics, mut symbols: Symbols, mut path
     let captures: Map<u32, u64> = Map.new()
     let formal = display_types(symbols, params, mut captures)
     let args = invocation_arguments(symbols, trees, arguments, actual, pos, mut captures)
-    if reason.is_empty() { reason = applicability_reason(symbols, method, failure, call.explicit.is_empty() && !entry.raw, mut captures) }
+    if reason.is_empty() { reason = applicability_reason(symbols, entry, failure, call.explicit.is_empty() && !entry.raw, mut captures) }
     if failure is .TypeArity | .Bound(_, _) {
         log.error(pos, "cant.apply.symbol.noargs", "invalid type arguments for $what in $site", "$kind, $what, kindname.$tag, $site, $reason")
     } else {
@@ -172,7 +178,7 @@ priv fn report_no_method(mut log: Diagnostics, mut symbols: Symbols, mut path: c
             let reason = if failures[i] is .Hidden {
                 let access = modifiers_text(method.flags & ACCESS)
                 "(compiler.misc.report.access: $signature, $access, $where)"
-            } else { applicability_reason(symbols, method, failures[i], call.explicit.is_empty() && !entry.raw, mut captures) }
+            } else { applicability_reason(symbols, entry, failures[i], call.explicit.is_empty() && !entry.raw, mut captures) }
             if !reasons.is_empty() { reasons.push(",") }
             reasons.push("(compiler.misc.inapplicable.method: $kind, $where, $signature, $reason)")
         }

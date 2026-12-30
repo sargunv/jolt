@@ -272,8 +272,7 @@ priv fn methods_named(mut symbols: Symbols, mut path: classpath.ClassPath, owner
 priv enum Applicability {
     Applicable
     Bound(Type, Type)
-    IncompatibleBounds(u32, Type, Type)
-    UpperBounds(u32, Type)
+    Inference
     TypeArity
     LambdaArity
     Arity
@@ -507,13 +506,21 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             }
         }
     }
-    let functions: Vec<FunctionArgument> = []
-    if functional && ids.len() > 1 {
-        for i in args.start..args.end {
-            let arg = trees.arguments[i.to_u64()]
-            functions.push(function_argument(mut symbols, mut path, mut trees, mut log, mut env, arg)?)
+    if functional {
+        let overloaded = ids.len() > 1
+        let references = for i in args.start..args.end {
+            if expression(trees, trees.arguments[i.to_u64()]).kind is .MethodReference(_, _) { break true }
+        } else { false }
+        if overloaded || references {
+            for i in args.start..args.end {
+                let arg = trees.arguments[i.to_u64()]
+                if overloaded || expression(trees, arg).kind is .MethodReference(_, _) {
+                    call.functions.push(function_argument(mut symbols, mut path, mut trees, mut log, mut env, arg)?)
+                } else { call.functions.push(FunctionArgument {}) }
+            }
         }
     }
+    let functions: [FunctionArgument] = if ids.len() > 1 { call.functions.view_of() } else { [] }
     let candidates: Vec<Candidate> = []
     let contracts: Map<(Name, Name), u64> = Map.new()
     for id in ids {
@@ -574,10 +581,14 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             candidates[winner] = candidate(mut symbols, mut path, chosen, call, actual, kinds, expanded, call.expected)?
         }
         let failure = candidates[winner].failure
-        if failure is .UpperBounds(_, _) {
+        if candidates[winner].problem is .Some(problem) {
             let captures: Map<u32, u64> = Map.new()
-            let reason = applicability_reason(symbols, method_at(symbols.classes.values_view(), chosen), failure, true, mut captures)
-            log.error(Position { file: pos.file, offset: open ?? pos.offset }, "prob.found.req", "incompatible upper bounds", move reason)
+            let reason = inference_reason(symbols, problem, mut captures)
+            if candidates[winner].diamond {
+                let where = class_text(symbols, owner)
+                reason = "(compiler.misc.cant.apply.diamond.1: (compiler.misc.diamond: $where), $reason)"
+            }
+            log.error(Position { file: pos.file, offset: open ?? pos.offset }, "prob.found.req", "incompatible inference bounds", move reason)
             return .None
         }
         if !(failure is .Applicable) {

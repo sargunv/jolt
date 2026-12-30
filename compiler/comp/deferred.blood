@@ -82,7 +82,7 @@ priv fn free_variables(types: Types, params: Parameters, ty: Type, mut found: Ve
 }
 
 priv fn deferred_constraints(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, env: Env,
-    arg: ExprId, formal: Type, mut context: InferenceContext) -> Option<Deferred>
+    arg: ExprId, formal: Type, mut context: InferenceContext, functions: [FunctionArgument], position: u64) -> Option<Deferred>
     needs { std.sys.Fs } fails { classpath.Error } {
     let params = context.params
     let .Found(sam) = function_descriptor(mut symbols, mut path, formal)? else { return .None }
@@ -110,33 +110,16 @@ priv fn deferred_constraints(mut symbols: Symbols, mut path: classpath.ClassPath
             }
         }
         .MethodReference(receiver, name) => {
-            for ty in function.params { free_variables(symbols.types, params, ty, mut item.inputs) }
-            if !item.inputs.is_empty() {
-                let site = expression(trees, receiver).ty
-                if array_operation(symbols.names, site, name) {
-                    item.inputs.clear()
-                    item.values.push(site)
-                } else if exact_reference(mut symbols, mut path, site, name)? is .Some(id) {
-                    let owner = symbols.classes.keys_view()[id.class]
-                    let substitutions = member_bindings(mut symbols, mut path, site, owner)?
-                    let method = instantiate(mut symbols.types, method_at(symbols.classes.values_view(), id), substitutions)
-                    // For an exact reference the descriptor inputs are
-                    // convertible to the declaration's parameters (18.2.1).
-                    // An unbound instance reference also consumes a receiver.
-                    let constructor = symbols.names.text(name) == "<init>"
-                    let unbound = !constructor && expression(trees, receiver).kind is .Type(_) &&
-                        method_at(symbols.classes.values_view(), id).flags & STATIC == 0
-                    let offset = if unbound { 1u64 } else { 0u64 }
-                    if function.params.len() == method.params.len() + offset {
-                        for i in 0..function.params.len() {
-                            let limit = if i < offset { site } else { method.params[i - offset] }
-                            constrain_argument(mut context, mut symbols, mut path, function.params[i], limit, .Upper)?
-                        }
-                    }
-                    item.inputs.clear()
-                    item.values.push(if symbols.names.text(name) == "<init>" { site } else { method.result })
-                    item.raised = move method.thrown
-                }
+            let site = expression(trees, receiver).ty
+            if array_operation(symbols.names, site, name) { item.values.push(site) }
+            else if !functions.is_empty() && functions[position].method {
+                // Input and return constraints were collected during
+                // applicability. Checked exceptions are invocation-only.
+                item.raised = functions[position].thrown.clone()
+                if item.raised.is_empty() { return .None }
+                item.values.push(functions[position].referent)
+            } else {
+                for ty in function.params { free_variables(symbols.types, params, ty, mut item.inputs) }
             }
         }
         _ => return .None
@@ -294,7 +277,7 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let method = method_at(symbols.classes.values_view(), chosen.id)
     let open = instantiate(mut symbols.types, method, bindings)
     let context = InferenceContext { params }
-    constrain_inputs(mut context, mut symbols, mut path, chosen.id, actual, kinds, bindings, expanded)?
+    constrain_inputs(mut context, mut symbols, mut path, chosen.id, actual, kinds, bindings, expanded, call.functions)?
     if chosen.diamond { open.result = self_type(mut symbols, owner) }
     // For a primitive target, the descriptor body may first supply a
     // wrapper bound that can unbox and widen (JLS 18.5.2.1).
@@ -305,7 +288,7 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         let arg = trees.arguments[i.to_u64()]
         if !deferred(expression(trees, arg).kind) { continue }
         let formal = invocation_parameter(open.params, (i - args.start).to_u64(), expanded)
-        if deferred_constraints(mut symbols, mut path, trees, env, arg, formal, mut context)? is .Some(item) {
+        if deferred_constraints(mut symbols, mut path, trees, env, arg, formal, mut context, call.functions, (i - args.start).to_u64())? is .Some(item) {
             pending.push(move item)
         }
     }
@@ -369,18 +352,8 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         }
     }
     solve_bounds(mut context, mut symbols, mut path, mut bindings, if call.argument { .Constrained } else { .All }, outputs.items_view())?
-    // A descriptor input constrained by an exact reference must satisfy
-    // its inferred upper bound, even if another argument fixed it first.
-    for bound in context.bounds.items_view() {
-        if bound.kind != .Upper { continue }
-        let index = bound.index
-        let upper = bound.value
-        let .Some(actual) = bindings.values.lookup(index) else { continue }
-        if !convertible(mut symbols, mut path, actual, upper)? {
-            chosen.failure = .IncompatibleBounds(index, upper, actual)
-            return
-        }
-    }
+    chosen.problem = check_solution(mut symbols, mut path, context, bindings)?
+    if chosen.problem.is_some() { chosen.failure = .Inference; return }
     if unchecked_bound(mut symbols, mut path, bindings, params)? { note_unchecked(mut log, pos) }
     chosen.ty = instantiate(mut symbols.types, method_at(symbols.classes.values_view(), chosen.id), bindings)
     if chosen.diamond { chosen.ty.result = substitute(mut symbols.types, bindings, open.result) }

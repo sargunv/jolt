@@ -19,3 +19,19 @@ class ContradictoryBounds {
   Second first = key();
   String second = number();
 }
+
+class InconsistentArguments {
+  record Box<A>(A item) {}
+
+  static <T> T identity(T value) { return value; }
+  static <T> Box<T> wrap(T value) { return new Box<>(value); }
+  static <T> void join(Box<T> left, Box<T> right) {}
+
+  void test(Box<Integer> numbers, Box<String> words) {
+    Box<String> a = new Box<>(1);
+    Box<String> b = wrap(1);
+    String c = identity(1);
+    Box<String> d = identity(numbers);
+    join(words, numbers);
+  }
+}

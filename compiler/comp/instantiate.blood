@@ -262,6 +262,7 @@ priv fn function_type(mut symbols: Symbols, mut path: classpath.ClassPath, targe
 }
 
 priv struct CallSite {
+    priv functions: Vec<FunctionArgument> = []
     priv argument: bool = false
     priv super_call: bool = false
     priv receiver: Type = ERROR
@@ -270,6 +271,7 @@ priv struct CallSite {
 }
 
 priv struct Candidate {
+    priv problem: Option<InferenceError> = .None
     priv partial: Option<ArgumentKind> = .None
     priv raw: bool = false
     priv diamond: bool = false
@@ -380,12 +382,13 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
     }
     // Diamond leaves the class variables open to constructor arguments.
     let partial: Option<ArgumentKind> = .None
+    let problem: Option<InferenceError> = .None
     let diamond = is_diamond(symbols, call.receiver)
     let result = method.result
     if diamond {
         let variables = symbols.classes.values_view()[id.class].type_params
         result = self_type(mut symbols, owner)
-        partial = infer_inputs(mut symbols, mut path, id, variables, actual, kinds, mut bindings, result, target, call.argument, expanded)?
+        partial = infer_inputs(mut symbols, mut path, id, variables, actual, kinds, mut bindings, result, target, call, expanded, mut problem)?
     }
     let failure = Applicability.Applicable
     if params.start != params.end {
@@ -393,15 +396,11 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
             if call.explicit.len() != (params.end - params.start).to_u64() { failure = .TypeArity }
             bind_arguments(mut bindings, params, call.explicit)
         } else {
-            let open = infer_inputs(mut symbols, mut path, id, params, actual, kinds, mut bindings, result, target, call.argument && !diamond, expanded)?
+            let open = infer_inputs(mut symbols, mut path, id, params, actual, kinds, mut bindings, result, target, call, expanded, mut problem)?
             if !diamond { partial = open }
         }
         for index in params.start..params.end {
             let .Some(value) = bindings.values.lookup(index) else { continue }
-            if value == ERROR {
-                failure = .UpperBounds(index, if reference(target) { target } else { wrapper(mut symbols.names, target) })
-                break
-            }
             if violated_bound(mut symbols, mut path, bindings, index, value)? is .Some(limit) {
                 failure = .Bound(value, limit)
                 break
@@ -410,7 +409,8 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
     }
     let ty = instantiate(mut symbols.types, method_at(symbols.classes.values_view(), id), bindings)
     if diamond { ty.result = substitute(mut symbols.types, bindings, result) }
-    Candidate { id, ty: move ty, failure, diamond, partial }
+    if problem.is_some() { failure = .Inference }
+    Candidate { id, ty: move ty, failure, diamond, partial, problem: move problem }
 }
 
 priv fn call_site(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, trees: Trees,

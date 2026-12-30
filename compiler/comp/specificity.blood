@@ -62,6 +62,7 @@ priv struct FunctionArgument {
     priv inputs: Vec<Type> = []
     priv results: Vec<ExprId> = []
     priv referent: Type = ERROR
+    priv thrown: Vec<Type> = []
     priv accepts_void: bool = true
     priv accepts_value: bool = true
 }
@@ -143,6 +144,7 @@ priv fn function_argument(mut symbols: Symbols, mut path: classpath.ClassPath, m
         for input in ty.params { info.inputs.push(input) }
         info.exact = true
         info.method = true
+        info.thrown = move ty.thrown
         info.referent = if constructor { site } else { ty.result }
         info.accepts_value = info.referent != VOID
         return info

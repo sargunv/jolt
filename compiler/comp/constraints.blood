@@ -298,9 +298,6 @@ priv enum Solve { All, Constrained, Inputs }
 priv fn solve_bounds(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath, mut bindings: Bindings,
     mode: Solve = .Constrained, required: [u32] = [])
     needs { std.sys.Fs } fails { classpath.Error } {
-    for i in 0..bindings.values.len() {
-        add_bound(mut context, bindings.values.keys_view()[i], .Equal, bindings.values.values_view()[i])
-    }
     incorporate(mut context, mut symbols, mut path)?
     bind_equalities(context, mut bindings)
     let params = context.params
@@ -429,4 +426,48 @@ priv fn greatest_lower_bound(mut symbols: Symbols, mut path: classpath.ClassPath
         if !retry { return ERROR }
         parts = move minimal
     }
+}
+
+// Infer.CheckBounds and CheckInst. Keep the conflicting groups together
+// so a diagnostic can include every constraint on the same variable.
+priv struct InferenceError {
+    priv index: u32
+    priv first: InferenceBound
+    priv second: InferenceBound
+    priv bounds: Vec<Bound> = []
+}
+
+priv fn check_solution(mut symbols: Symbols, mut path: classpath.ClassPath, context: InferenceContext, bindings: Bindings)
+    -> Option<InferenceError> needs { std.sys.Fs } fails { classpath.Error } {
+    for bound in context.bounds.items_view() {
+        let index = bound.index
+        let .Some(value) = bindings.values.lookup(index) else { continue }
+        if value == bound.value { continue }
+        let valid = value != ERROR && match bound.kind {
+            .Lower => convertible(mut symbols, mut path, bound.value, value)?
+            .Upper => convertible(mut symbols, mut path, value, bound.value)?
+            .Equal => same_parameter(symbols.types, value, Parameters {}, bound.value, Parameters {})
+        }
+        if valid { continue }
+        let equal = context.bounds.contains(Bound { index, kind: .Equal, value })
+        let first: InferenceBound = if equal { .Equal } else { .Upper }
+        let second: InferenceBound = if !equal && value != ERROR { .Lower } else { bound.kind }
+        let error = InferenceError { index, first, second }
+        let entries = context.bounds.items_view()
+        for i in 0..entries.len() {
+            let entry = entries[entries.len() - i - 1]
+            if entry.index == index { error.bounds.push(entry) }
+        }
+        if first == .Upper || second == .Upper {
+            let variable = symbols.types.variables[index.to_u64()]
+            if variable.bounds.is_empty() {
+                let object = Type { base: .Class(symbols.names.intern("java/lang/Object")) }
+                error.bounds.push(Bound { index, kind: .Upper, value: object })
+            } else {
+                for ty in variable.bounds { error.bounds.push(Bound { index, kind: .Upper, value: ty }) }
+            }
+        }
+        return .Some(move error)
+    }
+    .None
 }

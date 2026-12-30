@@ -590,6 +590,8 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         .Constructor(target, args) => {
             let nonnull = target is .New(_, .Some(id), _) | .Super(.Some(id)) && direct_receiver(expression(trees, id))
             let site = ERROR
+            let diamond_open: Option<u32> = if target is .New(ty, _, _) &&
+                symbols.types.sites.get_view((expr.pos, ty.form)) is .Some(info) && info.diamond { .Some(info.open.offset) } else { .None }
             let owner = match target {
                 .New(ty, .Some(receiver), offset) => {
                     let qualifier = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver)?
@@ -674,7 +676,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             call.super_call = anonymous.is_some() || target is .Super(_)
             let pos = if target is .New(_, _, _) { expr.pos } else { expression_start(expr) }
             let argument = call.argument
-            if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, pos, params, move call)? is .Some(method) {
+            if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, pos, params, move call, false, diamond_open)? is .Some(method) {
                 if anonymous.is_none() { record_throws(mut env, method.thrown, expr.pos) }
                 let actual = method.args
                 let descriptor = method.descriptor

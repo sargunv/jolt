@@ -192,10 +192,11 @@ priv fn merge_parameterized(mut symbols: Symbols, mut path: classpath.ClassPath,
 
 // JLS 18.5.1. In variable arity calls each trailing argument
 // constrains the element, including arguments beyond the formal list.
-priv fn infer_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, id: MethodId, params: Parameters, actual: [Type], kinds: [ArgumentKind], mut bindings: Bindings, result: Type, target: Type, argument: bool, expanded: bool) -> Option<ArgumentKind>
+priv fn infer_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, id: MethodId, params: Parameters, actual: [Type], kinds: [ArgumentKind], mut bindings: Bindings, result: Type, target: Type, call: CallSite, expanded: bool, mut problem: Option<InferenceError>) -> Option<ArgumentKind>
     needs { std.sys.Fs } fails { classpath.Error } {
     let context = InferenceContext { params }
-    constrain_inputs(mut context, mut symbols, mut path, id, actual, kinds, bindings, expanded)?
+    let argument = call.argument
+    constrain_inputs(mut context, mut symbols, mut path, id, actual, kinds, bindings, expanded, call.functions)?
     return_constraints(mut context, mut symbols, mut path, result, target)?
     // ArgumentAttr.ResolvedMemberType keeps the constraints before
     // resolution. Equalities are fixed. Lower bounds can still widen
@@ -215,6 +216,7 @@ priv fn infer_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, id: Me
         }
     }
     solve_bounds(mut context, mut symbols, mut path, mut bindings, if argument { .Constrained } else { .All }, required)?
+    if problem.is_none() { problem = check_solution(mut symbols, mut path, context, bindings)? }
     partial
 }
 
@@ -234,14 +236,30 @@ priv fn return_constraints(mut context: InferenceContext, mut symbols: Symbols, 
 }
 
 priv fn constrain_inputs(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath,
-    id: MethodId, actual: [Type], kinds: [ArgumentKind], bindings: Bindings, expanded: bool) needs { std.sys.Fs } fails { classpath.Error } {
+    id: MethodId, actual: [Type], kinds: [ArgumentKind], bindings: Bindings, expanded: bool, functions: [FunctionArgument]) needs { std.sys.Fs } fails { classpath.Error } {
     let count = method_at(symbols.classes.values_view(), id).params.len()
     if !expanded && actual.len() != count || expanded && actual.len() + 1 < count { return }
     for i in 0..actual.len() {
         let params = method_at(symbols.classes.values_view(), id).params
         let declared = invocation_parameter(params, i, expanded)
         let formal = substitute(mut symbols.types, bindings, declared)
-        if formal.form == 0 || actual[i] == ERROR { continue }
+        if formal.form == 0 { continue }
+        if actual[i] == ERROR {
+            // An exact reference is pertinent to applicability. The
+            // descriptor inputs flow to the referent's parameters,
+            // including the receiver of an unbound instance method.
+            if functions.is_empty() || !functions[i].method { continue }
+            let info = functions[i]
+            let .Found(sam) = function_descriptor(mut symbols, mut path, formal)? else { continue }
+            if sam.ty.params.len() != info.inputs.len() { continue }
+            for j in 0..info.inputs.len() {
+                constrain_argument(mut context, mut symbols, mut path, sam.ty.params[j], info.inputs[j], .Upper)?
+            }
+            if sam.ty.result != VOID && info.referent != VOID {
+                constrain_argument(mut context, mut symbols, mut path, sam.ty.result, info.referent)?
+            }
+            continue
+        }
         let value = invocation_value(symbols.types, kinds, i, actual[i], formal)
         if !kinds.is_empty() && kinds[i] is .Partial(variables) {
             value = complete_result(mut symbols, mut path, variables, value, formal)?
