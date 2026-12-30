@@ -958,6 +958,23 @@ priv fn attr_apply(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     finish_expr(mut symbols, mut path, mut trees, id, expr, usage)?
 }
 
+priv fn validate_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, at: Position)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let .Some(checks) = symbols.bound_checks.remove(at) else { return }
+    validate_applications(mut symbols, mut path, mut log, checks, 0, checks.len())?
+}
+
+priv fn validate_parameters(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, params: Parameters)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    for i in params.start.to_u64()..params.end.to_u64() {
+        for j in 0..symbols.types.variables[i].bound_sites.len() {
+            let variable = symbols.types.variables[i]
+            let at = Position { file: variable.pos.file, offset: variable.bound_sites[j].name }
+            validate_type(mut symbols, mut path, mut log, at)?
+        }
+    }
+}
+
 priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, declarations: [ClassDecl], declaration: u64)
     needs { std.sys.Fs } fails { classpath.Error } {
     let decl = declarations[declaration]
@@ -968,6 +985,8 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         check_parameter_names(mut log, symbols, decl, decl.type_params)
     }
     check_intersections(mut symbols, mut path, mut log, decl.type_params)?
+    validate_parameters(mut symbols, mut path, mut log, decl.type_params)?
+    for base in decl.bases { validate_type(mut symbols, mut path, mut log, base.pos)? }
     check_sealing(symbols, mut log, decl)
     if decl.flags & ENUM == 0 && symbols.classes.get_view(decl.binary) is .Some(class) && class.parent is .Some(parent) {
         if symbols.names.text(parent) == "java/lang/Enum" {
@@ -984,10 +1003,6 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     for i in 0..decl.bases.len() {
         if i < bases.len() { check_type_use(mut log, symbols, decl.bases[i].pos, decl.binary, bases[i]) }
     }
-    // Check bounds only after every source declaration has its supertypes.
-    let entries = symbols.classes.values_view_mut()
-    let checks = std.mem.take(mut entries[class_index].bound_checks)
-    for (ty, site) in checks { check_type_bounds(mut symbols, mut path, mut log, ty, site)? }
     // A member class inside a local class can capture method locals.
     // Its constructor descriptor is needed even by a field initializer.
     let captured = !symbols.nests.scopes.is_empty()
@@ -1016,7 +1031,9 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 let field = symbols.classes.values_view()[class_index].fields[i]
                 let variable = decl.fields[i].variable
                 check_deprecated_annotation(mut log, variable.pos, field.deprecation)
-                check_type_use(mut log, symbols, Position { file: variable.pos.file, offset: variable.type_offset }, decl.binary, field.ty)
+                let at = Position { file: variable.pos.file, offset: variable.type_offset }
+                check_type_use(mut log, symbols, at, decl.binary, field.ty)
+                validate_type(mut symbols, mut path, mut log, at)?
                 let .Some(id) = decl.fields[i].init else { continue }
                 if constant_type(symbols.names, field.ty) && field.flags & FINAL != 0 {
                     let _ = field_constant(mut symbols, mut path, mut trees, mut log, field)?
@@ -1050,7 +1067,6 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         let method_id = MethodId { site: decl.binary, class: class_index, index: i }
         check_intersections(mut symbols, mut path, mut log, method.type_params)?
         check_method_overrides(mut symbols, mut path, mut log, decl, trees.annotations, overrides, method_id)?
-        let signature = symbols.classes.values_view()[class_index].methods[i]
         if decl.flags & ANNOTATION != 0 {
             let param: Option<Position> = if !method.params.is_empty() { .Some(method.params[0].pos) }
                 else if method.receiver is .Some(receiver) { .Some(receiver.pos) } else { .None }
@@ -1058,7 +1074,15 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 log.error(pos, "intf.annotation.members.cant.have.params", "annotation elements cannot have parameters")
             }
         }
-        check_varargs(mut log, symbols, trees.annotations, decl.binary, method, signature)
+        for param in method.params {
+            let at = Position { file: param.pos.file, offset: param.type_offset }
+            validate_type(mut symbols, mut path, mut log, at)?
+        }
+        check_varargs(mut log, symbols, trees.annotations, decl.binary, method, symbols.classes.values_view()[class_index].methods[i])
+        validate_parameters(mut symbols, mut path, mut log, method.type_params)?
+        validate_type(mut symbols, mut path, mut log, Position { file: method.pos.file, offset: method.result_offset })?
+        if method.receiver is .Some(receiver) { validate_type(mut symbols, mut path, mut log, receiver.type_pos)? }
+        let signature = symbols.classes.values_view()[class_index].methods[i]
         // RecordPhase binds explicit accessors and constructors. Attr
         // validates them in declaration order, along with other methods.
         if decl.components is .Some(count) {
@@ -1083,6 +1107,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             }
         }
         for exception in method.exceptions {
+            validate_type(mut symbols, mut path, mut log, exception.pos)?
             if exception.ty != ERROR && !subclass_of(mut symbols, mut path, exception.ty, "java/lang/Throwable")? {
                 let text = type_text(symbols, exception.ty)
                 log.error(exception.pos, "prob.found.req", "$text cannot be converted to java.lang.Throwable",

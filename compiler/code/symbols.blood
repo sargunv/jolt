@@ -82,7 +82,6 @@ priv struct ClassSymbol {
     priv sealed: bool = false
     priv permitted: Set<Name> = Set.new()
     priv bridges: Vec<(MethodId, MethodId)> = []
-    priv bound_checks: Vec<(Type, ArgumentSite)> = []
     priv retention: Retention = .Binary
     // No @Target and an explicit @Target({}) have different meanings.
     priv targets: Option<u16> = .None
@@ -189,6 +188,9 @@ priv struct Symbols {
     priv implicit: Set<Name> = Set.new()
     // Other source declarations completed while reading a signature.
     priv references: Map<Name, Set<Name>> = Map.new()
+    // MemberEnter resolves signatures. Attr validates their applications
+    // when it reaches the corresponding declaration.
+    priv bound_checks: Map<Position, Vec<TypeCheck>> = Map.new()
     priv checked_annotations: Set<Name> = Set.new()
     priv types: Types = Types {}
     priv nests: Nests = Nests {}

@@ -222,7 +222,7 @@ priv fn parameter_sites(types: Types, store: Annotations, mut sites: Vec<Annotat
     for index in params.start..params.end {
         let variable = types.variables[index.to_u64()]
         type_sites(store, mut sites, variable.pos, owner)
-        for offset in variable.bound_offsets { type_sites(store, mut sites, Position { file: variable.pos.file, offset }) }
+        for at in variable.bound_sites { type_sites(store, mut sites, Position { file: variable.pos.file, offset: at.name }) }
     }
 }
 

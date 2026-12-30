@@ -70,12 +70,11 @@ priv fn resolve_parameters(mut symbols: Symbols, mut path: classpath.ClassPath, 
     if params.start == params.end { return }
     let .Some(class) = symbols.classes.index_of_opt(decl.binary) else { return }
     let owner = if method.is_none() { header_scope(symbols.nests, decl) } else { decl.binary }
-    let first = if method.is_none() { 0u64 } else { symbols.classes.values_view()[class].bound_checks.len() }
     for i in params.start.to_u64()..params.end.to_u64() {
         let pos = symbols.types.variables[i].pos
         for j in 0..symbols.types.variables[i].bounds.len() {
             let bound = symbols.types.variables[i].bounds[j]
-            let offset = symbols.types.variables[i].bound_offsets[j]
+            let offset = symbols.types.variables[i].bound_sites[j].name
             let ty = resolve_type(mut symbols, mut path, mut log, owner, decl.package, bound, Position { file: pos.file, offset }, .Some(decl.binary))?
             symbols.types.variables[i].bounds[j] = ty
             if j == 0 && type_variable(symbols.types, ty).is_none() && ty.base is .Class(name) &&
@@ -92,20 +91,25 @@ priv fn resolve_parameters(mut symbols: Symbols, mut path: classpath.ClassPath, 
         for j in 0..symbols.types.variables[i].bounds.len() {
             let ty = symbols.types.variables[i].bounds[j]
             symbols.types.variables[i].bounds[j] = substitute(mut symbols.types, bindings, ty)
+            let variable = symbols.types.variables[i]
+            let at = Position { file: variable.pos.file, offset: variable.bound_sites[j].name }
+            substitute_checks(mut symbols, bindings, at)
         }
     }
-    let classes = symbols.classes.values_view_mut()
     if method.is_none() {
+        for base in decl.bases { substitute_checks(mut symbols, bindings, base.pos) }
+        let classes = symbols.classes.values_view_mut()
         for i in 0..classes[class].bases.len() {
             let ty = classes[class].bases[i]
             classes[class].bases[i] = substitute(mut symbols.types, bindings, ty)
         }
     }
-    for i in first..classes[class].bound_checks.len() {
-        let (ty, _) = classes[class].bound_checks[i]
-        let updated = substitute(mut symbols.types, bindings, ty)
-        classes[class].bound_checks[i].0 = updated
-    }
+}
+
+priv fn substitute_checks(mut symbols: Symbols, bindings: Bindings, at: Position) {
+    let .Some(index) = symbols.bound_checks.index_of_opt(at) else { return }
+    let entries = symbols.bound_checks.values_view_mut()
+    for entry in mut entries[index] { entry.ty = substitute(mut symbols.types, bindings, entry.ty) }
 }
 
 // Check.checkNonCyclic1 visits every direct variable bound, but does
@@ -156,23 +160,40 @@ priv fn parameter_erasures(mut symbols: Symbols, mut log: Diagnostics, params: P
 
 priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, package: Name, ty: Type, pos: Position, defer_to: Option<Name> = .None, type_offset: Option<u32> = .None, receiver: Option<Type> = .None) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
+    let checks: Vec<TypeCheck> = []
+    let result = resolve_type_tree(mut symbols, mut path, mut log, mut checks, owner, package, ty, pos, defer_to, type_offset, receiver)?
+    if !checks.is_empty() {
+        if defer_to.is_some() { symbols.bound_checks.insert(pos, move checks) }
+        else { validate_applications(mut symbols, mut path, mut log, checks, 0, checks.len())? }
+    }
+    result
+}
+
+// Check.Validator visits a type application before its arguments.
+// Reserve its place before resolving the nested types.
+priv fn resolve_type_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    mut checks: Vec<TypeCheck>, owner: Name, package: Name, ty: Type, pos: Position,
+    defer_to: Option<Name>, type_offset: Option<u32> = .None, receiver: Option<Type> = .None) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let slot = checks.len()
     let name = match ty.base { .Class(n) | .BoundClass(n) => n, _ => return ty }
     let form = ty.form
     let site: Option<ArgumentSite> = if form != 0 { symbols.types.sites.remove((pos, form)) } else { .None }
+    let written = site.is_some()
     if form != 0 {
         match generic(symbols.types, ty) {
             .Capture(_, _) => return ty
             .Intersection(_) => {
                 let .Some(loc) = site else { return ty }
                 let bounds: Vec<Type> = []
-                for i in 0..loc.offsets.len() {
-                    let at = Position { file: pos.file, offset: loc.offsets[i] }
+                for i in 0..loc.positions.len() {
+                    let at = Position { file: pos.file, offset: loc.positions[i].name }
                     let .Intersection(parts) = generic(symbols.types, ty) else { return ERROR }
                     let part = parts[i]
                     let bound = resolve_type(mut symbols, mut path, mut log, owner, package, part, at)?
                     bounds.push(bound)
                 }
-                if !check_intersection(symbols, mut log, pos, bounds, loc.offsets) { return ERROR }
+                if !check_intersection(symbols, mut log, pos, bounds, loc.positions) { return ERROR }
                 let base = bounds[0].base
                 let ty = Type { base, form: intern_form(mut symbols.types, .Intersection(move bounds)) }
                 check_intersection_members(mut symbols, mut path, mut log, pos, ty)?
@@ -192,19 +213,24 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
                 return Type { base: .Class(erasure), rank: ty.rank, form }
             }
             .Wildcard(variance, bound) => {
-                let resolved = resolve_type(mut symbols, mut path, mut log, owner, package, bound, pos, defer_to)?
+                let resolved = resolve_type_tree(mut symbols, mut path, mut log, mut checks, owner, package, bound, pos, defer_to)?
                 return Type { base: ty.base, form: intern_form(mut symbols.types, .Wildcard(variance, resolved)) }
             }
             .Applied(outer, args) => {
                 let resolved: Vec<Type> = []
                 let count = args.len()
-                let parent = resolve_type(mut symbols, mut path, mut log, owner, package, outer, pos, defer_to)?
+                if move site is .Some(loc) { checks.push(TypeCheck { site: move loc }) }
+                let parent = resolve_type_tree(mut symbols, mut path, mut log, mut checks, owner, package, outer, pos, defer_to)?
+                if written { checks[slot].arguments = checks.len() }
                 for i in 0..count {
                     let .Applied(_, items) = generic(symbols.types, ty) else { return ERROR }
                     let arg = items[i]
-                    let at = if site is .Some(loc) && i < loc.offsets.len() { Position { file: pos.file, offset: loc.offsets[i] } } else { pos }
-                    resolved.push(resolve_type(mut symbols, mut path, mut log, owner, package, arg, at, defer_to)?)
+                    let at = if written && i < checks[slot].site.positions.len() {
+                        Position { file: pos.file, offset: checks[slot].site.positions[i].name }
+                    } else { pos }
+                    resolved.push(resolve_type_tree(mut symbols, mut path, mut log, mut checks, owner, package, arg, at, defer_to)?)
                 }
+                if written { checks[slot].end = checks.len() }
                 form = intern_form(mut symbols.types, .Applied(parent, move resolved))
             }
         }
@@ -274,18 +300,16 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
             let at = Position { file: pos.file, offset: type_offset ?? pos.offset }
             check_type_use(mut log, symbols, at, owner, result)
         }
-        if move site is .Some(loc) {
+        if written {
+            let loc = checks[slot].site
             let params = applied_parameters(symbols, binary)
             let count = params.end - params.start
-            if !loc.offsets.is_empty() && count == 0 {
+            if !loc.positions.is_empty() && count == 0 {
                 let text = class_text(symbols, binary)
                 log.error(loc.open, "type.doesnt.take.params", "type $text does not take parameters", text)
-            } else if !loc.offsets.is_empty() && count.to_u64() != loc.offsets.len() {
+            } else if !loc.positions.is_empty() && count.to_u64() != loc.positions.len() {
                 log.error(loc.open, "wrong.number.type.args", "wrong number of type arguments, required $count", "$count")
-            } else if defer_to is .Some(class) && symbols.classes.index_of_opt(class) is .Some(index) {
-                let entries = symbols.classes.values_view_mut()
-                entries[index].bound_checks.push((result, move loc))
-            } else { check_type_bounds(mut symbols, mut path, mut log, result, loc)? }
+            } else { checks[slot].ty = result }
         }
         return result
     }

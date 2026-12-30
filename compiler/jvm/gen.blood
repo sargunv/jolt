@@ -1225,8 +1225,8 @@ priv fn parameter_locations(mut annotations: Vec<TypeAnnotation>, store: Annotat
         let variable = types.variables[i.to_u64()]
         let index = (i - params.start).to_u8()
         collect_locations(mut annotations, store, variable.pos, .TypeParameter(method, index))
-        for j in 0..variable.bound_offsets.len() {
-            let pos = Position { file: variable.pos.file, offset: variable.bound_offsets[j] }
+        for j in 0..variable.bound_sites.len() {
+            let pos = Position { file: variable.pos.file, offset: variable.bound_sites[j].name }
             let bound = if variable.interface_bound { j + 1 } else { j }
             collect_locations(mut annotations, store, pos, .Bound(method, index, bound.to_u8()))
         }

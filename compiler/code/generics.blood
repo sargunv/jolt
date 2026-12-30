@@ -78,17 +78,34 @@ priv struct TypeVariable {
     priv throws: bool = false
     priv name: Name
     priv pos: Position
-    priv bound_offsets: Vec<u32> = []
+    priv bound_sites: Vec<TypePosition> = []
     priv bounds: Vec<Type> = []
     priv erasure: Name
 }
 
-// Keep use-site positions separate from the interned semantic types.
+// A parameterized type names its class at the identifier or dot,
+// but the type application itself starts at '<'. Arrays use '['.
+@derive(Copy)
+priv struct TypePosition {
+    priv name: u32
+    priv tree: u32
+}
+
 priv struct ArgumentSite {
     priv diamond: bool = false
     priv selection: Option<(Position, bool)> = .None
     priv open: Position
-    priv offsets: Vec<u32> = []
+    priv positions: Vec<TypePosition> = []
+}
+
+// In a qualified type O<A>.I<B>, resolution reads O<A> first.
+// Check.Validator visits I, then B, then O<A>. Store the two child
+// ranges in one buffer so each application needs no child allocation.
+priv struct TypeCheck {
+    priv site: ArgumentSite
+    priv ty: Type = ERROR
+    priv arguments: u64 = 0
+    priv end: u64 = 0
 }
 
 // Keep the lexical context of a type use until member declarations

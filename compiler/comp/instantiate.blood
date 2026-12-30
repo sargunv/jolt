@@ -46,7 +46,31 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: code/Types.java, comp/Infer.java
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: code/Types.java, comp/Infer.java, comp/Check.java
 
 namespace jolt_compiler
 
@@ -324,47 +348,93 @@ priv fn violated_bound(mut symbols: Symbols, mut path: classpath.ClassPath, bind
         let bound = symbols.types.variables[index.to_u64()].bounds[i]
         let limit = substitute(mut symbols.types, bindings, bound)
         if limit == ERROR { continue }
-        let ty = value
-        if value.form != 0 && generic(symbols.types, value) is .Wildcard(variance, arg) {
-            if variance == .Any { continue }
-            ty = arg
-            // Check.checkExtends accepts an upper bound if a
-            // capture can satisfy both sides of the intersection.
-            if variance == .Extends && possible_cast(mut symbols, mut path, limit, ty)? { continue }
-        }
-        if !convertible(mut symbols, mut path, ty, limit)? { return .Some(limit) }
+        if !check_extends(mut symbols, mut path, value, limit)? { return .Some(limit) }
     }
     .None
 }
 
-priv fn check_type_bounds(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, ty: Type, site: ArgumentSite)
+// Check.checkExtends. The lower bound of ? super T can itself be
+// a variable. Use the same disjointness test as a cast between generic
+// types so we reject it only when no instantiation can satisfy the bound.
+priv fn check_extends(mut symbols: Symbols, mut path: classpath.ClassPath, value: Type, limit: Type) -> bool
     needs { std.sys.Fs } fails { classpath.Error } {
-    let .Class(owner) = ty.base else { return }
-    let params = applied_parameters(symbols, owner)
-    // Check.Validator runs after entry, so a malformed type in a
-    // later declaration cannot suppress an earlier class file.
-    if site.selection is .Some((dot, parameterized_owner)) && symbols.nests.inner.lookup(owner) is .Some(inner) {
-        let outer = enclosing_argument(symbols.types, ty)
-        let parent = applied_parameters(symbols, inner.owner)
-        if parameterized_owner && inner.flags & STATIC != 0 {
-            log.error(dot, "cant.select.static.class.from.param.type", "cannot select a static class from a parameterized type")
-        } else if outer.form != 0 && params.start != params.end && !site.diamond && site.offsets.is_empty() {
-            log.error(dot, "improperly.formed.type.param.missing", "some type parameters are missing")
-        } else if inner.flags & STATIC == 0 && outer.form == 0 && parent.start != parent.end && (site.diamond || !site.offsets.is_empty()) {
-            log.error(site.open, "improperly.formed.type.inner.raw.param", "type arguments given on a raw type")
+    if value.form != 0 && generic(symbols.types, value) is .Wildcard(variance, arg) {
+        if variance == .Any || arg == ERROR { return true }
+        if variance == .Extends { return possible_cast(mut symbols, mut path, limit, arg)? }
+        let pending: Vec<(Type, Type)> = []
+        if !soft_subtype(mut symbols, mut path, arg, limit, mut pending)? { return false }
+        for (source, target) in pending {
+            if !possible_cast(mut symbols, mut path, source, target)? { return false }
         }
+        return true
     }
-    if site.offsets.is_empty() { return }
+    let actual = if captured_argument(symbols.types, value) { upper_bound(symbols.types, value) } else { value }
+    convertible(mut symbols, mut path, actual, limit)?
+}
+
+// Check.firstIncompatibleTypeArg checks the written arguments first.
+// Capture may then reveal two unrelated class bounds, as in
+// Pair<T, U extends T> instantiated with <?, ? extends String>.
+priv fn incompatible_argument(mut symbols: Symbols, mut path: classpath.ClassPath, ty: Type, params: Parameters) -> Option<(u32, Type)>
+    needs { std.sys.Fs } fails { classpath.Error } {
     let bindings = Bindings {}
     bind_site(symbols, mut bindings, ty)
+    let capture = false
     for index in params.start..params.end {
         let .Some(value) = bindings.values.lookup(index) else { continue }
-        if violated_bound(mut symbols, mut path, bindings, index, value)?.is_none() { continue }
-        let offset = site.offsets[(index - params.start).to_u64()]
-        let name = symbols.names.text(symbols.types.variables[index.to_u64()].name)
-        let text = type_text(symbols, value)
-        log.error(Position { file: site.open.file, offset }, "not.within.bounds", "$text is not within bounds of $name", "$text, $name")
-        break
+        if violated_bound(mut symbols, mut path, bindings, index, value)?.is_some() { return .Some((index, value)) }
+        if value.form != 0 && generic(symbols.types, value) is .Wildcard(.Extends, _) { capture = true }
+    }
+    if !capture { return .None }
+    let site = Type { base: ty.base, form: ty.form }
+    let captured = capture_type(mut symbols, mut path, site)?
+    let .Some(args) = type_arguments(symbols.types, captured) else { return .None }
+    for i in 0..args.len() {
+        let arg = args[i]
+        if captured_argument(symbols.types, arg) && upper_bound(symbols.types, arg) == ERROR {
+            let index = params.start + i.to_u32()
+            if bindings.values.lookup(index) is .Some(value) { return .Some((index, value)) }
+        }
+    }
+    .None
+}
+
+// Check.Validator.visitTypeApply / visitSelectInternal. A static
+// selection rejects the parameterized qualifier without visiting it.
+priv fn validate_applications(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    checks: [TypeCheck], start: u64, end: u64) needs { std.sys.Fs } fails { classpath.Error } {
+    let next = start
+    while next < end {
+        let check = checks[next]
+        let qualifier = next + 1
+        next = check.end
+        let ty = check.ty
+        let .Class(owner) = ty.base else { continue }
+        let params = applied_parameters(symbols, owner)
+        let site = check.site
+        if !site.positions.is_empty() && incompatible_argument(mut symbols, mut path, ty, params)? is .Some((index, value)) {
+            let offset = site.positions[(index - params.start).to_u64()].tree
+            let name = symbols.names.text(symbols.types.variables[index.to_u64()].name)
+            let text = type_text(symbols, value)
+            log.error(Position { file: site.open.file, offset }, "not.within.bounds", "$text is not within bounds of $name", "$text, $name")
+        }
+        if check.arguments < next { validate_applications(mut symbols, mut path, mut log, checks, check.arguments, next)? }
+        let .Some((dot, parameterized_owner)) = site.selection else { continue }
+        let .Some(inner) = symbols.nests.inner.lookup(owner) else { continue }
+        let outer = enclosing_argument(symbols.types, ty)
+        let parent = applied_parameters(symbols, inner.owner)
+        let applied = site.diamond || !site.positions.is_empty()
+        if parameterized_owner && inner.flags & STATIC != 0 {
+            log.error(dot, "cant.select.static.class.from.param.type", "cannot select a static class from a parameterized type")
+            continue
+        }
+        if inner.flags & STATIC == 0 && outer.form == 0 && parent.start != parent.end && applied {
+            log.error(site.open, "improperly.formed.type.inner.raw.param", "type arguments given on a raw type")
+        }
+        if qualifier < check.arguments { validate_applications(mut symbols, mut path, mut log, checks, qualifier, check.arguments)? }
+        if outer.form != 0 && params.start != params.end && !applied {
+            log.error(dot, "improperly.formed.type.param.missing", "some type parameters are missing")
+        }
     }
 }
 

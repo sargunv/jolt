@@ -190,14 +190,14 @@ priv fn interface_defaults(mut symbols: Symbols, mut path: classpath.ClassPath, 
 
 // Attr.checkIntersection is shared by cast targets and type parameters.
 // The class name and its type application have distinct diagnostic sites.
-priv fn check_intersection(symbols: Symbols, mut log: Diagnostics, pos: Position, bounds: [Type], offsets: [u32]) -> bool {
+priv fn check_intersection(symbols: Symbols, mut log: Diagnostics, pos: Position, bounds: [Type], positions: [TypePosition]) -> bool {
     if bounds[0] == ERROR { return false }
     let seen: Set<Name> = Set.new()
     let valid = true
     for i in 0..bounds.len() {
         let ty = bounds[i]
-        let at = Position { file: pos.file, offset: offsets[i] }
-        let applied = if symbols.types.uses.lookup(at) is .Some(site) { site.application ?? at } else { at }
+        let at = Position { file: pos.file, offset: positions[i].name }
+        let applied = Position { file: pos.file, offset: positions[i].tree }
         if i == 1 && type_variable(symbols.types, bounds[0]).is_some() {
             log.error(applied, "type.var.may.not.be.followed.by.other.bounds", "a type variable may not be followed by other bounds")
             return false
@@ -207,7 +207,7 @@ priv fn check_intersection(symbols: Symbols, mut log: Diagnostics, pos: Position
         if ty.rank != 0 || (i > 0 && variable) {
             let text = type_text(symbols, ty)
             let found = if ty.rank != 0 { text } else { "(compiler.misc.type.parameter: $text)" }
-            log.error(at, "type.found.req", "class type required", "$found, (compiler.misc.type.req.class)")
+            log.error(applied, "type.found.req", "class type required", "$found, (compiler.misc.type.req.class)")
             if i == 0 { return false }
             valid = false
             continue
@@ -227,7 +227,7 @@ priv fn check_intersections(mut symbols: Symbols, mut path: classpath.ClassPath,
     needs { std.sys.Fs } fails { classpath.Error } {
     for i in params.start.to_u64()..params.end.to_u64() {
         let variable = symbols.types.variables[i]
-        if variable.bounds.len() < 2 || !check_intersection(symbols, mut log, variable.pos, variable.bounds, variable.bound_offsets) { continue }
+        if variable.bounds.len() < 2 || !check_intersection(symbols, mut log, variable.pos, variable.bounds, variable.bound_sites) { continue }
         let pos = variable.pos
         let ty = declared_bound(mut symbols.types, i.to_u32())
         check_intersection_members(mut symbols, mut path, mut log, pos, ty)?

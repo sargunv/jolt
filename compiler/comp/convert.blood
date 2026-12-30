@@ -336,6 +336,13 @@ priv fn conversion_step(mut symbols: Symbols, mut path: classpath.ClassPath, sou
         }
         return true
     }
+    // Substituting a dependent bound can put a wildcard on the
+    // right of a subtype test. Only its lower bound admits a value.
+    if target.form != 0 && generic(symbols.types, target) is .Wildcard(kind, lower) {
+        if kind != .Super { return false }
+        pending.push(ConversionStep { source, target: lower })
+        return true
+    }
     if target.form != 0 && generic(symbols.types, target) is .Capture(_, wildcard) {
         let .Wildcard(.Super, bound) = generic(symbols.types, wildcard) else { return false }
         if target.rank > 255 - bound.rank { return false }
