@@ -483,9 +483,12 @@ priv fn class_location(symbols: Symbols, name: Name) -> str {
     "kindname.$tag, $text, $location"
 }
 
-priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, package: Name, name: Name, pos: Position) -> Option<(Name, Option<Type>)>
+priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, package: Name, name: Name,
+    pos: Position, binding: Option<Name> = .None) -> Option<(Name, Option<Type>)>
     needs { std.sys.Fs } fails { classpath.Error } {
-    if symbols.nests.local_types.lookup(name) is .Some(binary) { return .Some((binary, .None)) }
+    // Resolve.findType consults each class's lexical scope before its
+    // members. A local in an outer method competes only at that owner.
+    let local = if binding.is_some() { binding } else { symbols.nests.local_types.lookup(name) }
     let scope = owner
     // Resolve.findType crosses a static boundary only after looking
     // for a member of the class on the near side of that boundary.
@@ -493,6 +496,9 @@ priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
     let static_only = use_site is .Some(site) && site.static_only
     let failure = MemberLookup.Missing
     loop {
+        if local is .Some(binary) && symbols.nests.inner.lookup(binary) is .Some(decl) && decl.owner == scope {
+            return .Some((binary, .None))
+        }
         let member = lookup_member(symbols, scope, name)
         if member is .Inaccessible(_) {
             // An enclosing class or import can still supply the name.

@@ -57,6 +57,10 @@ class Anonymous {
   }
 
   static int nested(int n) {
+    class Handler {
+      int read() { return -1; }
+    }
+    assert new Handler().read() == -1;
     return new Object() {
       class Handler {
         int read() {

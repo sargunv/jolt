@@ -298,7 +298,9 @@ priv fn resolve_type_tree(mut symbols: Symbols, mut path: classpath.ClassPath, m
     let before = log.errors
     // A qualified constructor carries the receiver that selected its
     // member type. Its arguments still use the lexical scope.
-    let resolved: Option<(Name, Option<Type>)> = if ty.base is .BoundClass(_) {
+    let resolved: Option<(Name, Option<Type>)> = if ty.base is .BoundClass(_) && symbols.nests.inner.lookup(name) is .Some(inner) && inner.local {
+        find_class(mut symbols, mut path, mut log, owner, package, inner.simple, pos, .Some(name))?
+    } else if ty.base is .BoundClass(_) {
         if complete(mut symbols, mut path, name)? { .Some((name, receiver)) } else { .None }
     } else if written && checks[slot].site.member is .Some(simple) {
         let selected = enclosing_argument(symbols.types, Type { base: ty.base, form })
@@ -559,13 +561,16 @@ priv enum Completion { Imports(u64), Hierarchy(u64), Finish(u64) }
 // visits every qualifier of a selected type, including inherited types.
 priv fn hierarchy_target(mut symbols: Symbols, mut path: classpath.ClassPath, decl: ClassDecl, base: Supertype, mut qualifiers: Vec<u64>)
     -> Option<Name> needs { std.sys.Fs } fails { classpath.Error } {
-    if base.ty.base is .BoundClass(binary) { return .Some(binary) }
-    let .Class(name) = base.ty.base else { return .None }
+    let name = match base.ty.base { .Class(n) | .BoundClass(n) => n, _ => return .None }
     if type_variable(symbols.types, base.ty).is_some() { return .None }
     let scope = header_scope(symbols.nests, decl)
     // Header attribution below issues diagnostics with the full types.
     let pending = Diagnostics {}
-    let target = if symbols.names.text(name).contains("/") {
+    let target = if base.ty.base is .BoundClass(_) {
+        let .Some(inner) = symbols.nests.inner.lookup(name) else { return .Some(name) }
+        if !inner.local { return .Some(name) }
+        find_class(mut symbols, mut path, mut pending, scope, decl.package, inner.simple, base.pos, .Some(name))?
+    } else if symbols.names.text(name).contains("/") {
         qualified_type(mut symbols, mut path, mut pending, name, base.pos, scope, decl.package, mut qualifiers)?
     } else { find_class(mut symbols, mut path, mut pending, scope, decl.package, name, base.pos)? }
     if target is .Some((binary, _)) { .Some(binary) } else { .None }
