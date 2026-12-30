@@ -94,7 +94,31 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/DeferredAttr.java, comp/Infer.java, comp/Flow.java, comp/InferenceContext.java, comp/Attr.java
+// /*
+//  * Copyright (c) 2015, 2022, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/DeferredAttr.java, comp/Infer.java, comp/Flow.java, comp/InferenceContext.java, comp/Attr.java, comp/ArgumentAttr.java
 
 namespace jolt_compiler
 
@@ -109,7 +133,7 @@ priv struct Deferred {
     priv formal: Type
     priv arguments: Vec<Type> = []
     priv variables: Parameters
-    priv values: Vec<Type> = []
+    priv referent: Option<Type> = .None
     priv raised: Vec<Type> = []
     priv allowed: Vec<Type> = []
 }
@@ -175,13 +199,13 @@ priv fn deferred_constraints(mut symbols: Symbols, mut path: classpath.ClassPath
         }
         .MethodReference(receiver, name) => {
             let site = expression(trees, receiver).ty
-            if array_operation(symbols.names, site, name) { item.values.push(site) }
+            if array_operation(symbols.names, site, name) { item.referent = .Some(site) }
             else if exact_method(info) {
                 // Input and return constraints were collected during
                 // applicability. Checked exceptions are invocation-only.
                 item.raised = info.thrown.clone()
                 if item.raised.is_empty() { return .None }
-                item.values.push(info.referent)
+                item.referent = .Some(info.referent)
             } else {
                 for ty in function.params { free_variables(symbols.types, params, ty, mut item.inputs) }
             }
@@ -223,7 +247,7 @@ priv fn enter_arm(mut env: Env, trees: Trees, id: ExprId) -> u64 {
 // Only the conversions to the eventual return type have to wait.
 priv fn complete_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
     mut env: Env, bindings: Bindings, initial: Bindings, mut item: Deferred) needs { std.sys.Fs } fails { classpath.Error } {
-    if !item.values.is_empty() { return }
+    if item.referent.is_some() { return }
     let expr = expression(trees, item.arg)
     let inputs: Vec<Type> = []
     for ty in item.arguments { inputs.push(substitute(mut symbols.types, bindings, ty)) }
@@ -235,7 +259,6 @@ priv fn complete_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, m
             let checked = if trees.checked_lambdas.remove(index) is .Some(saved) { move saved } else {
                 check_lambda_body(mut symbols, mut path, mut trees, mut log, mut env, index, expr.pos, inputs, result, item.formal, item.variables, provisional)?
             }
-            for value in checked.returns { item.values.push(expression(trees, value).ty) }
             collect_thrown(mut symbols, mut path, trees, checked.thrown, mut item.raised)?
             trees.checked_lambdas.insert(index, move checked)
         }
@@ -251,7 +274,7 @@ priv fn complete_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, m
             let speculative = Diagnostics {}
             let call = call_site(mut symbols, mut path, mut speculative, trees, env, item.arg, expr.pos, qualifier.ty, target)?
             if reference_method(mut symbols, mut path, mut trees, env.owner, mut call, name, inputs, bound)? is .Found(selected) {
-                item.values.push(selected.ty.result)
+                item.referent = .Some(selected.ty.result)
                 for ty in selected.ty.thrown { item.raised.push(ty) }
             }
         }
@@ -284,7 +307,11 @@ priv fn attr_return(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             return
         }
     }
-    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, .Value, result)?
+    // ArgumentAttr.ExplicitLambdaType checks a poly return against
+    // each candidate descriptor. Keep the invocation's argument bounds
+    // until the enclosing lambda has a result target.
+    let poly = env.lambda && result == ERROR && expression(trees, id).kind is .Call(_, _, _, _) | .Constructor(_, _)
+    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, if poly { .Argument } else { .Value }, result)?
     assign_result(mut trees, mut log, mut symbols, mut path, mut env, id, result, .Return)?
 }
 
@@ -293,7 +320,10 @@ priv fn complete_returns(mut symbols: Symbols, mut path: classpath.ClassPath, mu
     let bindings = Bindings {}
     let context = inference_context(params)
     for id in env.returns {
-        constrain_argument(mut context, mut symbols, mut path, formal, expression(trees, id).ty)?
+        let value = expression(trees, id).ty
+        if trees.partial_calls.get_view(id) is .Some(kind) {
+            constrain_value(mut context, mut symbols, mut path, formal, value, kind)?
+        } else { constrain_argument(mut context, mut symbols, mut path, formal, value)? }
     }
     solve_bounds(mut context, mut symbols, mut path, mut bindings)?
     // Sibling arguments may have supplied the only target for a nested
@@ -359,7 +389,7 @@ priv fn propagate_calls(mut symbols: Symbols, mut path: classpath.ClassPath, tre
     if !inner.variables.any({ index => context.variables.contains(index) }) { return }
     adopted.push(arg)
     let entry = saved.chosen
-    for i in 0..saved.actual.len() {
+    for i in 0..saved.kinds.len() {
         let id = trees.arguments[saved.args.start.to_u64() + i]
         propagate_calls(mut symbols, mut path, trees, env, id, saved.kinds[i], mut context, mut pending, mut adopted)?
         if saved.actual[i] != ERROR { continue }
@@ -390,7 +420,7 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let argument = call.argument && !context.unchecked
     let pending: Vec<Deferred> = []
     let adopted: Vec<ExprId> = []
-    for i in 0..actual.len() {
+    for i in 0..kinds.len() {
         let arg = trees.arguments[args.start.to_u64() + i]
         if !trees.deferred_calls.is_empty() {
             propagate_calls(mut symbols, mut path, trees, env, arg, kinds[i], mut context, mut pending, mut adopted)?
@@ -416,7 +446,7 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     solve_bounds(mut context, mut symbols, mut path, mut initial, if argument { .Constrained } else { .All }, inputs.items_view())?
     while !pending.is_empty() {
         let next: Vec<Deferred> = []
-        let count = pending.len()
+        let progress = false
         for item in move pending {
             if item.inputs.any({ index => !bindings.values.contains(index) }) {
                 next.push(move item)
@@ -428,6 +458,7 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             }
             let _ = enter_arm(mut env, trees, item.arg)
             complete_deferred(mut symbols, mut path, mut trees, mut log, mut env, bindings, initial, mut item)?
+            progress = true
             leave_locals(mut env, base)
             // JLS 18.2.5. Only checked exceptions left uncovered by
             // proper throws types constrain the descriptor variables.
@@ -441,12 +472,23 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
                     constrain_argument(mut context, mut symbols, mut path, allowed, ty)?
                 }
             }
-            for value in item.values {
+            if item.referent is .Some(value) {
                 let ty = substitute(mut symbols.types, bindings, value)
                 constrain_argument(mut context, mut symbols, mut path, item.formal, ty)?
+            } else if expression(trees, item.arg).kind is .Lambda(index) && trees.checked_lambdas.get_view(index) is .Some(checked) {
+                for id in checked.returns {
+                    let value = expression(trees, id).ty
+                    if trees.partial_calls.get_view(id) is .Some(kind) {
+                        constrain_value(mut context, mut symbols, mut path, item.formal, value, kind)?
+                        propagate_calls(mut symbols, mut path, trees, env, id, kind, mut context, mut next, mut adopted)?
+                    } else {
+                        let ty = substitute(mut symbols.types, bindings, value)
+                        constrain_argument(mut context, mut symbols, mut path, item.formal, ty)?
+                    }
+                }
             }
         }
-        if next.len() == count {
+        if !progress {
             // Solve only the chosen inputs. Other variables can still
             // receive lower bounds from the body this makes ready.
             let node = first_dependency(symbols.types, context, next, bindings)

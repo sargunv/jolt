@@ -77,6 +77,14 @@ class Inferred {
 }
 
 class Producers {
+  static <T> java.util.function.Supplier<T> factory(String key, java.util.function.Supplier<? extends T> make) {
+    return make::get;
+  }
+
+  static <T> java.util.function.Supplier<T> factory(int key, java.util.function.Supplier<? extends T> make) {
+    return make::get;
+  }
+
   static <T> T choose(java.util.function.Supplier<T> source, T alternative) {
     return source.get();
   }
@@ -86,6 +94,11 @@ class Producers {
   }
 
   static Object run() {
+    java.util.function.Supplier<List<String>> empty = factory("empty", () -> new java.util.ArrayList<>(2));
+    java.util.function.Supplier<List<Integer>> list = factory(1, () -> { return java.util.Collections.emptyList(); });
+    assert empty.get().add("ok") && list.get().isEmpty();
+    java.util.function.Supplier<List<Number>> numbers = factory("numbers", () -> java.util.Arrays.asList(2));
+    assert numbers.get().set(0, 3.5).intValue() == 2;
     Object text = choose(String::new, 1);
     Number wide = choose(() -> 3L, 1);
     Object result = both(() -> "a", () -> 2);

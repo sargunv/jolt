@@ -70,7 +70,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Resolve.java, code/Symbol.java, comp/DeferredAttr.java, comp/TransTypes.java, comp/Attr.java, comp/TypeEnter.java
+// OpenJDK 25.0.3: comp/Resolve.java, code/Symbol.java, comp/DeferredAttr.java, comp/TransTypes.java, comp/Attr.java, comp/TypeEnter.java, comp/Check.java
 
 namespace jolt_compiler
 
@@ -769,7 +769,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     } else { false }
     let suspend = call.argument && !recovery && call.explicit.is_empty() &&
         !candidates[winner].unchecked && candidates[winner].partial.is_some() &&
-        (nested || functional && stuck_invocation(symbols.types, trees, candidates[winner], args, actual, call.functions, expanded))
+        (expanded || nested || functional && stuck_invocation(symbols.types, trees, candidates[winner], args, actual, call.functions, expanded))
     if (call.explicit.is_empty() || candidates[winner].merged.is_some()) && !candidates[winner].raw {
         let params = method_at(symbols.classes.values_view(), chosen).type_params
         // Resolve.selectBest tests applicability with no result target.

@@ -94,7 +94,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Infer.java, comp/InferenceContext.java, code/Types.java, comp/Attr.java
+// OpenJDK 25.0.3: comp/Infer.java, comp/InferenceContext.java, code/Types.java, comp/Attr.java, comp/Check.java
 
 namespace jolt_compiler
 
@@ -345,6 +345,11 @@ priv fn infer_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, mut en
             if actual[i] != ERROR { continue }
             let formal = invocation_parameter(entry.ty.params, i, expanded)
             free_variables(symbols.types, params, formal, mut context.stuck)
+        }
+        // Check.checkMethod needs the instantiated array type even
+        // when the invocation has no trailing arguments.
+        if expanded {
+            free_variables(symbols.types, params, entry.ty.params[entry.ty.params.len() - 1], mut context.stuck)
         }
         entry.partial = partial_call(mut symbols, mut path, context, open)?
     }

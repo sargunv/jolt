@@ -236,7 +236,10 @@ priv fn function_rejection(mut symbols: Symbols, mut path: classpath.ClassPath, 
     for id in info.results {
         let value = expression(trees, id)
         if value.ty == ERROR { continue }
-        if assignment_conversion(mut symbols, mut path, value, result)? is .Invalid {
+        let valid = if trees.partial_calls.get_view(id) is .Some(kind) {
+            argument_matches(mut symbols, mut path, kind, value.ty, result, .Loose)?
+        } else { !(assignment_conversion(mut symbols, mut path, value, result)? is .Invalid) }
+        if !valid {
             return .Some(.Result(.Return, ConversionFailure { pos: value.pos, source: value.ty, target: result }))
         }
     }
