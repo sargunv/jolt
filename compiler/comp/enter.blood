@@ -64,7 +64,7 @@ priv fn method_descriptor(mut names: Names, params: [Type], result: Type) -> Nam
     names.intern(text)
 }
 
-priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, package: Name, ty: Type, pos: Position, defer_to: Option<Name> = .None) -> Type
+priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, package: Name, ty: Type, pos: Position, defer_to: Option<Name> = .None, type_offset: Option<u32> = .None) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     let .Class(name) = ty.base else { return ty }
     let form = ty.form
@@ -97,6 +97,14 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
     if find_class(mut symbols, mut path, mut log, owner, package, name, pos)? is .Some(binary) {
         let result = Type { base: .Class(binary), rank: ty.rank, form }
         if log.errors != before { return result }
+        if defer_to.is_some() && symbols.classes.get_view(binary) is .Some(class) &&
+            class.source_file is .Some(file) && file != pos.file {
+            let _ = symbols.imports[pos.file.to_u64()].references.insert(file)
+        }
+        if defer_to.is_none() {
+            let at = Position { file: pos.file, offset: type_offset ?? pos.offset }
+            check_type_use(mut log, symbols, at, owner, result)
+        }
         if move site is .Some(loc) {
             let params = applied_parameters(symbols, binary)
             let count = params.end - params.start

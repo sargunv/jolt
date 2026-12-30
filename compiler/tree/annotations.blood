@@ -60,7 +60,6 @@ priv struct Annotation {
     priv pairs: Vec<AnnotationPair> = []
     priv retention: Retention = .Binary
     priv targets: u16 = ON_DECLARATION
-    priv deprecated: bool = false
 }
 
 @derive(Copy)
@@ -82,6 +81,7 @@ priv enum ElementValue {
 // Index zero denotes an empty modifier list. The values of annotations
 // and element defaults share an arena, including arrays and nested uses.
 priv struct Annotations {
+    priv deprecated: Map<u32, Deprecation> = Map.new()
     priv lists: Vec<Vec<u32>> = []
     priv entries: Vec<Annotation> = []
     priv values: Vec<ElementValue> = []

@@ -84,7 +84,7 @@ priv fn field_access(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
 // its branches, so a chain of constant expressions takes linear space.
 priv fn folded_references(mut trees: Trees, id: ExprId) {
     match expression(trees, id).kind {
-        .Cast(_, operand) | .Unary(_, operand) => {
+        .Cast(_, operand, _) | .Unary(_, operand) => {
             if trees.constant_refs.lookup(operand) is .Some(refs) { trees.constant_refs.insert(id, refs) }
         }
         .Binary(_, a, b) => merge_refs(mut trees, id, a, b)

@@ -60,10 +60,9 @@ priv const LINT_DEP_ANN: u16 = 16
 // it. The annotation checker has already normalized single values to arrays.
 priv fn suppressions(names: Names, store: Annotations, list: u32) -> u16 {
     if list == 0 { return 0 }
-    let flags = 0u16
+    let flags: u16 = if store.deprecated.contains(list) { LINT_DEPRECATION } else { 0 }
     for id in store.lists[list.to_u64() - 1] {
         let annotation = store.entries[id.to_u64()]
-        if annotation.deprecated { flags |= LINT_DEPRECATION | LINT_DEP_ANN }
         if names.text(annotation.name) != "java/lang/SuppressWarnings" { continue }
         for pair in annotation.pairs {
             let .Array(_, values) = store.values[pair.value.to_u64()] else { continue }
@@ -81,6 +80,13 @@ priv fn suppressions(names: Names, store: Annotations, list: u32) -> u16 {
         }
     }
     flags
+}
+
+priv fn check_deprecated_annotation(mut log: Diagnostics, pos: Position, status: Deprecation) {
+    if status == .Tag && log.suppressed & LINT_DEP_ANN == 0 {
+        log.report(Diagnostic { severity: .Warning, position: .Some(pos), key: "compiler.warn.missing.deprecated.annotation",
+            message: "deprecated item is not annotated with @Deprecated" })
+    }
 }
 
 priv fn note_unchecked(mut log: Diagnostics, pos: Position) {
@@ -139,4 +145,57 @@ priv fn check_invocation_lint(mut log: Diagnostics, mut symbols: Symbols, mut pa
     let b = type_text(symbols, array)
     log.report(Diagnostic { severity: .Warning, position: .Some(at), key: "compiler.warn.inexact.non-varargs.call",
         message: "non-varargs call of varargs method with inexact argument type for last parameter", arguments: "$a, $b" })
+}
+
+@derive(Copy)
+priv enum UseSite { Class, Field(Name), Method(MethodId) }
+
+// Check.checkDeprecated. Ordinary deprecation is summarized by file.
+// Removal is a separate warning, even in a deprecated declaration.
+priv fn check_deprecated(mut log: Diagnostics, symbols: Symbols, pos: Position, caller: Option<Name>, owner: Name,
+    status: Deprecation, target: UseSite, suppressed: u16 = 0) {
+    if status == .None || (caller is .Some(site) && nest_host(symbols.nests, site) == nest_host(symbols.nests, owner)) { return }
+    let lint = log.suppressed | suppressed
+    if status != .Removal {
+        if lint & LINT_DEPRECATION == 0 { let _ = log.deprecated_files.insert(pos.file) }
+        return
+    }
+    if lint & LINT_REMOVAL != 0 { return }
+    let location = class_text(symbols, owner)
+    let label = match target {
+        .Field(name) => symbols.names.text(name).to_owned()
+        .Method(id) => {
+            let method = method_at(symbols.classes.values_view(), id)
+            let text = method_text(symbols, method)
+            if symbols.names.text(method.name) == "<init>" { text.replace("<init>", location) } else { text }
+        }
+        .Class => {
+            let name = location.clone()
+            location = class_container(symbols, owner)
+            name
+        }
+    }
+    log.report(Diagnostic { severity: .Warning, position: .Some(pos), key: "compiler.warn.has.been.deprecated.for.removal",
+        arguments: "$label, $location", message: "$label in $location has been deprecated and marked for removal" })
+}
+
+priv fn check_method_use(mut log: Diagnostics, symbols: Symbols, pos: Position, caller: Name, id: MethodId, suppressed: u16 = 0) {
+    let owner = symbols.classes.values_view()[id.class]
+    check_deprecated(mut log, symbols, pos, .Some(caller), owner.name, owner.methods[id.index].deprecation, .Method(id), suppressed)
+}
+
+priv fn check_type_use(mut log: Diagnostics, symbols: Symbols, pos: Position, caller: Name, ty: Type) {
+    let .Class(name) = ty.base else { return }
+    if type_variable(symbols.types, ty).is_some() { return }
+    check_class_use(mut log, symbols, pos, .Some(caller), name, true)
+}
+
+priv fn check_class_use(mut log: Diagnostics, symbols: Symbols, pos: Position, caller: Option<Name>, name: Name, deprecation: bool) {
+    let .Some(class) = symbols.classes.get_view(name) else { return }
+    if deprecation { check_deprecated(mut log, symbols, pos, caller, name, class.deprecation, .Class) }
+    if class.proprietary {
+        let label = class_text(symbols, name)
+        log.report(Diagnostic { severity: .Warning, position: .Some(pos), key: "compiler.warn.sun.proprietary",
+            message: "$label is internal proprietary API and may be removed in a future release", arguments: label })
+    }
 }

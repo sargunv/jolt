@@ -147,9 +147,16 @@ priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.Clas
     for _ in 0..input.u2()?.to_u64() {
         let (attr, data) = input.attribute()?
         let kind = file.text(attr)?
-        if kind == "RuntimeVisibleAnnotations" && symbol.flags & ANNOTATION != 0 {
+        if kind == "Deprecated" {
+            if symbol.deprecation == .None { symbol.deprecation = .Tag }
+        }
+        if kind == "RuntimeVisibleAnnotations" {
             for _ in 0..data.u2()?.to_u64() {
                 let entry = file.text(data.u2()?)?
+                if entry == "Ljava/lang/Deprecated;" {
+                    symbol.deprecation = read_deprecated(file, mut data)?
+                    continue
+                }
                 for _ in 0..data.u2()?.to_u64() {
                     let key = file.text(data.u2()?)?
                     if entry == "Ljava/lang/annotation/Retention;" && key == "value" {
@@ -226,4 +233,36 @@ priv fn skip_element(mut data: classpath.Input, depth: u64) fails { Malformed } 
         'B' | 'C' | 'D' | 'F' | 'I' | 'J' | 'S' | 'Z' | 's' | 'c' => data.skip(2)?
         _ => fail Malformed { at: 0 }
     }
+}
+
+// Deprecated is a zero-length attribute, independent of the runtime
+// annotation. Either can come first, so never discard forRemoval.
+priv fn read_deprecated(file: classpath.ClassFile, mut data: classpath.Input) -> Deprecation fails { Malformed } {
+    let status = Deprecation.Deprecated
+    for _ in 0..data.u2()?.to_u64() {
+        let key = file.text(data.u2()?)?
+        if key != "forRemoval" {
+            skip_element(mut data, 0)?
+            continue
+        }
+        if data.u1()? != 'Z' { fail Malformed { at: 0 } }
+        if file.literal(data.u2()?)? is .Integer(1) { status = .Removal }
+    }
+    status
+}
+
+priv fn read_member_annotations(file: classpath.ClassFile, mut data: classpath.Input, kind: str, mut status: Deprecation) fails { Malformed } {
+    if kind == "Deprecated" && status == .None { status = .Tag }
+    if kind != "RuntimeVisibleAnnotations" { return }
+    for _ in 0..data.u2()?.to_u64() {
+        if file.text(data.u2()?)? == "Ljava/lang/Deprecated;" {
+            status = read_deprecated(file, mut data)?
+        } else {
+            for _ in 0..data.u2()?.to_u64() {
+                data.skip(2)?
+                skip_element(mut data, 0)?
+            }
+        }
+    }
+    data.end()?
 }

@@ -343,7 +343,15 @@ priv fn parse_unit(mut ctx: Context, file: u32, source: Source) {
                     member = .Some(ctx.symbols.names.intern(spelling[dot + 1..spelling.len()]))
                 }
                 let is_static = tree.child(item, .StaticKeyword) != .Empty
-                ctx.symbols.imports[file.to_u64()].clauses.push(Import { pos: p.position(node), owner, member, is_static })
+                let name_offset = p.name_position(node).offset
+                let owner_offset = name_offset
+                if member.is_some() {
+                    let (a, b) = tree.bounds(tree.child(node, .RemainingSegments))
+                    owner_offset = if b >= a + 5 { p.position(tree.slots[b - 4].child).offset }
+                        else if b >= a + 3 { p.position(tree.child(node, .FirstDot)).offset }
+                        else { p.position(node).offset }
+                }
+                ctx.symbols.imports[file.to_u64()].clauses.push(Import { pos: p.position(node), owner_offset, name_offset, owner, member, is_static })
             }
             .ClassDeclaration | .InterfaceDeclaration | .AnnotationInterfaceDeclaration | .RecordDeclaration | .EnumDeclaration => p.class_decl(mut ctx, item, package, name)
             .EmptyDeclaration => {}
@@ -570,7 +578,7 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
         }
         .CastExpression => {
             let ty = p.ty(mut ctx, t.child(item, .Type), .Some(pos))
-            .Cast(ty, p.expr(mut ctx, t.child(item, .Expression)))
+            .Cast(ty, p.expr(mut ctx, t.child(item, .Expression)), p.type_position(t.child(item, .Type)).offset)
         }
         .FieldAccessExpression => {
             let receiver = p.expr(mut ctx, t.child(item, .Receiver))
@@ -621,7 +629,7 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             let body = t.child(item, .Body)
             if body != .Empty { p.anonymous_class(mut ctx, body, id) }
             let args = p.args(mut ctx, item)
-            ctx.trees.expressions[id.index.to_u64()].kind = .Constructor(.New(ty, outer), args)
+            ctx.trees.expressions[id.index.to_u64()].kind = .Constructor(.New(ty, outer, p.type_position(t.child(item, .Type)).offset), args)
             return id
         }
         .MethodInvocationExpression => {
@@ -1211,9 +1219,15 @@ priv fn Parser.annotations(p: Parser, mut ctx: Context, item: jolt.Element) -> u
         let node = t.slots[i].child
         if t.kind(node) == .Annotation { ids.push(p.annotation(mut ctx, node)) }
     }
-    if ids.is_empty() { return 0 }
+    let tagged = t.kind(item) is .ClassDeclaration | .InterfaceDeclaration | .AnnotationInterfaceDeclaration |
+        .EnumDeclaration | .RecordDeclaration | .FieldDeclaration | .EnumConstant | .MethodDeclaration |
+        .ConstructorDeclaration | .CompactConstructorDeclaration | .AnnotationElementDeclaration
+    let deprecated = tagged && t.has_deprecated_tag(item)
+    if ids.is_empty() && !deprecated { return 0 }
     ctx.trees.annotations.lists.push(move ids)
-    ctx.trees.annotations.lists.len().to_u32()
+    let index = ctx.trees.annotations.lists.len().to_u32()
+    if deprecated { ctx.trees.annotations.deprecated.insert(index, .Tag) }
+    index
 }
 
 priv fn Parser.annotation(p: Parser, mut ctx: Context, item: jolt.Element) -> u32 {

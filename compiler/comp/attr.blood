@@ -173,8 +173,8 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             expr.ty = BOOLEAN
             expr.kind = .InstanceOf(erased_operand(trees, operand), ty)
         }
-        .Cast(target, operand) => {
-            let to = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, target, expr.pos)?
+        .Cast(target, operand, offset) => {
+            let to = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, target, expr.pos, .None, .Some(offset))?
             let target_type = if deferred(expression(trees, operand).kind) { to } else { ERROR }
             let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand, .Value, target_type)?
             if source == ERROR || to == ERROR { return ERROR }
@@ -361,6 +361,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             } else if env.owner != env.package && find_field(mut symbols, mut path, mut log, env.owner, name, expr.pos)? is .Some(field) {
                 if field.flags & STATIC == 0 { env.uses_this = true }
                 check_field_access(mut log, symbols.names, env, field, expr.pos, write)
+                check_deprecated(mut log, symbols, expr.pos, .Some(env.owner), field.owner, field.deprecation, .Field(field.name))
                 expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, env.owner, field, .None, write)?
                 check_enum_reference(mut log, symbols, env, field, expr)
                 expr.ty = field.ty
@@ -370,15 +371,18 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 let receiver: Option<ExprId> = if field.flags & STATIC != 0 { .None } else {
                     .Some(enclosing_instance(mut symbols, mut trees, mut log, mut env, outer, expr.pos, .Some(name)))
                 }
+                check_deprecated(mut log, symbols, expr.pos, .Some(env.owner), field.owner, field.deprecation, .Field(field.name))
                 expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, outer, field, receiver, write)?
                 if expr.kind is .Literal(_) { record_pruned(mut symbols, trees, env, id) }
                 expr.ty = field.ty
             } else if imported_field(mut symbols, mut path, mut log, env.owner, name, expr.pos)? is .Some((owner, field)) {
+                check_deprecated(mut log, symbols, expr.pos, .Some(env.owner), field.owner, field.deprecation, .Field(field.name))
                 expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, owner, field, .None, write)?
                 expr.ty = field.ty
             } else if find_class(mut symbols, mut path, mut log, env.owner, env.package, name, expr.pos)? is .Some(binary) {
                 expr.kind = .Type(binary)
                 expr.ty = Type { base: .Class(binary) }
+                check_type_use(mut log, symbols, expr.pos, env.owner, expr.ty)
             } else if usage == .Receiver {
                 expr.kind = .Package(name)
             } else if env.owner == env.package {
@@ -398,6 +402,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 if complete(mut symbols, mut path, full)? {
                     expr.kind = .Type(full)
                     expr.ty = Type { base: .Class(full) }
+                    check_type_use(mut log, symbols, expr.pos, env.owner, expr.ty)
                 } else if usage == .Receiver { expr.kind = .Package(full) }
                 else { missing_package(mut log, symbols.names, expr.pos, prefix) }
                 trees.expressions[id.index.to_u64()] = expr
@@ -428,6 +433,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 }
                 if member_type(symbols, mut log, owner, name, expr.pos) is .Some(binary) {
                     let ty = Type { base: .Class(binary) }
+                    check_type_use(mut log, symbols, expr.pos, env.owner, ty)
                     trees.expressions[id.index.to_u64()] = Expr { pos: expr.pos, ty, kind: .Type(binary) }
                     return ty
                 }
@@ -447,6 +453,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     let text = symbols.names.text(name)
                     log.error(expr.pos, "non-static.cant.be.ref", "non-static field $text referenced from a static context", "kindname.variable, $text")
                 }
+                check_deprecated(mut log, symbols, expr.pos, .Some(env.owner), field.owner, field.deprecation, .Field(field.name))
                 expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, owner, field, .Some(receiver), write)?
                 check_enum_reference(mut log, symbols, env, field, expr)
                 expr.ty = field.ty
@@ -482,10 +489,10 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             expr.ty = self_type(mut symbols, env.owner)
         }
         .Constructor(target, args) => {
-            let nonnull = target is .New(_, .Some(id)) | .Super(.Some(id)) && direct_receiver(expression(trees, id))
+            let nonnull = target is .New(_, .Some(id), _) | .Super(.Some(id)) && direct_receiver(expression(trees, id))
             let site = ERROR
             let owner = match target {
-                .New(ty, .Some(receiver)) => {
+                .New(ty, .Some(receiver), offset) => {
                     let qualifier = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver)?
                     let .Class(outer) = qualifier.base else { return ERROR }
                     let .Class(simple) = ty.base else { return ERROR }
@@ -497,7 +504,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                         log.error(expr.pos, "qualified.new.of.static.class", "qualified new of static class")
                     }
                     let member = Type { base: .Class(binary), form: ty.form }
-                    site = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, member, expr.pos)?
+                    site = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, member, expr.pos, .None, .Some(offset))?
                     if site.form == 0 && qualifier.form != 0 && symbols.classes.get_view(binary) is .Some(nested) &&
                         nested.type_params.start == nested.type_params.end {
                         site.form = qualifier.form
@@ -510,8 +517,8 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     }
                     binary
                 }
-                .New(ty, .None) => {
-                    let resolved = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, ty, expr.pos)?
+                .New(ty, .None, offset) => {
+                    let resolved = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, ty, expr.pos, .None, .Some(offset))?
                     let .Class(name) = resolved.base else { return ERROR }
                     site = resolved
                     name
@@ -532,8 +539,8 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 }
             }
             let anonymous = trees.anonymous.lookup(id)
-            if target is .New(_, _) | .EnumConstant && symbols.classes.get_view(owner) is .Some(class) {
-                if target is .New(_, _) && class.flags & ENUM != 0 {
+            if target is .New(_, _, _) | .EnumConstant && symbols.classes.get_view(owner) is .Some(class) {
+                if target is .New(_, _, _) && class.flags & ENUM != 0 {
                     log.error(expr.pos, "enum.cant.be.instantiated", "enum types cannot be instantiated")
                     return ERROR
                 }
@@ -567,13 +574,13 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let params = attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)?
             let call = call_site(mut symbols, mut path, mut log, mut trees, env, id, expr.pos, site, ERROR)?
             call.super_call = anonymous.is_some() || target is .Super(_)
-            let pos = if target is .New(_, _) { expr.pos } else { expression_start(expr) }
+            let pos = if target is .New(_, _, _) { expr.pos } else { expression_start(expr) }
             if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, pos, params, call)? is .Some(method) {
                 if anonymous.is_none() { record_throws(mut env, symbols, method.id, expr.pos) }
                 let actual = method.args
                 let descriptor = method.descriptor
-                if !(anonymous.is_some() && target is .New(_, .None)) && enclosing_type(symbols.nests, owner) is .Some(outer) {
-                    let first = if target is .New(_, .Some(receiver)) | .Super(.Some(receiver)) {
+                if !(anonymous.is_some() && target is .New(_, .None, _)) && enclosing_type(symbols.nests, owner) is .Some(outer) {
+                    let first = if target is .New(_, .Some(receiver), _) | .Super(.Some(receiver)) {
                         let ty = expression(trees, receiver).ty
                         if nonnull { receiver } else { add_expr(mut trees, Expr { pos: expr.pos, kind: .RequireNonNull(receiver), ty }) }
                     } else { enclosing_instance(mut symbols, mut trees, mut log, mut env, outer, expr.pos) }
@@ -589,11 +596,11 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 expr.ty = if target is .EnumConstant { site }
                 else if implements && diamond {
                     interface_diamond(mut symbols, site, expected)
-                } else if target is .New(_, _) {
+                } else if target is .New(_, _, _) {
                     diamond_type(mut symbols, mut path, mut log, pos, site, expected, method.id, params)?
                 } else { VOID }
                 if anonymous is .Some(child) && log.errors == 0 {
-                    attr_anonymous(mut symbols, mut path, mut trees, mut log, mut env, child, mut expr, method.id, implements, diamond, target is .New(_, .Some(_)))?
+                    attr_anonymous(mut symbols, mut path, mut trees, mut log, mut env, child, mut expr, method.id, implements, diamond, target is .New(_, .Some(_), _))?
                     if target is .EnumConstant { expr.ty = site }
                 }
             }
@@ -631,6 +638,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let params = attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)?
             let site = if target is .Some(receiver) { expression(trees, receiver).ty } else { self_type(mut symbols, owner) }
             let call = call_site(mut symbols, mut path, mut log, mut trees, env, id, expr.pos, site, expected)?
+            call.super_call = target is .Some(receiver) && expression(trees, receiver).kind is .Super
             if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, expr.pos, params, call, target.is_none(), .Some(open))? is .Some(method) {
                 let receiver = target
                 if target is .Some(value) && method.owner != owner && method.flags & STATIC == 0 {
@@ -693,8 +701,12 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     check_sealing(symbols, mut log, decl)
     check_annotation_contracts(mut symbols, mut log, trees.annotations, decl)
     check_bodies(mut log, symbols, decl)
-    check_overrides(mut symbols, mut path, mut log, trees.annotations, decl)?
+    let overrides = check_overrides(mut symbols, mut path, mut log, trees.annotations, decl)?
     let .Some(class_index) = symbols.classes.index_of_opt(decl.binary) else { return }
+    let bases = symbols.classes.values_view()[class_index].bases
+    for i in 0..decl.bases.len() {
+        if i < bases.len() { check_type_use(mut log, symbols, decl.bases[i].pos, decl.binary, bases[i]) }
+    }
     // Check bounds only after every source declaration has its supertypes.
     let entries = symbols.classes.values_view_mut()
     let checks = std.mem.take(mut entries[class_index].bound_checks)
@@ -715,9 +727,11 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         match def {
             .Field(i) => {
                 log.suppressed |= suppressions(symbols.names, trees.annotations, decl.fields[i].variable.annotations)
+                let field = symbols.classes.values_view()[class_index].fields[i]
+                let variable = decl.fields[i].variable
+                check_deprecated_annotation(mut log, variable.pos, field.deprecation)
+                check_type_use(mut log, symbols, Position { file: variable.pos.file, offset: variable.type_offset }, decl.binary, field.ty)
                 let .Some(id) = decl.fields[i].init else { continue }
-                let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
-                let field = symbols.classes.values_view()[index].fields[i]
                 if constant_type(symbols.names, field.ty) && field.flags & FINAL != 0 {
                     let _ = field_constant(mut symbols, mut path, mut trees, mut log, field)?
                     if trees.initializer_throws.remove(id) is .Some(thrown) {
@@ -750,7 +764,21 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         let signature = class.methods[i]
         log.suppressed |= suppressions(symbols.names, trees.annotations, method.annotations)
         warn_strictfp(mut log, method.pos, method.flags)
+        check_deprecated_annotation(mut log, method.pos, signature.deprecation)
+        if overrides.get_view(i) is .Some(inherited) {
+            for id in inherited { check_method_use(mut log, symbols, method.pos, decl.binary, id) }
+        }
         check_varargs(mut log, symbols, trees.annotations, method, signature)
+        if method.role == .Ordinary {
+            check_type_use(mut log, symbols, Position { file: method.pos.file, offset: method.result_offset }, decl.binary, signature.result)
+            for j in 0..method.params.len() {
+                let param = method.params[j]
+                check_type_use(mut log, symbols, Position { file: param.pos.file, offset: param.type_offset }, decl.binary, signature.params[j])
+            }
+            for j in 0..signature.exceptions.len() {
+                check_type_use(mut log, symbols, method.exceptions[j].pos, decl.binary, Type { base: .Class(signature.exceptions[j]) })
+            }
+        }
         let is_static = signature.flags & STATIC != 0
         let env = Env {
             declarations
@@ -791,6 +819,8 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         check_thrown(mut symbols, mut path, mut log, [id], thrown, decl.methods[id.index].pos == decl.pos)?
     }
     check_constructors(mut log, symbols, trees, decl)
+    log.suppressed = class_lint
+    check_deprecated_annotation(mut log, decl.pos, symbols.classes.values_view()[class_index].deprecation)
     log.suppressed = enclosing_lint
 }
 

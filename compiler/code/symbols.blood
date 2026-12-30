@@ -26,8 +26,14 @@
 
 namespace jolt_compiler
 
+// A Javadoc tag and an annotation both set the classfile Deprecated
+// attribute. Only an annotation can mark the symbol for removal.
+@derive(Copy, Eq)
+priv enum Deprecation { None, Tag, Deprecated, Removal }
+
 @derive(Copy)
 priv struct FieldSymbol {
+    priv deprecation: Deprecation = .None
     priv constant: Option<Constant> = .None
     priv owner: Name
     priv name: Name
@@ -39,6 +45,7 @@ priv struct FieldSymbol {
 }
 
 priv struct MethodSymbol {
+    priv deprecation: Deprecation = .None
     priv thrown: Vec<Type> = []
     priv has_default: bool = false
     priv type_params: Parameters = Parameters {}
@@ -61,6 +68,9 @@ priv struct LambdaMethod {
 }
 
 priv struct ClassSymbol {
+    priv source_file: Option<u32> = .None
+    priv proprietary: bool = false
+    priv deprecation: Deprecation = .None
     priv assertion: Option<Member> = .None
     priv sealed: bool = false
     priv permitted: Set<Name> = Set.new()
@@ -85,16 +95,23 @@ priv struct ClassSymbol {
 
 @derive(Copy)
 priv struct Import {
+    priv owner_offset: u32
+    priv name_offset: u32
     priv pos: Position
     priv owner: Name
     priv member: Option<Name>
     priv is_static: bool
 }
 
+@derive(Copy)
+priv enum ImportScope { Package(Name), Members(Name, bool) }
+
 priv struct Imports {
+    priv references: Set<u32> = Set.new()
+    priv uses: Vec<(Name, Position, bool)> = []
+    priv on_demand: Vec<ImportScope> = []
     priv clauses: Vec<Import> = []
     priv named: Map<Name, Name> = Map.new()
-    priv packages: Vec<Name> = []
     priv statics: Vec<Import> = []
 }
 

@@ -97,6 +97,7 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         return error
     }
     let constructor = symbols.names.text(name) == "<init>"
+    check_method_use(mut log, symbols, pos, env.owner, chosen)
     let result = if constructor { site } else { method_at(symbols.classes.values_view(), chosen).result }
     let required = function_type.result
     if required != VOID && !convertible(mut symbols, mut path, result, required)? {

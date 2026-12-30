@@ -94,13 +94,15 @@ priv fn enter_imports(mut symbols: Symbols, mut path: classpath.ClassPath, mut l
     needs { std.sys.Fs } fails { classpath.Error } {
     let core = symbols.names.intern("java/lang")
     for file in 0..symbols.imports.len() {
-        symbols.imports[file].packages.push(core)
+        symbols.imports[file].on_demand.push(.Package(core))
         for i in 0..symbols.imports[file].clauses.len() {
             let item = symbols.imports[file].clauses[i]
             if item.is_static {
                 if qualified_type(mut symbols, mut path, mut log, item.owner, item.pos)? is .Some(owner) {
+                    symbols.imports[file].uses.push((owner, Position { file: item.pos.file, offset: item.owner_offset }, true))
                     item.owner = owner
                     symbols.imports[file].statics.push(item)
+                    if item.member.is_none() { symbols.imports[file].on_demand.push(.Members(owner, true)) }
                 } else { missing_package(mut log, symbols.names, item.pos, item.owner) }
             } else if item.member is .Some(simple) {
                 let full = qualified(mut symbols.names, item.owner, simple)
@@ -108,25 +110,45 @@ priv fn enter_imports(mut symbols: Symbols, mut path: classpath.ClassPath, mut l
                     missing_package(mut log, symbols.names, item.pos, item.owner)
                     continue
                 }
+                if symbols.nests.inner.lookup(name) is .Some(inner) {
+                    symbols.imports[file].uses.push((inner.owner, Position { file: item.pos.file, offset: item.owner_offset }, true))
+                }
+                symbols.imports[file].uses.push((name, Position { file: item.pos.file, offset: item.name_offset }, false))
                 if symbols.imports[file].named.lookup(simple) is .Some(other) && name != other {
                     let text = symbols.names.text(name).to_owned().replace("/", ".")
                     log.error(item.pos, "already.defined.single.import", "conflicting import: $text", move text)
                 } else { symbols.imports[file].named.insert(simple, name) }
             } else {
-                if !symbols.packages.contains(item.owner) && !path.is_package(symbols.names.text(item.owner))? {
-                    missing_package(mut log, symbols.names, item.pos, item.owner)
-                }
-                symbols.imports[file].packages.push(item.owner)
+                if symbols.packages.contains(item.owner) || path.is_package(symbols.names.text(item.owner))? {
+                    symbols.imports[file].on_demand.push(.Package(item.owner))
+                } else if qualified_type(mut symbols, mut path, mut log, item.owner, item.pos)? is .Some(owner) {
+                    symbols.imports[file].uses.push((owner, Position { file: item.pos.file, offset: item.owner_offset }, true))
+                    symbols.imports[file].on_demand.push(.Members(owner, false))
+                } else { missing_package(mut log, symbols.names, item.pos, item.owner) }
             }
         }
     }
 }
 
+priv fn class_container(symbols: Symbols, name: Name) -> str {
+    if symbols.nests.inner.lookup(name) is .Some(inner) { return class_text(symbols, inner.owner) }
+    let text = symbols.names.text(name)
+    let .Some(end) = (try text.rfind("/")).ok() else { return "compiler.misc.unnamed.package" }
+    let package: view str = text[0..end]
+    package.to_owned().replace("/", ".")
+}
+
 priv fn class_location(symbols: Symbols, name: Name) -> str {
-    let text = symbols.names.text(name).to_owned().replace("/", ".")
-    let package = text[0..text.rfind(".") ?? 0]
-    let tag = if symbols.classes.get_view(name) is .Some(c) && c.flags & INTERFACE != 0 { "interface" } else { "class" }
-    "kindname.$tag, $text, $package"
+    let text = class_text(symbols, name)
+    let location = class_container(symbols, name)
+    let tag = if symbols.classes.get_view(name) is .Some(c) {
+        if c.flags & ENUM != 0 { "enum" }
+        else if c.flags & ANNOTATION != 0 { "annotation" }
+        else if c.flags & INTERFACE != 0 { "interface" }
+        else if c.parent is .Some(base) && symbols.names.text(base) == "java/lang/Record" { "record" }
+        else { "class" }
+    } else { "class" }
+    "kindname.$tag, $text, $location"
 }
 
 priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, package: Name, name: Name, pos: Position) -> Option<Name>
@@ -152,12 +174,21 @@ priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
     let local = qualified(mut symbols.names, package, name)
     if complete(mut symbols, mut path, local)? { return .Some(local) }
     let found: Option<Name> = .None
-    let count = symbols.imports[file].packages.len()
+    let count = symbols.imports[file].on_demand.len()
     for i in 0..count {
-        let prefix = symbols.imports[file].packages[count - i - 1]
-        let binary = qualified(mut symbols.names, prefix, name)
+        let scope = symbols.imports[file].on_demand[count - i - 1]
+        let binary = match scope {
+            .Package(prefix) => qualified(mut symbols.names, prefix, name)
+            .Members(site, static_only) => {
+                let .Some(member) = member_type(symbols, mut log, site, name, pos) else { continue }
+                let .Some(inner) = symbols.nests.inner.lookup(member) else { continue }
+                if static_only && inner.flags & STATIC == 0 { continue }
+                if !accessible(symbols, owner, site, inner.flags) { continue }
+                member
+            }
+        }
         if !complete(mut symbols, mut path, binary)? { continue }
-        if symbols.classes.get_view(binary) is .Some(symbol) && symbol.flags & PUBLIC == 0 { continue }
+        if scope is .Package(_) && symbols.classes.get_view(binary) is .Some(symbol) && symbol.flags & PUBLIC == 0 { continue }
         if found is .Some(other) && other != binary {
             let text = symbols.names.text(name)
             log.error(pos, "ref.ambiguous", "reference to $text is ambiguous",
@@ -199,4 +230,23 @@ priv fn imported_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         selected = .Some((owner, field))
     }
     selected
+}
+
+// The last name of a single-type import suppresses deprecation, but
+// qualifiers and internal API warnings are checked normally. Completing
+// a member signature can cause another source's imports to be read early.
+priv fn check_imports(mut log: Diagnostics, symbols: Symbols) {
+    let checked: Set<u32> = Set.new()
+    for i in 0..symbols.imports.len() {
+        if checked.insert(i.to_u32()) { check_unit_imports(mut log, symbols, symbols.imports[i]) }
+        for file in symbols.imports[i].references.items_view() {
+            if checked.insert(file) { check_unit_imports(mut log, symbols, symbols.imports[file.to_u64()]) }
+        }
+    }
+}
+
+priv fn check_unit_imports(mut log: Diagnostics, symbols: Symbols, imports: Imports) {
+    for (owner, pos, deprecation) in imports.uses {
+        check_class_use(mut log, symbols, pos, .None, owner, deprecation)
+    }
 }

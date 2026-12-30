@@ -64,6 +64,7 @@ priv fn enter(mut ctx: Context) {
         } else {
             let parent = ctx.symbols.names.intern("java/lang/Object")
             ctx.symbols.classes.insert(decl.binary, ClassSymbol {
+                source_file: .Some(decl.pos.file)
                 sealed: decl.sealing == .Sealed
                 type_params: decl.type_params
                 name: decl.binary
@@ -107,7 +108,8 @@ pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation 
         for decl in mut ctx.classes {
             member_enter(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut decl)?
         }
-        if !ctx.trees.annotations.entries.is_empty() || !ctx.trees.annotations.values.is_empty() { enter_annotations(mut ctx, mut path)? }
+        if !ctx.trees.annotations.lists.is_empty() || !ctx.trees.annotations.values.is_empty() { enter_annotations(mut ctx, mut path)? }
+        check_imports(mut ctx.log, ctx.symbols)
         // Parsing stores a nest in postorder. Attribute its members in
         // source order, then write the entire nest before the next root.
         for (start, root) in compilation_order(ctx.symbols, ctx.classes) {

@@ -172,7 +172,7 @@ priv fn check_record_constructor(mut log: Diagnostics, symbols: Symbols, trees: 
         let .Exec(id) = stmt.kind else { continue }
         let call = expression(trees, id)
         let .Constructor(target, _) = call.kind else { continue }
-        if target is .New(_, _) { continue }
+        if target is .New(_, _, _) { continue }
         delegates = target is .This
         // An explicit invocation has its own opening parenthesis.
         explicit = call.pos != stmt.pos

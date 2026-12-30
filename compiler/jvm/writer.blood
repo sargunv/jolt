@@ -476,14 +476,10 @@ priv fn Writer.inner_classes(mut w: Writer, mut names: Names, nests: Nests, info
 }
 
 priv fn Writer.deprecated(mut w: Writer, mut names: Names, store: Annotations, list: u32) -> u16 fails { Limit } {
-    if list == 0 { return 0 }
-    for id in store.lists[list.to_u64() - 1] {
-        if !store.entries[id.to_u64()].deprecated { continue }
-        let at = w.attribute(mut names, "Deprecated")?
-        w.finish(at)
-        return 1
-    }
-    0
+    if !store.deprecated.contains(list) { return 0 }
+    let at = w.attribute(mut names, "Deprecated")?
+    w.finish(at)
+    1
 }
 
 priv fn retained(store: Annotations, list: u32, retention: Retention, target: u16) -> bool {

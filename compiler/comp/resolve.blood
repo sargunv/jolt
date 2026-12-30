@@ -359,6 +359,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     check_invocation_lint(mut log, mut symbols, mut path, trees, candidates[winner], args, actual, expanded, pos)?
     check_arguments(mut symbols, mut path, mut trees, mut log, mut env, args, actual, candidates[winner],
         pos, open, expanded, call.explicit.is_empty(), false)?
+    check_method_use(mut log, symbols, pos, caller, chosen)
     let method = method_at(symbols.classes.values_view(), chosen)
     let .Some(site) = symbols.classes.get_view(chosen.site) else { return .None }
     if !accessible(symbols, caller, chosen.site, site.flags) {

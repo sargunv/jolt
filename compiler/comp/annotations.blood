@@ -57,6 +57,17 @@ priv fn enter_annotations(mut ctx: Context, mut path: classpath.ClassPath) needs
                 _ => {}
             }
         }
+        if !ctx.trees.annotations.deprecated.is_empty() && ctx.symbols.classes.index_of_opt(decl.binary) is .Some(index) {
+            let symbols = ctx.symbols.classes.values_view_mut()
+            let deprecated = ctx.trees.annotations.deprecated
+            symbols[index].deprecation = deprecated.lookup(decl.annotations) ?? .None
+            for i in 0..decl.fields.len() {
+                symbols[index].fields[i].deprecation = deprecated.lookup(decl.fields[i].variable.annotations) ?? .None
+            }
+            for i in 0..decl.methods.len() {
+                symbols[index].methods[i].deprecation = deprecated.lookup(decl.methods[i].annotations) ?? .None
+            }
+        }
         if decl.flags & ANNOTATION != 0 && decl.annotations != 0 {
             let .Some(index) = ctx.symbols.classes.index_of_opt(decl.binary) else { continue }
             for id in ctx.trees.annotations.lists[decl.annotations.to_u64() - 1] {
@@ -154,6 +165,12 @@ priv fn check_annotations(mut symbols: Symbols, mut path: classpath.ClassPath, m
     for i in 0..trees.annotations.lists[index].len() {
         let id = trees.annotations.lists[index][i]
         check_annotation(mut symbols, mut path, mut trees, mut log, mut env, id)?
+        let annotation = trees.annotations.entries[id.to_u64()]
+        if symbols.names.text(annotation.name) == "java/lang/Deprecated" {
+            let removal = annotation.pairs.any({ pair => symbols.names.text(pair.name) == "forRemoval" &&
+                trees.annotations.values[pair.value.to_u64()] is .Literal(_, .Integer(1)) })
+            trees.annotations.deprecated.insert(list, if removal { .Removal } else { .Deprecated })
+        }
     }
 }
 
@@ -164,7 +181,6 @@ priv fn check_annotation(mut symbols: Symbols, mut path: classpath.ClassPath, mu
     resolve_annotation(mut symbols, mut path, mut log, env.owner, env.package, mut trees.annotations.entries[index])?
     let name = trees.annotations.entries[index].name
     let .Some(owner) = symbols.classes.index_of_opt(name) else { return }
-    trees.annotations.entries[index].deprecated = symbols.names.text(name) == "java/lang/Deprecated"
     let text = class_text(symbols, name)
     if symbols.classes.values_view()[owner].flags & ANNOTATION == 0 {
         log.error(pos, "not.annotation.type", "$text is not an annotation type", move text)

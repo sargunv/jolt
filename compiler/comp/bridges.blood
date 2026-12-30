@@ -85,10 +85,11 @@ priv fn override_key(mut types: Types, mut names: Names, method: MethodSymbol, b
     method_descriptor(mut names, specialized.params, VOID)
 }
 
-priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, store: Annotations, decl: ClassDecl)
+priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, store: Annotations, decl: ClassDecl) -> Map<u64, Vec<MethodId>>
     needs { std.sys.Fs } fails { classpath.Error } {
     let order = hierarchy_order(mut symbols, mut path, decl.binary)?
-    if order.is_empty() { return }
+    let deferred: Map<u64, Vec<MethodId>> = Map.new()
+    if order.is_empty() { return deferred }
     // Compute the receiver substitution once per declaring class. In
     // Source<String>.copy(T) the override key is copy(String), while the
     // JVM still invokes the bridge through copy(Object).
@@ -122,6 +123,8 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
         }
     }
     let bridges: Vec<(MethodId, MethodId)> = []
+    let inherited: Set<(Name, Name)> = Set.new()
+    let deprecated: Vec<(u64, MethodId)> = []
     let diamond = symbols.nests.diamonds.contains(decl.binary)
     let overrides: Set<u64> = Set.new()
     let concrete = decl.flags & (ABSTRACT | INTERFACE) == 0
@@ -149,6 +152,14 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
             let target = method_at(classes, id)
             if id.class == order[0] && method.params.len() == target.params.len() {
                 if diamond { let _ = overrides.insert(id.index) }
+                // Check.isDeprecatedOverrideIgnorable. A superclass that
+                // already implements a contract owns the warning, unless
+                // the subclass explicitly lists that interface again.
+                let direct = if class.flags & INTERFACE == 0 { inherited.insert(key) }
+                    else { !inherited.contains(key) || owner.interfaces.contains(class.name) }
+                if direct && method.deprecation != .None {
+                    deprecated.push((id.index, MethodId { site: class.name, class: index, index: n }))
+                }
                 if target.result.form == 0 && method.result.form != 0 &&
                     (type_variable(symbols.types, method.result) is .Some(v) && v >= method.type_params.start && v < method.type_params.end ||
                     type_arguments(symbols.types, method.result).is_some() && !reifiable(symbols, method.result) && method.result.base == target.result.base) &&
@@ -187,6 +198,18 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
             bridges.push((MethodId { site: class.name, class: index, index: n }, id))
         }
     }
+    // javac visits the members closure in reverse insertion order.
+    while (try deprecated.pop()).ok() is .Some((i, id)) {
+        // Check.checkImplementations visits abstract contracts before
+        // Attr.visitMethodDef reaches concrete superclass overrides.
+        if method_at(classes, id).flags & ABSTRACT != 0 {
+            let method = decl.methods[i]
+            check_method_use(mut log, symbols, method.pos, decl.binary, id, suppressions(symbols.names, store, method.annotations))
+        } else if deferred.index_of_opt(i) is .Some(slot) {
+            let items = deferred.values_view_mut()
+            items[slot].push(id)
+        } else { deferred.insert(i, [id]) }
+    }
     if diamond {
         for i in 0..decl.methods.len() {
             let method = decl.methods[i]
@@ -198,6 +221,7 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
     let entries = symbols.classes.values_view_mut()
     entries[order[0]].bridges = move bridges
     if enumeration && !concrete { entries[order[0]].flags |= ABSTRACT }
+    deferred
 }
 
 priv fn add_bridges(mut symbols: Symbols, mut trees: Trees, mut decl: ClassDecl) {

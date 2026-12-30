@@ -119,7 +119,10 @@ priv fn read_binary(mut names: Names, mut types: Types, mut nests: Nests, expect
                         continue
                     }
                     if kind == "AnnotationDefault" { entry.has_default = true }
-                    if kind != "Exceptions" { continue }
+                    if kind != "Exceptions" {
+                        read_member_annotations(file, mut data, kind, mut entry.deprecation)?
+                        continue
+                    }
                     for _ in 0..data.u2()?.to_u64() {
                         entry.exceptions.push(binary_name(mut names, file, data.u2()?)?)
                     }
@@ -136,7 +139,10 @@ priv fn read_binary(mut names: Names, mut types: Types, mut nests: Nests, expect
                         data.end()?
                         continue
                     }
-                    if kind != "ConstantValue" { continue }
+                    if kind != "ConstantValue" {
+                        read_member_annotations(file, mut data, kind, mut field.deprecation)?
+                        continue
+                    }
                     if field.constant.is_some() { fail Malformed { at: 0 } }
                     let value = file.literal(data.u2()?)?
                     data.end()?
@@ -167,6 +173,7 @@ priv fn complete(mut symbols: Symbols, mut path: classpath.ClassPath, name: Name
     let symbol = read_binary(mut symbols.names, mut symbols.types, mut symbols.nests, name, data.bytes) catch {
         Malformed { at } => fail classpath.Error { message: "bad class file $binary.class at byte $at" }
     }
+    symbol.proprietary = data.proprietary
     symbols.classes.insert(name, move symbol)
     true
 }
