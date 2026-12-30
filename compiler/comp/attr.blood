@@ -809,7 +809,6 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             return ERROR
         }
     }
-    if target is .New(_, _, _) { place_code_type(mut log, symbols, mut trees.annotations, expr.pos, site) }
     let anonymous = trees.anonymous.lookup(id)
     if target is .New(_, _, _) | .EnumConstant && symbols.classes.get_view(owner) is .Some(class) {
         if target is .New(_, _, _) && class.flags & ENUM != 0 {
@@ -845,6 +844,7 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     } else { args }
     let params = attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)?
     let call = call_site(mut symbols, mut path, mut log, trees, env, id, expr.pos, site, expected)?
+    place_code_type(mut log, symbols, mut trees.annotations, expression_position(expr), site, call.explicit)
     call.argument = usage == .Argument && anonymous.is_none()
     call.super_call = anonymous.is_some() || target is .Super(_)
     let pos = if target is .New(_, _, _) { expr.pos } else { expression_start(expr) }
@@ -924,6 +924,7 @@ priv fn attr_apply(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     }
     let site = if target is .Some(receiver) { expression(trees, receiver).ty } else { self_type(mut symbols, owner) }
     let call = call_site(mut symbols, mut path, mut log, trees, env, id, expr.pos, site, expected)?
+    place_code_type(mut log, symbols, mut trees.annotations, expression_position(expr), site, call.explicit)
     call.argument = usage == .Argument
     call.qualifier = target
     call.super_call = target is .Some(receiver) && expression(trees, receiver).kind is .Super(_)

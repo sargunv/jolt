@@ -214,12 +214,12 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     }
     let nonnull = direct_receiver(expression(trees, receiver))
     let site = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
-    place_code_type(mut log, symbols, mut trees.annotations, pos, site)
     let bound = !(expression(trees, receiver).kind is .Type(_))
     check_function(mut symbols, mut path, mut log, env, sam, pos)?
     let function_type = sam.ty
     let constructor = symbols.names.text(name) == "<init>"
     let call = call_site(mut symbols, mut path, mut log, trees, env, id, pos, site, function_type.result)?
+    place_code_type(mut log, symbols, mut trees.annotations, pos, site, call.explicit)
     call.super_call = expression(trees, receiver).kind is .Super(_)
     let super_call = call.super_call
     if constructor && site.rank != 0 && !reifiable(symbols, site) {

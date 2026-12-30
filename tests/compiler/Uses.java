@@ -105,3 +105,9 @@ class LocalTypeUses {
     }
   }
 }
+
+class NestedPaths<T extends Enclosing<String>.Middle.@At(45) Inner<@At(46) Integer>> {
+  static Object invoke() {
+    return CodeSites.<Enclosing<String>.Middle.@At(47) Inner<@At(48) Integer>>id(null);
+  }
+}

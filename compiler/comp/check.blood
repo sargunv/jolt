@@ -174,8 +174,24 @@ priv fn method_targets(names: Names, method: MethodDecl) -> u16 {
     else if method.result == VOID { ON_METHOD } else { ON_METHOD | ON_TYPE_USE }
 }
 
+priv fn place_bounds(symbols: Symbols, mut store: Annotations, params: Parameters) {
+    for index in params.start..params.end {
+        let variable = symbols.types.variables[index.to_u64()]
+        for i in 0..variable.bound_sites.len() {
+            let pos = Position { file: variable.pos.file, offset: variable.bound_sites[i].name }
+            place_locations(symbols, mut store, pos, variable.bounds[i])
+        }
+    }
+}
+
 priv fn place_declaration_annotations(mut log: Diagnostics, symbols: Symbols, mut store: Annotations, decl: ClassDecl) {
     let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
+    if !store.locations.is_empty() {
+        place_bounds(symbols, mut store, decl.type_params)
+        if decl.bases.len() == class.bases.len() {
+            for i in 0..decl.bases.len() { place_locations(symbols, mut store, decl.bases[i].pos, class.bases[i]) }
+        }
+    }
     for def in decl.definitions {
         match def {
             .Field(i) => {
@@ -193,7 +209,11 @@ priv fn place_declaration_annotations(mut log: Diagnostics, symbols: Symbols, mu
                 let ctor = symbols.names.text(method.name) == "<init>"
                 let targets = method_targets(symbols.names, method)
                 let result = if ctor { Type { base: .Class(decl.binary) } } else { signature.result }
-                place_locations(symbols, mut store, method.pos, result)
+                if !store.locations.is_empty() {
+                    place_bounds(symbols, mut store, method.type_params)
+                    place_locations(symbols, mut store, method.pos, result)
+                    for thrown in method.exceptions { place_locations(symbols, mut store, thrown.pos, thrown.ty) }
+                }
                 let at = Position { file: method.pos.file, offset: method.result_offset }
                 place_modifiers(mut log, symbols, mut store, method.annotations, targets, at, method.result, result)
                 if method.receiver is .Some(receiver) {
