@@ -339,6 +339,7 @@ priv fn argument_matches(mut symbols: Symbols, mut path: classpath.ClassPath, ki
     let value = match kind {
         .Branches(arms) => {
             for arm in arms {
+                if arm.ty == ERROR && !(arm.kind is .Branches(_)) { continue }
                 if !argument_matches(mut symbols, mut path, arm.kind, arm.ty, formal, phase)? { return false }
             }
             return true
@@ -380,7 +381,7 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: T
                 let params = method_at(symbols.classes.values_view(), id).type_params
                 if !function_applicable(mut symbols, mut path, trees, functions[i], sam, params)? { return .LambdaArity }
             }
-            continue
+            if kinds.is_empty() || !(kinds[i] is .Branches(_)) { continue }
         }
         if !kinds.is_empty() {
             if argument_matches(mut symbols, mut path, kinds[i], actual[i], formal, phase)? { continue }
@@ -514,17 +515,11 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         }
     }
     if functional {
-        let overloaded = ids.len() > 1
-        let references = for i in args.start..args.end {
-            if expression(trees, trees.arguments[i.to_u64()]).kind is .MethodReference(_, _) { break true }
-        } else { false }
-        if overloaded || references {
-            for i in args.start..args.end {
-                let arg = trees.arguments[i.to_u64()]
-                if overloaded || expression(trees, arg).kind is .MethodReference(_, _) {
-                    call.functions.push(function_argument(mut symbols, mut path, mut trees, mut log, mut env, arg)?)
-                } else { call.functions.push(FunctionArgument {}) }
-            }
+        for i in 0..actual.len() {
+            let arg = trees.arguments[args.start.to_u64() + i]
+            if actual[i] == ERROR && (ids.len() > 1 || !(expression(trees, arg).kind is .Lambda(_))) {
+                call.functions.push(function_argument(mut symbols, mut path, mut trees, mut log, mut env, arg)?)
+            } else { call.functions.push(FunctionArgument {}) }
         }
     }
     let functions: [FunctionArgument] = if ids.len() > 1 { call.functions.view_of() } else { [] }

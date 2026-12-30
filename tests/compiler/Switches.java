@@ -94,8 +94,30 @@ class SwitchTargets {
   static String choose(String s) { return "text"; }
   static String choose(Object o) { return "object"; }
 
+  static <T> T get(java.util.function.Supplier<T> source) { return source.get(); }
+  static <T> T map(java.util.function.Function<String, T> op) { return op.apply("hello"); }
+
+  static int lengths(int n) {
+    var word = get(switch (n) {
+      case 0 -> {
+        String text = "first";
+        if (n == 0) yield () -> text;
+        else throw new Error();
+      }
+      default -> {
+        try {
+          yield () -> "last";
+        } finally {
+          n++;
+        }
+      }
+    });
+    var length = map(n == 0 ? s -> s.length() : String::length);
+    return word.length() + length.intValue();
+  }
+
   static String run(int n) {
-    return choose(n == 1 ? empty() : "one") + choose(switch (n) {
+    return lengths(n) + choose(n == 1 ? empty() : "one") + choose(switch (n) {
       case 0 -> empty();
       case 1 -> {
         if (n > 2) yield empty();

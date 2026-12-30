@@ -273,24 +273,27 @@ priv fn constrain_inputs(mut context: InferenceContext, mut symbols: Symbols, mu
     for i in 0..actual.len() {
         let formal = invocation_parameter(params, i, expanded)
         if formal.form == 0 { continue }
-        if actual[i] == ERROR {
-            // An exact reference is pertinent to applicability. The
-            // descriptor inputs flow to the referent's parameters,
-            // including the receiver of an unbound instance method.
-            if functions.is_empty() || !functions[i].method { continue }
-            let info = functions[i]
-            let .Found(sam) = function_descriptor(mut symbols, mut path, formal)? else { continue }
-            if sam.ty.params.len() != info.inputs.len() { continue }
-            for j in 0..info.inputs.len() {
-                constrain_argument(mut context, mut symbols, mut path, sam.ty.params[j], info.inputs[j], .Upper)?
-            }
-            if sam.ty.result != VOID && info.referent != VOID {
-                constrain_argument(mut context, mut symbols, mut path, sam.ty.result, info.referent)?
-            }
-            continue
+        if actual[i] == ERROR && !functions.is_empty() {
+            constrain_references(mut context, mut symbols, mut path, formal, functions[i])?
         }
         if kinds.is_empty() { constrain_argument(mut context, mut symbols, mut path, formal, actual[i])? }
         else { constrain_value(mut context, mut symbols, mut path, formal, actual[i], kinds[i])? }
+    }
+}
+
+// Exact method references contribute constraints even when they occur
+// in different branches of a single argument (JLS 18.2.1).
+priv fn constrain_references(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath,
+    formal: Type, info: FunctionArgument) needs { std.sys.Fs } fails { classpath.Error } {
+    for branch in info.branches { constrain_references(mut context, mut symbols, mut path, formal, branch)? }
+    if !info.method { return }
+    let .Found(sam) = function_descriptor(mut symbols, mut path, formal)? else { return }
+    if sam.ty.params.len() != info.inputs.len() { return }
+    for j in 0..info.inputs.len() {
+        constrain_argument(mut context, mut symbols, mut path, sam.ty.params[j], info.inputs[j], .Upper)?
+    }
+    if sam.ty.result != VOID && info.referent != VOID {
+        constrain_argument(mut context, mut symbols, mut path, sam.ty.result, info.referent)?
     }
 }
 

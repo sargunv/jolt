@@ -72,6 +72,7 @@ priv struct Env {
     priv has_continue: bool = false
     priv yielding: bool = false
     priv yield_target: Type = ERROR
+    priv argument_base: u64 = 0
     priv yield_use: Use = .Value
     priv owner: Name
     priv package: Name
@@ -107,6 +108,22 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     needs { std.sys.Fs } fails { classpath.Error } {
     let write = usage == .Store
     let expr = expression(trees, id)
+    if usage == .Argument && deferred(expr.kind) {
+        // A method reference's qualifier is standalone. Resolve it in
+        // the lexical scope of the arm before deferring the descriptor.
+        if expr.kind is .MethodReference(receiver, _) &&
+            expression(trees, receiver).kind is .Ident(_) | .Select(_, _) | .Constructor(_, _) | .Call(_, _, _, _) {
+            let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
+        }
+        if env.locals.len() > env.argument_base {
+            let locals: Vec<(Name, Local)> = []
+            for i in env.argument_base..env.locals.len() {
+                locals.push((env.locals.keys_view()[i], env.locals.values_view()[i]))
+            }
+            trees.arm_locals.insert(id, move locals)
+        }
+        return ERROR
+    }
     if !trees.annotations.code.is_empty() && expr.kind is .Cast(_, _, _) | .InstanceOf(_, _) | .Array(_, _, _) | .Constructor(_, _) | .Call(_, _, _, _) {
         let at = if expr.kind is .Call(_, _, _, open) { Position { file: expr.pos.file, offset: open } } else { expr.pos }
         check_code_annotations(mut symbols, mut path, mut trees, mut log, mut env, at)?
@@ -150,7 +167,7 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let argument = usage == .Argument
             let _ = attr_switch(mut symbols, mut path, mut trees, mut log, mut env, index, true, expected, argument)?
             expr.ty = trees.switches[index.to_u64()].result
-            if argument && expr.ty != ERROR {
+            if argument {
                 let arms: Vec<ArgumentArm> = []
                 for j in 0..trees.switches[index.to_u64()].yields.len() {
                     let value = trees.switches[index.to_u64()].yields[j]
@@ -290,7 +307,8 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             leave_locals(mut env, base)
             env.discarded = discarded
             if truth.is_some() { record_pruned(mut symbols, trees, env, cond) }
-            if a == ERROR || b == ERROR { return ERROR }
+            let pending = a == ERROR || b == ERROR
+            if pending && usage != .Argument { return ERROR }
             // JLS 15.25. A reference conditional takes its target
             // from the assignment or the selected overload. Preserve
             // both arms until that overload is known.
@@ -300,12 +318,13 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 type_variable(symbols.types, a).is_some() || type_variable(symbols.types, b).is_some()
             let standalone = expected == ERROR && usage != .Argument
             let primitive = (standalone || !expr.variable_result) && ((numeric(x) && numeric(y)) || (x == BOOLEAN && y == BOOLEAN))
-            if usage == .Argument && !primitive && (a != b || trees.partial_calls.contains(yes) || trees.partial_calls.contains(no)) {
+            if pending || usage == .Argument && !primitive && (a != b || trees.partial_calls.contains(yes) || trees.partial_calls.contains(no)) {
+                let arms: Vec<ArgumentArm> = [argument_arm(mut trees, yes), argument_arm(mut trees, no)]
+                trees.partial_calls.insert(id, .Branches(move arms))
+                if pending { return ERROR }
                 let left = if reference(a) { a } else { wrapper(mut symbols.names, a) }
                 let right = if reference(b) { b } else { wrapper(mut symbols.names, b) }
                 expr.ty = reference_join(mut symbols, mut path, left, right)?
-                let arms: Vec<ArgumentArm> = [argument_arm(mut trees, yes), argument_arm(mut trees, no)]
-                trees.partial_calls.insert(id, .Branches(move arms))
                 trees.expressions[id.index.to_u64()] = expr
                 return expr.ty
             }
@@ -1259,19 +1278,13 @@ priv fn duplicate_variable(mut log: Diagnostics, symbols: Symbols, env: Env, var
 priv fn attr_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, args: Arguments) -> Vec<Type>
     needs { std.sys.Fs } fails { classpath.Error } {
     let params: Vec<Type> = []
+    let base = env.argument_base
+    env.argument_base = env.locals.len()
     for i in args.start..args.end {
         let arg = trees.arguments[i.to_u64()]
-        if functional_argument(trees, arg) {
-            // A reference's qualifier is standalone. Resolve it before
-            // deferring the choice of method to the target descriptor.
-            if expression(trees, arg).kind is .MethodReference(receiver, _) &&
-                expression(trees, receiver).kind is .Ident(_) | .Select(_, _) | .Constructor(_, _) | .Call(_, _, _, _) {
-                let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
-            }
-            params.push(ERROR)
-        }
-        else { params.push(attr_expr(mut symbols, mut path, mut trees, mut log, mut env, arg, .Argument)?) }
+        params.push(attr_expr(mut symbols, mut path, mut trees, mut log, mut env, arg, .Argument)?)
     }
+    env.argument_base = base
     params
 }
 

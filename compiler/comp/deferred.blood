@@ -81,8 +81,24 @@ priv fn free_variables(types: Types, params: Parameters, ty: Type, mut found: Ve
     }
 }
 
+// DeferredAttr.CheckStuckPolicy descends into result expressions only.
+// Siblings can depend on different variables of the same descriptor.
+priv fn collect_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, env: Env,
+    arg: ExprId, kind: ArgumentKind, formal: Type, params: Parameters, mut context: InferenceContext,
+    info: FunctionArgument, mut pending: Vec<Deferred>) needs { std.sys.Fs } fails { classpath.Error } {
+    if kind is .Branches(arms) {
+        for i in 0..arms.len() {
+            if arms[i].ty != ERROR { continue }
+            collect_deferred(mut symbols, mut path, trees, env, arms[i].id, arms[i].kind, formal, params, mut context, info.branches[i], mut pending)?
+        }
+    } else if deferred(expression(trees, arg).kind) &&
+        deferred_constraints(mut symbols, mut path, trees, env, arg, formal, params, mut context, info)? is .Some(item) {
+        pending.push(move item)
+    }
+}
+
 priv fn deferred_constraints(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, env: Env,
-    arg: ExprId, formal: Type, params: Parameters, mut context: InferenceContext, functions: [FunctionArgument], position: u64) -> Option<Deferred>
+    arg: ExprId, formal: Type, params: Parameters, mut context: InferenceContext, info: FunctionArgument) -> Option<Deferred>
     needs { std.sys.Fs } fails { classpath.Error } {
     let .Found(sam) = function_descriptor(mut symbols, mut path, formal)? else { return .None }
     let function = sam.ty
@@ -111,12 +127,12 @@ priv fn deferred_constraints(mut symbols: Symbols, mut path: classpath.ClassPath
         .MethodReference(receiver, name) => {
             let site = expression(trees, receiver).ty
             if array_operation(symbols.names, site, name) { item.values.push(site) }
-            else if !functions.is_empty() && functions[position].method {
+            else if info.method {
                 // Input and return constraints were collected during
                 // applicability. Checked exceptions are invocation-only.
-                item.raised = functions[position].thrown.clone()
+                item.raised = info.thrown.clone()
                 if item.raised.is_empty() { return .None }
-                item.values.push(functions[position].referent)
+                item.values.push(info.referent)
             } else {
                 for ty in function.params { free_variables(symbols.types, params, ty, mut item.inputs) }
             }
@@ -141,6 +157,16 @@ priv fn deferred_constraints(mut symbols: Symbols, mut path: classpath.ClassPath
         i += 1
     }
     .Some(move item)
+}
+
+// Restore only the branch-local names captured at the leaf. Parameters
+// and enclosing locals are still in scope throughout overload resolution.
+priv fn enter_arm(mut env: Env, trees: Trees, id: ExprId) -> u64 {
+    let base = env.locals.len()
+    if trees.arm_locals.get_view(id) is .Some(locals) {
+        for (name, local) in locals { env.locals.insert(name, local) }
+    }
+    base
 }
 
 // DeferredAttrContext.complete. After the enclosing invocation has a
@@ -280,13 +306,11 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let primitive = call.expected != ERROR && call.expected != VOID && !reference(call.expected)
     if !primitive { return_constraints(mut context, mut symbols, mut path, open.result, call.expected)? }
     let pending: Vec<Deferred> = []
-    for i in args.start..args.end {
-        let arg = trees.arguments[i.to_u64()]
-        if !deferred(expression(trees, arg).kind) { continue }
-        let formal = invocation_parameter(open.params, (i - args.start).to_u64(), expanded)
-        if deferred_constraints(mut symbols, mut path, trees, env, arg, formal, params, mut context, call.functions, (i - args.start).to_u64())? is .Some(item) {
-            pending.push(move item)
-        }
+    for i in 0..actual.len() {
+        if actual[i] != ERROR { continue }
+        let arg = trees.arguments[args.start.to_u64() + i]
+        let formal = invocation_parameter(open.params, i, expanded)
+        collect_deferred(mut symbols, mut path, trees, env, arg, kinds[i], formal, params, mut context, call.functions[i], mut pending)?
     }
     // An input that no expression can produce is fixed by its upper
     // bound. Each following round removes at least one constraint.
@@ -315,7 +339,9 @@ priv fn infer_deferred(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
                 next.push(move item)
                 continue
             }
+            let base = enter_arm(mut env, trees, item.arg)
             complete_deferred(mut symbols, mut path, mut trees, mut log, mut env, bindings, initial, mut item)?
+            leave_locals(mut env, base)
             // JLS 18.2.5. Only checked exceptions left uncovered by
             // proper throws types constrain the descriptor variables.
             for ty in item.raised {
@@ -381,7 +407,12 @@ priv fn commit_argument(mut symbols: Symbols, mut path: classpath.ClassPath, mut
         .Branches(arms) => {
             let context: ResultContext = if expr.kind is .Switch(_) { .Switch } else { .Conditional }
             for arm in arms {
-                commit_argument(mut symbols, mut path, mut trees, mut log, mut env, arm.id, arm.kind, formal)?
+                if deferred(expression(trees, arm.id).kind) {
+                    let base = enter_arm(mut env, trees, arm.id)
+                    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, arm.id, .Value, formal)?
+                    leave_locals(mut env, base)
+                    let _ = trees.arm_locals.remove(arm.id)
+                } else { commit_argument(mut symbols, mut path, mut trees, mut log, mut env, arm.id, arm.kind, formal)? }
                 assign_result(mut trees, mut log, mut symbols, mut path, mut env, arm.id, formal, context)?
             }
             if expr.kind is .Conditional(cond, yes, no, parens, _) {
