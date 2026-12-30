@@ -118,9 +118,45 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Resolve.java, comp/LambdaToMethod.java, comp/Attr.java, comp/ArgumentAttr.java, comp/InferenceContext.java, code/Types.java
+// /*
+//  * Copyright (c) 2012, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Resolve.java, comp/LambdaToMethod.java, comp/Attr.java, comp/ArgumentAttr.java, comp/InferenceContext.java, code/Types.java, comp/DeferredAttr.java
 
 namespace jolt_compiler
+
+priv enum ReferenceForm {
+    None
+    Array
+    Missing
+    Exact(MethodId, bool)
+    Overloaded(Vec<MethodId>, bool)
+}
+
+priv fn exact_method(info: FunctionArgument) -> bool {
+    info.reference is .Exact(_, _) | .Array
+}
 
 // ArgumentAttr.visitReference and Resolve.getMemberReference use a
 // method check that accepts all arities. Overrides and inherited
@@ -128,8 +164,8 @@ namespace jolt_compiler
 priv fn exact_reference(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, caller: Name,
     site: Type, name: Name, unbound: bool, super_call: bool) -> FunctionArgument needs { std.sys.Fs } fails { classpath.Error } {
     let constructor = symbols.names.text(name) == "<init>"
-    let info = FunctionArgument { exact: true, method: true, referent: site }
     if array_operation(symbols.names, site, name) {
+        let info = FunctionArgument { exact: true, reference: .Array, referent: site }
         if constructor { info.inputs.push(INT) }
         else if unbound { info.inputs.push(site) }
         return info
@@ -138,24 +174,74 @@ priv fn exact_reference(mut symbols: Symbols, mut path: classpath.ClassPath, tre
         else if site.base is .Class(binary) { binary } else { return FunctionArgument {} }
     let ids = methods_named(mut symbols, mut path, owner, name, site)?
     let params = applied_parameters(symbols, owner)
-    if unbound && site.form == 0 && params.start != params.end { return FunctionArgument {} }
+    let raw = unbound && site.form == 0 && params.start != params.end
+    if ids.is_empty() { return FunctionArgument { reference: .Missing } }
+    let overloads: Vec<MethodId> = []
     let candidates: Vec<Candidate> = []
     for id in ids {
         if !method_accessible(mut symbols, mut path, caller, site, id, super_call)? { continue }
+        overloads.push(id)
+        if raw { continue }
         let ty = function_type(mut symbols, mut path, site, id)?
         candidates.push(Candidate { id, ty: move ty })
     }
+    // Leave access failures to the full lookup and its diagnostic.
+    if overloads.is_empty() { return FunctionArgument {} }
     let .Some((index, .None)) = select_best(mut symbols, mut path, trees, [], mut candidates, [], .Any, site)? else {
-        return FunctionArgument {}
+        return FunctionArgument { reference: .Overloaded(move overloads, unbound && !constructor) }
     }
     let method = method_at(symbols.classes.values_view(), candidates[index].id)
-    if variable_arity(method) || method.type_params.start != method.type_params.end { return FunctionArgument {} }
+    if variable_arity(method) || method.type_params.start != method.type_params.end {
+        return FunctionArgument { reference: .Overloaded(move overloads, unbound && !constructor) }
+    }
+    let info = FunctionArgument { exact: true, reference: .Exact(candidates[index].id, unbound), referent: site }
     if !constructor && method.flags & STATIC == 0 && unbound { info.inputs.push(site) }
     for input in candidates[index].ty.params { info.inputs.push(input) }
     info.thrown = std.mem.take(mut candidates[index].ty.thrown)
     if !constructor { info.referent = candidates[index].ty.result }
     info.accepts_value = info.referent != VOID
     move info
+}
+
+// DeferredAttr.StructuralStuckChecker and Resolve.structuralReferenceChooser.
+// An inexact reference participates in overload selection by arity. The
+// second search consumes the first parameter as an instance receiver.
+// Each search tries fixed arity before variable arity (JLS 15.12.2.1).
+priv fn reference_shape(symbols: Symbols, ids: [MethodId], selector: bool, arity: u64) -> Option<FunctionFailureKind> {
+    let failure: Option<FunctionFailureKind> = .None
+    for indirect in [false, true] {
+        if indirect && (!selector || arity == 0) { break }
+        let count = if indirect { arity - 1 } else { arity }
+        for expanded in [false, true] {
+            let first: Option<MethodId> = .None
+            let second: Option<MethodId> = .None
+            for id in ids {
+                let method = method_at(symbols.classes.values_view(), id)
+                if expanded {
+                    if !variable_arity(method) || count + 1 < method.params.len() { continue }
+                } else if count != method.params.len() { continue }
+                if (method.flags & STATIC != 0) == (selector && !indirect) { return .None }
+                if first.is_none() { first = .Some(id) }
+                else if second.is_none() { second = .Some(id) }
+            }
+            if first is .Some(id) {
+                if failure.is_none() {
+                    failure = if second is .Some(other) { .Some(.ReferenceAmbiguity(id, other)) }
+                        else { .Some(.ReferenceKind(id, !selector, false)) }
+                }
+                break
+            }
+        }
+    }
+    .Some(failure ?? FunctionFailureKind.ReferenceArity)
+}
+
+priv fn reference_kind_reason(symbols: Symbols, id: MethodId, bound: bool) -> str {
+    let method = method_at(symbols.classes.values_view(), id)
+    let reason = if bound { "bad.static.method.in.bound.lookup" }
+        else if method.flags & STATIC != 0 { "bad.static.method.in.unbound.lookup" }
+        else { "bad.instance.method.in.unbound.lookup" }
+    "(compiler.misc.$reason: kindname.method, ${method_text(symbols, method)})"
 }
 
 // Array creation and array clone have function types, but neither
@@ -362,12 +448,7 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             let (_, details) = ambiguity(symbols, name, left, right)
             "(compiler.misc.ref.ambiguous: $details)"
         } else if resolution is .WrongKind(id) {
-            let method = method_at(symbols.classes.values_view(), id)
-            let reason = if bound { "bad.static.method.in.bound.lookup" }
-                else if method.flags & STATIC != 0 { "bad.static.method.in.unbound.lookup" }
-                else { "bad.instance.method.in.unbound.lookup" }
-            let signature = method_text(symbols, method)
-            "(compiler.misc.$reason: $kind, $signature)"
+            reference_kind_reason(symbols, id, bound)
         } else if constructor && site.rank != 0 {
             let params = function_type.params
             let reason = if params.len() == 1 {
@@ -392,8 +473,7 @@ priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     }
     let required = function_type.result
     if required != VOID && !convertible(mut symbols, mut path, result, required)? && !boxing_conversion(mut symbols, mut path, result, required)? {
-        let reason = conversion_reason(symbols, result, required)
-        log.error(pos, "prob.found.req", "incompatible return type in method reference", "(compiler.misc.incompatible.ret.type.in.mref: $reason)")
+        problem = .Some(ArgumentFailure { reason: function_reason(symbols, .ReferenceReturn(result, required)), deferred: false })
         return error
     }
     let unchecked_result = required != VOID && unchecked_conversion(mut symbols, mut path, result, required)?

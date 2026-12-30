@@ -118,7 +118,8 @@ priv fn inference_reason(symbols: Symbols, error: InferenceError, mut captures: 
     "(compiler.misc.incompatible.bounds: $name$groups)"
 }
 
-priv fn applicability_reason(symbols: Symbols, entry: Candidate, failure: Applicability, infer: bool, mut captures: Map<u32, u64>) -> str {
+priv fn applicability_reason(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, pos: Position,
+    entry: Candidate, failure: Applicability, infer: bool, mut captures: Map<u32, u64>) -> str needs { std.sys.Fs } fails { classpath.Error } {
     let method = method_at(symbols.classes.values_view(), entry.id)
     let vars = if infer { type_parameter_list(symbols, method.type_params) } else { "" }
     match failure {
@@ -126,6 +127,20 @@ priv fn applicability_reason(symbols: Symbols, entry: Candidate, failure: Applic
         .TypeArity => "(compiler.misc.wrong.number.type.args: ${method.type_params.end - method.type_params.start})"
         .Bound(value, limit) => "(compiler.misc.explicit.param.do.not.conform.to.bounds: ${type_text(symbols, value)}, ${type_text(symbols, limit)})"
         .Arity => if vars.is_empty() { "(compiler.misc.arg.length.mismatch)" } else { "(compiler.misc.infer.arg.length.mismatch: $vars)" }
+        .ReferenceArguments(id, target, variable) => {
+            // Reconstruct an exact reference's argument diagnostic only
+            // when the enclosing invocation has no applicable overload.
+            let .Found(sam) = function_descriptor(mut symbols, mut path, target)? else {
+                return assignment_reason(vars, "(compiler.misc.incompatible.arg.types.in.mref)", variable)
+            }
+            let call = CallSite { receiver: Type { base: .Class(id.site) } }
+            let actual = sam.ty.params
+            let nested = candidate(mut symbols, mut path, id, call, actual)?
+            let rejected = applicable(mut symbols, mut path, trees, [], id.site, mut nested, actual, .Loose, [], call)?
+            let (key, _, detail) = call_diagnostic(mut symbols, mut path, trees, pos, call, nested, .None, actual, rejected)?
+            let reason = "(compiler.misc.invalid.mref: kindname.method, (compiler.misc.$key: $detail))"
+            assignment_reason(vars, reason, variable)
+        }
         .Function(kind, variable) => assignment_reason(vars, function_reason(symbols, kind), variable)
         .Mismatch(source, target) | .VarargMismatch(source, target) => {
             let a = display_type(symbols, upper_bound(symbols.types, source), mut captures)
@@ -153,6 +168,10 @@ priv fn call_diagnostic(mut symbols: Symbols, mut path: classpath.ClassPath,
     let binary = symbols.classes.keys_view()[id.class]
     let declared = self_type(mut symbols, binary)
     let params = diagnostic_parameters(mut symbols, mut path, call.receiver, entry)?
+    let captures: Map<u32, u64> = Map.new()
+    let formal = display_types(symbols, params, mut captures)
+    let args = invocation_arguments(symbols, trees, arguments, actual, pos, mut captures)
+    if reason.is_empty() { reason = applicability_reason(mut symbols, mut path, trees, pos, entry, failure, call.explicit.is_empty() && !entry.raw, mut captures)? }
     let owner = symbols.classes.values_view()[id.class]
     let method = method_at(symbols.classes.values_view(), id)
     let what = call_name(symbols, binary, method.name)
@@ -160,10 +179,6 @@ priv fn call_diagnostic(mut symbols: Symbols, mut path: classpath.ClassPath,
     let tag = if owner.flags & ENUM != 0 { "enum" } else if owner.parent is .Some(parent) && symbols.names.text(parent) == "java/lang/Record" { "record" }
         else if owner.flags & (INTERFACE | ANNOTATION) == INTERFACE { "interface" } else { "class" }
     let site = type_text(symbols, declared)
-    let captures: Map<u32, u64> = Map.new()
-    let formal = display_types(symbols, params, mut captures)
-    let args = invocation_arguments(symbols, trees, arguments, actual, pos, mut captures)
-    if reason.is_empty() { reason = applicability_reason(symbols, entry, failure, call.explicit.is_empty() && !entry.raw, mut captures) }
     if failure is .TypeArity | .Bound(_, _) {
         ("cant.apply.symbol.noargs", "invalid type arguments for $what in $site", "$kind, $what, kindname.$tag, $site, $reason")
     } else {
@@ -261,7 +276,7 @@ priv fn lookup_diagnostic(mut symbols: Symbols, mut path: classpath.ClassPath, p
             let reason = if failures[i] is .Hidden {
                 let access = modifiers_text(method.flags & ACCESS)
                 "(compiler.misc.report.access: $signature, $access, $where)"
-            } else { applicability_reason(symbols, entry, failures[i], call.explicit.is_empty() && !entry.raw, mut captures) }
+            } else { applicability_reason(mut symbols, mut path, trees, pos, entry, failures[i], call.explicit.is_empty() && !entry.raw, mut captures)? }
             if !reasons.is_empty() { reasons.push(",") }
             reasons.push("(compiler.misc.inapplicable.method: $kind, $where, $signature, $reason)")
         }

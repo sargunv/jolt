@@ -176,7 +176,7 @@ priv fn deferred_constraints(mut symbols: Symbols, mut path: classpath.ClassPath
         .MethodReference(receiver, name) => {
             let site = expression(trees, receiver).ty
             if array_operation(symbols.names, site, name) { item.values.push(site) }
-            else if info.method {
+            else if exact_method(info) {
                 // Input and return constraints were collected during
                 // applicability. Checked exceptions are invocation-only.
                 item.raised = info.thrown.clone()
@@ -531,7 +531,7 @@ priv fn stuck_invocation(types: Types, trees: Trees, entry: Candidate, args: Arg
 priv fn stuck_argument(trees: Trees, arg: ExprId, info: FunctionArgument) -> bool {
     match expression(trees, arg).kind {
         .Lambda(index) => trees.lambdas[index.to_u64()].params.any({ param => param.inferred })
-        .MethodReference(_, _) => !info.method
+        .MethodReference(_, _) => !exact_method(info)
         .Conditional(_, yes, no, _, _) => stuck_argument(trees, yes, info.branches[0]) || stuck_argument(trees, no, info.branches[1])
         .Switch(index) => {
             let arms = trees.switches[index.to_u64()].yields
@@ -679,7 +679,7 @@ priv fn check_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut
         let params = method.type_params
         let generic_method = params.start != params.end
         let infer = generic_method && call.explicit.is_empty() && !candidate.raw
-        let deferred = failure.deferred || expr.kind is .MethodReference(_, _) && !call.functions[i].method ||
+        let deferred = failure.deferred || expr.kind is .MethodReference(_, _) && !exact_method(call.functions[i]) ||
             call.explicit.is_empty() && inference_target(symbols.types, signature_parameter(candidate, i, expanded), candidate.variables)
         let at = if deferred { Position { file: pos.file, offset: open ?? pos.offset } } else { pos }
         let vars = if infer { type_parameter_list(symbols, params) } else { "" }

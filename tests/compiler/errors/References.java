@@ -34,3 +34,22 @@ class References {
         Consumer<Double> absent = References::missingMethod;
     }
 }
+
+class ReferenceShape {
+    static void pick(Runnable action) {}
+    static void pick(Consumer<String> action) {}
+    static <T> void use(Consumer<T> sink, T value) {}
+    static <T> void call(Function<T, T> f, T value) {}
+    static void one(String text) {}
+    void write(String text) {}
+    void write(Integer i) {}
+
+    void check() {
+        pick(ReferenceShape::write);
+        pick(this::one);
+        use(this::one, 1);
+        use(ReferenceShape::absent, 1);
+        call(ReferenceShape::one, "value");
+        call(this::write, "value");
+    }
+}

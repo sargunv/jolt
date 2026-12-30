@@ -429,6 +429,8 @@ class NestedTarget {
   static <T> void route(Consumer<T> sink, java.util.function.Function<Integer, T> make) {
     sink.accept(make.apply(3));
   }
+  static void choose(Consumer<String> action) { action.accept("four"); }
+  static void choose(Runnable action) { action.run(); }
   static void store(String s) { value = s.length(); }
   static void store(Integer i) { value = i * 2; }
 
@@ -441,6 +443,8 @@ class NestedTarget {
     var words = identity(array(map(s -> s.trim()), map(s -> s.substring(1))));
     assert words.getClass() == String[].class && words[1].equals("bc");
     assert apply(map(s -> s.length()), n -> n.intValue()) == 3;
+    choose(NestedTarget::store);
+    assert value == 4;
     route(identity(NestedTarget::store), n -> n + 1);
     assert value == 8;
     route(identity(NestedTarget::store), n -> "word");

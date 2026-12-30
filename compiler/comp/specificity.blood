@@ -46,7 +46,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Resolve.java, comp/DeferredAttr.java
+// OpenJDK 25.0.3: comp/Resolve.java, comp/DeferredAttr.java, comp/Attr.java
 
 namespace jolt_compiler
 
@@ -58,7 +58,7 @@ priv struct FunctionArgument {
     priv nested: Vec<FunctionArgument> = []
     priv selection: bool = false
     priv exact: bool = false
-    priv method: bool = false
+    priv reference: ReferenceForm = .None
     priv inputs: Vec<Type> = []
     priv results: Vec<ExprId> = []
     priv referent: Type = ERROR
@@ -175,11 +175,29 @@ priv fn function_argument(mut symbols: Symbols, mut path: classpath.ClassPath, m
 }
 
 priv fn function_rejection(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees,
-    info: FunctionArgument, descriptor: FunctionDescriptor, variables: Parameters) -> Option<FunctionFailureKind> needs { std.sys.Fs } fails { classpath.Error } {
+    info: FunctionArgument, descriptor: FunctionDescriptor, variables: Parameters, overloaded: bool = true) -> Option<FunctionFailureKind> needs { std.sys.Fs } fails { classpath.Error } {
     for branch in info.branches {
-        if function_rejection(mut symbols, mut path, trees, branch, descriptor, variables)? is .Some(kind) { return .Some(kind) }
+        if function_rejection(mut symbols, mut path, trees, branch, descriptor, variables, overloaded)? is .Some(kind) { return .Some(kind) }
     }
     let function = descriptor.ty
+    if info.reference is .Overloaded(ids, selector) { return reference_shape(symbols, ids, selector, function.params.len()) }
+    if info.reference is .Exact(id, selector) {
+        // Exact references can fail against an open descriptor before
+        // its variables are solved. Check the lookup kind first.
+        let method = method_at(symbols.classes.values_view(), id)
+        let free: Vec<u32> = []
+        for ty in function.params { free_variables(symbols.types, variables, ty, mut free) }
+        if overloaded || !free.is_empty() {
+            if function.params.len() == method.params.len() && (method.flags & STATIC != 0) != selector &&
+                symbols.names.text(method.name) != "<init>" {
+                return .Some(.ReferenceKind(id, !selector, true))
+            }
+            if function.params.len() == info.inputs.len() && info.referent == VOID && function.result != VOID {
+                return .Some(.ReferenceReturn(VOID, function.result))
+            }
+        }
+    }
+    if !overloaded && !(info.reference is .None) { return .None }
     if function.result == VOID && !info.accepts_void {
         if info.expression { return if info.exact { .Some(.StatementExpected) } else { .Some(.Missing(VOID)) } }
         return if info.exact { .Some(.Unexpected) } else { .Some(.VoidReturn) }
@@ -193,7 +211,7 @@ priv fn function_rejection(mut symbols: Symbols, mut path: classpath.ClassPath, 
         free_variables(symbols.types, variables, input, mut free)
         if !free.is_empty() { free.clear(); continue }
         if info.inputs[i] == input { continue }
-        if !info.method || !convertible(mut symbols, mut path, input, info.inputs[i])? &&
+        if !exact_method(info) || !convertible(mut symbols, mut path, input, info.inputs[i])? &&
             !boxing_conversion(mut symbols, mut path, input, info.inputs[i])? { return .Some(.Parameters) }
     }
     let result = function.result
@@ -214,9 +232,9 @@ priv fn function_rejection(mut symbols: Symbols, mut path: classpath.ClassPath, 
         let .Found(target) = function_descriptor(mut symbols, mut path, result)? else { return .Some(.Parameters) }
         if function_rejection(mut symbols, mut path, trees, returned, target, variables)? is .Some(kind) { return .Some(kind) }
     }
-    if info.method {
+    if exact_method(info) {
         if convertible(mut symbols, mut path, info.referent, result)? || boxing_conversion(mut symbols, mut path, info.referent, result)? { return .None }
-        return .Some(.Inconvertible(info.referent, result))
+        return .Some(.ReferenceReturn(info.referent, result))
     }
     for id in info.results {
         let value = expression(trees, id)
@@ -346,7 +364,7 @@ priv fn function_more_specific(mut symbols: Symbols, mut path: classpath.ClassPa
         return true
     }
     if reference(x) != reference(y) {
-        if info.method { return reference(info.referent) == reference(x) }
+        if exact_method(info) { return reference(info.referent) == reference(x) }
         for id in info.results {
             let ty = expression(trees, id).ty
             if ty == ERROR || reference(ty) != reference(x) { return false }

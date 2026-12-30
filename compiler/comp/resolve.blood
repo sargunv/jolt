@@ -46,7 +46,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Resolve.java, code/Symbol.java, comp/DeferredAttr.java, comp/TransTypes.java
+// OpenJDK 25.0.3: comp/Resolve.java, code/Symbol.java, comp/DeferredAttr.java, comp/TransTypes.java, comp/Attr.java
 
 namespace jolt_compiler
 
@@ -342,6 +342,7 @@ priv enum Applicability {
     Inference
     TypeArity
     Function(FunctionFailureKind, bool)
+    ReferenceArguments(MethodId, Type, bool)
     Arity
     Mismatch(Type, Type)
     VarargMismatch(Type, Type)
@@ -443,7 +444,7 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: T
     for i in 0..actual.len() {
         let formal = invocation_parameter(entry.ty.params, i, expanded)
         if actual[i] == ERROR {
-            let explicit: [Type] = if !functions.is_empty() && !functions[i].method { functions[i].inputs.view_of() } else { [] }
+            let explicit: [Type] = if !functions.is_empty() && !exact_method(functions[i]) { functions[i].inputs.view_of() } else { [] }
             // Provisional solutions (notably the RuntimeException default
             // for a throws variable) must not constrain a deferred result.
             let target = if call.explicit.is_empty() { signature_parameter(entry, i, expanded) } else { formal }
@@ -458,8 +459,11 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: T
             }
             if !kinds.is_empty() && kinds[i] is .Lambda(count) &&
                 sam.ty.params.len() != count { return .Function(.Parameters, variable) }
-            if (!functions.is_empty() || !kinds.is_empty() && kinds[i] is .Lambda(_)) &&
-                function_rejection(mut symbols, mut path, trees, call.functions[i], sam, entry.variables)? is .Some(kind) {
+            if !call.functions.is_empty() &&
+                function_rejection(mut symbols, mut path, trees, call.functions[i], sam, entry.variables, !functions.is_empty())? is .Some(kind) {
+                if kind is .Parameters && call.functions[i].reference is .Exact(method, _) {
+                    return .ReferenceArguments(method, sam.target, variable)
+                }
                 return .Function(kind, variable)
             }
             if kinds.is_empty() || !(kinds[i] is .Branches(_)) { continue }
@@ -703,6 +707,27 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             check_arguments(mut symbols, mut path, mut trees, mut log, mut env, args, actual, kinds, mut candidates[0],
                 pos, open, varargs, call, true, false)?
         }
+        return .None
+    }
+    // A missing member is independent of the target. When overload
+    // selection or inference has left the target open, recover it with
+    // Attr.fallbackDescriptorType rather than a speculative signature.
+    for i in 0..call.functions.len() {
+        if !(call.functions[i].reference is .Missing) { continue }
+        let formal = signature_parameter(candidates[winner], i, expanded)
+        let variables = candidates[winner].variables
+        if inference_target(symbols.types, formal, variables) { continue }
+        let free: Vec<u32> = []
+        free_variables(symbols.types, variables, formal, mut free)
+        if other.is_none() && free.is_empty() { continue }
+        let arg = trees.arguments[args.start.to_u64() + i]
+        let reference = expression(trees, arg)
+        let .MethodReference(receiver, member) = reference.kind else { continue }
+        let site = expression(trees, receiver).ty
+        let .Class(owner) = site.base else { continue }
+        let lookup = call_site(mut symbols, mut path, mut log, trees, env, arg, reference.pos, site, ERROR)?
+        let (key, _, detail) = lookup_diagnostic(mut symbols, mut path, reference.pos, owner, member, lookup, [], [], [], trees, .None, env)?
+        log.error(reference.pos, "invalid.mref", "missing method in reference", "kindname.method, (compiler.misc.$key: $detail)")
         return .None
     }
     // Finalize the first reported candidate so diagnostics in deferred

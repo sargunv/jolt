@@ -70,7 +70,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/LambdaToMethod.java, comp/Attr.java, comp/Lower.java, tree/TreeInfo.java
+// OpenJDK 25.0.3: comp/LambdaToMethod.java, comp/Attr.java, comp/Lower.java, tree/TreeInfo.java, comp/Resolve.java
 
 namespace jolt_compiler
 
@@ -442,6 +442,10 @@ priv enum FunctionFailureKind {
     NoGround(Type)
     Inconvertible(Type, Type)
     Parameters
+    ReferenceArity
+    ReferenceReturn(Type, Type)
+    ReferenceKind(MethodId, bool, bool)
+    ReferenceAmbiguity(MethodId, MethodId)
     StatementExpected
     VoidReturn
     Unexpected
@@ -496,6 +500,21 @@ priv fn function_reason(symbols: Symbols, kind: FunctionFailureKind) -> str {
         .NoGround(target) => return "(compiler.misc.no.suitable.functional.intf.inst: ${type_text(symbols, target)})"
         .Inconvertible(source, target) => return conversion_reason(symbols, source, target)
         .Parameters => return "(compiler.misc.incompatible.arg.types.in.lambda)"
+        .ReferenceReturn(source, target) => {
+            let reason = conversion_reason(symbols, source, target)
+            return "(compiler.misc.incompatible.ret.type.in.mref: $reason)"
+        }
+        .ReferenceArity => return "(compiler.misc.incompatible.arg.types.in.mref)"
+        .ReferenceKind(id, bound, exact) => {
+            let detail = reference_kind_reason(symbols, id, bound)
+            if exact { return "(compiler.misc.invalid.mref: kindname.method, $detail)" }
+            return detail
+        }
+        .ReferenceAmbiguity(left, right) => {
+            let name = method_at(symbols.classes.values_view(), left).name
+            let (_, detail) = ambiguity(symbols, name, left, right)
+            return "(compiler.misc.ref.ambiguous: $detail)"
+        }
         .StatementExpected => return "(compiler.misc.stat.expr.expected)"
         .VoidReturn => return "(compiler.misc.unexpected.ret.val)"
         .Unexpected => "(compiler.misc.unexpected.ret.val)"
