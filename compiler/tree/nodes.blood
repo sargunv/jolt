@@ -421,9 +421,10 @@ priv struct Trees {
     priv arm_locals: Map<ExprId, Vec<(Name, Local)>> = Map.new()
     priv partial_calls: Map<ExprId, ArgumentKind> = Map.new()
     priv witnesses: Map<ExprId, Vec<(Type, TypePosition)>> = Map.new()
-    priv enclosing_reads: Map<Name, Vec<(Name, Position)>> = Map.new()
     priv captures: Vec<CaptureUse> = []
-    priv capture_reads: Map<Position, Position> = Map.new()
+    // Source reads of blank fields and captured locals, keyed before
+    // lowering replaces their receivers and synthetic arguments.
+    priv flow_reads: Map<Position, Position> = Map.new()
     priv capture_slots: Vec<CaptureSlot> = []
     priv pending_classes: Map<Name, CaptureState> = Map.new()
     priv capture_sequence: u64 = 0

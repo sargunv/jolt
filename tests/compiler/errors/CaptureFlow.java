@@ -20,6 +20,17 @@ class CaptureFlow {
     System.out.println(value);
   }
 
+  void branchReads(boolean flag) {
+    int value;
+    Runnable task = () -> {
+      if (flag) System.out.println(value);
+      System.out.println(value);
+    };
+    class Local {
+      int read() { return flag ? value : value; }
+    }
+  }
+
   void updatesReadFirst() {
     Integer boxed;
     int number;

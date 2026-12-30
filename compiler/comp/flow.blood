@@ -79,7 +79,11 @@ priv fn Assignment.unassigned(state: Assignment) -> bool {
 }
 
 @derive(Copy)
+priv enum VariableOrigin { Local, Field, OuterLocal }
+
+@derive(Copy)
 priv struct Tracked {
+    priv origin: VariableOrigin = .Local
     priv binding: Option<(u16, Option<u64>)> = .None
     priv pos: Position
     priv name: Name
@@ -112,7 +116,7 @@ priv struct FlowFacts {
 priv struct Flow {
     priv symbols: view Symbols
     priv classes: [ClassDecl]
-    priv unassigned: Map<Position, Name> = Map.new()
+    priv declarations: Map<Position, u64> = Map.new()
     priv conditional_yield: bool = false
     priv writes: u64 = 0
     priv facts: FlowFacts
@@ -236,7 +240,9 @@ priv fn Flow.condition(mut f: Flow, mut log: Diagnostics, id: ExprId) -> Vec<Ass
     match e.kind {
         .Literal(.Integer(flag)) => {
             let dead = f.state.clone()
-            for item in mut dead { item = .Dead }
+            for i in 0..dead.len() {
+                if !(f.variables[i].origin is .OuterLocal) { dead[i] = .Dead }
+            }
             if flag == 0 { return std.mem.replace(mut f.state, move dead) }
             return move dead
         }
@@ -278,25 +284,38 @@ priv fn Flow.expr(mut f: Flow, mut log: Diagnostics, id: ExprId) {
     f.leave(base)
 }
 
-// AssignAnalyzer keeps the enclosing locals in scope during a class
-// or lambda declaration. Only locals missing definite assignment can
-// cause an error. A captured local cannot legally be written here.
-priv fn Flow.enclosing_locals(f: Flow) -> Map<Position, Name> {
-    let outer: Map<Position, Name> = Map.new()
-    if f.trees.capture_reads.is_empty() { return move outer }
-    for i in 0..f.unassigned.len() {
-        outer.insert(f.unassigned.keys_view()[i], f.unassigned.values_view()[i])
-    }
-    for i in f.fields.len()..f.variables.len() {
+// Carry only declarations whose reads still require a DA check. A
+// nested body has its own branches and recovery state, independent of
+// the enclosing body's control transfers and local slot numbers.
+priv fn Flow.enclosing(f: Flow) -> Vec<Tracked> {
+    let outer: Vec<Tracked> = []
+    if f.trees.flow_reads.is_empty() { return move outer }
+    for i in 0..f.variables.len() {
         if f.state[i].assigned() { continue }
         let v = f.variables[i]
-        outer.insert(v.pos, v.name)
+        outer.push(Tracked { pos: v.pos, name: v.name, origin: v.origin, finality: v.finality })
     }
     move outer
 }
 
+// visitClassDef and visitMethodDef reset firstadr for named classes
+// and ordinary methods. An anonymous initializer or a lambda keeps
+// the enclosing range, including its blank fields (JLS 16.1.10).
+priv fn Flow.inherit(mut f: Flow, outer: [Tracked], reset: bool) {
+    for variable in outer {
+        let v = variable
+        if reset {
+            if v.origin is .Field { continue }
+            v.origin = .OuterLocal
+        }
+        f.declarations.insert(v.pos, f.variables.len())
+        f.variables.push(v)
+        f.state.push(.Maybe)
+    }
+}
+
 priv fn Flow.nested_class(mut f: Flow, mut log: Diagnostics, child: u64) {
-    let outer = f.enclosing_locals()
+    let outer = f.enclosing()
     flow(mut log, mut f.facts, f.symbols, f.trees, f.classes, child, outer)
 }
 
@@ -304,55 +323,26 @@ priv fn Flow.nested_class(mut f: Flow, mut log: Diagnostics, child: u64) {
 // methods have a separate local namespace and no enclosing jump targets.
 priv fn Flow.lambda_body(mut f: Flow, mut log: Diagnostics, index: u64) {
     let .Some(body) = f.decl.methods[index].body else { return }
-    let unassigned = f.enclosing_locals()
+    let outer = f.enclosing()
     let facts = std.mem.replace(mut f.facts, FlowFacts {})
-    let fields = std.mem.replace(mut f.fields, Map.new())
-    let inner = Flow { symbols: f.symbols, classes: f.classes, unassigned: move unassigned, names: f.names, trees: f.trees, decl: f.decl, fields: move fields, facts: move facts }
-    // JLS 16.1.10. Definite assignment is visible at the lambda
-    // expression, definite unassignment is not. Keep the field prefix
-    // of the state vector, leaving the enclosing locals out of scope.
-    let count = inner.fields.len()
-    if count != 0 {
-        inner.variables = f.variables.slice(0, count)
-        inner.state = f.state.slice(0, count)
-        for i in 0..count {
-            if inner.state[i].unassigned() {
-                inner.state[i] = if inner.state[i].assigned() { .Assigned } else { .Maybe }
-            }
-        }
-    }
+    let inner = Flow { symbols: f.symbols, classes: f.classes, names: f.names, trees: f.trees, decl: f.decl, facts: move facts }
+    inner.inherit(outer, false)
     let slot = 1u16
     for param in f.decl.methods[index].params {
         inner.bind_local(slot, param, true, .Parameter)
         slot += slots(param.ty)
     }
     let _ = inner.block(mut log, body)
-    f.fields = move inner.fields
     f.facts = move inner.facts
-}
-
-priv fn Flow.class_reads(mut f: Flow, mut log: Diagnostics, child: Name) {
-    let .Some(at) = f.trees.enclosing_reads.index_of_opt(child) else { return }
-    // Each anonymous body has its own error recovery state.
-    let saved: Vec<(u64, Assignment)> = []
-    for i in 0..f.trees.enclosing_reads.values_view()[at].len() {
-        let (name, pos) = f.trees.enclosing_reads.values_view()[at][i]
-        let .Some(index) = f.fields.lookup(name) else { continue }
-        if f.state[index].assigned() { continue }
-        saved.push((index, f.state[index]))
-        f.read(mut log, pos, index)
-    }
-    for (index, state) in saved { f.state[index] = state }
 }
 
 priv fn Flow.read_variable(mut f: Flow, mut log: Diagnostics, expr: Expr) {
     if expr.capture_argument { return }
-    if f.variable(expr) is .Some(i) {
-        f.read(mut log, expr.pos, i)
-    } else if !f.unassigned.is_empty() && f.trees.capture_reads.lookup(expr.pos) is .Some(declaration) &&
-        f.unassigned.remove(declaration) is .Some(name) {
-        let text = f.names.text(name)
-        log.error(expr.pos, "var.might.not.have.been.initialized", "variable $text might not have been initialized", text.to_owned())
+    if expr.kind is .Local(slot) {
+        if f.locals.lookup(slot) is .Some(i) { f.read(mut log, expr.pos, i) }
+    } else if !f.declarations.is_empty() && f.trees.flow_reads.lookup(expr.pos) is .Some(declaration) &&
+        f.declarations.lookup(declaration) is .Some(index) {
+        f.read(mut log, expr.pos, index)
     }
 }
 
@@ -361,9 +351,6 @@ priv fn Flow.store(mut f: Flow, mut log: Diagnostics, dest: Expr) {
         f.write(mut log, dest.pos, i)
     } else if dest.kind is .CapturedTarget(name, kind) && !(kind is .Mutable) {
         final_assignment(mut log, dest.pos, f.names.text(name), kind)
-    } else if dest.kind is .Field(_, field) && field.flags & FINAL != 0 {
-        let name = f.names.text(field.name)
-        log.error(dest.pos, "cant.assign.val.to.var", "cannot assign a value to final variable $name", "final, $name")
     }
 }
 
@@ -427,7 +414,7 @@ priv fn Flow.step(mut f: Flow, mut log: Diagnostics, id: ExprId) {
             f.expr(mut log, value)
         }
         .ReadTarget(left) => f.read_variable(mut log, expression(f.trees, left))
-        .CapturedTarget(_, _) | .CaptureParam(_) | .CaptureField(_) | .Local(_) | .Field(_, _) =>
+        .Pruned | .CapturedTarget(_, _) | .CaptureParam(_) | .CaptureField(_) | .Local(_) | .Field(_, _) =>
             f.read_variable(mut log, e)
         .Assign(_, left, right) => {
             let dest = expression(f.trees, left)
@@ -453,7 +440,6 @@ priv fn Flow.step(mut f: Flow, mut log: Diagnostics, id: ExprId) {
                 f.expr(mut log, arg)
             }
             if e.ty != VOID && f.facts.anonymous.lookup(ctor.owner) is .Some(child) { f.nested_class(mut log, child) }
-            if !f.fields.is_empty() { f.class_reads(mut log, ctor.owner) }
             if e.ty == VOID && ctor.owner == f.decl.binary {
                 for i in 0..f.fields.len() { f.write(mut log, e.pos, i) }
             }
@@ -620,7 +606,7 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
 }
 
 priv fn flow(mut log: Diagnostics, mut facts: FlowFacts, symbols: Symbols, trees: Trees, classes: [ClassDecl],
-    index: u64, outer: Map<Position, Name>) {
+    index: u64, outer: [Tracked]) {
     if !facts.visited.insert(index) { return }
     let decl = classes[index]
     let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
@@ -642,18 +628,20 @@ priv fn flow(mut log: Diagnostics, mut facts: FlowFacts, symbols: Symbols, trees
         let .Some(body) = method.body else { continue }
         if class.methods[i].lambda_captures.is_some() { continue }
         let f = Flow { symbols, classes, names, trees, decl, facts: std.mem.replace(mut facts, FlowFacts {}) }
-        for j in 0..outer.len() { f.unassigned.insert(outer.keys_view()[j], outer.values_view()[j]) }
         let ctor = names.text(method.name) == "<init>"
         let shared = names.text(method.name) == "<clinit>"
         if ctor || shared {
             for j in 0..class.fields.len() {
                 let field = class.fields[j]
-                if field.flags & FINAL == 0 || (field.flags & STATIC != 0) != shared { continue }
+                if field.flags & FINAL == 0 || field.initialized || (field.flags & STATIC != 0) != shared { continue }
                 let v = decl.fields[j].variable
-                let index = f.track(v, shared && field.constant.is_some())
+                let index = f.track(v, false)
+                f.variables[index].origin = .Field
+                f.declarations.insert(v.pos, index)
                 f.fields.insert(v.name, index)
             }
         }
+        f.inherit(outer, method.role != .Anonymous)
         let slot: u16 = if method.flags & STATIC != 0 { 0 } else if ctor && decl.flags & ENUM != 0 { 3 } else if ctor && enclosing_type(symbols.nests, decl.binary).is_some() { 2 } else { 1 }
         for p in method.params {
             f.bind_local(slot, p, true, .Parameter)

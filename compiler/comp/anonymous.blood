@@ -62,19 +62,16 @@ priv fn attr_local_class(mut symbols: Symbols, mut path: classpath.ClassPath, mu
         inner.method = .Some((method.name, method.descriptor))
     }
     symbols.nests.inner.insert(decl.binary, inner)
-    let context: CaptureContext = if symbols.names.text(decl.simple).is_empty() {
-        .Anonymous(env.owner, decl.binary, env.initializing.is_some())
-    } else {
+    if !symbols.names.text(decl.simple).is_empty() {
         if symbols.nests.local_types.lookup(decl.simple) is .Some(previous) &&
             symbols.nests.inner.lookup(previous) is .Some(prior) && prior.owner == env.owner {
             duplicate_in_body(mut log, symbols, env, decl.pos, decl.simple, class_kind(symbols, previous))
             return
         }
         bind_local_type(mut symbols.nests, decl.simple, decl.binary)
-        .Named
     }
     let binary = decl.binary
-    enter_capture_scope(mut symbols.nests, mut env, context)
+    enter_capture_scope(mut symbols.nests, mut env, .Class)
     let outermost = trees.pending_classes.is_empty()
     let start = trees.pending_calls.len()
     // Implicitly static local types have no enclosing free variables.

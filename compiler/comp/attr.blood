@@ -637,7 +637,6 @@ priv fn attr_ident(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
         expr = value
     } else if outer_field(mut symbols, mut path, mut log, env.owner, name, expr.pos)? is .Some((outer, lookup)) {
         let field = lookup.field
-        if env.initializing.is_some() && !write { capture_final_read(symbols.nests.scopes, mut trees, field, expr.pos) }
         let receiver: Option<ExprId> = if field.flags & STATIC != 0 { .None } else {
             .Some(enclosing_instance(mut symbols, mut trees, mut log, mut env, outer, expr.pos, .Some(name)))
         }
@@ -1721,6 +1720,12 @@ priv fn attr_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
         if scope != env.owner { access = .Some(access_site(mut symbols.nests, scope, false)) }
     } else {
         field_access_error(mut log, symbols, field, pos)
+    }
+    // AssignAnalyzer checks an identifier or this.field. A qualified
+    // outer receiver and a type name can both be lost during lowering.
+    if usage != .Store && field.flags & FINAL != 0 && !field.initialized && field.owner == owner &&
+        (expr.kind is .Ident(_) || explicit_this) {
+        trees.flow_reads.insert(pos, Position { file: pos.file, offset: field.offset })
     }
     if writing && field.flags & FINAL != 0 {
         check_final_store(mut log, symbols.names, env, field, pos, receiver.is_none() || explicit_this)

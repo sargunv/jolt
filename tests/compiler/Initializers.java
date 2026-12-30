@@ -3,6 +3,13 @@ class Initializers {
   static int second = 42;
   int before = this.after;
   int after = second;
+
+  static int beforeBlank = Initializers.blank;
+  static final int blank;
+  static { blank = 42; }
+
+  int beforeFinal = this.initialized;
+  final int initialized = second;
 }
 
 class WithParameters {
