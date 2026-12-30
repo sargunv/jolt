@@ -46,7 +46,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/TypeEnter.java, comp/Resolve.java
+// OpenJDK 25.0.3: comp/TypeEnter.java, comp/Resolve.java, comp/Check.java
 
 namespace jolt_compiler
 
@@ -176,50 +176,163 @@ priv fn module_imports(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     }
 }
 
-priv fn enter_imports(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, source: Option<SourceModule>)
+// Import scopes have package access, even if the class using the
+// import is a subclass or nestmate of the declaration.
+priv fn import_accessible(symbols: Symbols, file: u64, owner: Name, flags: u16) -> bool {
+    if flags & PUBLIC != 0 { return true }
+    if flags & PRIVATE != 0 { return false }
+    let text = symbols.names.text(owner)
+    let .Some(pkg) = symbols.imports[file].package else { return !text.contains("/") }
+    text[0..text.rfind("/") ?? 0] == symbols.names.text(pkg.name)
+}
+
+// A single static import may denote a type, fields and overloaded
+// methods. Resolve member types lazily so an inherited type is visible
+// as soon as the importing class's superclass has been entered.
+priv fn static_member_type(symbols: Symbols, owner: Name, name: Name, file: u32) -> Option<Name> {
+    if !symbols.nests.member_names.contains(name) { return .None }
+    let .Found(binary) = lookup_member(symbols, owner, name) else { return .None }
+    let .Some(inner) = symbols.nests.inner.lookup(binary) else { return .None }
+    if inner.flags & STATIC == 0 || !import_accessible(symbols, file.to_u64(), inner.owner, inner.flags) { return .None }
+    .Some(binary)
+}
+
+priv fn static_import_exists(symbols: Symbols, item: Import, name: Name) -> bool {
+    if static_member_type(symbols, item.owner, name, item.pos.file).is_some() { return true }
+    let file = item.pos.file.to_u64()
+    let pending: Vec<Name> = [item.owner]
+    let seen: Set<Name> = Set.new()
+    while (try pending.pop()).ok() is .Some(owner) {
+        if !seen.insert(owner) { continue }
+        let .Some(class) = symbols.classes.get_view(owner) else { continue }
+        for field in class.fields {
+            if field.name == name && field.flags & STATIC != 0 && import_accessible(symbols, file, owner, field.flags) { return true }
+        }
+        if owner == item.owner || class.flags & INTERFACE == 0 {
+            for method in class.methods {
+                if method.name == name && method.flags & STATIC != 0 && import_accessible(symbols, file, owner, method.flags) { return true }
+            }
+        }
+        if class.parent is .Some(parent) { pending.push(parent) }
+        for base in class.interfaces { pending.push(base) }
+    }
+    false
+}
+
+// TypeEnter.finishImports. Resolve the qualifiers before checking
+// uniqueness, then check static members after all fields and methods
+// are in scope. Two static imports can conflict only at a use.
+priv fn finish_imports(mut log: Diagnostics, symbols: Symbols, classes: [ClassDecl], imports: [NamedImport]) {
+    let local: Map<(u32, Name), Name> = Map.new()
+    for decl in classes {
+        if !symbols.nests.inner.contains(decl.binary) { local.insert((decl.pos.file, decl.simple), decl.binary) }
+    }
+    let ordinary: Map<(u32, Name), Name> = Map.new()
+    let statics: Map<(u32, Name), Name> = Map.new()
+    for item in imports {
+        let key = (item.pos.file, item.simple)
+        let name = if item.is_static {
+            let .Some(binary) = static_member_type(symbols, item.owner, item.simple, item.pos.file) else { continue }
+            binary
+        } else { item.owner }
+        if ordinary.lookup(key) is .Some(other) && other != name {
+            let text = class_text(symbols, other)
+            log.error(item.pos, "already.defined.single.import", "conflicting import: $text", move text)
+        } else if !item.is_static && statics.lookup(key) is .Some(other) && other != name {
+            let text = class_text(symbols, other)
+            log.error(item.pos, "already.defined.static.single.import", "conflicting static import: $text", move text)
+        } else if local.lookup(key) is .Some(other) && other != name {
+            let text = class_text(symbols, other)
+            log.error(item.pos, "already.defined.this.unit", "$text is already defined in this compilation unit", move text)
+        }
+        if item.is_static { statics.insert(key, name) }
+        else { ordinary.insert(key, name) }
+    }
+    for unit in symbols.imports {
+        for item in unit.statics {
+            let .Some(name) = item.member else { continue }
+            if static_import_exists(symbols, item, name) { continue }
+            let owner = class_text(symbols, item.owner)
+            let label = symbols.names.text(name)
+            log.error(item.pos, "cant.resolve.location", "cannot find static member $label in $owner",
+                "kindname.static, $label, null, null, (compiler.misc.location: kindname.class, $owner, null)")
+        }
+    }
+}
+
+priv struct NamedImport {
+    priv pos: Position
+    priv simple: Name
+    priv owner: Name
+    priv is_static: bool
+}
+
+priv fn import_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, item: Import, simple: Name)
+    -> Option<Name> needs { std.sys.Fs } fails { classpath.Error } {
+    let pos = Position { file: item.pos.file, offset: item.name_offset }
+    let container = qualified_type(mut symbols, mut path, mut log, item.owner, pos)?
+    if container is .Some((owner, _)) {
+        if member_type(symbols, mut log, owner, simple, pos) is .Some(binary) && complete(mut symbols, mut path, binary)? {
+            return .Some(binary)
+        }
+    } else {
+        let full = qualified(mut symbols.names, item.owner, simple)
+        if complete(mut symbols, mut path, full)? && !symbols.nests.inner.contains(full) { return .Some(full) }
+        if !symbols.packages.contains(item.owner) && !path.is_package(symbols.names.text(item.owner))? {
+            missing_package(mut log, symbols.names, pos, item.owner)
+            return .None
+        }
+    }
+    let kind = if container.is_some() { "class" } else { "package" }
+    let owner = symbols.names.text(item.owner).to_owned().replace("/", ".")
+    let name = symbols.names.text(simple)
+    log.error(pos, "cant.resolve.location", "cannot find class $name in $owner",
+        "kindname.class, $name, , , (compiler.misc.location: kindname.$kind, $owner, null)")
+    .None
+}
+
+priv fn enter_imports(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, source: Option<SourceModule>) -> Vec<NamedImport>
     needs { std.sys.Fs } fails { classpath.Error } {
+    let named: Vec<NamedImport> = []
     let core = symbols.names.intern("java/lang")
     for file in 0..symbols.imports.len() {
         if !symbols.imports[file].modules.is_empty() { module_imports(mut symbols, mut path, mut log, file, source)? }
         symbols.imports[file].on_demand.push(.Package(core))
         let stars: Set<Name> = Set.new()
-        for i in 0..symbols.imports[file].clauses.len() {
-            let item = symbols.imports[file].clauses[i]
+        let clauses = std.mem.take(mut symbols.imports[file].clauses)
+        for clause in clauses {
+            let item = clause
             let at = Position { file: item.pos.file, offset: item.owner_offset }
             if !symbols.packages.contains(item.owner) &&
                 !package_access(symbols, mut path, mut log, symbols.names.text(item.owner), at)? { continue }
             if item.is_static {
                 if qualified_type(mut symbols, mut path, mut log, item.owner, item.pos)? is .Some((owner, _)) {
-                    symbols.imports[file].uses.push((owner, Position { file: item.pos.file, offset: item.owner_offset }, true))
+                    symbols.imports[file].uses.push((owner, at, true))
                     if item.member.is_none() && !stars.insert(owner) { continue }
                     item.owner = owner
                     symbols.imports[file].statics.push(item)
-                    if item.member.is_none() { symbols.imports[file].on_demand.push(.Members(owner, true)) }
-                } else { missing_package(mut log, symbols.names, item.pos, item.owner) }
+                    if item.member is .Some(simple) { named.push(NamedImport { pos: item.pos, simple, owner, is_static: true }) }
+                    else { symbols.imports[file].on_demand.push(.Members(owner, true)) }
+                } else { missing_package(mut log, symbols.names, at, item.owner) }
             } else if item.member is .Some(simple) {
-                let full = qualified(mut symbols.names, item.owner, simple)
-                let .Some((name, _)) = qualified_type(mut symbols, mut path, mut log, full, item.pos)? else {
-                    missing_package(mut log, symbols.names, item.pos, item.owner)
-                    continue
-                }
+                let .Some(name) = import_type(mut symbols, mut path, mut log, item, simple)? else { continue }
+                named.push(NamedImport { pos: item.pos, simple, owner: name, is_static: false })
                 if symbols.nests.inner.lookup(name) is .Some(inner) {
-                    symbols.imports[file].uses.push((inner.owner, Position { file: item.pos.file, offset: item.owner_offset }, true))
+                    symbols.imports[file].uses.push((inner.owner, at, true))
                 }
                 symbols.imports[file].uses.push((name, Position { file: item.pos.file, offset: item.name_offset }, false))
-                if symbols.imports[file].named.lookup(simple) is .Some(other) && name != other {
-                    let text = symbols.names.text(name).to_owned().replace("/", ".")
-                    log.error(item.pos, "already.defined.single.import", "conflicting import: $text", move text)
-                } else { symbols.imports[file].named.insert(simple, name) }
+                symbols.imports[file].named.insert(simple, name)
             } else {
                 if symbols.packages.contains(item.owner) || path.is_package(symbols.names.text(item.owner))? {
                     symbols.imports[file].on_demand.push(.Package(item.owner))
                 } else if qualified_type(mut symbols, mut path, mut log, item.owner, item.pos)? is .Some((owner, _)) {
-                    symbols.imports[file].uses.push((owner, Position { file: item.pos.file, offset: item.owner_offset }, true))
+                    symbols.imports[file].uses.push((owner, at, true))
                     symbols.imports[file].on_demand.push(.Members(owner, false))
-                } else { missing_package(mut log, symbols.names, item.pos, item.owner) }
+                } else { missing_package(mut log, symbols.names, at, item.owner) }
             }
         }
     }
+    move named
 }
 
 priv fn class_container(symbols: Symbols, name: Name) -> str {
@@ -265,6 +378,19 @@ priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
     }
     let file = pos.file.to_u64()
     if symbols.imports[file].named.lookup(name) is .Some(binary) { return .Some((binary, .None)) }
+    let imported: Option<Name> = .None
+    for item in symbols.imports[file].statics {
+        if item.member != .Some(name) { continue }
+        let .Some(binary) = static_member_type(symbols, item.owner, name, item.pos.file) else { continue }
+        if imported is .Some(other) && other != binary {
+            let text = symbols.names.text(name)
+            log.error(pos, "ref.ambiguous", "reference to $text is ambiguous",
+                "$text, ${class_location(symbols, other)}, ${class_location(symbols, binary)}")
+            break
+        }
+        imported = .Some(binary)
+    }
+    if imported is .Some(binary) && complete(mut symbols, mut path, binary)? { return .Some((binary, .None)) }
     let local = qualified(mut symbols.names, package, name)
     if !symbols.implicit.contains(local) && complete(mut symbols, mut path, local)? { return .Some((local, .None)) }
     let found: Option<Name> = .None

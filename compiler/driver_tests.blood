@@ -95,6 +95,15 @@ test "member signatures queue sources early and superclasses are attributed befo
     }
 }
 
+test "single imports resolve inherited member types and check unused declarations" {
+    provide { std.sys.Host } {
+        let dir = "tests/compiler/imports"
+        check_diagnostics(["$dir/Named.java"], true)?
+        check_diagnostics(["$dir/Clash.java"], false)?
+        check_diagnostics(["$dir/Only.java"], false)?
+    }
+}
+
 test "a foreign specialization cannot implement a package-private abstract method" {
     provide { std.sys.Host } {
         let dir = "tests/compiler/inheritance"

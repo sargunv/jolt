@@ -207,21 +207,24 @@ priv fn read_class(mut symbols: Symbols, mut path: classpath.ClassPath, name: Na
     true
 }
 
-// JVMS 4.7.6. Only the entries declared by this class enter its member
-// scope. Defer opening each member's own class file until lookup.
+// JVMS 4.7.6. Record both sides of an enclosing relationship. Lookup
+// can open a member by binary name before it opens the declaring class.
+// An unrelated entry in InnerClasses never contributes to either scope.
 priv fn read_members(mut names: Names, mut nests: Nests, file: classpath.ClassFile, mut data: classpath.Input, owner: Name) fails { Malformed } {
-    let host = nest_host(nests, owner)
     for _ in 0..data.u2()?.to_u64() {
         let member = data.u2()?
         let outer = data.u2()?
         let name = data.u2()?
         let flags = data.u2()?
-        if outer == 0 || name == 0 || file.symbol(outer, 7)? != names.text(owner) { continue }
+        if outer == 0 || name == 0 { continue }
+        if file.symbol(outer, 7)? != names.text(owner) && file.symbol(member, 7)? != names.text(owner) { continue }
         let binary = binary_name(mut names, file, member)?
+        let parent = binary_name(mut names, file, outer)?
         let simple = names.intern(file.text(name)?)
-        if names.text(binary) != "${names.text(owner)}\u{24}${names.text(simple)}" { fail Malformed { at: 0 } }
+        if names.text(binary) != "${names.text(parent)}\u{24}${names.text(simple)}" { fail Malformed { at: 0 } }
         if nests.inner.contains(binary) { continue }
-        register_inner(mut nests, binary, Inner { owner, host, simple, flags })
+        let host = nest_host(nests, parent)
+        register_inner(mut nests, binary, Inner { owner: parent, host, simple, flags })
     }
     data.end()?
 }

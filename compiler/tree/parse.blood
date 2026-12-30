@@ -392,9 +392,9 @@ priv fn parse_unit(mut ctx: Context, file: u32, source: Source) {
                     member = .Some(ctx.symbols.names.intern(spelling[dot + 1..spelling.len()]))
                 }
                 let is_static = tree.child(item, .StaticKeyword) != .Empty
-                let name_offset = p.name_position(node).offset
-                let owner_offset = if member.is_some() { p.owner_position(node).offset } else { name_offset }
-                ctx.symbols.imports[file.to_u64()].clauses.push(Import { pos: p.position(node), owner_offset, name_offset, owner, member, is_static })
+                let name_offset = if member.is_some() { p.name_position(node).offset } else { p.position(tree.child(item, .OnDemandDot)).offset }
+                let owner_offset = if member.is_some() { p.owner_position(node).offset } else { p.name_position(node).offset }
+                ctx.symbols.imports[file.to_u64()].clauses.push(Import { pos: p.position(item), owner_offset, name_offset, owner, member, is_static })
             }
             .EmptyDeclaration => {}
             .MethodDeclaration | .FieldDeclaration | .ClassDeclaration | .InterfaceDeclaration | .AnnotationInterfaceDeclaration | .RecordDeclaration | .EnumDeclaration => {
