@@ -565,8 +565,7 @@ priv fn check_override_annotation(mut log: Diagnostics, symbols: Symbols, decl: 
             if symbols.names.text(ann.name) != "java/lang/Override" { continue }
             if method.flags & STATIC != 0 {
                 log.error(ann.pos, "static.methods.cannot.be.annotated.with.override", "a static method cannot be annotated with @Override")
-            } else if !(method.params.is_empty() && decl.components is .Some(count) &&
-                decl.fields[0..count].any({ field => field.variable.name == method.name })) {
+            } else {
                 log.error(ann.pos, "method.does.not.override.superclass", "method does not override a method from a supertype")
             }
             return

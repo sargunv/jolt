@@ -1057,12 +1057,24 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         let signature = symbols.classes.values_view()[class_index].methods[i]
         warn_strictfp(mut log, method.pos, method.flags)
         check_deprecated_annotation(mut log, method.pos, signature.deprecation)
-        if !overrides.methods.contains(i) { check_override_annotation(mut log, symbols, decl, trees.annotations, method) }
+        if !(method.role is .ExplicitAccessor(_)) && !overrides.methods.contains(i) {
+            check_override_annotation(mut log, symbols, decl, trees.annotations, method)
+        }
         if overrides.deprecated.get_view(i) is .Some(inherited) {
             for id in inherited { check_method_use(mut log, symbols, method.pos, decl.binary, id) }
         }
         check_varargs(mut log, symbols, trees.annotations, method, signature)
-        if method.role == .Ordinary {
+        // RecordPhase binds explicit accessors and constructors. Attr
+        // validates them in declaration order, along with other methods.
+        if decl.components is .Some(count) {
+            let fields = symbols.classes.values_view()[class_index].fields
+            if method.role is .ExplicitAccessor(component) {
+                check_accessor(mut log, symbols, decl, method, signature, fields[component])
+            } else if method.role != .Implicit && symbols.names.text(method.name) == "<init>" {
+                check_record_constructor(mut log, symbols, trees, decl, method, signature, fields[0..count])
+            }
+        }
+        if method.role is .Ordinary | .ExplicitAccessor(_) | .Canonical {
             check_type_use(mut log, symbols, Position { file: method.pos.file, offset: method.result_offset }, decl.binary, signature.result)
             for j in 0..method.params.len() {
                 let param = method.params[j]

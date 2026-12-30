@@ -21,7 +21,7 @@ record Checked(String name) {
     this.name = name.trim();
   }
 
-  public String name() {
+  @Override public String name() {
     return name.toUpperCase();
   }
 }

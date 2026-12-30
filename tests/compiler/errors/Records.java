@@ -21,3 +21,14 @@ record HiddenAccessor(int x) {
     return x;
   }
 }
+
+record OutOfOrder(int number, String text) {
+  @Override public static String text() { return null; }
+
+  OutOfOrder(int wrong, String text) {
+    this.number = wrong;
+    this.text = text;
+  }
+
+  @Override public <T> T number() { return null; }
+}

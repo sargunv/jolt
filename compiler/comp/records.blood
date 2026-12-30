@@ -46,7 +46,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/TypeEnter.java, comp/Lower.java
+// OpenJDK 25.0.3: comp/TypeEnter.java, comp/Lower.java, comp/Attr.java
 
 namespace jolt_compiler
 
@@ -97,11 +97,6 @@ priv fn enter_record(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostic
         decl.definitions.push(.Method(methods.len()))
         generated_method(mut symbols, mut decl, mut methods, move method, move params)
     }
-    for i in 0..methods.len() {
-        if methods[i].name == init && decl.methods[i].role != .Implicit {
-            check_record_constructor(mut log, symbols, trees, decl, decl.methods[i], methods[i], components)
-        }
-    }
     let string = Type { base: .Class(symbols.names.intern("java/lang/String")) }
     let object = Type { base: .Class(symbols.names.intern("java/lang/Object")) }
     for (label, result) in [("toString", string), ("hashCode", INT), ("equals", Type { base: .Boolean })] {
@@ -122,7 +117,7 @@ priv fn enter_record(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostic
             continue
         }
         if signatures.lookup((name, empty)) is .Some(index) {
-            check_accessor(mut log, symbols, decl, decl.methods[index], methods[index], field)
+            decl.methods[index].role = .ExplicitAccessor(i)
             continue
         }
         let expr = component_expr(mut trees, field, pos)
@@ -215,7 +210,9 @@ priv fn check_record_constructor(mut log: Diagnostics, symbols: Symbols, trees: 
 priv fn check_accessor(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl, method: MethodDecl, symbol: MethodSymbol, field: FieldSymbol) {
     let label = symbols.names.text(field.name)
     let reason = if symbol.flags & PUBLIC == 0 { "method.must.be.public" }
-        else if !same_parameter(symbols.types, field.ty, Parameters {}, symbol.result, Parameters {}) { "accessor.return.type.doesnt.match: $label(), $label" }
+        else if !same_parameter(symbols.types, field.ty, Parameters {}, symbol.result, Parameters {}) {
+            "accessor.return.type.doesnt.match: ${method_text(symbols, symbol)}, $label"
+        }
         else if !method.exceptions.is_empty() { "accessor.method.cant.throw.exception" }
         else if method.type_params.start != method.type_params.end { "accessor.method.must.not.be.generic" }
         else if symbol.flags & STATIC != 0 { "accessor.method.must.not.be.static" }

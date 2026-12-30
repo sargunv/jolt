@@ -98,7 +98,7 @@ priv struct Thrown {
 }
 
 @derive(Copy, Eq)
-priv enum MethodRole { Ordinary, Anonymous, Implicit, Compact, Canonical, ObjectMethod, Accessor, AccessBridge, EnumValues, EnumLookup, EnumArray }
+priv enum MethodRole { Ordinary, Anonymous, Implicit, Compact, Canonical, ObjectMethod, Accessor, ExplicitAccessor(u64), AccessBridge, EnumValues, EnumLookup, EnumArray }
 
 // A receiver describes an existing instance. It consumes no argument
 // slot and doesn't participate in overload resolution or the descriptor.
