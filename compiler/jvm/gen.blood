@@ -937,14 +937,13 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
         let outer: Option<Name> = if ctor { enclosing_type(nests, decl.binary) } else { .None }
         let captures: [Capture] = class.captures[0..if ctor { class.captures.len() } else { 0 }]
         if ctor {
-            item.descriptor = constructor_descriptor(mut names, outer, captures, method.descriptor)
+            item.descriptor = external_constructor(mut names, class, outer, method.descriptor)
             if (declaration.role != .Anonymous || !class.interfaces.is_empty() && !nests.diamonds.contains(decl.binary)) && !captures.is_empty() && item.signature.is_none() { item.signature = .Some(method.descriptor) }
         }
         if declaration.role == .EnumLookup {
             item.parameters.push((.None, MANDATED))
         } else if ctor && decl.flags & ENUM != 0 {
             if declaration.role != .Anonymous && item.signature.is_none() { item.signature = .Some(method.descriptor) }
-            item.descriptor = enum_descriptor(mut names, method.descriptor)
             item.parameters.push((.None, SYNTHETIC))
             item.parameters.push((.None, SYNTHETIC))
         }

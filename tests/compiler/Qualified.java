@@ -49,3 +49,16 @@ class Index<K> {
         return view.key().length() + item.view().value();
     }
 }
+
+class EnclosingConstructor {
+    class Stored implements java.io.Serializable {
+        int this$0;
+
+        Stored(int value) {
+            class Local {
+                int read() { return value; }
+            }
+            this$0 = new Local().read();
+        }
+    }
+}

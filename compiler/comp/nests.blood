@@ -22,7 +22,55 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Enter.java, comp/Lower.java, comp/Resolve.java, comp/Check.java, code/Symbol.java
+// /*
+//  * Copyright (c) 2019, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Enter.java, comp/Lower.java, comp/Resolve.java, comp/Check.java, code/Symbol.java, jvm/PoolWriter.java, jvm/ClassWriter.java
 
 namespace jolt_compiler
 
@@ -119,6 +167,35 @@ priv fn resolve_self(mut log: Diagnostics, symbols: Symbols, pos: Position, owne
     !blocked
 }
 
+// Lower.outerThisName. The erased enclosing class determines the
+// nesting level. Synthetic fields must avoid every declared member.
+priv fn enclosing_field(mut symbols: Symbols, owner: Name, outer: Name) -> Member {
+    if symbols.nests.outer_fields.lookup(owner) is .Some(field) { return field }
+    let depth = 0u64
+    let parent = outer
+    while symbols.nests.inner.lookup(parent) is .Some(inner) && inner.flags & STATIC == 0 && !inner.static_context {
+        parent = inner.owner
+        depth += 1
+    }
+    let text = "this\u{24}$depth"
+    let name = symbols.names.intern(text)
+    if symbols.classes.get_view(owner) is .Some(class) &&
+        (class.fields.any({ f => f.name == name }) || class.methods.any({ m => m.name == name }) ||
+        symbols.nests.members.contains((owner, name))) {
+        let taken: Set<Name> = Set.new()
+        for f in class.fields { let _ = taken.insert(f.name) }
+        for m in class.methods { let _ = taken.insert(m.name) }
+        while taken.contains(name) || symbols.nests.members.contains((owner, name)) {
+            text.push("\u{24}")
+            name = symbols.names.intern(text)
+        }
+    }
+    let descriptor = field_descriptor(mut symbols.names, Type { base: .Class(outer) })
+    let field = Member { owner, name, descriptor, flags: FINAL | SYNTHETIC }
+    symbols.nests.outer_fields.insert(owner, field)
+    field
+}
+
 priv fn enclosing_instance(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env, target: Name, pos: Position, variable: Option<Name> = .None) -> ExprId {
     let capture = env.outer_parameter && env.lambda && env.owner != target
     if !capture { env.uses_this = true }
@@ -138,15 +215,7 @@ priv fn enclosing_instance(mut symbols: Symbols, mut trees: Trees, mut log: Diag
         } else if env.constructor && scope == env.owner {
             receiver = add_expr(mut trees, Expr { pos, kind: .Local(1), ty })
         } else {
-            let depth = 0u64
-            let parent = outer
-            while symbols.nests.inner.lookup(parent) is .Some(inner) && inner.flags & STATIC == 0 && !inner.static_context {
-                parent = inner.owner
-                depth += 1
-            }
-            let name = symbols.names.intern("this\u{24}$depth")
-            let field = Member { owner: scope, name, descriptor: field_descriptor(mut symbols.names, ty), flags: FINAL | SYNTHETIC }
-            symbols.nests.outer_fields.insert(scope, field)
+            let field = enclosing_field(mut symbols, scope, outer)
             receiver = add_expr(mut trees, Expr { pos, kind: .Field(.Some(receiver), field), ty })
         }
         scope = outer
@@ -170,6 +239,14 @@ priv fn constructor_descriptor(mut names: Names, outer: Option<Name>, captures: 
     names.intern(signature)
 }
 
+// PoolWriter.descriptorType uses the same external constructor
+// descriptor for EnclosingMethod as the declaring class does. Capture
+// parameters are only known after attribution of the whole nest.
+priv fn external_constructor(mut names: Names, owner: ClassSymbol, outer: Option<Name>, desc: Name) -> Name {
+    if owner.flags & ENUM != 0 { return enum_descriptor(mut names, desc) }
+    constructor_descriptor(mut names, outer, owner.captures, desc)
+}
+
 priv fn prepend_argument(mut trees: Trees, first: ExprId, args: Arguments) -> Arguments {
     let start = trees.arguments.len().to_u32()
     trees.arguments.push(first)
@@ -177,10 +254,24 @@ priv fn prepend_argument(mut trees: Trees, first: ExprId, args: Arguments) -> Ar
     Arguments { start, end: trees.arguments.len().to_u32() }
 }
 
-// Every inner constructor accepts an enclosing instance. Only classes
-// that use it beyond construction need a synthetic field.
-priv fn lower_enclosing(mut symbols: Symbols, mut trees: Trees, mut decl: ClassDecl) {
+// Lower.shouldEmitOuterThis. Every inner constructor accepts an
+// enclosing instance. Its field is part of the serialized form even
+// when no code needs to read the instance after construction.
+priv fn lower_enclosing(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut decl: ClassDecl)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if symbols.nests.inner.lookup(decl.binary) is .Some(inner) && inner.method is .Some((name, desc)) &&
+        symbols.names.text(name) == "<init>" && symbols.classes.get_view(inner.owner) is .Some(owner) {
+        let enclosing = enclosing_type(symbols.nests, inner.owner)
+        let descriptor = external_constructor(mut symbols.names, owner, enclosing, desc)
+        let info = inner
+        info.method = .Some((name, descriptor))
+        symbols.nests.inner.insert(decl.binary, info)
+    }
     let outer = enclosing_type(symbols.nests, decl.binary)
+    if outer is .Some(name) && !symbols.nests.outer_fields.contains(decl.binary) &&
+        subclass_of(mut symbols, mut path, Type { base: .Class(decl.binary) }, "java/io/Serializable")? {
+        let _ = enclosing_field(mut symbols, decl.binary, name)
+    }
     let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
     let captures = class.captures
     if outer.is_none() && captures.is_empty() { return }
