@@ -24,3 +24,15 @@ class Deferred {
     array(() -> {});
   }
 }
+
+class NestedOverload {
+  static <T> T map(Function<String, T> fn) { return fn.apply("x"); }
+  static void pick(Object x) {}
+  static void pick(String x) {}
+
+  void test() {
+    pick(map(s -> s.length()));
+    pick(map((String s) -> s.length()));
+    pick(map(String::length));
+  }
+}

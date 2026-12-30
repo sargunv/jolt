@@ -14,6 +14,16 @@ class Exceptions {
     value.orElseThrow(() -> new java.io.EOFException());
     value.<Exception>orElseThrow(IllegalStateException::new);
   }
+
+  interface Read<T, E extends Exception> { T read(String key) throws E; }
+  static <T, E extends Exception> T fetch(Read<T, E> reader) throws E {
+    return reader.read("key");
+  }
+  static <T> T identity(T value) { return value; }
+
+  String test() {
+    return identity(fetch(key -> { throw new IOException(key); }));
+  }
 }
 
 class Later {

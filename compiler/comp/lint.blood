@@ -46,7 +46,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: code/Lint.java, comp/Check.java, util/MandatoryWarningHandler.java
+// OpenJDK 25.0.3: code/Lint.java, comp/Check.java, util/MandatoryWarningHandler.java, comp/Attr.java
 
 namespace jolt_compiler
 
@@ -236,22 +236,17 @@ priv fn check_identity_call(mut log: Diagnostics, symbols: Symbols, trees: Trees
     }
 }
 
-// A call through a raw type is unchecked only when erasure changed a
-// parameter type. An erased result alone does not trigger a warning.
-priv fn check_invocation_lint(mut log: Diagnostics, mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees,
-    candidate: Candidate, args: Arguments, actual: [Type], expanded: bool, pos: Position) needs { std.sys.Fs } fails { classpath.Error } {
-    let method = method_at(symbols.classes.values_view(), candidate.id)
-    if candidate.raw && method.params.any({ ty => ty.form != 0 }) { note_unchecked(mut log, pos) }
-    if expanded || !variable_arity(method) || actual.is_empty() { return }
-    let i = actual.len() - 1
-    let array = candidate.ty.params[i]
+// Check.checkMethod compares erasures after target inference but
+// before converting the last argument to the declared array type.
+priv fn check_inexact_varargs(mut log: Diagnostics, mut symbols: Symbols, mut path: classpath.ClassPath,
+    trees: Trees, arg: ExprId, array: Type) needs { std.sys.Fs } fails { classpath.Error } {
     if array.rank == 0 { return }
-    let last = actual[i]
+    let expr = expression(trees, arg)
+    let last = expr.ty
+    if last == ERROR { return }
     if last.base == array.base && last.rank == array.rank { return }
     let element = component_type(array)
     if !convertible(mut symbols, mut path, last, element)? { return }
-    let arg = trees.arguments[args.end.to_u64() - 1]
-    let expr = expression(trees, arg)
     let at = if trees.parenthesized.contains(arg) { expression_start(expr) } else { expr.pos }
     let a = type_text(symbols, element)
     let b = type_text(symbols, array)

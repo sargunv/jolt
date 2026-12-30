@@ -91,6 +91,7 @@ priv struct Bound {
 // The ordered set is also the incorporation queue. Declared upper bounds
 // stay on TypeVariable and need no per-invocation copy.
 priv struct InferenceContext {
+    priv stuck: Vec<u32> = []
     priv incompatible: bool = false
     priv unchecked: bool = false
     priv variables: Map<u32, Vec<u64>> = Map.new()
@@ -118,6 +119,7 @@ priv fn add_bound(mut context: InferenceContext, index: u32, kind: InferenceBoun
 // so the enclosing candidate can use the same types with its own bounds.
 priv fn adopt(mut context: InferenceContext, inner: PartialCall) {
     for index in inner.variables { context.variables.insert(index, []) }
+    for index in inner.stuck { context.stuck.push(index) }
     for bound in inner.bounds { add_bound(mut context, bound.index, bound.kind, bound.value) }
 }
 

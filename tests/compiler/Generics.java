@@ -417,3 +417,33 @@ class FunctionalTarget {
     return supplier.getAsInt() + functions.get(0).applyAsInt("abc") + functions.get(1).applyAsInt("ax");
   }
 }
+
+class NestedTarget {
+  static int value;
+
+  static <T> T map(java.util.function.Function<String, T> f) { return f.apply("abc"); }
+  static <T> T identity(T value) { return value; }
+  @SuppressWarnings("unchecked")
+  static <T> T[] array(T... values) { return values; }
+  static <A, B> B apply(A a, java.util.function.Function<A, B> f) { return f.apply(a); }
+  static <T> void route(Consumer<T> sink, java.util.function.Function<Integer, T> make) {
+    sink.accept(make.apply(3));
+  }
+  static void store(String s) { value = s.length(); }
+  static void store(Integer i) { value = i * 2; }
+
+  static void run(Object input) {
+    var text = identity(identity(map(s -> s.trim())));
+    assert text.length() == 3;
+    var words = identity(array(map(s -> s.trim()), map(s -> s.substring(1))));
+    assert words.getClass() == String[].class && words[1].equals("bc");
+    assert apply(map(s -> s.length()), n -> n.intValue()) == 3;
+    route(identity(NestedTarget::store), n -> n + 1);
+    assert value == 8;
+    route(identity(NestedTarget::store), n -> "word");
+    assert value == 4;
+    List<java.util.function.Supplier<String>> choices =
+        List.of(input instanceof String s ? identity(() -> s) : () -> "");
+    assert choices.get(0).get().equals(input);
+  }
+}

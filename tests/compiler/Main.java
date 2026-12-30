@@ -88,6 +88,7 @@ public class Main {
     GenericSpecificity.check();
     assert DependentCapture.run() == 10;
     assert FunctionalTarget.run() == 11;
+    NestedTarget.run("capture");
     assert Control.shortCircuit(true, true) == 3;
     assert Control.shortCircuit(false, false) == -2;
     System.out.println(Switches.hash("Ea") + Switches.hash("FB") + Switches.hash("🚀"));

@@ -46,7 +46,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Resolve.java, code/Symbol.java, comp/DeferredAttr.java
+// OpenJDK 25.0.3: comp/Resolve.java, code/Symbol.java, comp/DeferredAttr.java, comp/TransTypes.java
 
 namespace jolt_compiler
 
@@ -490,8 +490,8 @@ priv fn method_accessible(mut symbols: Symbols, mut path: classpath.ClassPath, c
 }
 
 priv fn signature_parameter(entry: Candidate, i: u64, expanded: bool) -> Type {
-    if entry.formals.is_empty() { return invocation_parameter(entry.ty.params, i, expanded) }
-    invocation_parameter(entry.formals, i, expanded)
+    if entry.original.params.is_empty() { return invocation_parameter(entry.ty.params, i, expanded) }
+    invocation_parameter(entry.original.params, i, expanded)
 }
 
 // Resolve.signatureMoreSpecific. Instantiate the second signature
@@ -702,13 +702,20 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         log.error(pos, "ref.ambiguous", "reference to $what is ambiguous", move details)
     }
     let chosen = candidates[winner].id
+    let nested = !trees.deferred_calls.is_empty() && for i in 0..kinds.len() {
+        let arg = trees.arguments[args.start.to_u64() + i]
+        if nested_call(trees, arg, kinds[i]) { break true }
+    } else { false }
+    let suspend = call.argument && !recovery && call.explicit.is_empty() &&
+        !candidates[winner].unchecked && candidates[winner].partial.is_some() &&
+        (nested || functional && stuck_invocation(symbols.types, trees, candidates[winner], args, actual, call.functions, expanded))
     if (call.explicit.is_empty() || candidates[winner].merged.is_some()) && !candidates[winner].raw {
         let params = method_at(symbols.classes.values_view(), chosen).type_params
         // Resolve.selectBest tests applicability with no result target.
         // Only Resolve.checkMethod brings in the assignment context,
         // after the overload and the invocation phase are known.
-        if functional && call.explicit.is_empty() {
-            infer_deferred(mut symbols, mut path, mut trees, mut log, mut env, pos, args, call, actual, kinds, mut candidates[winner], expanded)?
+        if (functional || nested) && call.explicit.is_empty() && !suspend {
+            infer_deferred(mut symbols, mut path, mut trees, mut log, mut env, open ?? pos.offset, args, call, actual, kinds, mut candidates[winner], expanded)?
         } else if candidates[winner].merged.is_some() || !candidates[winner].unchecked && call.expected != ERROR && call.expected != VOID && (candidates[winner].diamond || params.start != params.end) {
             let target = if candidates[winner].unchecked { ERROR } else { call.expected }
             candidates[winner] = candidate(mut symbols, mut path, chosen, call, actual, kinds, expanded, target, candidates[winner].merged)?
@@ -759,11 +766,14 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     // overload resolution, but the call uses its own argument types
     // without boxing or packing them into the declared Object[].
     let polymorphic = !functional && signature_polymorphic(symbols, chosen)
-    if !polymorphic {
-        check_invocation_lint(mut log, mut symbols, mut path, trees, candidates[winner], args, actual, expanded, pos)?
+    if !suspend {
+        check_arguments(mut symbols, mut path, mut trees, mut log, mut env, args, actual, kinds, candidates[winner],
+            pos, open, expanded, call, recovery, polymorphic)?
+        // A raw invocation is unchecked only when erasure changed a
+        // parameter type. An erased result alone does not trigger a warning.
+        if !polymorphic && candidates[winner].raw &&
+            method_at(symbols.classes.values_view(), chosen).params.any({ ty => ty.form != 0 }) { note_unchecked(mut log, pos) }
     }
-    check_arguments(mut symbols, mut path, mut trees, mut log, mut env, args, actual, kinds, candidates[winner],
-        pos, open, expanded, call, recovery, polymorphic)?
     check_method_use(mut log, symbols, pos, caller, chosen)
     let method = method_at(symbols.classes.values_view(), chosen)
     let .Some(site) = symbols.classes.get_view(chosen.site) else { return .None }
@@ -771,9 +781,21 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         check_site(mut log, symbols, caller, chosen.site, symbols.classes.keys_view()[chosen.class], pos, method_text(symbols, method))
     }
     let packed = if expanded && !polymorphic { pack_arguments(mut symbols.names, mut trees, pos, candidates[winner].ty, args) } else { args }
-    let thrown = std.mem.take(mut candidates[winner].ty.thrown)
+    let thrown: Vec<Type> = if suspend { [] } else { std.mem.take(mut candidates[winner].ty.thrown) }
     let partial = std.mem.replace(mut candidates[winner].partial, .None)
-    .Some(Selected { polymorphic, partial: move partial, thrown: move thrown, args: packed, id: chosen, owner: chosen.site, descriptor: method.descriptor, flags: method.flags, result: candidates[winner].ty.result, interface: site.flags & INTERFACE != 0 })
+    let result = candidates[winner].ty.result
+    if suspend && call.tree is .Some(id) && partial is .Some(.Poly(inner)) {
+        let .Some(entry) = (try candidates.swap_remove(winner)).ok() else { return .None }
+        let array: Option<ExprId> = if expanded { .Some(trees.arguments[packed.end.to_u64() - 1]) } else { .None }
+        entry.original.result = inner.result
+        let saved = DeferredCall { pos, open, args, array, equivalent: inner.equivalent.clone(), actual: actual.to_vec(), kinds: move kinds,
+            call: CallSite { receiver: call.receiver, functions: std.mem.take(mut call.functions) }, chosen: move entry }
+        for i in env.argument_base..env.locals.len() {
+            saved.locals.push((env.locals.keys_view()[i], env.locals.values_view()[i]))
+        }
+        trees.deferred_calls.insert(id, move saved)
+    }
+    .Some(Selected { polymorphic, partial: move partial, thrown: move thrown, args: packed, id: chosen, owner: chosen.site, descriptor: method.descriptor, flags: method.flags, result, interface: site.flags & INTERFACE != 0 })
 }
 
 priv fn type_list(symbols: Symbols, types: [Type]) -> str {
@@ -804,17 +826,22 @@ priv fn ambiguity(symbols: Symbols, name: Name, a: MethodId, b: MethodId) -> (st
 }
 
 // The synthetic array reuses the contiguous tail of the original
-// argument list. Its elements already have their invocation conversions.
-priv fn pack_arguments(mut names: Names, mut trees: Trees, pos: Position, method: MethodType, args: Arguments) -> Arguments {
+// argument list. TransTypes erases the instantiated element type.
+priv fn varargs_array(mut names: Names, pos: Position, method: MethodType, args: Arguments) -> Expr {
     let fixed = method.params.len() - 1
     let ty = method.params[fixed]
     let element = component_type(ty)
     let name: Option<Name> = if element.rank != 0 { .Some(field_descriptor(mut names, element)) }
         else if element.base is .Class(binary) { .Some(binary) } else { .None }
     let values = Arguments { start: args.start + fixed.to_u32(), end: args.end }
-    let array = add_expr(mut trees, Expr { pos, ty, kind: .Array(.Elements, values, name) })
+    Expr { pos, ty, kind: .Array(.Elements, values, name) }
+}
+
+priv fn pack_arguments(mut names: Names, mut trees: Trees, pos: Position, method: MethodType, args: Arguments) -> Arguments {
+    let array = add_expr(mut trees, varargs_array(mut names, pos, method, args))
     let start = trees.arguments.len().to_u32()
-    for i in args.start..values.start { trees.arguments.push(trees.arguments[i.to_u64()]) }
+    let end = args.start + method.params.len().to_u32() - 1
+    for i in args.start..end { trees.arguments.push(trees.arguments[i.to_u64()]) }
     trees.arguments.push(array)
     Arguments { start, end: trees.arguments.len().to_u32() }
 }

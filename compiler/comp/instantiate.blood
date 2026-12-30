@@ -322,6 +322,7 @@ priv fn function_type(mut symbols: Symbols, mut path: classpath.ClassPath, targe
 }
 
 priv struct CallSite {
+    priv tree: Option<ExprId> = .None
     priv qualifier: Option<ExprId> = .None
     priv functions: Vec<FunctionArgument> = []
     priv argument: bool = false
@@ -335,11 +336,11 @@ priv struct Candidate {
     // A merged generic signature needs fresh exception variables
     // whenever the winning declaration is opened for target inference.
     priv merged: Option<Vec<Type>> = .None
-    // Member formals before invocation inference. The same fresh
+    // Member signature before invocation inference. The same fresh
     // variables are rigid on the left of a specificity comparison
     // and solved independently on the right.
     priv variables: Parameters = Parameters {}
-    priv formals: Vec<Type> = []
+    priv original: MethodType = MethodType { result: ERROR }
     priv unchecked: bool = false
     priv problem: Option<InferenceError> = .None
     priv partial: Option<ArgumentKind> = .None
@@ -540,8 +541,8 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
     // An explicit witness fixes the applicability parameters, but
     // specificity still compares the two generic member declarations.
     let (variables, ty) = open_method(mut symbols, id, diamond, mut bindings, merged)
-    let formals = ty.params.clone()
-    let entry = Candidate { id, variables, formals: move formals, ty: move ty, diamond }
+    let original = ty.clone()
+    let entry = Candidate { id, variables, original: move original, ty: move ty, diamond }
     if implicit {
         infer_inputs(mut symbols, mut path, mut entry, actual, kinds, target, call, expanded)?
     } else if call.explicit.len() != (variables.end - variables.start).to_u64() {
@@ -575,7 +576,7 @@ priv fn invocation_bounds(mut symbols: Symbols, mut path: classpath.ClassPath, p
 priv fn call_site(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, trees: Trees,
     env: Env, id: ExprId, pos: Position, receiver: Type, expected: Type) -> CallSite
     needs { std.sys.Fs } fails { classpath.Error } {
-    let call = CallSite { receiver, expected }
+    let call = CallSite { tree: .Some(id), receiver, expected }
     if trees.witnesses.get_view(id) is .Some(args) {
         for (arg, site) in args {
             let at = Position { file: pos.file, offset: site.name }

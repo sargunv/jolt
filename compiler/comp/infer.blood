@@ -280,6 +280,8 @@ priv fn oversized_invocation(types: Types, method: MethodType) -> bool {
 // inferred from its arguments until an enclosing overload supplies a
 // target. A candidate's return constraints never enter this snapshot.
 priv struct PartialCall {
+    priv stuck: Vec<u32>
+    priv equivalent: Vec<(u32, u32)>
     priv variables: Vec<u32>
     priv result: Type
     priv bounds: Vec<Bound>
@@ -313,7 +315,16 @@ priv fn infer_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, mut en
     let declared = method_at(symbols.classes.values_view(), entry.id).type_params
     entry.problem = check_inferred(mut symbols, mut path, context, mut bindings, params, declared)?
     if entry.problem.is_some() { entry.failure = .Inference; return }
-    if argument && open.form != 0 { entry.partial = partial_call(mut symbols, mut path, context, open)? }
+    if argument && open.form != 0 {
+        // Infer.roots. A nested body may add bounds after the result is
+        // constrained. Keep its free variables distinct through B2.
+        for i in 0..actual.len() {
+            if actual[i] != ERROR { continue }
+            let formal = invocation_parameter(entry.ty.params, i, expanded)
+            free_variables(symbols.types, params, formal, mut context.stuck)
+        }
+        entry.partial = partial_call(mut symbols, mut path, context, open)?
+    }
     entry.unchecked = context.unchecked
     apply_solution(mut symbols.types, mut entry.ty, bindings)
 }
@@ -339,11 +350,13 @@ priv fn equivalent_variable(types: Types, context: InferenceContext, edge: Bound
 
 priv fn partial_call(mut symbols: Symbols, mut path: classpath.ClassPath, context: InferenceContext, open: Type)
     -> Option<ArgumentKind> needs { std.sys.Fs } fails { classpath.Error } {
-    // InferenceContext.min. Retain only variables reachable from
-    // the open result, following both declared and inferred bounds.
+    // InferenceContext.min. Follow declared and inferred bounds from
+    // the open result and the variables needed by deferred arguments.
     let variables: Vec<u32> = []
     dependencies(symbols.types, context, open, mut variables)
     if variables.is_empty() { return .None }
+    for index in context.stuck { if !variables.contains(index) { variables.push(index) } }
+    let equivalent: Vec<(u32, u32)> = []
     let bounds: Vec<Bound> = []
     let i = 0u64
     while i < variables.len() {
@@ -356,14 +369,19 @@ priv fn partial_call(mut symbols: Symbols, mut path: classpath.ClassPath, contex
         for offset in offsets {
             let bound = context.bounds.items_view()[offset]
             if bound.value.rank == 0 && type_variable(symbols.types, bound.value) is .Some(other) &&
-                !variables.contains(other) && equivalent_variable(symbols.types, context, bound, other) { continue }
+                !variables.contains(other) && equivalent_variable(symbols.types, context, bound, other) {
+                // The inner signature still uses the removed variable.
+                // Restore its solution when committing the invocation.
+                if !context.stuck.is_empty() { equivalent.push((index, other)) }
+                continue
+            }
             dependencies(symbols.types, context, bound.value, mut variables)
             bounds.push(bound)
         }
     }
     let result = capture_type(mut symbols, mut path, open)?
     let capture = needs_result_capture(mut symbols, mut path, context, open)?
-    .Some(.Poly(PartialCall { variables: move variables, result, bounds: move bounds, capture }))
+    .Some(.Poly(PartialCall { variables: move variables, stuck: context.stuck.clone(), equivalent: move equivalent, result, bounds: move bounds, capture }))
 }
 
 // Infer.needsEagerInstantiation, JLS 18.5.2.1. The lower bounds of a
