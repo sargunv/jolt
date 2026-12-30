@@ -46,13 +46,48 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: parser/JavacParser.java, parser/JavaTokenizer.java, parser/UnicodeReader.java
+// OpenJDK 25.0.3: parser/JavacParser.java, parser/JavaTokenizer.java, parser/UnicodeReader.java, parser/Tokens.java
 
 namespace jolt_compiler
+
+// Tokens.TokenKind.toString quotes delimiters, but leaves operators
+// and keywords unquoted in diagnostic arguments.
+priv fn expected_token(kind: jolt.Kind) -> str {
+    match kind {
+        .Identifier => "token.identifier"
+        .LParen => "'('"
+        .RParen => "')'"
+        .LBrace => "'{'"
+        .RBrace => "'}'"
+        .LBracket => "'['"
+        .RBracket => "']'"
+        .Semicolon => "';'"
+        .Comma => "','"
+        .Dot => "'.'"
+        .Gt => ">"
+        .At => "@"
+        .Colon => ":"
+        .DoubleColon => "::"
+        .Arrow => "->"
+        .WhileKw => "while"
+        .ClassKw => "class"
+        .SuperKw => "super"
+        _ => ""
+    }
+}
 
 priv fn syntax_error(tree: jolt.Tree, file: u32, mut log: Diagnostics, d: jolt.Diagnostic) {
     let pos = Position { file, offset: d.span.start.to_u32() }
     let message = d.message
+    if d.expected is .TryHandler(start) {
+        log.error(Position { file, offset: start.to_u32() }, "try.without.catch.finally.or.resource.decls",
+            "'try' without 'catch', 'finally' or resource declarations")
+        return
+    }
+    if d.expected is .SwitchLabel {
+        log.error(pos, "expected3", "case, default, or '}' expected", "case, default, '}'")
+        return
+    }
     if message == "array initializer cannot follow dimension expressions" {
         log.error(pos, "illegal.array.creation.both.dimension.and.initialization", message.clone())
         return
@@ -66,20 +101,35 @@ priv fn syntax_error(tree: jolt.Tree, file: u32, mut log: Diagnostics, d: jolt.D
         let prev = tree.tokens.view_of().partition_point { t => t.span.start < d.span.start }
         let end = if prev == 0 { pos } else { Position { file, offset: tree.tokens[prev - 1].span.end.to_u32() } }
         if d.span.start == tree.source.len() {
-            let at = if message == "expected expression" || message == "expected statement" { pos } else { end }
+            let at = if message == "expected expression" || message == "expected statement" ||
+                d.expected is .TypeArgumentSeparator { pos } else { end }
             log.error(at, "premature.eof", "reached end of file while parsing")
             return
         }
-        if message.starts_with("expected `") {
-            if (try message.find_from("`", 10)).ok() is .Some(close) {
-                let token = message[10..close]
-                log.error(end, "expected", "'$token' expected", "'$token'")
-                return
+        // accept reports at the preceding token's end. typeArguments
+        // instead reports at the token that cannot continue the list.
+        match d.expected {
+            .ArgumentSeparator => { log.error(end, "expected2", "')' or ',' expected", "')', ','"); return }
+            .ParameterSeparator => { log.error(end, "expected3", "',', ')', or '[' expected", "',', ')', '['"); return }
+            .TypeArgumentSeparator => { log.error(pos, "expected2", "> or ',' expected", ">, ','"); return }
+            .SwitchSeparator => { log.error(end, "expected2", ": or -> expected", ":, ->"); return }
+            .MethodBody => { log.error(end, "expected2", "'{' or ';' expected", "'{', ';'"); return }
+            .Token(kind) => {
+                let token = expected_token(kind)
+                if !token.is_empty() {
+                    let shown = if kind == .Identifier { "<identifier>" } else { token }
+                    log.error(end, "expected", "$shown expected", move token)
+                    return
+                }
             }
+            _ => {}
         }
         match message {
+            "expected `with` in provides directive" => log.error(pos, "expected.str", "'with' expected", "'with'")
+            "expected `this` or `super` in constructor invocation" => log.error(pos, "expected2", "this or super expected", "this, super")
             "unexpected token in expression" => log.error(end, "expected", "';' expected", "';'")
-            "expected expression" | "expected assignment left-hand side" => log.error(pos, "illegal.start.of.expr", "illegal start of expression")
+            "expected expression" | "expected argument" | "expected switch label item" |
+            "expected assignment left-hand side" => log.error(pos, "illegal.start.of.expr", "illegal start of expression")
             "expected array initializer or dimension expression" => log.error(pos, "array.dimension.missing", "array dimension missing")
             "expected statement" => log.error(pos, "illegal.start.of.stmt", "illegal start of statement")
             "expected type" | "expected reference type" | "expected class or interface type" |

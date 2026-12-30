@@ -153,7 +153,7 @@ priv fn parse_optional_type_argument_list(mut p: Parser) {
     )
     p.reduce(arguments, .TypeArgumentSeparatedList)
     if !eat_type_argument_close(mut p) {
-        p.error_expected("expected `>` after type arguments")
+        p.error_expected("expected `>` after type arguments", .TypeArgumentSeparator)
     }
     p.generic_depth -= 1
     p.reduce(list, .TypeArgumentList)

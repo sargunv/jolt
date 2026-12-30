@@ -199,7 +199,7 @@ priv fn parse_optional_type_parameter_list(mut p: Parser) {
     )
     p.reduce(parameters, .TypeParameterSeparatedList)
     if !eat_type_argument_close(mut p) {
-        p.error_expected("expected `>` after type parameters")
+        p.error_expected("expected `>` after type parameters", .Token(.Gt))
     }
     p.reduce(list, .TypeParameterList)
 }
@@ -602,7 +602,7 @@ priv fn parse_formal_parameter_section(mut p: Parser) {
         )
         p.reduce(list, .FormalParameterList)
     }
-    p.expect(.RParen, "expected `)` after parameters")
+    if !p.eat(.RParen) { p.error_expected("expected `)` after parameters", .ParameterSeparator) }
 }
 
 priv fn parse_receiver_parameter_entry(mut p: Parser, misplaced: bool) {
@@ -712,7 +712,7 @@ priv fn parse_method_body(mut p: Parser) {
     } else if p.at(.Semicolon) {
         p.bump()
     } else {
-        p.error_expected("expected method body")
+        p.error_expected("expected method body", .MethodBody)
     }
 }
 
@@ -770,14 +770,14 @@ priv fn parse_constructor_invocation(mut p: Parser) {
             p.bump()
         } else {
             kind = Kind.Bogus
-            p.error_expected("expected `.` before `super`")
+            p.error_expected("expected `.` before `super`", .Token(.Dot))
         }
         parse_optional_type_argument_list(mut p)
         if p.at(.SuperKw) {
             p.bump()
         } else {
             kind = Kind.Bogus
-            p.error_expected("expected `super` in constructor invocation")
+            p.error_expected("expected `super` in constructor invocation", .Token(.SuperKw))
         }
         parse_argument_list(mut p)
     }

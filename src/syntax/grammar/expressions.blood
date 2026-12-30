@@ -64,7 +64,7 @@ priv fn parse_expression_until(mut p: Parser, stops: TokenSet) {
 
 /// Preserve any unexpected suffix up to a delimiter or statement end
 /// in a bogus node with the expression it follows.
-priv fn parse_until(mut p: Parser, boundaries: TokenSet, parse: (mut Parser) -> Completed) {
+priv fn parse_until(mut p: Parser, boundaries: TokenSet, parse: (mut Parser) -> Completed, expected: ExpectedSyntax = .None) {
     let stops = boundaries.union(statement_ends())
     if p.at_eof() || p.at_any(stops) {
         let _ = expected_bogus_expression(mut p, "expected expression", false)
@@ -74,7 +74,7 @@ priv fn parse_until(mut p: Parser, boundaries: TokenSet, parse: (mut Parser) -> 
     let expression = parse(mut p)
     if !p.at_eof() && !p.at_any(stops) {
         let error = expression.first
-        p.error_unexpected("unexpected token in expression")
+        p.error_unexpected("unexpected token in expression", expected)
         p.skip_balanced(stops)
         p.reduce(error, .Bogus)
     }
@@ -731,12 +731,12 @@ priv fn parse_argument_list(mut p: Parser) {
         "expected argument",
         { parser => at_expression_list_close(parser, .RParen) }
         { mut parser =>
-            parse_expression_until(mut parser, token_set([.Comma, .RParen]))
+            parse_until(mut parser, token_set([.Comma, .RParen]), parse_expression, .ArgumentSeparator)
             .Parsed
         }
     )
     p.reduce(expressions, .ExpressionList)
-    p.expect(.RParen, "expected `)` after arguments")
+    if !p.eat(.RParen) { p.error_expected("expected `)` after arguments", .ArgumentSeparator) }
     p.reduce(arguments, .ArgumentList)
 }
 
