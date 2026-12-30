@@ -68,7 +68,7 @@ priv fn check_thrown(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
             if convertible(mut symbols, mut path, site.ty, target)? { break true }
         } else { false }
         if handled { continue }
-        if site.resource is .Some(resource) {
+        if site.origin is .Close(resource) {
             let name = symbols.names.text(resource)
             log.error(site.pos, "unreported.exception.implicit.close", "unreported exception $text from closing $name", "$text, $name")
             continue
@@ -143,7 +143,10 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
         return abrupt
     }
     let jumps = env.jumps.len()
-    let outer = std.mem.replace(mut env.thrown, [])
+    let section = env.regions.len()
+    let start = env.thrown.len()
+    env.regions.push(ExceptionRegion { tree: i })
+    env.thrown.push(Thrown { origin: .Try(section.to_u32()), pos, ty: ERROR })
     let scope = env.locals.len()
     let slot = env.slot
     let resources = attr_resources(mut symbols, mut path, mut trees, mut log, mut env, i)?
@@ -155,13 +158,10 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
     if !resources.is_empty() {
         trees.tries[i].body = lower_resources(mut symbols.names, mut trees, resources, body)
     }
-    let raised = std.mem.replace(mut env.thrown, [])
-    let caught: Vec<Type> = []
-    let pending: Vec<Thrown> = []
+    env.regions[section].body = env.thrown.len()
     for j in 0..trees.tries[i].catches.len() {
         let pos = trees.tries[i].catches[j].pos
         let param = trees.tries[i].catches[j].parameter
-        let precise: Vec<Type> = []
         let alternatives: Vec<Type> = []
         for k in 0..trees.tries[i].catches[j].alternatives.len() {
             let item = trees.tries[i].catches[j].alternatives[k]
@@ -176,17 +176,16 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
                     log.error(item.pos, "multicatch.types.must.be.disjoint", "multi-catch alternatives must be disjoint", "$a, $b")
                 }
             }
-            check_catch(mut symbols, mut path, mut log, pos, Thrown { pos: item.pos, ty }, caught, raised, mut precise)?
             alternatives.push(ty)
         }
         // JLS 14.20. A multi-catch parameter has the least upper
         // bound of all alternatives, including shared interfaces.
         let common = least_upper_bound(mut symbols, mut path, alternatives)?
         let alternatives_count = alternatives.len()
-        caught.append_move(move alternatives)
         trees.tries[i].catches[j].parameter.ty = common
         if env.locals.contains(param.name) {
             duplicate_variable(mut log, symbols, env, param)
+            env.regions[section].handlers.push((env.thrown.len(), false))
             continue
         }
         if env.slot == std.u16.MAX { log.error(pos, "limit.locals", "too many local variables"); break }
@@ -198,31 +197,90 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
         env.slot -= 1
         let assigned = env.locals.get_view(param.name) is .Some(local) && local.assigned
         let _ = env.locals.remove(param.name)
-        // JLS 11.2.2 narrows a rethrow only for an effectively final catch
-        // parameter. A write later in the block matters here too.
-        for site in env.thrown {
-            if site.variable == .Some(param.name) && !assigned {
-                for k in 0..precise.len() {
-                    let ty = if alternatives_count > 1 { precise[precise.len() - 1 - k] } else { precise[k] }
-                    pending.push(Thrown { pos: site.pos, ty })
-                }
-            } else { pending.push(site) }
-        }
-        env.thrown.clear()
+        env.regions[section].handlers.push((env.thrown.len(), assigned))
     }
-    env.thrown = move outer
     if trees.tries[i].cleanup is .Some(cleanup) {
         let pending = env.jumps.len()
         if attr_block(mut symbols, mut path, mut trees, mut log, mut env, cleanup)? {
             // An abrupt finally replaces transfers from the protected code.
             for j in pending..env.jumps.len() { env.jumps[jumps + j - pending] = env.jumps[j] }
             env.jumps.truncate(jumps + env.jumps.len() - pending)
-            return true
+            env.regions[section].overrides = true
+            abrupt = true
         }
     }
-    for site in raised {
-        if !covered(mut symbols, mut path, site.ty, caught)? { env.thrown.push(site) }
+    env.regions[section].end = env.thrown.len()
+    if section == 0 {
+        let flow = ExceptionFlow { tries: trees.tries.view_of(), regions: env.regions.view_of(), sites: env.thrown.view_of() }
+        let pending = flow.scan(mut symbols, mut path, mut trees.exceptions, start, env.thrown.len())?
+        env.thrown.truncate(start)
+        env.thrown.append_move(move pending)
+        env.regions.clear()
     }
-    env.thrown.append_move(move pending)
     abrupt
+}
+
+// JLS 11.2.2. A later assignment in a handler can change the type of an
+// earlier rethrow. Attribute the entire try first, retaining only ranges
+// in the list of exception sites. Scan each range once in source order.
+priv struct ExceptionRegion {
+    priv tree: u64
+    priv body: u64 = 0
+    priv handlers: Vec<(u64, bool)> = []
+    priv overrides: bool = false
+    priv end: u64 = 0
+}
+
+priv struct ExceptionFlow {
+    priv tries: [TryTree]
+    priv regions: [ExceptionRegion]
+    priv sites: [Thrown]
+    priv precise: Map<Position, Vec<Type>> = Map.new()
+}
+
+priv fn ExceptionFlow.scan(mut f: ExceptionFlow, mut symbols: Symbols, mut path: classpath.ClassPath,
+    mut log: Diagnostics, start: u64, end: u64) -> Vec<Thrown> needs { std.sys.Fs } fails { classpath.Error } {
+    let result: Vec<Thrown> = []
+    let cursor = start
+    while cursor < end {
+        let site = f.sites[cursor]
+        cursor += 1
+        if site.origin is .Try(index) {
+            let section = index.to_u64()
+            let limit = f.regions[section].end
+            let body = f.regions[section].body
+            let raised = f.scan(mut symbols, mut path, mut log, cursor, body)?
+            let caught: Vec<Type> = []
+            let pending: Vec<Thrown> = []
+            cursor = body
+            let i = f.regions[section].tree
+            for j in 0..f.regions[section].handlers.len() {
+                let (next, assigned) = f.regions[section].handlers[j]
+                let arm = f.tries[i].catches[j]
+                let param = arm.parameter.pos
+                let precise: Vec<Type> = []
+                for item in arm.alternatives {
+                    if item.ty == ERROR { continue }
+                    check_catch(mut symbols, mut path, mut log, arm.pos, item, caught, raised, mut precise)?
+                    caught.push(item.ty)
+                }
+                if arm.alternatives.len() > 1 { precise.reverse() }
+                if !assigned { f.precise.insert(param, move precise) }
+                pending.append_move(f.scan(mut symbols, mut path, mut log, cursor, next)?)
+                if !assigned { let _ = f.precise.remove(param) }
+                cursor = next
+            }
+            result.append_move(f.scan(mut symbols, mut path, mut log, cursor, limit)?)
+            if !f.regions[section].overrides {
+                for thrown in raised {
+                    if !covered(mut symbols, mut path, thrown.ty, caught)? { result.push(thrown) }
+                }
+                result.append_move(move pending)
+            }
+            cursor = limit
+        } else if site.origin is .Variable(pos) && f.precise.get_view(pos) is .Some(types) {
+            for ty in types { result.push(Thrown { pos: site.pos, ty }) }
+        } else { result.push(site) }
+    }
+    result
 }

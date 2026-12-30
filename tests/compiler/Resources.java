@@ -28,3 +28,34 @@ class Bounded {
     return first ? a : b;
   }
 }
+
+abstract class CombinedThrows implements CombinedRead, CombinedWrite {
+  void call() {
+    try {
+      run();
+    } catch (IOException e) {
+      System.out.println(e);
+    }
+  }
+
+  CombinedTask task() {
+    return this::run;
+  }
+
+  void reassigned(boolean again) throws Exception {
+    try {
+      throw new IOException();
+    } catch (Exception failure) {
+      try {
+        if (again) throw failure;
+      } catch (InterruptedException other) {
+        return;
+      }
+      failure = new InterruptedException();
+    }
+  }
+}
+
+interface CombinedRead { void run() throws IOException, InterruptedException; }
+interface CombinedWrite { void run() throws IOException, ReflectiveOperationException; }
+interface CombinedTask { void run() throws IOException; }

@@ -85,7 +85,7 @@ priv fn attr_resources(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             enter_local(mut env, symbols.names, v.name, Local { pos: v.pos, ty, index: slot, finality: .Initialized })
         }
         for exception in method.thrown {
-            exceptions.push(Thrown { ty: exception, pos: v.pos, resource: if named { .Some(v.name) } else { .None } })
+            exceptions.push(Thrown { ty: exception, pos: v.pos, origin: if named { .Close(v.name) } else { .Expression } })
         }
         let decl = var
         decl.variable.ty = ty

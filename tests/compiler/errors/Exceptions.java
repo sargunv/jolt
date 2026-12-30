@@ -15,3 +15,9 @@ class Exceptions {
     value.<Exception>orElseThrow(IllegalStateException::new);
   }
 }
+
+class Later {
+  void run() throws Exception {
+    try {} catch (IOException impossible) {}
+  }
+}

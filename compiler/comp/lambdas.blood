@@ -177,7 +177,7 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             problem = .Some(FunctionFailure { pos: failure.pos, kind: .Result(.Return, failure) })
         }
     }
-    if !recovery { check_thrown(mut symbols, mut path, mut log, [], checked.thrown, false, method.thrown)? }
+    if !recovery { check_thrown(mut symbols, mut path, mut trees.exceptions, [], checked.thrown, false, method.thrown)? }
     if problem.is_some() { return error }
     let end = trees.lambdas[index.to_u64()].end
     finish_lambda(mut symbols, mut trees, mut log, mut enclosing, move checked, sam, pos, end, false)

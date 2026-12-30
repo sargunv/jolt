@@ -65,6 +65,7 @@ priv struct Env {
     priv free_width: u16 = 0
     priv declarations: [ClassDecl] = []
     priv thrown: Vec<Thrown> = []
+    priv regions: Vec<ExceptionRegion> = []
     priv breakable: bool = false
     priv continuable: bool = false
     priv has_break: bool = false
@@ -882,12 +883,12 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     for shared in [true, false] {
         for (is_static, thrown) in initializers {
             if is_static != shared { continue }
-            if shared { check_thrown(mut symbols, mut path, mut log, [], thrown)? }
-            else { check_thrown(mut symbols, mut path, mut log, constructors, thrown)? }
+            if shared { check_thrown(mut symbols, mut path, mut trees.exceptions, [], thrown)? }
+            else { check_thrown(mut symbols, mut path, mut trees.exceptions, constructors, thrown)? }
         }
     }
     for (id, thrown) in methods {
-        check_thrown(mut symbols, mut path, mut log, [id], thrown, decl.methods[id.index].pos == decl.pos)?
+        check_thrown(mut symbols, mut path, mut trees.exceptions, [id], thrown, decl.methods[id.index].pos == decl.pos)?
     }
     check_constructors(mut log, symbols, trees, decl)
     log.suppressed = class_lint
@@ -1000,9 +1001,11 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
             .Switch(index) => abrupt = attr_switch(mut symbols, mut path, mut trees, mut log, mut env, index, false)?
             .Try(index) => abrupt = attr_try(mut symbols, mut path, mut trees, mut log, mut env, index, stmt.pos)?
             .Throw(id) => {
-                let variable: Option<Name> = if expression(trees, id).kind is .Ident(name) { .Some(name) } else { .None }
+                let origin: ThrowOrigin = if expression(trees, id).kind is .Ident(name) && env.locals.lookup(name) is .Some(local) {
+                    .Variable(local.pos)
+                } else { .Expression }
                 let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)?
-                if ty != ERROR && ty.base != .Null { env.thrown.push(Thrown { pos: stmt.pos, ty, variable }) }
+                if ty != ERROR && ty.base != .Null { env.thrown.push(Thrown { pos: stmt.pos, ty, origin }) }
                 let throwable = Type { base: .Class(symbols.names.intern("java/lang/Throwable")) }
                 if ty != ERROR && !convertible(mut symbols, mut path, ty, throwable)? {
                     assign(mut trees, mut log, mut symbols, mut path, id, throwable)?

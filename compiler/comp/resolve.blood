@@ -123,7 +123,7 @@ priv fn methods_named(mut symbols: Symbols, mut path: classpath.ClassPath, owner
     needs { std.sys.Fs } fails { classpath.Error } {
     let result: Vec<MethodId> = []
     let constructor = symbols.names.text(name) == "<init>"
-    let declared: Set<Name> = Set.new()
+    let declared: Map<Name, MethodId> = Map.new()
     let pending: Vec<Name> = [owner]
     let seen: Set<Name> = Set.new()
     while (try pending.pop()).ok() is .Some(current) {
@@ -137,8 +137,15 @@ priv fn methods_named(mut symbols: Symbols, mut path: classpath.ClassPath, owner
                 if method.flags & PRIVATE != 0 { continue }
                 if symbol.flags & INTERFACE != 0 && method.flags & STATIC != 0 { continue }
             }
-            if !declared.insert(method.parameter_key) { continue }
-            result.push(MethodId { site: owner, class, index })
+            let id = MethodId { site: owner, class, index }
+            if declared.lookup(method.parameter_key) is .Some(first) {
+                // A concrete implementation or a declaration on the site
+                // hides the inherited method. Independent abstract contracts
+                // need their instantiated returns and throws clauses merged.
+                if method.flags & ABSTRACT == 0 || first.class == class || symbols.classes.keys_view()[first.class] == owner ||
+                    method_at(symbols.classes.values_view(), first).flags & ABSTRACT == 0 { continue }
+            } else { declared.insert(method.parameter_key, id) }
+            result.push(id)
         }
         if constructor { break }
         // An explicit interface declaration takes precedence over a
@@ -350,7 +357,11 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         }
     }
     let candidates: Vec<Candidate> = []
-    for id in ids { candidates.push(candidate(mut symbols, mut path, id, call, actual, kinds)?) }
+    let contracts: Map<(Name, Name), u64> = Map.new()
+    for id in ids {
+        let entry = candidate(mut symbols, mut path, id, call, actual, kinds)?
+        add_candidate(mut symbols, mut path, mut candidates, mut contracts, move entry)?
+    }
     let failures: Vec<Applicability> = []
     let best: Option<u64> = .None
     let expanded = false

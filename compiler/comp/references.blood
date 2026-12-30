@@ -95,43 +95,54 @@ priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, tr
     }
     let owner = if site.rank != 0 { symbols.names.intern("java/lang/Object") }
         else if site.base is .Class(binary) { binary } else { return .None }
-    let candidates = site_methods(mut symbols, mut path, owner, name, site)?
-    let best: Option<Candidate> = .None
+    let ids = site_methods(mut symbols, mut path, owner, name, site)?
     let expanded = false
     // A raw constructor reference infers class arguments from the SAM.
     if constructor && site.form == 0 { call.receiver.form = intern_form(mut symbols.types, .Applied(ERROR, [])) }
+    let candidates: Vec<Candidate> = []
+    let contracts: Map<(Name, Name), u64> = Map.new()
+    for id in ids {
+        let method = method_at(symbols.classes.values_view(), id)
+        let flags = method.flags
+        let shared = flags & STATIC != 0
+        if bound && shared { continue }
+        let unbound = !bound && !shared && !constructor
+        if unbound && (params.is_empty() || !convertible(mut symbols, mut path, params[0], site)?) { continue }
+        let start = if unbound { 1u64 } else { 0u64 }
+        let actual = params[start..params.len()]
+        if unbound && site.form == 0 && params[0].form != 0 {
+            call.receiver = as_super(mut symbols, mut path, params[0], owner)?
+        } else if !constructor { call.receiver = site }
+        let entry = candidate(mut symbols, mut path, id, call, actual)?
+        add_candidate(mut symbols, mut path, mut candidates, mut contracts, move entry)?
+    }
+    let winner: Option<u64> = .None
     for phase in [Phase.Strict, .Loose, .Variable] {
         expanded = phase == .Variable
-        for id in candidates {
+        for i in 0..candidates.len() {
+            let entry = candidates[i]
+            let id = entry.id
             let method = method_at(symbols.classes.values_view(), id)
             if expanded && !variable_arity(method) { continue }
-            let flags = method.flags
-            let shared = flags & STATIC != 0
-            if bound && shared { continue }
-            let unbound = !bound && !shared && !constructor
-            if unbound && (params.is_empty() || !convertible(mut symbols, mut path, params[0], site)?) { continue }
-            let start = if unbound { 1u64 } else { 0u64 }
-            let actual = params[start..params.len()]
-            if unbound && site.form == 0 && params[0].form != 0 {
-                call.receiver = as_super(mut symbols, mut path, params[0], owner)?
-            } else if !constructor { call.receiver = site }
-            let entry = candidate(mut symbols, mut path, id, call, actual)?
-            let declaring = symbols.classes.keys_view()[id.class]
+            let shared = method.flags & STATIC != 0
+            let actual = if !bound && !shared && !constructor { params[1..params.len()] } else { params }
             if !(applicable(mut symbols, mut path, trees, [], caller, entry, actual, phase, [], call.super_call)? is .Applicable) { continue }
-            if best is .Some(previous) {
-                if (method_at(symbols.classes.values_view(), previous.id).flags & STATIC != 0) != shared { return .None }
-                if more_specific(mut symbols, mut path, trees, [], previous, entry, expanded)? { continue }
-                if !more_specific(mut symbols, mut path, trees, [], entry, previous, expanded)? { return .None }
+            if winner is .Some(previous) {
+                if (method_at(symbols.classes.values_view(), candidates[previous].id).flags & STATIC != 0) != shared { return .None }
+                if more_specific(mut symbols, mut path, trees, [], candidates[previous], entry, expanded)? { continue }
+                if !more_specific(mut symbols, mut path, trees, [], entry, candidates[previous], expanded)? { return .None }
             }
-            if constructor && !entry.diamond { entry.ty.result = site }
-            if symbols.names.text(name) == "getClass" && symbols.names.text(declaring) == "java/lang/Object" {
-                entry.ty.result = get_class_result(mut symbols.types, site, declaring, entry.ty.result)
-            }
-            best = .Some(move entry)
+            winner = .Some(i)
         }
-        if best.is_some() { break }
+        if winner.is_some() { break }
     }
-    let .Some(selected) = best else { return .None }
+    let .Some(i) = winner else { return .None }
+    let .Some(selected) = (try candidates.swap_remove(i)).ok() else { return .None }
+    let declaring = symbols.classes.keys_view()[selected.id.class]
+    if constructor && !selected.diamond { selected.ty.result = site }
+    if symbols.names.text(name) == "getClass" && symbols.names.text(declaring) == "java/lang/Object" {
+        selected.ty.result = get_class_result(mut symbols.types, site, declaring, selected.ty.result)
+    }
     .Some(ReferenceTarget { id: .Some(selected.id), ty: move selected.ty, expanded })
 }
 

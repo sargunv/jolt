@@ -186,6 +186,32 @@ priv fn function_descriptor(mut symbols: Symbols, mut path: classpath.ClassPath,
     .Some(FunctionDescriptor { id, ty: move ty, contracts: move contracts, target, primary, serializable })
 }
 
+// Types.mergeAbstracts (JLS 15.12.2.5). Candidate instantiation has
+// substituted receiver and method arguments. An inherited method with a
+// covariant result supplies the descriptor. Every contract limits throws.
+priv fn add_candidate(mut symbols: Symbols, mut path: classpath.ClassPath, mut candidates: Vec<Candidate>,
+    mut contracts: Map<(Name, Name), u64>, move entry: Candidate) needs { std.sys.Fs } fails { classpath.Error } {
+    let method = method_at(symbols.classes.values_view(), entry.id)
+    if method.flags & ABSTRACT != 0 && entry.failure is .Applicable {
+        let key = (entry.id.site, method.parameter_key)
+        if contracts.lookup(key) is .Some(i) {
+            let prev = candidates[i].ty
+            let a = prev.result
+            let b = entry.ty.result
+            if prev.params == entry.ty.params {
+                let keep = a == b || reference(a) && reference(b) && convertible(mut symbols, mut path, a, b)?
+                if keep || reference(a) && reference(b) && convertible(mut symbols, mut path, b, a)? {
+                    let thrown = intersect_thrown(mut symbols, mut path, prev.thrown, entry.ty.thrown)?
+                    if !keep { candidates[i] = move entry }
+                    candidates[i].ty.thrown = move thrown
+                    return
+                }
+            }
+        } else { contracts.insert(key, candidates.len()) }
+    }
+    candidates.push(move entry)
+}
+
 // Types.intersect: keep the broadest exceptions covered by both lists.
 priv fn intersect_thrown(mut symbols: Symbols, mut path: classpath.ClassPath, left: [Type], right: [Type]) -> Vec<Type>
     needs { std.sys.Fs } fails { classpath.Error } {
