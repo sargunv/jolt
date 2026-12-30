@@ -120,93 +120,137 @@ pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation 
             member_enter(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut ctx.classes[i])?
         }
         if !ctx.trees.annotations.lists.is_empty() || !ctx.trees.annotations.values.is_empty() { enter_annotations(mut ctx, mut path)? }
-        check_imports(mut ctx.log, ctx.symbols)
-        // Parsing stores a nest in postorder. Attribute its members in
-        // source order, then write the entire nest before the next root.
-        for (start, root) in compilation_order(ctx.symbols, ctx.classes) {
-            ctx.trees.captures.clear()
-            ctx.trees.missing_returns.clear()
-            ctx.trees.interface_assertion = .None
-            ctx.trees.enum_switches.clear()
-            ctx.symbols.nests.access_number = 0
-            attribute(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, ctx.classes, root)?
-            // Exception analysis runs after definite assignment. Keep
-            // its diagnostics only for roots that reach the flow phase.
-            let exceptions = std.mem.replace(mut ctx.trees.exceptions, Diagnostics {})
-            let first = root + 1
-            if ctx.log.errors != 0 { continue }
-            for pos in ctx.trees.missing_returns { ctx.log.error(pos, "missing.ret.stmt", "missing return statement") }
-            let reassigned: Set<Position> = Set.new()
-            for i in start..first {
-                if ctx.classes[i].flags & ENUM != 0 { lower_enum(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i]) }
-                enter_assertion_field(mut ctx.symbols, mut ctx.trees, mut ctx.log, mut ctx.classes[i])
-                add_bridges(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
-                lower_accessors(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
-                lower_lambdas(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
-                lower_initializers(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
-                let decl = ctx.classes[i]
-                let .Some(class) = ctx.symbols.classes.get_view(decl.binary) else { continue }
-                flow(mut ctx.log, mut reassigned, ctx.symbols, ctx.trees, decl, class)
-            }
-            for message in move exceptions.messages { ctx.log.report(move message) }
-            if exceptions.errors > MAX_DIAGNOSTICS { ctx.log.errors += exceptions.errors - MAX_DIAGNOSTICS }
-            if exceptions.warnings > MAX_DIAGNOSTICS { ctx.log.warnings += exceptions.warnings - MAX_DIAGNOSTICS }
-            check_captures(mut ctx.log, ctx.symbols.names, ctx.trees.captures, reassigned)
-            // A flow error anywhere in a nest suppresses every class file
-            // for that top-level declaration.
-            if ctx.log.errors != 0 { continue }
-            let maps = lower_enum_switches(mut ctx.symbols, mut ctx.trees, ctx.classes[root].binary)
-            if maps.helper is .Some(name) {
-                let decl = ctx.classes[root]
-                let bytes = emit_enum_maps(mut ctx.symbols.names, ctx.trees, ctx.symbols.nests, maps, name, decl.source) catch {
-                    limit => { report_limit(mut ctx.log, decl.pos, limit); continue }
-                }
-                files.push(ClassFile { name: ctx.symbols.names.text(name).to_owned(), bytes: move bytes })
-            }
-            for i in start..first {
-                lower_enclosing(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
-                let decl = ctx.classes[i]
-                let .Some(class) = ctx.symbols.classes.get_view(decl.binary) else { continue }
-                let bytes = generate(mut ctx.symbols.names, ctx.symbols.types, ctx.trees, decl, class, ctx.symbols.nests) catch {
-                    limit => { report_limit(mut ctx.log, decl.pos, limit); break }
-                }
-                files.push(ClassFile { name: ctx.symbols.names.text(decl.binary).to_owned(), bytes: move bytes })
-            }
-        }
+        compile_queue(mut ctx, mut path, mut files)?
     }
     mandatory_notes(mut ctx.log, sources)
     Compilation { files: move files, diagnostics: move ctx.log, lines: move ctx.trees.lines }
 }
 
-// javac queues top-level classes as it completes their headers. Resolving
-// a base or an explicit permit can queue a later declaration early. This
-// order controls which files are emitted before an attribution error.
-priv fn compilation_order(symbols: Symbols, classes: [ClassDecl]) -> Vec<(u64, u64)> {
-    let roots: Map<Name, (u64, u64)> = Map.new()
-    let start = 0u64
-    for i in 0..classes.len() {
-        if symbols.nests.inner.contains(classes[i].binary) { continue }
-        roots.insert(classes[i].binary, (start, i))
-        start = i + 1
-    }
-    let result: Vec<(u64, u64)> = []
+@derive(Copy)
+priv struct Nest {
+    priv start: u64
+    priv root: u64
+}
+
+// TypeEnter queues a top-level class when its imports are completed.
+// Resolving a member signature can complete another source early.
+// References in method bodies are attributed after this queue is built.
+priv fn compilation_order(symbols: Symbols, classes: [ClassDecl], roots: Map<Name, Nest>) -> Vec<Nest> {
+    let result: Vec<Nest> = []
     let pending: Vec<Name> = []
     let seen: Set<Name> = Set.new()
     for root in roots.keys_view() {
         pending.push(root)
         while (try pending.pop()).ok() is .Some(name) {
             if !seen.insert(name) { continue }
-            let .Some(range) = roots.lookup(name) else { continue }
-            result.push(range)
-            let .Some(class) = symbols.classes.get_view(name) else { continue }
-            if !classes[range.1].permits.is_empty() {
+            let .Some(nest) = roots.lookup(name) else { continue }
+            result.push(nest)
+            if !classes[nest.root].permits.is_empty() && symbols.classes.get_view(name) is .Some(class) {
                 let children = class.permitted.items_view()
                 for i in 0..children.len() { pending.push(nest_host(symbols.nests, children[children.len() - 1 - i])) }
             }
-            for i in 0..class.bases.len() {
-                if class.bases[class.bases.len() - 1 - i].base is .Class(base) { pending.push(nest_host(symbols.nests, base)) }
+            if symbols.references.get_view(name) is .Some(references) {
+                let deps = references.items_view()
+                for i in 0..deps.len() { pending.push(deps[deps.len() - 1 - i]) }
             }
         }
     }
     result
+}
+
+// Attr.attribClass visits supertypes first. JavaCompiler generates
+// each nest only when it reaches the front of the queue. In particular,
+// a superclass analyzed for a failing subclass produces no output.
+priv fn compile_queue(mut ctx: Context, mut path: classpath.ClassPath, mut files: Vec<ClassFile>)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let roots: Map<Name, Nest> = Map.new()
+    let start = 0u64
+    for i in 0..ctx.classes.len() {
+        let name = ctx.classes[i].binary
+        if ctx.symbols.nests.inner.contains(name) { continue }
+        roots.insert(name, Nest { start, root: i })
+        start = i + 1
+    }
+    let queue = compilation_order(ctx.symbols, ctx.classes, roots)
+    check_imports(mut ctx.log, ctx.symbols, ctx.classes, queue)
+    let visited: Set<u64> = Set.new()
+    let helpers: Map<u64, EnumMaps> = Map.new()
+    let pending: Vec<(Nest, bool)> = []
+    for next in queue {
+        pending.push((next, false))
+        while (try pending.pop()).ok() is .Some((nest, ready)) {
+            if ready {
+                analyze(mut ctx, mut path, nest, mut helpers)?
+                continue
+            }
+            if !visited.insert(nest.root) { continue }
+            pending.push((nest, true))
+            let .Some(class) = ctx.symbols.classes.get_view(ctx.classes[nest.root].binary) else { continue }
+            for i in 0..class.bases.len() {
+                let .Class(base) = class.bases[class.bases.len() - 1 - i].base else { continue }
+                let host = nest_host(ctx.symbols.nests, base)
+                if roots.lookup(host) is .Some(parent) { pending.push((parent, false)) }
+            }
+        }
+        if ctx.log.errors == 0 { write_nest(mut ctx, next, helpers.remove(next.root), mut files) }
+    }
+}
+
+priv fn analyze(mut ctx: Context, mut path: classpath.ClassPath, nest: Nest, mut helpers: Map<u64, EnumMaps>)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let root = nest.root
+    let start = nest.start
+    ctx.trees.captures.clear()
+    ctx.trees.missing_returns.clear()
+    ctx.trees.interface_assertion = .None
+    ctx.trees.enum_switches.clear()
+    ctx.symbols.nests.access_number = 0
+    attribute(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, ctx.classes, root)?
+    // Exception analysis runs after definite assignment. Keep
+    // its diagnostics only for roots that reach the flow phase.
+    let exceptions = std.mem.replace(mut ctx.trees.exceptions, Diagnostics {})
+    let first = root + 1
+    if ctx.log.errors != 0 { return }
+    for pos in ctx.trees.missing_returns { ctx.log.error(pos, "missing.ret.stmt", "missing return statement") }
+    let reassigned: Set<Position> = Set.new()
+    for i in start..first {
+        if ctx.classes[i].flags & ENUM != 0 { lower_enum(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i]) }
+        enter_assertion_field(mut ctx.symbols, mut ctx.trees, mut ctx.log, mut ctx.classes[i])
+        add_bridges(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
+        lower_accessors(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
+        lower_lambdas(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
+        lower_initializers(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
+        let decl = ctx.classes[i]
+        let .Some(class) = ctx.symbols.classes.get_view(decl.binary) else { continue }
+        flow(mut ctx.log, mut reassigned, ctx.symbols, ctx.trees, decl, class)
+    }
+    for message in move exceptions.messages { ctx.log.report(move message) }
+    if exceptions.errors > MAX_DIAGNOSTICS { ctx.log.errors += exceptions.errors - MAX_DIAGNOSTICS }
+    if exceptions.warnings > MAX_DIAGNOSTICS { ctx.log.warnings += exceptions.warnings - MAX_DIAGNOSTICS }
+    check_captures(mut ctx.log, ctx.symbols.names, ctx.trees.captures, reassigned)
+    // A flow error anywhere in a nest suppresses every class file
+    // for that top-level declaration.
+    if ctx.log.errors != 0 { return }
+    let maps = lower_enum_switches(mut ctx.symbols, mut ctx.trees, ctx.classes[root].binary)
+    if maps.helper.is_some() { helpers.insert(root, move maps) }
+}
+
+priv fn write_nest(mut ctx: Context, nest: Nest, helper: Option<EnumMaps>, mut files: Vec<ClassFile>) {
+    let root = nest.root
+    if helper is .Some(maps) && maps.helper is .Some(name) {
+        let decl = ctx.classes[root]
+        let bytes = emit_enum_maps(mut ctx.symbols.names, ctx.trees, ctx.symbols.nests, maps, name, decl.source) catch {
+            limit => { report_limit(mut ctx.log, decl.pos, limit); return }
+        }
+        files.push(ClassFile { name: ctx.symbols.names.text(name).to_owned(), bytes: move bytes })
+    }
+    for i in nest.start..root + 1 {
+        lower_enclosing(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
+        let decl = ctx.classes[i]
+        let .Some(class) = ctx.symbols.classes.get_view(decl.binary) else { continue }
+        let bytes = generate(mut ctx.symbols.names, ctx.symbols.types, ctx.trees, decl, class, ctx.symbols.nests) catch {
+            limit => { report_limit(mut ctx.log, decl.pos, limit); break }
+        }
+        files.push(ClassFile { name: ctx.symbols.names.text(decl.binary).to_owned(), bytes: move bytes })
+    }
 }

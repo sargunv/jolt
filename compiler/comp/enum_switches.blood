@@ -44,6 +44,7 @@ priv fn EnumMap.index(mut table: EnumMap, name: Name) -> u32 {
 }
 
 priv struct EnumMaps {
+    priv assertion: Option<(Member, Block)> = .None
     priv helper: Option<Name> = .None
     priv tables: Map<Name, EnumMap> = Map.new()
 }
@@ -56,8 +57,8 @@ priv fn nest_helper(mut symbols: Symbols, host: Name) -> Name {
 }
 
 priv fn lower_enum_switches(mut symbols: Symbols, mut trees: Trees, host: Name) -> EnumMaps {
-    let maps = EnumMaps {}
-    if trees.interface_assertion is .Some((field, _)) { maps.helper = .Some(field.owner) }
+    let maps = EnumMaps { assertion: trees.interface_assertion }
+    if maps.assertion is .Some((field, _)) { maps.helper = .Some(field.owner) }
     let direct: Map<(Name, Name), u32> = Map.new()
     let known: Set<Name> = Set.new()
     let pending = std.mem.take(mut trees.enum_switches)

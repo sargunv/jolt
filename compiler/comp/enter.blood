@@ -166,9 +166,13 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
                 scope = next
             }
         }
-        if defer_to.is_some() && symbols.classes.get_view(binary) is .Some(class) &&
-            class.source_file is .Some(file) && file != pos.file {
-            let _ = symbols.imports[pos.file.to_u64()].references.insert(file)
+        if defer_to is .Some(declaration) && binary != declaration &&
+            symbols.classes.get_view(binary) is .Some(class) && class.source_file.is_some() {
+            if !symbols.references.contains(declaration) { symbols.references.insert(declaration, Set.new()) }
+            if symbols.references.index_of_opt(declaration) is .Some(i) {
+                let refs = symbols.references.values_view_mut()
+                let _ = refs[i].insert(nest_host(symbols.nests, binary))
+            }
         }
         if defer_to.is_none() {
             let at = Position { file: pos.file, offset: type_offset ?? pos.offset }

@@ -111,7 +111,6 @@ priv struct Import {
 priv enum ImportScope { Package(Name), Members(Name, bool) }
 
 priv struct Imports {
-    priv references: Set<u32> = Set.new()
     priv uses: Vec<(Name, Position, bool)> = []
     priv on_demand: Vec<ImportScope> = []
     priv clauses: Vec<Import> = []
@@ -161,6 +160,8 @@ priv struct Nests {
 }
 
 priv struct Symbols {
+    // Other source declarations completed while reading a signature.
+    priv references: Map<Name, Set<Name>> = Map.new()
     priv checked_annotations: Set<Name> = Set.new()
     priv types: Types = Types {}
     priv nests: Nests = Nests {}

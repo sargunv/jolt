@@ -260,13 +260,14 @@ priv fn imported_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
 // The last name of a single-type import suppresses deprecation, but
 // qualifiers and internal API warnings are checked normally. Completing
 // a member signature can cause another source's imports to be read early.
-priv fn check_imports(mut log: Diagnostics, symbols: Symbols) {
+priv fn check_imports(mut log: Diagnostics, symbols: Symbols, classes: [ClassDecl], queue: [Nest]) {
     let checked: Set<u32> = Set.new()
+    for nest in queue {
+        let file = classes[nest.root].pos.file
+        if checked.insert(file) { check_unit_imports(mut log, symbols, symbols.imports[file.to_u64()]) }
+    }
     for i in 0..symbols.imports.len() {
         if checked.insert(i.to_u32()) { check_unit_imports(mut log, symbols, symbols.imports[i]) }
-        for file in symbols.imports[i].references.items_view() {
-            if checked.insert(file) { check_unit_imports(mut log, symbols, symbols.imports[file.to_u64()]) }
-        }
     }
 }
 

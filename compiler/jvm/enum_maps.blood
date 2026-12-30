@@ -75,7 +75,7 @@ priv fn emit_enum_maps(mut names: Names, trees: Trees, nests: Nests, maps: EnumM
     let parent = names.intern("java/lang/Object")
     let info = ClassInfo { flags: SUPER | SYNTHETIC, name, parent: .Some(parent), source }
     let code = Code { max_locals: 0 }
-    if trees.interface_assertion is .Some((field, _)) {
+    if maps.assertion is .Some((field, _)) {
         info.fields.push(FieldInfo { name: field.name, descriptor: field.descriptor, flags: field.flags })
     }
     for table in maps.tables.values_view() {
@@ -90,7 +90,7 @@ priv fn emit_enum_maps(mut names: Names, trees: Trees, nests: Nests, maps: EnumM
         mark_line(mut code, line_number(trees, table.pos))
         enum_table(mut code, mut pool, mut names, owner, table)?
     }
-    if trees.interface_assertion is .Some((_, body)) {
+    if maps.assertion is .Some((_, body)) {
         let _ = emit_block(mut code, mut pool, mut names, trees, VOID, body)?
     }
     emit(mut code, 0xb1, 0, VOID)?
