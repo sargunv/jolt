@@ -183,6 +183,9 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     report_conversion(mut log, symbols, ConversionFailure { pos: expression(trees, operand).pos, source, target: to })
                     return ERROR
                 }
+                if source.base != .Null && to.form != 0 && !checked_test(mut symbols, mut path, source, to)? {
+                    note_unchecked(mut log, expr.pos)
+                }
                 let name = if to.rank > 0 { field_descriptor(mut symbols.names, to) }
                     else if to.base is .Class(name) { name } else { return ERROR }
                 expr.ty = to
@@ -495,6 +498,10 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     }
                     let member = Type { base: .Class(binary), form: ty.form }
                     site = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, member, expr.pos)?
+                    if site.form == 0 && qualifier.form != 0 && symbols.classes.get_view(binary) is .Some(nested) &&
+                        nested.type_params.start == nested.type_params.end {
+                        site.form = qualifier.form
+                    }
                     if trees.anonymous.contains(id) && type_arguments(symbols.types, qualifier) is .Some(types) &&
                         types.any({ arg => arg.form != 0 && generic(symbols.types, arg) is .Wildcard(_, _) | .Capture(_, _, _) }) {
                         let captured = capture_type(mut symbols, qualifier)
@@ -677,13 +684,16 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
 priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, declarations: [ClassDecl], declaration: u64)
     needs { std.sys.Fs } fails { classpath.Error } {
     let decl = declarations[declaration]
+    let enclosing_lint = log.suppressed
+    let class_lint = enclosing_lint | suppressions(symbols.names, trees.annotations, decl.annotations)
+    log.suppressed = class_lint
     if symbols.nests.inner.lookup(decl.binary) is .Some(inner) && inner.local {
         check_parameter_names(mut log, symbols, decl, decl.type_params)
     }
     check_sealing(symbols, mut log, decl)
     check_annotation_contracts(mut symbols, mut log, trees.annotations, decl)
     check_bodies(mut log, symbols, decl)
-    check_overrides(mut symbols, mut path, mut log, decl)?
+    check_overrides(mut symbols, mut path, mut log, trees.annotations, decl)?
     let .Some(class_index) = symbols.classes.index_of_opt(decl.binary) else { return }
     // Check bounds only after every source declaration has its supertypes.
     let entries = symbols.classes.values_view_mut()
@@ -701,8 +711,10 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     let initializers: Vec<(bool, Vec<Thrown>)> = []
     let methods: Vec<(MethodId, Vec<Thrown>)> = []
     for def in decl.definitions {
+        log.suppressed = class_lint
         match def {
             .Field(i) => {
+                log.suppressed |= suppressions(symbols.names, trees.annotations, decl.fields[i].variable.annotations)
                 let .Some(id) = decl.fields[i].init else { continue }
                 let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
                 let field = symbols.classes.values_view()[index].fields[i]
@@ -726,6 +738,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
     }
     for def in decl.definitions {
+        log.suppressed = class_lint
         if def is .Member(child) {
             if !captured { attribute(mut symbols, mut path, mut trees, mut log, declarations, child)? }
             continue
@@ -735,6 +748,9 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         if method.role == .Anonymous { continue }
         let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
         let signature = class.methods[i]
+        log.suppressed |= suppressions(symbols.names, trees.annotations, method.annotations)
+        warn_strictfp(mut log, method.pos, method.flags)
+        check_varargs(mut log, symbols, trees.annotations, method, signature)
         let is_static = signature.flags & STATIC != 0
         let env = Env {
             declarations
@@ -775,6 +791,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         check_thrown(mut symbols, mut path, mut log, [id], thrown, decl.methods[id.index].pos == decl.pos)?
     }
     check_constructors(mut log, symbols, trees, decl)
+    log.suppressed = enclosing_lint
 }
 
 priv fn attr_condition(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, id: ExprId)
@@ -821,6 +838,8 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                     inferring: v.inferred
                 }
                 env.locals.insert(v.name, local)
+                let lint = log.suppressed
+                log.suppressed |= suppressions(symbols.names, trees.annotations, v.annotations)
                 if v.inferred {
                     ty = infer_local(mut symbols, mut path, mut trees, mut log, mut env, var)?
                     local.inferring = false
@@ -828,6 +847,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 } else if var.init is .Some(init) {
                     attr_init(mut symbols, mut path, mut trees, mut log, mut env, init, ty)?
                 }
+                log.suppressed = lint
                 if local.readonly && constant_type(symbols.names, ty) && var.init is .Some(init) &&
                     expression(trees, init).kind is .Literal(value) {
                     check_string_limit(mut log, symbols.names, expression(trees, init).pos, value)

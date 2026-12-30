@@ -91,7 +91,7 @@ priv fn method_flags(mut log: Diagnostics, names: Names, method: MethodDecl, int
 }
 
 priv fn warn_strictfp(mut log: Diagnostics, pos: Position, flags: u16) {
-    if flags & STRICTFP == 0 { return }
+    if flags & STRICTFP == 0 || log.suppressed & LINT_STRICTFP != 0 { return }
     log.report(Diagnostic {
         severity: .Warning
         position: .Some(pos)
@@ -130,7 +130,6 @@ priv fn check_bodies(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl) {
         let method = decl.methods[i]
         if method.role is .ObjectMethod | .EnumValues | .EnumLookup { continue }
         let flags = class.methods[i].flags
-        warn_strictfp(mut log, method.pos, method.flags)
         if flags & ABSTRACT != 0 && decl.flags & ABSTRACT == 0 {
             let owner = symbols.names.text(decl.binary).to_owned().replace("/", ".")
             let signature = method_text(symbols, class.methods[i])

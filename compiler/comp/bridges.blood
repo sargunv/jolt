@@ -85,7 +85,7 @@ priv fn override_key(mut types: Types, mut names: Names, method: MethodSymbol, b
     method_descriptor(mut names, specialized.params, VOID)
 }
 
-priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, decl: ClassDecl)
+priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, store: Annotations, decl: ClassDecl)
     needs { std.sys.Fs } fails { classpath.Error } {
     let order = hierarchy_order(mut symbols, mut path, decl.binary)?
     if order.is_empty() { return }
@@ -149,6 +149,12 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
             let target = method_at(classes, id)
             if id.class == order[0] && method.params.len() == target.params.len() {
                 if diamond { let _ = overrides.insert(id.index) }
+                if target.result.form == 0 && method.result.form != 0 &&
+                    (type_variable(symbols.types, method.result) is .Some(v) && v >= method.type_params.start && v < method.type_params.end ||
+                    type_arguments(symbols.types, method.result).is_some() && !reifiable(symbols, method.result) && method.result.base == target.result.base) &&
+                    suppressions(symbols.names, store, decl.methods[id.index].annotations) & LINT_UNCHECKED == 0 {
+                    note_unchecked(mut log, decl.methods[id.index].pos)
+                }
                 if method.flags & FINAL != 0 {
                     let derived = class_text(symbols, owner.name)
                     let base = class_text(symbols, class.name)

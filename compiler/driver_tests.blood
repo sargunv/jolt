@@ -45,23 +45,30 @@ test "source compilation matches javac and passes JVM verification" {
     }
 }
 
+priv fn check_diagnostics(file: str, valid: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, classpath.Error, std.Malformed, std.NotFound } {
+    let dir = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let sources = [Source { path: file.clone(), text: std.sys.Fs.read_text(file)? }]
+    let cmd = std.sys.command("javac")
+    cmd.args = ["-proc:none", "-XDrawDiagnostics", "-d", dir.path(), file.clone()]
+    let expected = std.sys.Process.run_status(cmd)?
+    assert expected.status == (if valid { .Code(0) } else { .Code(1) })
+    let path = classpath.ClassPath.open(std.os.env("JAVA_HOME")?, [], [])?
+    defer classpath.ClassPath.close(move path)
+    let result = compile(sources, mut path)?
+    check_files(dir.path(), result.files)?
+    assert result.diagnostics.draw(sources, result.lines) == expected.stderr
+}
+
 test "invalid programs match javac diagnostics in order and location" {
     provide { std.sys.Host } {
-        for fixture in ["Assignment", "Inference", "Exceptions", "InitializerFailure", "Capture", "Ambiguous", "Erasure", "Wildcards", "Deferred", "Annotations", "Records", "Conditional", "Component", "Header", "Unrelated", "EnumClashes", "Iteration", "Bounds", "Contracts", "Recursive", "UnsafeTest", "Overlapping", "Dominated", "Disjoint"] {
-            let dir = std.r#test.TempDir.new()?
-            defer std.r#test.TempDir.close_quiet(move dir)
-            let file = "tests/compiler/errors/$fixture.java"
-            let sources = [Source { path: file.clone(), text: std.sys.Fs.read_text(file)? }]
-            let cmd = std.sys.command("javac")
-            cmd.args = ["-proc:none", "-XDrawDiagnostics", "-d", dir.path(), file]
-            let expected = std.sys.Process.run_status(cmd)?
-            assert expected.status == .Code(1)
-            let path = classpath.ClassPath.open(std.os.env("JAVA_HOME")?, [], [])?
-            defer classpath.ClassPath.close(move path)
-            let result = compile(sources, mut path)?
-            check_files(dir.path(), result.files)?
-            assert result.diagnostics.draw(sources, result.lines) == expected.stderr
-        }
+        for fixture in ["Assignment", "Inference", "Exceptions", "InitializerFailure", "Capture", "Ambiguous", "Erasure", "Wildcards", "Deferred", "Annotations", "Records", "Conditional", "Component", "Header", "Unrelated", "EnumClashes", "Iteration", "Bounds", "Contracts", "Recursive", "UnsafeTest", "Overlapping", "Dominated", "Disjoint"] { check_diagnostics("tests/compiler/errors/$fixture.java", false)? }
+    }
+}
+
+test "warnings, mandatory notes and suppression match javac" {
+    provide { std.sys.Host } {
+        for fixture in ["Unchecked", "Quiet"] { check_diagnostics("tests/compiler/warnings/$fixture.java", true)? }
     }
 }
 

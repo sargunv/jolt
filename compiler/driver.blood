@@ -148,6 +148,7 @@ pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation 
             }
         }
     }
+    mandatory_notes(mut ctx.log, sources)
     Compilation { files: move files, diagnostics: move ctx.log, lines: move ctx.trees.lines }
 }
 

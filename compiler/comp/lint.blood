@@ -1,0 +1,142 @@
+// /*
+//  * Copyright (c) 2005, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: code/Lint.java, comp/Check.java, util/MandatoryWarningHandler.java
+
+namespace jolt_compiler
+
+priv const LINT_UNCHECKED: u16 = 1
+priv const LINT_STRICTFP: u16 = 2
+priv const LINT_DEPRECATION: u16 = 4
+priv const LINT_REMOVAL: u16 = 8
+priv const LINT_DEP_ANN: u16 = 16
+
+// Suppression applies to the declaration and every declaration inside
+// it. The annotation checker has already normalized single values to arrays.
+priv fn suppressions(names: Names, store: Annotations, list: u32) -> u16 {
+    if list == 0 { return 0 }
+    let flags = 0u16
+    for id in store.lists[list.to_u64() - 1] {
+        let annotation = store.entries[id.to_u64()]
+        if annotation.deprecated { flags |= LINT_DEPRECATION | LINT_DEP_ANN }
+        if names.text(annotation.name) != "java/lang/SuppressWarnings" { continue }
+        for pair in annotation.pairs {
+            let .Array(_, values) = store.values[pair.value.to_u64()] else { continue }
+            for value in values {
+                let .Literal(_, .Utf8(name)) = store.values[value.to_u64()] else { continue }
+                flags |= match names.text(name) {
+                    "unchecked" => LINT_UNCHECKED
+                    "strictfp" => LINT_STRICTFP
+                    "deprecation" => LINT_DEPRECATION
+                    "removal" => LINT_REMOVAL
+                    "dep-ann" => LINT_DEP_ANN
+                    _ => 0
+                }
+            }
+        }
+    }
+    flags
+}
+
+priv fn note_unchecked(mut log: Diagnostics, pos: Position) {
+    if log.suppressed & LINT_UNCHECKED == 0 { let _ = log.unchecked_files.insert(pos.file) }
+}
+
+// javac groups mandatory warnings by category, including those reported
+// in files that failed to compile. A second source switches to the plural.
+priv fn mandatory_notes(mut log: Diagnostics, sources: [Source]) {
+    for deprecated in [true, false] {
+        let files = if deprecated { log.deprecated_files.items_view() } else { log.unchecked_files.items_view() }
+        if files.is_empty() { continue }
+        let key = if deprecated { "deprecated" } else { "unchecked" }
+        let category = if deprecated { "deprecation" } else { "unchecked" }
+        let text = if deprecated { "uses or overrides a deprecated API" } else { "uses unchecked or unsafe operations" }
+        if files.len() == 1 {
+            let path = sources[files[0].to_u64()].path
+            let file = std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
+            log.report(Diagnostic { severity: .Note, key: "compiler.note.$key.filename", arguments: file.clone(), message: "$file $text." })
+        } else {
+            let message = if deprecated { "Some input files use or override a deprecated API." } else { "Some input files use unchecked or unsafe operations." }
+            log.report(Diagnostic { severity: .Note, key: "compiler.note.$key.plural", message })
+        }
+        log.report(Diagnostic { severity: .Note, key: "compiler.note.$key.recompile", message: "Recompile with -Xlint:$category for details." })
+    }
+}
+
+priv fn check_varargs(mut log: Diagnostics, symbols: Symbols, store: Annotations, decl: MethodDecl, method: MethodSymbol) {
+    if !variable_arity(method) || reifiable(symbols, method.params[method.params.len() - 1]) { return }
+    if decl.annotations != 0 {
+        for id in store.lists[decl.annotations.to_u64() - 1] {
+            if symbols.names.text(store.entries[id.to_u64()].name) == "java/lang/SafeVarargs" { return }
+        }
+    }
+    note_unchecked(mut log, decl.pos)
+}
+
+// A call through a raw type is unchecked only when erasure changed a
+// parameter type. An erased result alone does not trigger a warning.
+priv fn check_invocation_lint(mut log: Diagnostics, mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees,
+    candidate: Candidate, args: Arguments, actual: [Type], expanded: bool, pos: Position) needs { std.sys.Fs } fails { classpath.Error } {
+    let method = method_at(symbols.classes.values_view(), candidate.id)
+    if candidate.raw && method.params.any({ ty => ty.form != 0 }) { note_unchecked(mut log, pos) }
+    if expanded || !variable_arity(method) || actual.is_empty() { return }
+    let i = actual.len() - 1
+    let array = candidate.ty.params[i]
+    if array.rank == 0 { return }
+    let last = actual[i]
+    if last.base == array.base && last.rank == array.rank { return }
+    let element = component_type(array)
+    if !convertible(mut symbols, mut path, last, element)? { return }
+    let arg = trees.arguments[args.end.to_u64() - 1]
+    let expr = expression(trees, arg)
+    let at = if trees.parenthesized.contains(arg) { expression_start(expr) } else { expr.pos }
+    let a = type_text(symbols, element)
+    let b = type_text(symbols, array)
+    log.report(Diagnostic { severity: .Warning, position: .Some(at), key: "compiler.warn.inexact.non-varargs.call",
+        message: "non-varargs call of varargs method with inexact argument type for last parameter", arguments: "$a, $b" })
+}

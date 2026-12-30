@@ -214,6 +214,11 @@ priv fn assignment(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols,
     if expr.kind is .Type(_) {
         log.error(expr.pos, "cant.resolve.location", "expected a value")
     } else if convertible(mut symbols, mut path, expr.ty, to)? || fits(expr, to) {
+        if expr.ty.form == 0 && expr.ty.base is .Class(_) && to.base is .Class(owner) &&
+            type_arguments(symbols.types, to).is_some() && !reifiable(symbols, to) {
+            let base = as_super(mut symbols, mut path, expr.ty, owner)?
+            if base != ERROR && base.form == 0 { note_unchecked(mut log, expr.pos) }
+        }
         convert_reference(mut symbols, mut path, mut trees, id, to)?
     } else if boxing_conversion(mut symbols, mut path, expr.ty, to)? {
         adapt(mut trees, mut symbols.names, id, to)

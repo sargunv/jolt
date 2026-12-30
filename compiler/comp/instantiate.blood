@@ -53,6 +53,7 @@ namespace jolt_compiler
 // A use of a generic member has a source type at the receiver site and
 // the original JVM descriptor at its declaration. Never mutate the latter.
 priv struct Bindings {
+    priv raw: bool = false
     priv values: Map<u32, Type> = Map.new()
 }
 
@@ -126,6 +127,7 @@ priv fn member_bindings(mut symbols: Symbols, mut path: classpath.ClassPath, sit
         let ty = as_super(mut symbols, mut path, site, owner)?
         if type_arguments(symbols.types, ty) is .Some(args) { bind_arguments(mut bindings, params, args) }
         else if ty != ERROR {
+            bindings.raw = true
             for index in params.start..params.end {
                 let erasure = symbols.types.variables[index.to_u64()].erasure
                 bindings.values.insert(index, Type { base: .Class(erasure) })
@@ -160,7 +162,10 @@ priv fn as_super(mut symbols: Symbols, mut path: classpath.ClassPath, site: Type
         let bindings = Bindings {}
         if type_arguments(symbols.types, ty) is .Some(args) { bind_arguments(mut bindings, entry.type_params, args) }
         if !entry.bases.is_empty() {
-            for base in entry.bases { pending.push(substitute(mut symbols.types, bindings, base)) }
+            let raw = ty.form == 0 && entry.type_params.start != entry.type_params.end
+            for base in entry.bases {
+                pending.push(if raw { Type { base: base.base } } else { substitute(mut symbols.types, bindings, base) })
+            }
         } else {
             if entry.parent is .Some(parent) { pending.push(Type { base: .Class(parent) }) }
             for parent in entry.interfaces { pending.push(Type { base: .Class(parent) }) }
@@ -202,6 +207,7 @@ priv struct CallSite {
 }
 
 priv struct Candidate {
+    priv raw: bool = false
     priv diamond: bool = false
     priv id: MethodId
     priv ty: MethodType
@@ -337,6 +343,14 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
     let bindings = member_bindings(mut symbols, mut path, call.receiver, owner)?
     let method = method_at(symbols.classes.values_view(), id)
     let params = method.type_params
+    // JLS 4.8. The entire instance method type is erased on a raw
+    // receiver, including its own type parameters.
+    if bindings.raw && method.flags & STATIC == 0 {
+        let erased: Vec<Type> = []
+        for ty in method.params { erased.push(Type { base: ty.base, rank: ty.rank }) }
+        let result = Type { base: method.result.base, rank: method.result.rank }
+        return Candidate { id, raw: true, ty: MethodType { params: move erased, result } }
+    }
     // Diamond leaves the class variables open to constructor arguments.
     let diamond = type_arguments(symbols.types, call.receiver) is .Some(args) && args.is_empty()
     let result = method.result

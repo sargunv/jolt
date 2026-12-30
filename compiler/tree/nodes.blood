@@ -328,6 +328,7 @@ priv struct PatternScope {
 priv enum CaptureSite { Lambda, Class, Guard }
 
 priv struct Trees {
+    priv parenthesized: Set<ExprId> = Set.new()
     priv anonymous: Map<ExprId, u64> = Map.new()
     priv interface_assertion: Option<(Member, Block)> = .None
     priv enum_switches: Vec<u64> = []

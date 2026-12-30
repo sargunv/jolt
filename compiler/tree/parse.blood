@@ -543,6 +543,7 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
         }
         .ParenthesizedExpression => {
             let id = p.expr(mut ctx, t.child(item, .Expression))
+            let _ = ctx.trees.parenthesized.insert(id)
             if expression(ctx.trees, id).kind is .Conditional(cond, a, b, _, join) {
                 ctx.trees.expressions[id.index.to_u64()].kind = .Conditional(cond, a, b, true, join)
             }

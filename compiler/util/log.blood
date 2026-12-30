@@ -64,6 +64,9 @@ pub struct Diagnostic {
 priv const MAX_DIAGNOSTICS: u64 = 100
 
 pub struct Diagnostics {
+    priv suppressed: u16 = 0
+    priv unchecked_files: Set<u32> = Set.new()
+    priv deprecated_files: Set<u32> = Set.new()
     pub messages: Vec<Diagnostic> = []
     pub notes: Vec<Diagnostic> = []
     pub errors: u64 = 0
