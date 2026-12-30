@@ -123,7 +123,8 @@ priv fn compile_files(cwd: str, move files: Vec<str>, mut path: classpath.ClassP
         if !classpath.valid_name(file.name) { fail Problem { message: "invalid binary name: ${file.name}" } }
         let dest = join(output, "${file.name}.class")
         if parent(dest) is .Some(dir) && created.insert_str_view(dir) { std.sys.Fs.make_dir_all(dir)? }
-        std.sys.Fs.write(dest, file.bytes)?
+        // Publish complete classes without syncing each build artifact to disk.
+        std.sys.Fs.write_atomic(dest, file.bytes)?
     }
     if draw {
         let report = result.diagnostics.draw(sources, result.lines)
