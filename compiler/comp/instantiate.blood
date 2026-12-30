@@ -262,6 +262,7 @@ priv fn function_type(mut symbols: Symbols, mut path: classpath.ClassPath, targe
 }
 
 priv struct CallSite {
+    priv qualifier: Option<ExprId> = .None
     priv functions: Vec<FunctionArgument> = []
     priv argument: bool = false
     priv super_call: bool = false

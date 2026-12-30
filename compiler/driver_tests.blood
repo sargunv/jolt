@@ -104,10 +104,11 @@ test "single imports resolve inherited member types and check unused declaration
     }
 }
 
-test "a foreign specialization cannot implement a package-private abstract method" {
+test "package-private methods are not inherited across package boundaries" {
     provide { std.sys.Host } {
         let dir = "tests/compiler/inheritance"
         check_diagnostics(["$dir/base/Parent.java", "$dir/Child.java"], false)?
+        check_diagnostics(["$dir/base/Root.java", "$dir/ext/Middle.java", "$dir/base/Leaf.java"], false)?
     }
 }
 

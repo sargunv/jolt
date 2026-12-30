@@ -10,3 +10,12 @@ class NameLookup {
     }
 }
 class Dollar$Sign {}
+
+interface MissingMember<T> {
+    default void test(MissingMember<T> other) {
+        missing();
+        this.missing();
+        other.<T>missing(1);
+        MissingMember.missing();
+    }
+}

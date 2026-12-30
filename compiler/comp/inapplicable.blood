@@ -134,8 +134,40 @@ priv fn report_call_failure(mut log: Diagnostics, mut symbols: Symbols, mut path
     }
 }
 
+// Resolve.SymbolNotFoundError.getLocationDiag. A variable carries its
+// declared type. Expressions use the type of the selection site. Explicit
+// this and super have no location suffix.
+priv fn method_location(symbols: Symbols, trees: Trees, env: Env, call: CallSite) -> str {
+    let site = call.receiver
+    if call.qualifier is .Some(id) {
+        let expr = expression(trees, erased_operand(trees, id))
+        if expr.kind is .Super(_) || !env.is_static && expr.kind is .Local(0) { return "" }
+        if expr.kind is .Local(slot) {
+            for i in 0..env.locals.len() {
+                let local = env.locals.values_view()[i]
+                if local.index != slot { continue }
+                let name = symbols.names.text(env.locals.keys_view()[i])
+                return "(compiler.misc.location.1: kindname.variable, $name, ${type_text(symbols, local.ty)})"
+            }
+        }
+        if expr.kind is .Field(_, field) {
+            let name = symbols.names.text(field.name)
+            return "(compiler.misc.location.1: kindname.variable, $name, ${type_text(symbols, site)})"
+        }
+    }
+    let tag = "class"
+    if site.rank == 0 && site.base is .Class(owner) {
+        if type_variable(symbols.types, site).is_some() || compound_bounds(symbols.types, site).is_some() { tag = "bound" }
+        else if symbols.classes.get_view(owner) is .Some(class) {
+            if class.flags & ANNOTATION != 0 { tag = "annotation" }
+            else if class.flags & INTERFACE != 0 { tag = "interface" }
+        }
+    }
+    "(compiler.misc.location: kindname.$tag, ${type_text(symbols, site)}, null)"
+}
+
 priv fn report_no_method(mut log: Diagnostics, mut symbols: Symbols, mut path: classpath.ClassPath, pos: Position, owner: Name,
-    name: Name, call: CallSite, actual: [Type], candidates: [Candidate], failures: [Applicability], trees: Trees, arguments: Arguments)
+    name: Name, call: CallSite, actual: [Type], candidates: [Candidate], failures: [Applicability], trees: Trees, arguments: Arguments, env: Env)
     needs { std.sys.Fs } fails { classpath.Error } {
     if candidates.len() == 1 {
         let entry = candidates[0]
@@ -156,9 +188,16 @@ priv fn report_no_method(mut log: Diagnostics, mut symbols: Symbols, mut path: c
     if candidates.is_empty() {
         let what = call_name(symbols, owner, name)
         let list = if actual.is_empty() { "" } else { args.clone() }
-        let where = class_text(symbols, owner)
-        log.error(pos, "cant.resolve.location.args", "cannot find method $what($list)",
-            "$kind, $what, , $list, (compiler.misc.location: kindname.class, $where, null)")
+        let where = method_location(symbols, trees, env, call)
+        let key = if where.is_empty() { "cant.resolve.args" } else { "cant.resolve.location.args" }
+        let types = ""
+        if !call.explicit.is_empty() {
+            key.push(".params")
+            types = display_types(symbols, call.explicit, mut captures)
+        }
+        let detail = "$kind, $what, $types, $list"
+        if !where.is_empty() { detail.push(", $where") }
+        log.error(pos, key, "cannot find method $what($list)", move detail)
         return
     }
     // javac reverses its lookup order. Our scopes already store methods
