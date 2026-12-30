@@ -50,16 +50,9 @@ priv struct EnumMaps {
 
 priv fn nest_helper(mut symbols: Symbols, host: Name) -> Name {
     let empty = symbols.names.intern("")
-    let number = symbols.nests.numbering.lookup((host, empty)) ?? 0
-    loop {
-        number += 1
-        let text = "${symbols.names.text(host)}\u{24}$number"
-        let name = symbols.names.intern(text)
-        if symbols.classes.contains(name) { continue }
-        symbols.nests.numbering.insert((host, empty), number)
-        register_inner(mut symbols.nests, name, Inner { owner: host, host, flags: STATIC | SYNTHETIC, local: true, simple: empty })
-        return name
-    }
+    let name = numbered_class(mut symbols, host, empty)
+    register_inner(mut symbols.nests, name, Inner { owner: host, host, flags: STATIC | SYNTHETIC, local: true, simple: empty })
+    name
 }
 
 priv fn lower_enum_switches(mut symbols: Symbols, mut trees: Trees, host: Name) -> EnumMaps {

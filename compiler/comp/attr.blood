@@ -488,7 +488,14 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     if enclosing_type(symbols.nests, binary).is_none() {
                         log.error(expr.pos, "qualified.new.of.static.class", "qualified new of static class")
                     }
-                    site = Type { base: .Class(binary), form: ty.form }
+                    let member = Type { base: .Class(binary), form: ty.form }
+                    site = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, member, expr.pos)?
+                    if trees.anonymous.contains(id) && type_arguments(symbols.types, qualifier) is .Some(types) &&
+                        types.any({ arg => arg.form != 0 && generic(symbols.types, arg) is .Wildcard(_, _) | .Capture(_, _, _) }) {
+                        let captured = capture_type(mut symbols, qualifier)
+                        let text = type_text(symbols, captured)
+                        log.error(expr.pos, "enclosing.class.type.non.denotable", "enclosing class type is not denotable", move text)
+                    }
                     binary
                 }
                 .New(ty, .None) => {
@@ -508,6 +515,9 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     parent
                 }
             }
+            let anonymous = trees.anonymous.lookup(id)
+            let implements = anonymous.is_some() && symbols.classes.get_view(owner) is .Some(base) && base.flags & INTERFACE != 0
+            if implements { owner = symbols.names.intern("java/lang/Object") }
             let name = symbols.names.intern("<init>")
             if target is .Super(.Some(receiver)) {
                 let before = log.errors
@@ -529,13 +539,13 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             } else { args }
             let params = attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)?
             let call = call_site(mut symbols, mut path, mut log, mut trees, env, id, expr.pos, site, ERROR)?
-            call.super_call = target is .Super(_)
+            call.super_call = anonymous.is_some() || target is .Super(_)
             let pos = if target is .New(_, _) { expr.pos } else { expression_start(expr) }
             if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, pos, params, call)? is .Some(method) {
-                record_throws(mut env, symbols, method.id, expr.pos)
+                if anonymous.is_none() { record_throws(mut env, symbols, method.id, expr.pos) }
                 let actual = method.args
                 let descriptor = method.descriptor
-                if enclosing_type(symbols.nests, owner) is .Some(outer) {
+                if !(anonymous.is_some() && target is .New(_, .None)) && enclosing_type(symbols.nests, owner) is .Some(outer) {
                     let first = if target is .New(_, .Some(receiver)) | .Super(.Some(receiver)) {
                         let ty = expression(trees, receiver).ty
                         if nonnull { receiver } else { add_expr(mut trees, Expr { pos: expr.pos, kind: .RequireNonNull(receiver), ty }) }
@@ -543,14 +553,20 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     actual = prepend_argument(mut trees, first, actual)
                 }
                 if !(target is .This) && symbols.nests.inner.contains(owner) {
-                    actual = capture_arguments(mut symbols, mut trees, mut log, mut env, owner, expr.pos, actual)
+                    if anonymous.is_none() { actual = capture_arguments(mut symbols, mut trees, mut log, mut env, owner, expr.pos, actual) }
                     let captures = symbols.classes.values_view()[method.id.class].captures
                     descriptor = constructor_descriptor(mut symbols.names, enclosing_type(symbols.nests, owner), captures, descriptor)
                 }
                 expr.kind = .Construct(Member { owner, name, descriptor, flags: method.flags }, actual)
-                expr.ty = if target is .New(_, _) {
+                let diamond = type_arguments(symbols.types, site) is .Some(types) && types.is_empty()
+                expr.ty = if implements && diamond {
+                    interface_diamond(mut symbols, site, expected)
+                } else if target is .New(_, _) {
                     diamond_type(mut symbols, mut path, mut log, pos, site, expected, method.id, params)?
                 } else { VOID }
+                if anonymous is .Some(child) && log.errors == 0 {
+                    attr_anonymous(mut symbols, mut path, mut trees, mut log, mut env, child, mut expr, method.id, implements, diamond, target is .New(_, .Some(_)))?
+                }
             }
         }
         .Call(target, name, args, open) => {
@@ -651,6 +667,14 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     let entries = symbols.classes.values_view_mut()
     let checks = std.mem.take(mut entries[class_index].bound_checks)
     for (ty, site) in checks { check_type_bounds(mut symbols, mut path, mut log, ty, site)? }
+    // A member class inside a local class can capture method locals.
+    // Its constructor descriptor is needed even by a field initializer.
+    let captured = !symbols.nests.scopes.is_empty()
+    if captured {
+        for def in decl.definitions {
+            if def is .Member(child) { attribute(mut symbols, mut path, mut trees, mut log, declarations, child)? }
+        }
+    }
     let constructors: Vec<MethodId> = []
     let initializers: Vec<(bool, Vec<Thrown>)> = []
     let methods: Vec<(MethodId, Vec<Thrown>)> = []
@@ -681,11 +705,12 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     }
     for def in decl.definitions {
         if def is .Member(child) {
-            attribute(mut symbols, mut path, mut trees, mut log, declarations, child)?
+            if !captured { attribute(mut symbols, mut path, mut trees, mut log, declarations, child)? }
             continue
         }
         let .Method(i) = def else { continue }
         let method = decl.methods[i]
+        if method.role == .Anonymous { continue }
         let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
         let signature = class.methods[i]
         let is_static = signature.flags & STATIC != 0
@@ -754,20 +779,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
         match stmt.kind {
             .Block(block) | .Initializer(block) => abrupt = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
             .LocalClass(child) => {
-                let decl = env.declarations[child]
-                let .Some(mut_info) = symbols.nests.inner.lookup(decl.binary) else { continue }
-                let inner = mut_info
-                inner.static_context = env.is_static
-                inner.early = env.early
-                if env.initializing.is_none() && symbols.classes.get_view(env.owner) is .Some(class) {
-                    let method = class.methods[env.method]
-                    inner.method = .Some((method.name, method.descriptor))
-                }
-                symbols.nests.inner.insert(decl.binary, inner)
-                symbols.nests.local_types.push((decl.simple, decl.binary))
-                enter_capture_scope(mut symbols.nests, mut env, false, inner.flags & STATIC != 0)
-                attribute(mut symbols, mut path, mut trees, mut log, env.declarations, child)?
-                leave_capture_scope(mut symbols.nests, mut env)
+                attr_local_class(mut symbols, mut path, mut trees, mut log, mut env, child)?
             }
             .Declare(var, _) => {
                 let v = var.variable

@@ -219,6 +219,7 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
                     }
                 }
                 let sig = method_signature(symbols, symbol, thrown)
+                if thrown.any({ ty => ty.form != 0 }) { symbol.thrown = move thrown }
                 if !sig.is_empty() { symbol.signature = .Some(symbols.names.intern(sig)) }
                 methods.push(move symbol)
             }

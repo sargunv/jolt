@@ -92,7 +92,7 @@ priv struct Thrown {
 }
 
 @derive(Copy, Eq)
-priv enum MethodRole { Ordinary, Implicit, Compact, Canonical, ObjectMethod, Accessor, EnumValues, EnumLookup, EnumArray }
+priv enum MethodRole { Ordinary, Anonymous, Implicit, Compact, Canonical, ObjectMethod, Accessor, EnumValues, EnumLookup, EnumArray }
 
 priv struct MethodDecl {
     priv role: MethodRole = .Ordinary
@@ -327,6 +327,7 @@ priv struct PatternScope {
 priv enum CaptureSite { Lambda, Class, Guard }
 
 priv struct Trees {
+    priv anonymous: Map<ExprId, u64> = Map.new()
     priv interface_assertion: Option<(Member, Block)> = .None
     priv enum_switches: Vec<u64> = []
     priv loop_labels: Map<Position, Name> = Map.new()

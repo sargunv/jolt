@@ -28,7 +28,16 @@ namespace jolt_compiler
 
 priv fn class_text(symbols: Symbols, owner: Name) -> str {
     if symbols.nests.inner.lookup(owner) is .Some(inner) {
-        if inner.local { return symbols.names.text(inner.simple).to_owned() }
+        if inner.local {
+            if symbols.names.text(inner.simple).is_empty() {
+                return "compiler.misc.anonymous.class: ${symbols.names.text(owner).to_owned().replace("/", ".")}"
+            }
+            return symbols.names.text(inner.simple).to_owned()
+        }
+        if symbols.nests.inner.lookup(inner.owner) is .Some(parent) && symbols.names.text(parent.simple).is_empty() &&
+            symbols.classes.get_view(inner.owner) is .Some(class) && !class.bases.is_empty() {
+            return "compiler.misc.anonymous.class: ${type_text(symbols, class.bases[0])}.${symbols.names.text(inner.simple)}"
+        }
         return "${class_text(symbols, inner.owner)}.${symbols.names.text(inner.simple)}"
     }
     symbols.names.text(owner).to_owned().replace("/", ".")

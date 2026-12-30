@@ -11,6 +11,8 @@ public class Main {
   public static void main(String[] args) {
     System.out.println(widen(42));
     Assertions.run();
+    System.out.println(new Anonymous().message("hello").read());
+    System.out.println(Anonymous.run(7));
     Operators.print(0);
     System.out.println(Resources.count());
     System.out.println(Next.read());

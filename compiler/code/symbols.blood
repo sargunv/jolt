@@ -39,6 +39,7 @@ priv struct FieldSymbol {
 }
 
 priv struct MethodSymbol {
+    priv thrown: Vec<Type> = []
     priv has_default: bool = false
     priv type_params: Parameters = Parameters {}
     priv signature: Option<Name> = .None
@@ -118,6 +119,7 @@ priv struct Inner {
 
 @derive(Copy)
 priv struct Capture {
+    priv pos: Position
     priv name: Name
     priv ty: Type
     priv field: Member
@@ -125,6 +127,7 @@ priv struct Capture {
 }
 
 priv struct Nests {
+    priv diamonds: Set<Name> = Set.new()
     priv member_names: Set<Name> = Set.new()
     priv numbering: Map<(Name, Name), u32> = Map.new()
     priv local_types: Vec<(Name, Name)> = []

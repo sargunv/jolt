@@ -122,6 +122,8 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
         }
     }
     let bridges: Vec<(MethodId, MethodId)> = []
+    let diamond = symbols.nests.diamonds.contains(decl.binary)
+    let overrides: Set<u64> = Set.new()
     let concrete = decl.flags & (ABSTRACT | INTERFACE) == 0
     for j in 1..order.len() {
         let index = order[j]
@@ -144,6 +146,7 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
             let .Some(id) = selected else { continue }
             let target = method_at(classes, id)
             if id.class == order[0] && method.params.len() == target.params.len() {
+                if diamond { let _ = overrides.insert(id.index) }
                 // Erasing a generic signature is a subsignature. Adding
                 // type arguments to an inherited raw parameter is not.
                 for k in 0..method.params.len() {
@@ -166,6 +169,14 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
             if target.result != method.result && (!reference(target.result) || !reference(method.result)) { continue }
             if !emitted.insert((method.name, method.descriptor)) { continue }
             bridges.push((MethodId { site: class.name, class: index, index: n }, id))
+        }
+    }
+    if diamond {
+        for i in 0..decl.methods.len() {
+            let method = decl.methods[i]
+            if method.role == .Anonymous || method.flags & PRIVATE != 0 || overrides.contains(i) { continue }
+            log.error(method.pos, "anonymous.diamond.method.does.not.override.superclass",
+                "method must override a supertype method when using diamond", "(compiler.misc.diamond.anonymous.methods.implicitly.override)")
         }
     }
     let entries = symbols.classes.values_view_mut()

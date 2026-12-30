@@ -36,6 +36,18 @@ priv fn nest_host(nests: Nests, name: Name) -> Name {
     if nests.inner.lookup(name) is .Some(inner) { inner.host } else { name }
 }
 
+priv fn numbered_class(mut symbols: Symbols, owner: Name, simple: Name) -> Name {
+    let number = symbols.nests.numbering.lookup((owner, simple)) ?? 0
+    loop {
+        number += 1
+        let text = "${symbols.names.text(owner)}\u{24}$number${symbols.names.text(simple)}"
+        let name = symbols.names.intern(text)
+        if symbols.classes.contains(name) { continue }
+        symbols.nests.numbering.insert((owner, simple), number)
+        return name
+    }
+}
+
 priv fn register_inner(mut nests: Nests, name: Name, inner: Inner) {
     nests.inner.insert(name, inner)
     if !inner.local {
@@ -92,7 +104,10 @@ priv fn enclosing_instance(mut symbols: Symbols, mut trees: Trees, mut log: Diag
         } else {
             let depth = 0u64
             let parent = outer
-            while enclosing_type(symbols.nests, parent) is .Some(next) { parent = next; depth += 1 }
+            while symbols.nests.inner.lookup(parent) is .Some(inner) && inner.flags & STATIC == 0 && !inner.static_context {
+                parent = inner.owner
+                depth += 1
+            }
             let name = symbols.names.intern("this\u{24}$depth")
             let field = Member { owner: scope, name, descriptor: field_descriptor(mut symbols.names, ty), flags: FINAL | SYNTHETIC }
             symbols.nests.outer_fields.insert(scope, field)
@@ -170,7 +185,8 @@ priv fn lower_enclosing(mut symbols: Symbols, mut trees: Trees, mut decl: ClassD
             }
             items.push(stmt)
         }
-        decl.methods[i].body = .Some(finish_block(mut trees, move items, opening(body), body.end))
+        let end = if method.pos == decl.pos { method.pos } else { body.end }
+        decl.methods[i].body = .Some(finish_block(mut trees, move items, opening(body), end))
     }
 }
 

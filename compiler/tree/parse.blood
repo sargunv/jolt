@@ -147,14 +147,11 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
     let t = parser.tree
     let simple = parser.identifier(t.child(item, .Name), mut ctx.symbols.names)
     let binary = if outer is .Some(owner) {
-        let number = ""
-        if local {
-            let next = (ctx.symbols.nests.numbering.lookup((owner, simple)) ?? 0) + 1
-            ctx.symbols.nests.numbering.insert((owner, simple), next)
-            number = "$next"
+        if local { numbered_class(mut ctx.symbols, owner, simple) }
+        else {
+            let spelling = "${ctx.symbols.names.text(owner)}\u{24}${ctx.symbols.names.text(simple)}"
+            ctx.symbols.names.intern(spelling)
         }
-        let spelling = "${ctx.symbols.names.text(owner)}\u{24}$number${ctx.symbols.names.text(simple)}"
-        ctx.symbols.names.intern(spelling)
     } else { qualified(mut ctx.symbols.names, package, simple) }
     let annotation = t.kind(item) == .AnnotationInterfaceDeclaration
     let interface = annotation || t.kind(item) == .InterfaceDeclaration
@@ -222,13 +219,29 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
             }
         }
     }
-    let body = t.child(item, .Body)
+    p.class_body(mut ctx, mut decl, t.child(item, .Body), false)
+    ctx.static_boundary = boundary
+    ctx.variables.truncate(scope)
+    ctx.classes.push(move decl)
+}
+
+priv fn Parser.class_body(p: Parser, mut ctx: Context, mut decl: ClassDecl, body: jolt.Element, anonymous: bool) {
+    let t = p.tree
+    let pos = decl.pos
+    let flags = decl.flags
+    let interface = flags & INTERFACE != 0
+    let enumeration = flags & ENUM != 0
+    let record = decl.components.is_some()
+    let simple = decl.simple
+    let binary = decl.binary
+    let package = decl.package
+    let source = decl.source
     let (start, end) = t.bounds(t.child(body, .Members))
     if !interface && !record && !p.has_entry(start, end, .ConstructorDeclaration) {
         let init = ctx.symbols.names.intern("<init>")
         let block = p.constructor_body(mut ctx, .Empty, pos)
         decl.definitions.push(.Method(decl.methods.len()))
-        decl.methods.push(MethodDecl { pos, flags: if enumeration { PRIVATE } else { flags & ACCESS }, name: init, result: VOID, body: .Some(block) })
+        decl.methods.push(MethodDecl { role: if anonymous { .Anonymous } else { .Ordinary }, pos, flags: if enumeration { PRIVATE } else { flags & ACCESS }, name: init, result: VOID, body: .Some(block) })
     }
     for i in start..end {
         let member = t.slots[i].child
@@ -276,8 +289,19 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
             _ => p.unsupported(mut ctx.log, member)
         }
     }
-    ctx.static_boundary = boundary
-    ctx.variables.truncate(scope)
+}
+
+priv fn Parser.anonymous_class(p: Parser, mut ctx: Context, body: jolt.Element, id: ExprId) {
+    let .Some((owner, package, source)) = p.enclosing else { p.unsupported(mut ctx.log, body); return }
+    let simple = ctx.symbols.names.intern("")
+    let pos = p.position(body)
+    let binary = numbered_class(mut ctx.symbols, owner, simple)
+    let host = nest_host(ctx.symbols.nests, owner)
+    register_inner(mut ctx.symbols.nests, binary, Inner { owner, host, simple, flags: 0, local: true })
+    let decl = ClassDecl { start: pos, pos, simple, binary, package, flags: 0, source }
+    let nested = Parser { tree: p.tree, file: p.file, enclosing: .Some((binary, package, source)) }
+    nested.class_body(mut ctx, mut decl, body, true)
+    ctx.trees.anonymous.insert(id, ctx.classes.len())
     ctx.classes.push(move decl)
 }
 
@@ -583,13 +607,15 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             }
         }
         .ObjectCreationExpression => {
-            if t.child(item, .Body) != .Empty { p.unsupported(mut ctx.log, item) }
             let qualifier = t.child(item, .Qualifier)
             let outer: Option<ExprId> = if qualifier == .Empty { .None } else { .Some(p.expr(mut ctx, qualifier)) }
             let ty = p.ty(mut ctx, t.child(item, .Type), .Some(p.position(t.child(item, .NewKeyword))))
-            let create = ExprKind.Constructor(.New(ty, outer), p.args(mut ctx, item))
-            let id = add_expr(mut ctx.trees, Expr { pos: p.position(t.child(item, .NewKeyword)), kind: create })
+            let id = add_expr(mut ctx.trees, Expr { pos: p.position(t.child(item, .NewKeyword)), kind: .Error })
             p.witnesses(mut ctx, id, t.child(item, .ConstructorTypeArguments))
+            let body = t.child(item, .Body)
+            if body != .Empty { p.anonymous_class(mut ctx, body, id) }
+            let args = p.args(mut ctx, item)
+            ctx.trees.expressions[id.index.to_u64()].kind = .Constructor(.New(ty, outer), args)
             return id
         }
         .MethodInvocationExpression => {

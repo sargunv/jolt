@@ -92,14 +92,14 @@ priv fn captured_local(mut symbols: Symbols, mut trees: Trees, mut log: Diagnost
             return .Some(lambda_capture(mut env, .Local(name), pos, ty))
         }
         let .Some(index) = symbols.classes.index_of_opt(env.owner) else { return .None }
-        let entry = capture_field(mut symbols, index, env.owner, name, ty)
+        let entry = capture_field(mut symbols, index, env.owner, name, ty, pos)
         let kind: ExprKind = if env.constructor { .CaptureParam(entry.offset) } else { .Field(.None, entry.field) }
         return .Some(Expr { pos, ty, kind })
     }
     .None
 }
 
-priv fn capture_field(mut symbols: Symbols, index: u64, owner: Name, name: Name, ty: Type) -> Capture {
+priv fn capture_field(mut symbols: Symbols, index: u64, owner: Name, name: Name, ty: Type, pos: Position) -> Capture {
     let offset = 0u16
     for entry in symbols.classes.values_view()[index].captures {
         if name == entry.name { return entry }
@@ -107,7 +107,7 @@ priv fn capture_field(mut symbols: Symbols, index: u64, owner: Name, name: Name,
     }
     let spelling = "val\u{24}${symbols.names.text(name)}"
     let field = Member { owner, name: symbols.names.intern(spelling), descriptor: field_descriptor(mut symbols.names, ty), flags: FINAL | SYNTHETIC }
-    let entry = Capture { name, ty, field, offset }
+    let entry = Capture { pos, name, ty, field, offset }
     let classes = symbols.classes.values_view_mut()
     classes[index].captures.push(entry)
     entry
@@ -122,7 +122,7 @@ priv fn capture_arguments(mut symbols: Symbols, mut trees: Trees, mut log: Diagn
     for i in 0..n {
         let entry = symbols.classes.values_view()[index].captures[i]
         let arg = if env.locals.lookup(entry.name) is .Some(local) {
-            Expr { pos, kind: .Local(local.index), ty: local.ty }
+            Expr { pos: if symbols.nests.inner.lookup(owner) is .Some(inner) && symbols.names.text(inner.simple).is_empty() { entry.pos } else { pos }, kind: .Local(local.index), ty: local.ty }
         } else if captured_local(mut symbols, mut trees, mut log, mut env, entry.name, pos) is .Some(expr) { expr }
         else { continue }
         let id = add_expr(mut trees, arg)

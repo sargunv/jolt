@@ -410,6 +410,13 @@ priv fn diamond_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
     if expected.base is .Class(target) && expected.form != 0 {
         let base = as_super(mut symbols, mut path, declared, target)?
         infer_arguments(symbols.types, params, base, expected, mut bindings)
+        // A wildcard constrains the inferred argument without fixing it.
+        // Prefer an input bound, then use the target's upper bound.
+        for index in params.start..params.end {
+            if bindings.values.lookup(index) is .Some(ty) && ty.form != 0 && generic(symbols.types, ty) is .Wildcard(_, _) {
+                let _ = bindings.values.remove(index)
+            }
+        }
     }
     infer_inputs(mut symbols, mut path, id, params, actual, mut bindings)?
     incorporate(mut symbols, mut path, params, mut bindings)?
