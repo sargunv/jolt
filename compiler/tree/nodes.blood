@@ -237,6 +237,7 @@ priv fn expression_start(expr: Expr) -> Position {
 }
 
 priv struct Case {
+    priv user_guard: Option<ExprId> = .None
     priv patterns: Vec<TypePattern> = []
     priv guard: Option<ExprId> = .None
     priv pos: Position

@@ -103,10 +103,18 @@ priv fn pattern_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
     project_type(mut symbols, inferred)
 }
 
-priv fn conjunction(mut trees: Trees, left: Option<ExprId>, right: Option<ExprId>, pos: Position) -> Option<ExprId> {
-    let .Some(a) = left else { return right }
-    let .Some(b) = right else { return left }
-    .Some(add_expr(mut trees, Expr { pos, ty: BOOLEAN, kind: .Binary(.AndAnd, a, b) }))
+// Keep the first test on the left so processCases can peel off
+// one shared accessor at a time without walking the entire guard.
+priv fn component_guard(mut trees: Trees, tests: [ExprId], tail: Option<ExprId>) -> Option<ExprId> {
+    let result = tail
+    for i in 0..tests.len() {
+        let head = tests[tests.len() - 1 - i]
+        let pos = expression(trees, head).pos
+        result = if result is .Some(rest) {
+            .Some(add_expr(mut trees, Expr { pos, ty: BOOLEAN, kind: .Binary(.AndAnd, head, rest) }))
+        } else { .Some(head) }
+    }
+    result
 }
 
 // Keep the invocation distinct from its conversion. Only the invoke
@@ -128,25 +136,23 @@ priv fn component_value(mut names: Names, mut trees: Trees, receiver: ExprId, fi
 // TransPatterns.unrollRecordPattern. Test all immediate components
 // left to right before evaluating the guards of any nested records.
 priv fn unroll_record(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut env: Env, pattern: TypePattern, mut names: Set<Name>) -> Option<ExprId>
+    mut env: Env, pattern: TypePattern, mut names: Set<Name>, mut tests: Vec<ExprId>)
     needs { std.sys.Fs } fails { classpath.Error } {
-    let .Some(record) = pattern.record else { return .None }
+    let .Some(record) = pattern.record else { return }
     let ty = pattern.variable.ty
     let pos = pattern.variable.pos
-    let .Class(owner) = ty.base else { return .None }
-    let .Some(class) = symbols.classes.get_view(owner) else { return .None }
+    let .Class(owner) = ty.base else { return }
+    let .Some(class) = symbols.classes.get_view(owner) else { return }
     let .Some(indices) = class.components else {
         let text = type_text(symbols, ty)
         log.error(pos, "deconstruction.pattern.only.records", "record type required, found $text", move text)
-        return .None
+        return
     }
     let fields: Vec<FieldSymbol> = []
     for index in indices { fields.push(class.fields[index]) }
     let captured = capture_type(mut symbols, ty)
     let bindings = member_bindings(mut symbols, mut path, captured, owner)?
     let receiver = add_expr(mut trees, Expr { pos, ty, kind: .Local(pattern.slot) })
-    let first: Option<ExprId> = .None
-    let deeper: Option<ExprId> = .None
     let count = trees.components[record.to_u64()].len()
     let expected: Vec<Type> = []
     let actual: Vec<Type> = []
@@ -176,7 +182,7 @@ priv fn unroll_record(mut symbols: Symbols, mut path: classpath.ClassPath, mut t
         child.cast = !convertible(mut symbols, mut path, Type { base: source.base, rank: source.rank }, Type { base: target.base, rank: target.rank })?
         child.allow_null = child.record.is_none() && !child.cast && reference(source)
         if !child.unnamed {
-            if env.slot > std.u16.MAX - slots(target) { log.error(at, "limit.locals", "too many local variables"); return .None }
+            if env.slot > std.u16.MAX - slots(target) { log.error(at, "limit.locals", "too many local variables"); return }
             child.slot = env.slot
             env.slot += slots(target)
             env.patterns.push(index)
@@ -184,7 +190,7 @@ priv fn unroll_record(mut symbols: Symbols, mut path: classpath.ClassPath, mut t
         trees.patterns[index.to_u64()] = child
         let value = component_value(mut symbols.names, mut trees, receiver, fields[i], source, pos, env.pattern_region)
         let guard_expr = add_expr(mut trees, Expr { pos, ty: BOOLEAN, kind: .Match(value, index) })
-        first = conjunction(mut trees, first, .Some(guard_expr), pos)
+        tests.push(guard_expr)
     }
     if count != fields.len() {
         let a = type_list(symbols, expected)
@@ -195,8 +201,6 @@ priv fn unroll_record(mut symbols: Symbols, mut path: classpath.ClassPath, mut t
         let index = trees.components[record.to_u64()][i]
         let child = trees.patterns[index.to_u64()]
         if child.record.is_none() { continue }
-        let guard = unroll_record(mut symbols, mut path, mut trees, mut log, mut env, child, mut names)?
-        deeper = conjunction(mut trees, deeper, guard, pos)
+        unroll_record(mut symbols, mut path, mut trees, mut log, mut env, child, mut names, mut tests)?
     }
-    conjunction(mut trees, first, deeper, pos)
 }

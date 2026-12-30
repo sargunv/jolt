@@ -73,3 +73,15 @@ class Deconstruct {
     return -1;
   }
 }
+
+class SharedPatterns {
+  record Row(Object key, Object value) {}
+
+  static int read(Object input) {
+    return switch (input) {
+      case Row(String key, Integer i) -> i;
+      case Row(String key, Long n) -> n.intValue();
+      default -> -1;
+    };
+  }
+}

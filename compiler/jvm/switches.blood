@@ -89,7 +89,9 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
     if ty.base == .Null { ty = Type { base: .Class(names.intern("java/lang/Object")) } }
     let keys: Vec<(i32, u64)> = []
     let labels: Vec<Constant> = []
+    let shared = if tree.dispatch == .Dynamic { shared_cases(trees, tree) } else { SharedCases {} }
     for i in 0..tree.cases.len() {
+        if shared.skipped.contains(i) { continue }
         for p in tree.cases[i].patterns {
             let target = p.variable.ty
             let name = if target.rank > 0 { field_descriptor(mut names, target) }
@@ -176,6 +178,7 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
         let arm = tree.cases[i]
         if arm.fallback { fallback = i }
         offsets.push((code.instructions.len() - table.pc).to_u32())
+        if shared.skipped.contains(i) { continue }
         for j in 0..entry.len() { code.locals[j] = entry[j] }
         for j in scope..code.locals.len() { code.locals[j] = ERROR }
         code.pending_frame = true
@@ -186,6 +189,19 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
             ordinal += arm.patterns.len().to_u32()
             if !arm.patterns.is_empty() {
                 mark_line(mut code, line_number(trees, arm.pos))
+                if shared.starts.get_view(i) is .Some(group) {
+                    let p = group.binding
+                    load_pattern(mut code, mut pool, mut names, p, ty, base.to_u16())?
+                    let slot = store_temp(mut code, p.variable.ty)?
+                    map_slot(mut code, p.slot, slot)
+                    reserve_shared(mut code, trees, tree, shared, i)?
+                    let line = line_number(trees, tree.cases[tree.cases.len() - 1].pos)
+                    let retry = Retry { state: base.to_u16() + 1, restart, ordinal, line }
+                    component_switch(mut code, mut pool, mut names, trees, tree, group, retry, result)?
+                    retried = true
+                    abrupt = true
+                    continue
+                }
                 if emit_case_test(mut code, mut pool, mut names, trees, arm, ty, base.to_u16(), restart, ordinal)? { retried = true }
             }
         }

@@ -76,7 +76,7 @@ priv fn attr_case(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     let count = trees.switches[i].cases[j].patterns.len()
     let start = env.patterns.len()
     let outer = (env.collecting, env.guard_slot)
-    let components: Option<ExprId> = .None
+    let components: Vec<ExprId> = []
     for k in 0..count {
         let p = trees.switches[i].cases[j].patterns[k]
         let v = p.variable
@@ -101,8 +101,8 @@ priv fn attr_case(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             env.slot += 1
             if p.record.is_some() {
                 let names: Set<Name> = Set.new()
-                components = unroll_record(mut symbols, mut path, mut trees, mut log, mut env, p, mut names)?
-                if components is .Some(guard_expr) { expose_patterns(mut env, trees, guard_expr, true) }
+                unroll_record(mut symbols, mut path, mut trees, mut log, mut env, p, mut names, mut components)?
+                for id in components { expose_patterns(mut env, trees, id, true) }
             } else if duplicate_local(symbols.nests, env, v.name) { duplicate_variable(mut log, symbols, env, v) }
             else { env.locals.insert(v.name, Local { pos: v.pos, ty, index: p.slot, readonly: v.flags & FINAL != 0 }) }
         }
@@ -120,7 +120,8 @@ priv fn attr_case(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             else { user = .None }
         }
     }
-    let guard_expr = conjunction(mut trees, components, user, trees.switches[i].cases[j].pos)
+    trees.switches[i].cases[j].user_guard = user
+    let guard_expr = component_guard(mut trees, components, user)
     trees.switches[i].cases[j].guard = guard_expr
     if guard_expr is .Some(guard) { finish_patterns(mut env, mut trees, start, env.slot, guard, true) }
     env.collecting = outer.0

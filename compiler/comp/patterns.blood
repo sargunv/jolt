@@ -107,7 +107,9 @@ priv fn attr_pattern(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
     trees.patterns[index.to_u64()] = pattern
     if pattern.record.is_none() { return .None }
     let names: Set<Name> = Set.new()
-    unroll_record(mut symbols, mut path, mut trees, mut log, mut env, pattern, mut names)?
+    let tests: Vec<ExprId> = []
+    unroll_record(mut symbols, mut path, mut trees, mut log, mut env, pattern, mut names, mut tests)?
+    component_guard(mut trees, tests, .None)
 }
 
 // JLS 6.3.1. A conjunction proves both operands true, a disjunction

@@ -134,8 +134,8 @@ priv fn type_switch(mut code: Code, mut pool: Pool, mut names: Names, ty: Type, 
     let descriptor = method_descriptor(mut names, [ty, INT], INT)
     code.pending_frame = true
     local_access(mut code, ty, input, false)?
-    local_access(mut code, INT, input + 1, false)?
-    emit_dynamic(mut code, mut pool, names, move entry, name, descriptor, 2, INT)?
+    local_access(mut code, INT, input + slots(ty), false)?
+    emit_dynamic(mut code, mut pool, names, move entry, name, descriptor, slots(ty) + 1, INT)?
 }
 
 // A pattern switch can become non-exhaustive if a permitted class
@@ -174,15 +174,8 @@ priv fn emit_case_test(mut code: Code, mut pool: Pool, mut names: Names, trees: 
     if arm.patterns.len() == 1 {
         let p = arm.patterns[0]
         if !p.unnamed {
-            local_access(mut code, ty, input, false)?
+            load_pattern(mut code, mut pool, mut names, p, ty, input)?
             let target = p.variable.ty
-            if p.cast {
-                let name = if target.rank > 0 { field_descriptor(mut names, target) }
-                    else if target.base is .Class(binary) { binary } else { fail .Code }
-                let index = pool.put(names, .Class(name))?
-                emit(mut code, 0xc0, 1, target)?
-                code.instructions.push_u16_be(index)
-            }
             let slot = store_temp(mut code, target)?
             map_slot(mut code, p.slot, slot)
         }
@@ -196,12 +189,47 @@ priv fn emit_case_test(mut code: Code, mut pool: Pool, mut names: Names, trees: 
             code.pending.push(miss)
         }
     }
+    let retry = Retry { state: input + 1, restart, ordinal, line: line_number(trees, arm.pos) }
+    emit_guard(mut code, mut pool, mut names, trees, arm.guard, retry, true, move success)?
+}
+
+priv fn load_pattern(mut code: Code, mut pool: Pool, mut names: Names, p: TypePattern, ty: Type, input: u16) fails { Limit } {
+    local_access(mut code, ty, input, false)?
+    let target = p.variable.ty
+    if p.cast {
+        let key = pattern_constant(mut pool, mut names, target)?
+        let index = pool.put(names, key)?
+        emit(mut code, 0xc0, 1, target)?
+        code.instructions.push_u16_be(index)
+    }
+}
+
+@derive(Copy)
+priv struct Retry {
+    priv state: u16
+    priv restart: u64
+    priv ordinal: u32
+    priv line: u64
+    priv jump_line: u64 = 0
+}
+
+priv fn retry_case(mut code: Code, mut pool: Pool, names: Names, retry: Retry) fails { Limit } {
+    mark_line(mut code, retry.line)
+    load_constant(mut code, mut pool, names, .Integer(retry.ordinal), INT)?
+    local_access(mut code, INT, retry.state, true)?
+    if retry.jump_line != 0 { mark_line(mut code, retry.jump_line) }
+    let again = jump(mut code, 0xa7, 0)?
+    patch(mut code, again, retry.restart)?
+}
+
+priv fn emit_guard(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, condition: Option<ExprId>,
+    retry: Retry, reserve: bool, move success: Vec<u64>) -> bool fails { Limit, Abrupt } {
     let matched: Vec<Type> = []
-    if arm.guard is .Some(guard) {
+    if condition is .Some(guard) {
         let misses = std.mem.take(mut code.pending)
         bind(mut code, success)
         success.clear()
-        if trees.pattern_scopes.get_view(guard) is .Some(scope) { let _ = reserve_patterns(mut code, trees, scope)? }
+        if reserve && trees.pattern_scopes.get_view(guard) is .Some(scope) { let _ = reserve_patterns(mut code, trees, scope)? }
         matched = branch_if(mut code, mut pool, mut names, trees, guard, true, mut success)?
         bind(mut code, misses)
         if !code.falls && code.pending.is_empty() {
@@ -210,11 +238,7 @@ priv fn emit_case_test(mut code: Code, mut pool: Pool, mut names: Names, trees: 
             return false
         }
     }
-    mark_line(mut code, line_number(trees, arm.pos))
-    load_constant(mut code, mut pool, names, .Integer(ordinal), INT)?
-    local_access(mut code, INT, input + 1, true)?
-    let again = jump(mut code, 0xa7, 0)?
-    patch(mut code, again, restart)?
+    retry_case(mut code, mut pool, names, retry)?
     if !matched.is_empty() { code.locals = move matched }
     bind(mut code, success)
     true
