@@ -85,3 +85,19 @@ class SharedPatterns {
     };
   }
 }
+
+class RecordCoverage {
+  sealed interface Bit permits On, Off {}
+  record On() implements Bit {}
+  record Off() implements Bit {}
+  record Pair(Bit a, Bit b) {}
+
+  static int code(Pair input) {
+    return switch (input) {
+      case Pair(On a, On b) -> 3;
+      case Pair(On a, Off b) -> 2;
+      case Pair(Off a, On b) -> 1;
+      case Pair(Off a, Off b) -> 0;
+    };
+  }
+}

@@ -79,6 +79,7 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let fallback = false
     let total = false
     let covered: Set<Type> = Set.new()
+    let records = RecordCoverage {}
     let abrupt = true
     for j in 0..trees.switches[i].cases.len() {
         let at = trees.switches[i].cases[j].pos
@@ -112,7 +113,7 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         let patterned = !trees.switches[i].cases[j].patterns.is_empty()
         if patterned {
             let falls = !abrupt && j > 0 && !trees.switches[i].cases[j - 1].rule && body.start != body.limit
-            if attr_case(mut symbols, mut path, mut trees, mut log, mut env, i, j, source, mut covered, fallback, falls)? {
+            if attr_case(mut symbols, mut path, mut trees, mut log, mut env, i, j, source, mut covered, fallback, falls, mut records)? {
                 total = true
                 if j + 1 == trees.switches[i].cases.len() { trees.switches[i].cases[j].fallback = true }
             }
@@ -134,7 +135,15 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
                 if source.base == .Class(name) { total = true }
             }
         }
+        if !total && !records.by_type.is_empty() {
+            reduce_records(mut records, mut symbols, mut path, trees, mut covered)?
+            total = dominated(mut symbols, mut path, covered, source)?
+        }
         if !total { total = sealed_coverage(mut symbols, mut path, source, covered)? }
+    }
+    if records.remaining == 0 {
+        log.error(pos, "limit.patterns", "record pattern analysis exceeded its complexity limit")
+        total = true
     }
     trees.switches[i].exhaustive = total
     fallback = fallback || total

@@ -7,3 +7,16 @@ class Dominated {
     };
   }
 }
+
+class NestedDominance {
+  record Cell(Object item) {}
+  record Packet(Cell cell) {}
+
+  int read(Packet packet) {
+    return switch (packet) {
+      case Packet(Cell(CharSequence value)) -> 1;
+      case Packet(Cell(String value)) -> 2;
+      default -> 3;
+    };
+  }
+}

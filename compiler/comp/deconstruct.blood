@@ -153,7 +153,7 @@ priv fn unroll_record(mut symbols: Symbols, mut path: classpath.ClassPath, mut t
     let captured = capture_type(mut symbols, ty)
     let bindings = member_bindings(mut symbols, mut path, captured, owner)?
     let receiver = add_expr(mut trees, Expr { pos, ty, kind: .Local(pattern.slot) })
-    let count = trees.components[record.to_u64()].len()
+    let count = trees.records[record.to_u64()].children.len()
     let expected: Vec<Type> = []
     let actual: Vec<Type> = []
     for i in 0..std.num.max(count, fields.len()) {
@@ -161,10 +161,10 @@ priv fn unroll_record(mut symbols: Symbols, mut path: classpath.ClassPath, mut t
         if i < fields.len() {
             let member = substitute(mut symbols.types, bindings, fields[i].ty)
             source = project_type(mut symbols, member)
-            if count != fields.len() { expected.push(source) }
+            expected.push(source)
         }
         if i >= count { continue }
-        let index = trees.components[record.to_u64()][i]
+        let index = trees.records[record.to_u64()].children[i]
         let child = trees.patterns[index.to_u64()]
         let target = pattern_type(mut symbols, mut path, mut log, env, child, source)?
         if count != fields.len() { actual.push(target) }
@@ -197,8 +197,9 @@ priv fn unroll_record(mut symbols: Symbols, mut path: classpath.ClassPath, mut t
         let b = type_list(symbols, actual)
         log.error(pos, "incorrect.number.of.nested.patterns", "incorrect number of nested patterns", "$a, $b")
     }
+    trees.records[record.to_u64()].types = move expected
     for i in 0..count {
-        let index = trees.components[record.to_u64()][i]
+        let index = trees.records[record.to_u64()].children[i]
         let child = trees.patterns[index.to_u64()]
         if child.record.is_none() { continue }
         unroll_record(mut symbols, mut path, mut trees, mut log, mut env, child, mut names, mut tests)?

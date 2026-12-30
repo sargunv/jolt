@@ -339,6 +339,11 @@ priv struct TypePattern {
     priv preserved: bool = false
 }
 
+priv struct RecordPattern {
+    priv children: Vec<u32>
+    priv types: Vec<Type> = []
+}
+
 priv struct PatternScope {
     priv indices: Vec<u32>
     priv statement: bool
@@ -348,7 +353,7 @@ priv struct PatternScope {
 priv enum CaptureSite { Lambda, Class, Guard }
 
 priv struct Trees {
-    priv components: Vec<Vec<u32>> = []
+    priv records: Vec<RecordPattern> = []
     priv deconstructors: Map<ExprId, Option<u32>> = Map.new()
     priv field_accesses: Map<ExprId, AccessSite> = Map.new()
     priv parenthesized: Set<ExprId> = Set.new()

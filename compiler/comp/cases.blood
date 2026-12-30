@@ -70,7 +70,7 @@ priv fn dominated(mut symbols: Symbols, mut path: classpath.ClassPath, covered: 
 }
 
 priv fn attr_case(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    mut env: Env, i: u64, j: u64, source: Type, mut covered: Set<Type>, fallback: bool, falls: bool) -> bool
+    mut env: Env, i: u64, j: u64, source: Type, mut covered: Set<Type>, fallback: bool, falls: bool, mut records: RecordCoverage) -> bool
     needs { std.sys.Fs } fails { classpath.Error } {
     let total = false
     let count = trees.switches[i].cases[j].patterns.len()
@@ -103,6 +103,9 @@ priv fn attr_case(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 let names: Set<Name> = Set.new()
                 unroll_record(mut symbols, mut path, mut trees, mut log, mut env, p, mut names, mut components)?
                 for id in components { expose_patterns(mut env, trees, id, true) }
+                if p.record is .Some(record) && covered_record(mut records, mut symbols, mut path, trees, target, record)? {
+                    log.error(pos, "pattern.dominated", "case label is dominated by a preceding case")
+                }
             } else if duplicate_local(symbols.nests, env, v.name) { duplicate_variable(mut log, symbols, env, v) }
             else { env.locals.insert(v.name, Local { pos: v.pos, ty, index: p.slot, readonly: v.flags & FINAL != 0 }) }
         }
@@ -128,9 +131,12 @@ priv fn attr_case(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     env.guard_slot = outer.1
     if user.is_some() { return false }
     for pattern in trees.switches[i].cases[j].patterns {
-        if pattern.record.is_some() { continue }
         let ty = pattern.variable.ty
-        let _ = covered.insert(Type { base: ty.base, rank: ty.rank })
+        let key = Type { base: ty.base, rank: ty.rank }
+        if pattern.record is .Some(record) {
+            if records.by_type.index_of_opt(key) is .Some(at) { let sets = records.by_type.values_view_mut(); sets[at].push(record) }
+            else { records.by_type.insert(key, [record]) }
+        } else { let _ = covered.insert(key) }
     }
     total
 }

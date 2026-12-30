@@ -865,8 +865,8 @@ priv fn Parser.pattern(p: Parser, mut ctx: Context, item: jolt.Element) -> TypeP
         children.push(ctx.trees.patterns.len().to_u32())
         ctx.trees.patterns.push(child)
     }
-    let record = ctx.trees.components.len().to_u32()
-    ctx.trees.components.push(move children)
+    let record = ctx.trees.records.len().to_u32()
+    ctx.trees.records.push(RecordPattern { children: move children })
     TypePattern { variable, record: .Some(record) }
 }
 

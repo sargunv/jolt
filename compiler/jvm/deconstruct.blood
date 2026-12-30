@@ -242,7 +242,7 @@ priv fn component_switch(mut code: Code, mut pool: Pool, mut names: Names, trees
         code.locals[slot.to_u64()] = p.variable.ty
         if slots(p.variable.ty) == 2 { code.locals[slot.to_u64() + 1] = VOID }
         if item.selector.is_some() {
-            retry.jump_line = line
+            retry.jump_line = line_number(trees, tree.cases[group.first].pos)
             component_switch(mut code, mut pool, mut names, trees, tree, item, retry, result)?
             continue
         }
