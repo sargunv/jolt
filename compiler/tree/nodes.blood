@@ -30,6 +30,7 @@ namespace jolt_compiler
 priv enum Sealing { Open, Sealed, NonSealed }
 
 priv struct ClassDecl {
+    priv creation: Option<Position> = .None
     priv sealing: Sealing = .Open
     priv permits: Vec<(Name, Position)> = []
     // Components occupy the first fields, in header order.

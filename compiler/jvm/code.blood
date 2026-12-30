@@ -127,6 +127,7 @@ priv struct Code {
     priv max_stack: u16 = 0
     priv lines: Vec<Line> = []
     priv type_annotations: Vec<TypeAnnotation> = []
+    priv annotation_offsets: Map<Position, u16> = Map.new()
     priv annotated_locals: Vec<u64> = []
     priv locals: Vec<Type> = []
     priv stack: Vec<Type> = []

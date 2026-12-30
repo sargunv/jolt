@@ -202,6 +202,36 @@ priv fn check_locations(mut symbols: Symbols, mut path: classpath.ClassPath, mut
     }
 }
 
+// Anonymous supertypes in field initializers are checked as signatures
+// before visiting the expressions in the class body.
+priv fn check_anonymous_bases(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, id: ExprId) needs { std.sys.Fs } fails { classpath.Error } {
+    let expr = expression(trees, id)
+    match expr.kind {
+        .Cast(_, inner, _) => check_anonymous_bases(mut symbols, mut path, mut trees, mut log, mut env, inner)?
+        .Constructor(_, args) if trees.anonymous.contains(id) => {
+            check_code_annotations(mut symbols, mut path, mut trees, mut log, mut env, expr.pos, true)?
+            for i in args.start..args.end {
+                let arg = trees.arguments[i.to_u64()]
+                check_anonymous_bases(mut symbols, mut path, mut trees, mut log, mut env, arg)?
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn check_code_annotations(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, pos: Position, base_only: bool = false) needs { std.sys.Fs } fails { classpath.Error } {
+    let .Some(index) = trees.annotations.code.index_of_opt(pos) else { return }
+    for i in 0..trees.annotations.code.values_view()[index].sites.len() {
+        if base_only && !(trees.annotations.code.values_view()[index].sites[i].target is .New) { continue }
+        for j in 0..trees.annotations.code.values_view()[index].sites[i].uses.len() {
+            let list = trees.annotations.code.values_view()[index].sites[i].uses[j].list
+            attribute_annotations(mut symbols, mut path, mut trees, mut log, mut env, list, ON_TYPE_USE)?
+        }
+    }
+}
+
 priv fn attribute_annotations(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env,
     list: u32, allowed: u16) needs { std.sys.Fs } fails { classpath.Error } {
     if list == 0 || trees.annotations.lists[list.to_u64() - 1].is_empty() { return }

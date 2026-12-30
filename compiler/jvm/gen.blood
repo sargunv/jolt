@@ -175,8 +175,19 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
     } else { emit_tree(mut code, mut pool, mut names, trees, id)? }
 }
 
+// Gen.setTypeAnnotationPositions. A synthetic cast can reuse an
+// invocation position. Its offset wins without changing the order.
+priv fn annotation_offset(mut code: Code, store: Annotations, pos: Position) {
+    if !store.code.is_empty() && store.code.contains(pos) {
+        code.annotation_offsets.insert(pos, code.instructions.len().to_u16())
+    }
+}
+
 priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId) fails { Limit, Abrupt } {
     let expr = expression(trees, id)
+    if expr.kind is .Invoke(_, _, _) | .Construct(_, _) | .Array(_, _, _) | .Closure(_, _) {
+        annotation_offset(mut code, trees.annotations, expr.pos)
+    }
     match expr.kind {
         .Switch(index) => {
             if emit_switch(mut code, mut pool, mut names, trees, index, VOID)?.0 { fail Abrupt {} }
@@ -233,6 +244,7 @@ priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
         }
         .InstanceOf(operand, target) => {
             emit_expr(mut code, mut pool, mut names, trees, operand)?
+            annotation_offset(mut code, trees.annotations, expr.pos)
             let _ = emit_test(mut code, mut pool, mut names, target)?
         }
         .ErasedRead(operand) => {
@@ -242,12 +254,14 @@ priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
             let name = if expr.ty.rank > 0 { field_descriptor(mut names, expr.ty) }
                 else if expr.ty.base is .Class(binary) { binary } else { fail .Code }
             if names.text(name) == "java/lang/Object" { return }
+            annotation_offset(mut code, trees.annotations, expr.pos)
             let index = pool.put(names, .Class(name))?
             emit(mut code, 0xc0, 1, expr.ty)?
             code.instructions.push_u16_be(index)
         }
         .CheckCast(operand, name) => {
             emit_expr(mut code, mut pool, mut names, trees, operand)?
+            annotation_offset(mut code, trees.annotations, expr.pos)
             let index = pool.put(names, .Class(name))?
             emit(mut code, 0xc0, 1, expr.ty)?
             code.instructions.push_u16_be(index)
@@ -265,6 +279,7 @@ priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
         .Convert(operand) => {
             emit_expr(mut code, mut pool, mut names, trees, operand)?
             coerce(mut code, expression(trees, operand).ty, expr.ty)?
+            if expression(trees, operand).pos != expr.pos { annotation_offset(mut code, trees.annotations, expr.pos) }
         }
         .Conditional(cond, yes, no, _, join) => {
             if expression(trees, cond).kind is .Literal(.Integer(n)) {
@@ -423,6 +438,28 @@ priv fn line_number(trees: Trees, pos: Position) -> u64 {
     trees.lines[pos.file.to_u64()].number(pos.offset)
 }
 
+priv fn code_annotations(mut code: Code, mut method: MethodInfo, store: Annotations) {
+    if code.annotation_offsets.is_empty() { return }
+    let locals = std.mem.take(mut code.type_annotations)
+    for i in 0..code.annotation_offsets.len() {
+        let pos = code.annotation_offsets.keys_view()[i]
+        let pc = code.annotation_offsets.values_view()[i]
+        let .Some(loc) = store.code.get_view(pos) else { continue }
+        for entry in loc.sites {
+            // TypeAnnotations.resolveFrame classifies explicit constructor
+            // arguments of an anonymous class as CLASS_EXTENDS on the owner.
+            let header = loc.anonymous && entry.target is .InvocationArgument(_, _)
+            for item in entry.uses {
+                if header { collect_list(mut method.type_annotations, store, item, .Supertype(std.u16.MAX), 0) }
+                else if !loc.anonymous || !item.path.any({ step => step != INNER_STEP }) {
+                    collect_list(mut code.type_annotations, store, item, .Code(entry.target, pc), 0)
+                }
+            }
+        }
+    }
+    code.type_annotations.append_move(move locals)
+}
+
 priv fn method_code(mut pool: Pool, mut names: Names, trees: Trees, owner: Name, method: MethodSymbol, body: Block, outer: Option<Name>, captures: [Capture], enum_ctor: bool) -> Code fails { Limit } {
     let locals: u16 = if method.flags & STATIC == 0 { 1 } else { 0 }
     if outer.is_some() { locals += 1 }
@@ -545,7 +582,7 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
             if var.init is .Some(init) {
                 emit_expr(mut code, mut pool, mut names, trees, init)?
                 local_access(mut code, ty, slot, true)?
-                if var.variable.annotations != 0 || !trees.annotations.locations.is_empty() {
+                if !var.variable.inferred && (var.variable.annotations != 0 || !trees.annotations.locations.is_empty()) {
                     if code.instructions.len() > 65535 { fail .Code }
                     let first = code.type_annotations.len()
                     let site = TypeSite.Local(code.instructions.len().to_u16(), 0, slot)
@@ -682,6 +719,13 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
             if base.interface { index += 1 }
         }
         parameter_locations(mut info.type_annotations, trees.annotations, types, decl.type_params, false)
+    }
+    if decl.creation is .Some(pos) && trees.annotations.code.get_view(pos) is .Some(loc) {
+        let base = TypeSite.Supertype(if class.interfaces.is_empty() { std.u16.MAX } else { 0 })
+        for entry in loc.sites {
+            if !(entry.target is .New) { continue }
+            for item in entry.uses { collect_list(mut info.type_annotations, trees.annotations, item, base, 0) }
+        }
     }
     for name in class.permitted.items_view() { info.permitted.push(name) }
     for i in 0..class.fields.len() {
@@ -825,7 +869,9 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
             let ctor = names.text(method.name) == "<init>"
             let outer: Option<Name> = if ctor { enclosing_type(nests, decl.binary) } else { .None }
             let captures: [Capture] = class.captures[0..if ctor { class.captures.len() } else { 0 }]
-            info.methods[i].code = .Some(method_code(mut pool, mut names, trees, decl.binary, method, body, outer, captures, ctor && decl.flags & ENUM != 0)?)
+            let code = method_code(mut pool, mut names, trees, decl.binary, method, body, outer, captures, ctor && decl.flags & ENUM != 0)?
+            code_annotations(mut code, mut info.methods[i], trees.annotations)
+            info.methods[i].code = .Some(move code)
         }
     }
     if decl.components.is_some() {
@@ -1048,12 +1094,14 @@ priv fn parameter_locations(mut annotations: Vec<TypeAnnotation>, store: Annotat
 priv fn collect_locations(mut annotations: Vec<TypeAnnotation>, store: Annotations, pos: Position, site: TypeSite, rank: u8 = 0) {
     let .Some(loc) = store.locations.get_view(pos) else { return }
     let extra = rank.to_u64() - std.num.min(rank.to_u64(), loc.rank)
-    for item in loc.uses {
-        for id in store.lists[item.list.to_u64() - 1] {
-            let path = Vec.filled<u16>(extra, ARRAY_STEP)
-            for step in item.path { path.push(step) }
-            annotations.push(TypeAnnotation { id, site, path: move path })
-        }
+    for item in loc.uses { collect_list(mut annotations, store, item, site, extra) }
+}
+
+priv fn collect_list(mut annotations: Vec<TypeAnnotation>, store: Annotations, item: LocatedList, site: TypeSite, extra: u64) {
+    for id in store.lists[item.list.to_u64() - 1] {
+        let path = Vec.filled<u16>(extra, ARRAY_STEP)
+        for step in item.path { path.push(step) }
+        annotations.push(TypeAnnotation { id, site, path: move path })
     }
 }
 

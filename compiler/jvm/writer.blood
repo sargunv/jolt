@@ -611,6 +611,22 @@ priv fn Writer.type_annotations(mut w: Writer, mut names: Names, store: Annotati
                 .Field => w.body.push_byte(0x13)
                 .Return => w.body.push_byte(0x14)
                 .Receiver => w.body.push_byte(0x15)
+                .Code(target, pc) => {
+                    let tag: u8 = match target {
+                        .InstanceOf => 0x43
+                        .New => 0x44
+                        .Reference(ctor) => if ctor { 0x45 } else { 0x46 }
+                        .Cast(_) => 0x47
+                        .InvocationArgument(ctor, _) => if ctor { 0x48 } else { 0x49 }
+                        .ReferenceArgument(ctor, _) => if ctor { 0x4a } else { 0x4b }
+                    }
+                    w.body.push_byte(tag)
+                    w.body.push_u16_be(pc)
+                    match target {
+                        .Cast(index) | .InvocationArgument(_, index) | .ReferenceArgument(_, index) => w.body.push_byte(index)
+                        _ => {}
+                    }
+                }
                 .Local(pc, length, slot) => {
                     w.body.push_byte(0x40)
                     w.body.push_u16_be(1)

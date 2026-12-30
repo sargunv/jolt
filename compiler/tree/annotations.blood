@@ -82,6 +82,7 @@ priv enum ElementValue {
 // and element defaults share an arena, including arrays and nested uses.
 priv struct Annotations {
     priv locations: Map<Position, TypeLocations> = Map.new()
+    priv code: Map<Position, CodeLocations> = Map.new()
     priv deprecated: Map<u32, Deprecation> = Map.new()
     priv lists: Vec<Vec<u32>> = []
     priv entries: Vec<Annotation> = []
@@ -141,6 +142,28 @@ priv enum TypeSite {
     Parameter(u8)
     Throws(u16)
     Local(u16, u16, u16)
+    Code(CodeTarget, u16)
+}
+
+// The boolean distinguishes a constructor from a method.
+@derive(Copy)
+priv enum CodeTarget {
+    InstanceOf
+    New
+    Reference(bool)
+    Cast(u8)
+    InvocationArgument(bool, u8)
+    ReferenceArgument(bool, u8)
+}
+
+priv struct CodeLocations {
+    priv anonymous: bool = false
+    priv sites: Vec<CodeLocation> = []
+}
+
+priv struct CodeLocation {
+    priv target: CodeTarget
+    priv uses: Vec<LocatedList>
 }
 
 priv struct TypeAnnotation {

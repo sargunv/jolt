@@ -1,3 +1,4 @@
+import java.io.Serializable;
 import java.util.List;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -41,5 +42,28 @@ class Uses {
   static int run() {
     Generics<Integer> value = new Generics<>(42);
     return read(List.of(" example ")).length() + value.get();
+  }
+}
+
+class CodeSites {
+  <T> CodeSites(T value) {}
+
+  static <T> T id(T value) {
+    return value;
+  }
+
+  static String call(String value) {
+    @At(21) String copy = CodeSites.<@At(22) String>id(CodeSites.<@At(23) String>id(value));
+    return (String) CodeSites.<@At(24) String>id(copy);
+  }
+
+  static Object build(String value) {
+    Function<String, CodeSites> make = @At(25) CodeSites::<@At(26) String>new;
+    if (value == null) return new <@At(27) String> @At(28) CodeSites(value);
+    return new <@At(29) String> CodeSites(value) {};
+  }
+
+  static Object cast() {
+    return (@At(30) Serializable & @At(31) Comparable<Integer>) 42;
   }
 }

@@ -107,6 +107,10 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     needs { std.sys.Fs } fails { classpath.Error } {
     let write = usage == .Store
     let expr = expression(trees, id)
+    if !trees.annotations.code.is_empty() && expr.kind is .Cast(_, _, _) | .InstanceOf(_, _) | .Array(_, _, _) | .Constructor(_, _) | .Call(_, _, _, _) {
+        let at = if expr.kind is .Call(_, _, _, open) { Position { file: expr.pos.file, offset: open } } else { expr.pos }
+        check_code_annotations(mut symbols, mut path, mut trees, mut log, mut env, at)?
+    }
     match expr.kind {
         .ClassLiteral(ty) => {
             let target = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, ty, expr.pos)?
@@ -243,7 +247,16 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 expr = expression(trees, cast)
             } else if source == to || (numeric(source) && numeric(to)) {
                 convert(mut trees, operand, to)
-                expr = expression(trees, operand)
+                let value = expression(trees, operand)
+                // The explicit cast owns the checkcast. The erased
+                // invocation underneath it keeps its own position.
+                if value.kind is .ErasedRead(_) | .Convert(_) {
+                    expr.kind = value.kind
+                    expr.ty = to
+                } else if trees.annotations.code.contains(expr.pos) && !(value.kind is .Literal(_)) {
+                    expr.kind = .Convert(operand)
+                    expr.ty = to
+                } else { expr = value }
             } else {
                 let a = type_text(symbols, source)
                 let b = type_text(symbols, to)
@@ -798,6 +811,15 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     if captured {
         for def in decl.definitions {
             if def is .Member(child) { attribute(mut symbols, mut path, mut trees, mut log, declarations, child)? }
+        }
+    }
+    if !trees.annotations.code.is_empty() {
+        let env = Env { owner: decl.binary, package: decl.package, is_static: false, result: VOID }
+        for field in decl.fields {
+            if field.init is .Some(id) {
+                env.is_static = field.variable.flags & STATIC != 0
+                check_anonymous_bases(mut symbols, mut path, mut trees, mut log, mut env, id)?
+            }
         }
     }
     let constructors: Vec<MethodId> = []

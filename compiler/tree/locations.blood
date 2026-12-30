@@ -113,7 +113,7 @@ priv fn locate(p: Parser, mut ctx: Context, mut loc: TypeLocations, mut path: Ve
                 locate(p, mut ctx, mut loc, mut path, bound)
             }
         }
-        .PrimitiveType | .TypeParameter => locate_list(p, mut ctx, mut loc, path, t.child(node, .Annotations))
+        .PrimitiveType | .TypeParameter | .NameExpression => locate_list(p, mut ctx, mut loc, path, t.child(node, .Annotations))
         .ClassType => {
             let (start, end) = t.bounds(t.child(node, .Segments))
             for i in start..end {
@@ -129,16 +129,7 @@ priv fn locate(p: Parser, mut ctx: Context, mut loc: TypeLocations, mut path: Ve
                         locate_list(p, mut ctx, mut loc, path, t.child(part, .Annotations))
                     }
                 }
-                let list = t.child(segment, .TypeArguments)
-                let (first, limit) = t.bounds(t.child(list, .Arguments))
-                for j in first..limit {
-                    let arg = t.slots[j].child
-                    if t.kind(arg) != .TypeArgument { continue }
-                    let n = path.len()
-                    path.push(ARGUMENT_STEP | ((j - first) / 2).to_u16())
-                    locate(p, mut ctx, mut loc, mut path, t.child(arg, .Type), t.child(arg, .Annotations))
-                    path.truncate(n)
-                }
+                locate_arguments(p, mut ctx, mut loc, mut path, t.child(segment, .TypeArguments))
             }
         }
         _ => {}
@@ -159,4 +150,41 @@ priv fn type_locations(p: Parser, mut ctx: Context, pos: Position, item: jolt.El
     loc.rank = path.len() + (b - a) + (if ellipsis == .Empty { 0 } else { 1 })
     locate(p, mut ctx, mut loc, mut path, item, .Empty, ellipsis)
     if !loc.uses.is_empty() { ctx.trees.annotations.locations.insert(pos, move loc) }
+}
+
+priv fn locate_arguments(p: Parser, mut ctx: Context, mut loc: TypeLocations, mut path: Vec<u16>, list: jolt.Element) {
+    let t = p.tree
+    let (first, limit) = t.bounds(t.child(list, .Arguments))
+    for j in first..limit {
+        let arg = t.slots[j].child
+        if t.kind(arg) != .TypeArgument { continue }
+        path.push(ARGUMENT_STEP | ((j - first) / 2).to_u16())
+        locate(p, mut ctx, mut loc, mut path, t.child(arg, .Type), t.child(arg, .Annotations))
+        path.truncate(path.len() - 1)
+    }
+}
+
+// TypeAnnotations.resolveFrame. Keep the source position of the expression
+// until Gen knows which instruction implements it.
+priv fn code_location(p: Parser, mut ctx: Context, pos: Position, target: CodeTarget, item: jolt.Element,
+    prefix: jolt.Element = .Empty, creation: jolt.Element = .Empty, arguments: jolt.Element = .Empty) {
+    let t = p.tree
+    let loc = TypeLocations {}
+    let path: Vec<u16> = []
+    if creation != .Empty {
+        let (a, b) = t.bounds(t.child(creation, .DimensionExpressions))
+        for i in a..b {
+            locate_list(p, mut ctx, mut loc, path, t.child(t.slots[i].child, .Annotations))
+            path.push(ARRAY_STEP)
+        }
+        locate_dimensions(p, mut ctx, mut loc, mut path, creation)
+    }
+    locate(p, mut ctx, mut loc, mut path, item, prefix)
+    if arguments != .Empty { locate_arguments(p, mut ctx, mut loc, mut path, arguments) }
+    if loc.uses.is_empty() { return }
+    let entry = CodeLocation { target, uses: std.mem.take(mut loc.uses) }
+    if ctx.trees.annotations.code.index_of_opt(pos) is .Some(index) {
+        let entries = ctx.trees.annotations.code.values_view_mut()
+        entries[index].sites.push(move entry)
+    } else { ctx.trees.annotations.code.insert(pos, CodeLocations { sites: [move entry] }) }
 }

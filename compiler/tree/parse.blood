@@ -315,6 +315,12 @@ priv fn Parser.anonymous_class(p: Parser, mut ctx: Context, body: jolt.Element, 
     if constant.is_some() { decl.bases.push(Supertype { pos, ty: Type { base: .Class(owner) }, interface: false }) }
     let nested = Parser { tree: p.tree, file: p.file, enclosing: .Some((binary, package, source)) }
     nested.class_body(mut ctx, mut decl, p.tree.child(body, .Members), true)
+    let at = expression(ctx.trees, id).pos
+    if constant.is_none() && ctx.trees.annotations.code.index_of_opt(at) is .Some(site) {
+        let entries = ctx.trees.annotations.code.values_view_mut()
+        entries[site].anonymous = true
+        decl.creation = .Some(at)
+    }
     ctx.trees.anonymous.insert(id, ctx.classes.len())
     ctx.order[index] = ctx.classes.len()
     ctx.classes.push(move decl)
@@ -556,7 +562,9 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             let name = if t.kind(token) == .NewKw { ctx.symbols.names.intern("<init>") }
                 else { p.identifier(token, mut ctx.symbols.names) }
             let id = add_expr(mut ctx.trees, Expr { pos, kind: .MethodReference(receiver, name) })
-            p.witnesses(mut ctx, id, t.child(item, .TargetTypeArguments))
+            let constructor = t.kind(token) == .NewKw
+            code_location(p, mut ctx, pos, .Reference(constructor), qualifier, .Empty, .Empty, list)
+            p.witnesses(mut ctx, id, t.child(item, .TargetTypeArguments), pos, constructor, true)
             return id
         }
         .LambdaExpression => {
@@ -672,10 +680,17 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
                 return add_expr(mut ctx.trees, Expr { pos, kind: .Match(value, index) })
             }
             let ty = p.ty(mut ctx, target)
-            return add_expr(mut ctx.trees, Expr { pos: p.type_position(target), kind: .InstanceOf(value, ty) })
+            let at = p.type_position(target)
+            code_location(p, mut ctx, at, .InstanceOf, target)
+            return add_expr(mut ctx.trees, Expr { pos: at, kind: .InstanceOf(value, ty) })
         }
         .CastExpression => {
-            let ty = p.ty(mut ctx, t.child(item, .Type), .Some(pos))
+            let target = t.child(item, .Type)
+            let ty = p.ty(mut ctx, target, .Some(pos))
+            if t.kind(target) == .IntersectionType {
+                let bounds = p.bounds(target)
+                for i in 0..bounds.len() { code_location(p, mut ctx, pos, .Cast(i.to_u8()), bounds[i]) }
+            } else { code_location(p, mut ctx, pos, .Cast(0), target) }
             .Cast(ty, p.expr(mut ctx, t.child(item, .Expression)), p.type_position(t.child(item, .Type)).offset)
         }
         .FieldAccessExpression => {
@@ -700,6 +715,7 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
         }
         .ArrayInitializer => .Array(.Elements, p.expr_list(mut ctx, t.child(item, .Values)), .None)
         .ArrayCreationExpression => {
+            code_location(p, mut ctx, pos, .New, t.child(item, .Type), .Empty, item)
             let element = p.ty(mut ctx, t.child(item, .Type))
             let ty = p.dimensions(mut ctx.log, element, item)
             let init = t.child(item, .Initializer)
@@ -736,9 +752,11 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             let qualifier = t.child(item, .Qualifier)
             let outer: Option<ExprId> = if qualifier == .Empty { .None } else { .Some(p.expr(mut ctx, qualifier)) }
             let ty = p.ty(mut ctx, t.child(item, .Type), .Some(p.position(t.child(item, .NewKeyword))))
-            let id = add_expr(mut ctx.trees, Expr { pos: p.position(t.child(item, .NewKeyword)), kind: .Error })
-            p.witnesses(mut ctx, id, t.child(item, .ConstructorTypeArguments))
+            let at = p.position(t.child(item, .NewKeyword))
+            let id = add_expr(mut ctx.trees, Expr { pos: at, kind: .Error })
+            p.witnesses(mut ctx, id, t.child(item, .ConstructorTypeArguments), at, true)
             let body = t.child(item, .Body)
+            code_location(p, mut ctx, at, .New, t.child(item, .Type))
             if body != .Empty { p.anonymous_class(mut ctx, body, id) }
             let args = p.args(mut ctx, item)
             ctx.trees.expressions[id.index.to_u64()].kind = .Constructor(.New(ty, outer, p.type_position(t.child(item, .Type)).offset), args)
@@ -753,7 +771,7 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             let args = p.args(mut ctx, form)
             let open = p.position(t.child(t.child(form, .Arguments), .OpenParen))
             let id = add_expr(mut ctx.trees, Expr { pos: at, kind: .Call(target, name, args, open.offset) })
-            p.witnesses(mut ctx, id, t.child(form, .TypeArguments))
+            p.witnesses(mut ctx, id, t.child(form, .TypeArguments), open, false)
             return id
         }
         _ => {
@@ -1118,7 +1136,7 @@ priv fn Parser.constructor_body(p: Parser, mut ctx: Context, item: jolt.Element,
                 else { .Super(.Some(p.expr(mut ctx, qualifier))) }
             let args = p.args(mut ctx, entry)
             let call = add_expr(mut ctx.trees, Expr { start: p.position(entry).offset, pos: at, kind: .Constructor(target, args) })
-            p.witnesses(mut ctx, call, t.child(entry, .TypeArguments))
+            p.witnesses(mut ctx, call, t.child(entry, .TypeArguments), at, true)
             items.push(Statement { pos: p.position(entry), kind: .Exec(call) })
         } else { p.statement(mut ctx, mut items, t.child(entry, .Item)) }
     }
@@ -1390,8 +1408,17 @@ priv fn Parser.type_arguments(p: Parser, mut ctx: Context, list: jolt.Element, m
     args
 }
 
-priv fn Parser.witnesses(p: Parser, mut ctx: Context, id: ExprId, list: jolt.Element) {
+priv fn Parser.witnesses(p: Parser, mut ctx: Context, id: ExprId, list: jolt.Element, pos: Position, constructor: bool, ref: bool = false) {
     if list == .Empty { return }
+    let t = p.tree
+    let (a, b) = t.bounds(t.child(list, .Arguments))
+    for i in a..b {
+        let arg = t.slots[i].child
+        if t.kind(arg) != .TypeArgument { continue }
+        let index = ((i - a) / 2).to_u8()
+        let target: CodeTarget = if ref { .ReferenceArgument(constructor, index) } else { .InvocationArgument(constructor, index) }
+        code_location(p, mut ctx, pos, target, t.child(arg, .Type), t.child(arg, .Annotations))
+    }
     let site = ArgumentSite { open: p.position(list) }
     let args = p.type_arguments(mut ctx, list, mut site)
     ctx.trees.witnesses.insert(id, move args)
