@@ -1,0 +1,588 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Check.java, comp/Attr.java
+
+namespace jolt_compiler
+
+priv fn modifiers_text(flags: u16, first: bool = false) -> str {
+    let text = ""
+    for (bit, label) in [
+        (PUBLIC, "public"), (PRIVATE, "private"), (PROTECTED, "protected"),
+        (STATIC, "static"), (FINAL, "final"), (SYNCHRONIZED, "synchronized"),
+        (VOLATILE, "volatile"), (TRANSIENT, "transient"), (NATIVE, "native"),
+        (INTERFACE, "interface"), (ABSTRACT, "abstract"), (STRICTFP, "strictfp"),
+        (DEFAULT, "default")
+    ] {
+        if flags & bit == 0 { continue }
+        if !text.is_empty() { text.push(",") }
+        text.push(label)
+        if first { break }
+    }
+    text
+}
+
+// Check the written modifiers before adding any implicit ones. In each
+// conflicting pair javac reports the first modifier on either side.
+priv fn check_flags(mut log: Diagnostics, pos: Position, flags: u16, allowed: u16) {
+    let illegal = flags & ~allowed
+    if illegal != 0 {
+        let mods = modifiers_text(illegal)
+        log.error(pos, "mod.not.allowed.here", "modifier $mods not allowed here", move mods)
+        return
+    }
+    for (a, b) in [
+        (if allowed & INTERFACE == 0 { ABSTRACT } else { 0 }, PRIVATE | STATIC | DEFAULT),
+        (STATIC | PRIVATE, DEFAULT),
+        (ABSTRACT | INTERFACE, FINAL | NATIVE | SYNCHRONIZED),
+        (PUBLIC, PRIVATE | PROTECTED),
+        (PRIVATE, PROTECTED),
+        (FINAL, VOLATILE),
+        (if allowed & INTERFACE != 0 { 0 } else { ABSTRACT | NATIVE }, STRICTFP)
+    ] {
+        if flags & a != 0 && flags & b != 0 {
+            let left = modifiers_text(flags & a, true)
+            let right = modifiers_text(flags & b, true)
+            log.error(pos, "illegal.combination.of.modifiers", "illegal combination of modifiers: $left and $right", "$left, $right")
+            return
+        }
+    }
+}
+
+// Check.checkFlags validates source modifiers independently of the
+// flags supplied by the declaration kind and its enclosing type.
+priv fn check_class_flags(mut log: Diagnostics, nests: Nests, decl: ClassDecl) {
+    let access = if decl.outer.is_none() { PUBLIC }
+        else if nests.inner.lookup(decl.binary) is .Some(inner) && inner.local { STATIC }
+        else { ACCESS | STATIC }
+    let allowed = access | FINAL | ABSTRACT | STRICTFP | INTERFACE
+    if decl.flags & ENUM != 0 { allowed &= ~(ABSTRACT | FINAL) }
+    if decl.components.is_some() { allowed &= ~ABSTRACT }
+    check_flags(mut log, decl.pos, decl.modifiers | (decl.flags & INTERFACE), allowed)
+}
+
+priv fn method_flags(mut log: Diagnostics, names: Names, method: MethodDecl, decl: ClassDecl) -> u16 {
+    let flags = method.flags
+    let allowed = ACCESS | STATIC | FINAL | SYNCHRONIZED | NATIVE | ABSTRACT | STRICTFP
+    if decl.components.is_some() { allowed &= ~NATIVE }
+    let implicit = 0u16
+    if names.text(method.name) == "<init>" {
+        if decl.flags & ENUM != 0 {
+            allowed = PRIVATE
+            implicit = PRIVATE
+        } else { allowed = ACCESS }
+    } else if decl.flags & INTERFACE != 0 {
+        if decl.flags & ANNOTATION == 0 && flags & (DEFAULT | PRIVATE | STATIC) != 0 {
+            allowed = PUBLIC | PRIVATE | STATIC | ABSTRACT | DEFAULT | STRICTFP
+            if flags & PRIVATE == 0 { implicit = PUBLIC }
+        } else {
+            allowed = PUBLIC | ABSTRACT
+            implicit = PUBLIC | ABSTRACT
+        }
+    }
+    check_flags(mut log, method.pos, flags, allowed)
+    ((flags & allowed | implicit) & ~(STRICTFP | DEFAULT)) | if method.varargs { VARARGS } else { 0 }
+}
+
+priv fn warn_strictfp(mut log: Diagnostics, pos: Position, flags: u16) {
+    if flags & STRICTFP == 0 || log.suppressed & LINT_STRICTFP != 0 { return }
+    log.report(Diagnostic {
+        severity: .Warning
+        position: .Some(pos)
+        key: "compiler.warn.strictfp"
+        message: "all floating-point expressions are evaluated strictly and 'strictfp' is not required"
+    })
+}
+
+priv fn method_text(symbols: Symbols, method: MethodSymbol) -> str {
+    let captures: Map<u32, u64> = Map.new()
+    display_method(symbols, method, method.params, mut captures)
+}
+
+priv fn display_method(symbols: Symbols, method: MethodSymbol, arguments: [Type], mut captures: Map<u32, u64>) -> str {
+    let signature = ""
+    let params = method.type_params
+    if params.start != params.end { signature.push("<${type_parameter_list(symbols, params)}>") }
+    signature.push("${symbols.names.text(method.name)}(")
+    for i in 0..arguments.len() {
+        if i != 0 { signature.push(",") }
+        let ty = arguments[i]
+        if method.flags & VARARGS != 0 && i + 1 == arguments.len() && ty.rank != 0 {
+            signature.push(display_type(symbols, component_type(ty), mut captures))
+            signature.push("...")
+        } else { signature.push(display_type(symbols, ty, mut captures)) }
+    }
+    signature.push(")")
+    signature
+}
+
+// JLS 8.1.5. Visit each declaration once but check every incoming
+// edge. The resulting parameterizations also specialize inherited
+// methods without a fresh hierarchy walk for each method owner.
+priv fn check_class_bounds(mut symbols: Symbols, mut log: Diagnostics, pos: Position, move pending: Vec<Type>) -> Map<Name, Type> {
+    let seen: Map<Name, Type> = Map.new()
+    while (try pending.pop()).ok() is .Some(ty) {
+        let .Class(name) = ty.base else { continue }
+        if seen.lookup(name) is .Some(previous) {
+            if previous == ty || same_parameter(symbols.types, previous, Parameters {}, ty, Parameters {}) { continue }
+            let old = type_arguments(symbols.types, previous) ?? []
+            let current = type_arguments(symbols.types, ty) ?? []
+            let first = if old.is_empty() { "" } else { type_list(symbols, old) }
+            let second = if current.is_empty() { "" } else { type_list(symbols, current) }
+            let text = class_text(symbols, name)
+            log.error(pos, "cant.inherit.diff.arg", "$text cannot be inherited with different arguments",
+                "$text, $first, $second")
+            continue
+        }
+        seen.insert(name, ty)
+        push_supertypes(mut symbols, mut pending, name, ty)
+    }
+    move seen
+}
+
+// A record component can contribute annotations to its field,
+// accessor and constructor parameter. Check it only once.
+priv fn field_targets(decl: ClassDecl, i: u64) -> u16 {
+    let targets = ON_FIELD | ON_TYPE_USE
+    if i < (decl.components ?? 0) { targets |= ON_COMPONENT | ON_PARAMETER | ON_METHOD }
+    targets
+}
+
+priv fn method_targets(names: Names, method: MethodDecl) -> u16 {
+    if names.text(method.name) == "<init>" { ON_CONSTRUCTOR | ON_TYPE_USE }
+    else if method.result == VOID { ON_METHOD } else { ON_METHOD | ON_TYPE_USE }
+}
+
+priv fn place_bounds(symbols: Symbols, mut store: Annotations, params: Parameters) {
+    for index in params.start..params.end {
+        let variable = symbols.types.variables[index.to_u64()]
+        for i in 0..variable.bound_sites.len() {
+            let pos = Position { file: variable.pos.file, offset: variable.bound_sites[i].name }
+            place_locations(symbols, mut store, pos, variable.bounds[i])
+        }
+    }
+}
+
+priv fn place_declaration_annotations(mut log: Diagnostics, symbols: Symbols, mut store: Annotations, decl: ClassDecl) {
+    let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
+    if !store.locations.is_empty() {
+        place_bounds(symbols, mut store, decl.type_params)
+        if decl.bases.len() == class.bases.len() {
+            for i in 0..decl.bases.len() { place_locations(symbols, mut store, decl.bases[i].pos, class.bases[i]) }
+        }
+    }
+    for def in decl.definitions {
+        match def {
+            .Field(i) => {
+                let field = decl.fields[i]
+                if i != 0 && decl.fields[i - 1].start == field.start { continue }
+                let targets = field_targets(decl, i)
+                if i < class.fields.len() {
+                    place_variable(mut log, symbols, mut store, field.variable, class.fields[i].ty, targets, true)
+                }
+            }
+            .Method(i) => {
+                let method = decl.methods[i]
+                if method.role is .Implicit | .Accessor || i >= class.methods.len() { continue }
+                let signature = class.methods[i]
+                let ctor = symbols.names.text(method.name) == "<init>"
+                let targets = method_targets(symbols.names, method)
+                let result = if ctor { Type { base: .Class(decl.binary) } } else { signature.result }
+                if !store.locations.is_empty() {
+                    place_bounds(symbols, mut store, method.type_params)
+                    place_locations(symbols, mut store, method.pos, result)
+                    for thrown in method.exceptions { place_locations(symbols, mut store, thrown.pos, thrown.ty) }
+                }
+                let at = Position { file: method.pos.file, offset: method.result_offset }
+                place_modifiers(mut log, symbols, mut store, method.annotations, targets, at, method.result, result)
+                if method.receiver is .Some(receiver) {
+                    let scope = if ctor { enclosing_type(symbols.nests, decl.binary) ?? decl.binary } else { decl.binary }
+                    let ty = Type { base: .Class(scope) }
+                    place_locations(symbols, mut store, receiver.pos, ty)
+                    place_modifiers(mut log, symbols, mut store, receiver.annotations, ON_TYPE_USE, receiver.type_pos, receiver.ty, ty)
+                }
+                if method.role == .Compact { continue }
+                for j in 0..method.params.len() {
+                    place_variable(mut log, symbols, mut store, method.params[j], signature.params[j], ON_PARAMETER | ON_TYPE_USE, true)
+                }
+            }
+            .Member(_) | .Initializer(_, _) => {}
+        }
+    }
+    // Annotate.afterTypes organizes modifiers before Attr validates nested types.
+    finish_validation(mut log, mut store)
+    // TypeEnter copies component annotations only to generated accessors.
+    // They never have a varargs parameter, even for a varargs component.
+    if decl.components.is_some() {
+        for method in decl.methods {
+            if method.role != .Accessor || method.annotations == 0 { continue }
+            for id in store.lists[method.annotations.to_u64() - 1] {
+                let ann = store.entries[id.to_u64()]
+                if symbols.names.text(ann.name) == "java/lang/SafeVarargs" {
+                    let text = "${symbols.names.text(method.name)}()"
+                    log.error(ann.pos, "varargs.invalid.trustme.anno", "invalid SafeVarargs annotation on accessor $text",
+                        "java.lang.SafeVarargs, (compiler.misc.varargs.trustme.on.non.varargs.accessor: $text)")
+                }
+            }
+        }
+    }
+}
+
+priv fn place_variable(mut log: Diagnostics, symbols: Symbols, mut store: Annotations, variable: Parameter, ty: Type, targets: u16, signature: bool = false) {
+    if variable.inferred || (variable.annotations == 0 && store.locations.is_empty()) { return }
+    let at = Position { file: variable.pos.file, offset: variable.type_offset }
+    place_locations(symbols, mut store, variable.pos, ty)
+    place_locations(symbols, mut store, at, ty)
+    place_modifiers(mut log, symbols, mut store, variable.annotations, targets, at, variable.ty, ty)
+    if !signature { finish_validation(mut log, mut store) }
+}
+
+priv fn check_targets(mut log: Diagnostics, symbols: Symbols, store: Annotations, list: u32, allowed: u16, receiver: bool = false) {
+    if list == 0 { return }
+    for id in store.lists[list.to_u64() - 1] {
+        let ann = store.entries[id.to_u64()]
+        if ann.name_offset.is_some() || !symbols.classes.contains(ann.name) { continue }
+        let applicable = ann.targets & allowed
+        if applicable == 0 && allowed & ON_DECLARATION == 0 || receiver && applicable == ON_PARAMETER {
+            let text = class_text(symbols, ann.name)
+            log.error(ann.pos, "annotation.type.not.applicable.to.type", "annotation @$text is not applicable in this type context", move text)
+        } else if applicable == 0 {
+            log.error(ann.pos, "annotation.type.not.applicable", "annotation is not applicable to this kind of declaration")
+        }
+    }
+}
+
+priv fn check_has_main(mut log: Diagnostics, names: Names, class: ClassSymbol, pos: Position) {
+    for method in class.methods {
+        if method.flags & PRIVATE != 0 || names.text(method.name) != "main" || method.result != VOID { continue }
+        if method.params.is_empty() { return }
+        if method.params.len() == 1 && method.params[0].form == 0 && names.text(method.descriptor) == "([Ljava/lang/String;)V" { return }
+    }
+    log.error(pos, "implicit.class.does.not.have.main.method", "compact source file does not have a main method")
+}
+
+priv fn check_body(mut log: Diagnostics, decl: ClassDecl, method: MethodDecl, flags: u16) {
+    if method.role is .ObjectMethod | .EnumValues | .EnumLookup { return }
+    if method.body is .Some(body) {
+        if flags & ABSTRACT != 0 {
+            if decl.flags & INTERFACE == 0 {
+                log.error(method.pos, "abstract.meth.cant.have.body", "abstract methods cannot have a body")
+            } else if decl.flags & ANNOTATION != 0 || method.flags & (PRIVATE | STATIC | DEFAULT) == 0 {
+                log.error(opening(body), "intf.meth.cant.have.body", "interface abstract methods cannot have body")
+            }
+        } else if flags & NATIVE != 0 {
+            log.error(method.pos, "native.meth.cant.have.body", "native methods cannot have a body")
+        }
+    } else if method.default_value.is_some() && decl.flags & ANNOTATION == 0 {
+        log.error(method.pos, "default.allowed.in.intf.annotation.member", "default value only allowed in an annotation interface element")
+    } else if flags & (NATIVE | ABSTRACT) == 0 {
+        log.error(method.pos, "missing.meth.body.or.decl.abstract", "missing method body, or declare abstract")
+    }
+}
+
+// Attr.checkAssignable. The original expression identifies this
+// even after attribution has lowered it to local slot zero.
+priv fn variable_target(mut log: Diagnostics, original: Expr, dest: Expr) -> bool {
+    if original.kind is .This | .QualifiedThis(_) {
+        log.error(original.pos, "cant.assign.val.to.this", "cannot assign to this")
+    } else if dest.kind is .Length(_) {
+        log.error(dest.pos, "cant.assign.val.to.var", "cannot assign a value to final variable length", "final, length")
+    } else if dest.kind is .Local(_) | .Field(_, _) | .Index(_, _) | .CapturedTarget(_) {
+        return true
+    } else {
+        log.error(expression_position(original), "unexpected.type", "expected a variable, found a value", "kindname.variable, kindname.value")
+    }
+    false
+}
+
+// Attr.isAssignableAsBlankFinal. Flow decides whether the variable
+// is definitely unassigned only after the write is legal here.
+priv fn check_final_store(mut log: Diagnostics, names: Names, env: Env, field: FieldSymbol, pos: Position, through_this: bool) {
+    let shared = field.flags & STATIC != 0
+    if through_this && field.owner == env.owner && shared == env.is_static && !field.initialized &&
+        (env.constructor || env.initializing.is_some()) && env.compact.is_none() && !env.lambda { return }
+    let access = if shared { "static final" } else { "final" }
+    let name = names.text(field.name)
+    log.error(pos, "cant.assign.val.to.var", "cannot assign a value to $access variable $name", "$access, $name")
+}
+
+priv fn check_local_store(mut log: Diagnostics, pos: Position, name: view str, kind: Finality) {
+    match kind {
+        .Resource => log.error(pos, "try.resource.may.not.be.assigned", "resource $name may not be assigned", name.to_owned())
+        .Initialized => log.error(pos, "cant.assign.val.to.var", "cannot assign a value to final variable $name", "final, $name")
+        _ => {}
+    }
+}
+
+priv fn early_reference(mut log: Diagnostics, pos: Position, name: str) {
+    log.error(pos, "cant.ref.before.ctor.called", "cannot reference $name before supertype constructor has been called", name.clone())
+}
+
+// Check.checkClassType and checkConstructorRefType. A type variable
+// keeps the name of its erased class in Type.base, but has no constructors
+// of its own. Only the immediate type arguments must be exact.
+priv fn check_class_type(mut log: Diagnostics, symbols: Symbols, pos: Position, ty: Type, exact: bool, arrays: bool = false) -> bool {
+    if ty == ERROR { return false }
+    if arrays && ty.rank != 0 { return true }
+    let variable = type_variable(symbols.types, ty).is_some()
+    if variable || ty.rank != 0 || !(ty.base is .Class(_)) {
+        let text = type_text(symbols, ty)
+        let found = if variable && ty.rank == 0 { "(compiler.misc.type.parameter: $text)" } else { text }
+        let required = if arrays { "class.array" } else { "class" }
+        log.error(pos, "type.found.req", "class type required", "$found, (compiler.misc.type.req.$required)")
+        return false
+    }
+    if exact && type_arguments(symbols.types, ty) is .Some(args) {
+        for arg in args {
+            if arg.form != 0 && generic(symbols.types, arg) is .Wildcard(_, _) {
+                log.error(pos, "type.found.req", "exact type argument required", "${type_text(symbols, arg)}, (compiler.misc.type.req.exact)")
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn extensible(mut log: Diagnostics, symbols: Symbols, pos: Position, owner: Name) -> bool {
+    let .Some(class) = symbols.classes.get_view(owner) else { return true }
+    if class.flags & FINAL == 0 { return true }
+    let text = class_text(symbols, owner)
+    log.error(pos, "cant.inherit.from.final", "cannot inherit from final $text", move text)
+    false
+}
+
+priv fn instantiable(mut log: Diagnostics, symbols: Symbols, pos: Position, owner: Name, anonymous: bool, constant: bool = false) -> bool {
+    let .Some(class) = symbols.classes.get_view(owner) else { return true }
+    if !constant && class.flags & ENUM != 0 {
+        log.error(pos, "enum.cant.be.instantiated", "enum types cannot be instantiated")
+        return false
+    }
+    if !anonymous && class.flags & (ABSTRACT | INTERFACE) != 0 {
+        let text = class_text(symbols, owner)
+        log.error(pos, "abstract.cant.be.instantiated", "$text is abstract and cannot be instantiated", text)
+        return false
+    }
+    true
+}
+
+priv fn check_field_access(mut log: Diagnostics, names: Names, env: Env, field: FieldSymbol, pos: Position, write: bool, qualified_this: bool = false) {
+    let is_static = field.flags & STATIC != 0
+    let name = names.text(field.name)
+    if !is_static && env.is_static {
+        log.error(pos, "non-static.cant.be.ref", "non-static variable $name cannot be referenced from a static context", "kindname.variable, $name")
+    } else if !is_static && env.early {
+        if !write || env.lambda || field.owner != env.owner { early_reference(mut log, pos, name) }
+        else if field.flags & FINAL != 0 && (qualified_this || field.initialized) {
+            log.error(pos, "cant.assign.val.to.var", "cannot assign a value to final variable $name", "final, $name")
+        } else if field.initialized {
+            log.error(pos, "cant.assign.initialized.before.ctor.called", "cannot assign initialized field $name before supertype constructor has been called", name.to_owned())
+        }
+    }
+}
+
+@derive(Copy)
+priv enum InitError { Outside, Nested, Duplicate, EarlyReturn }
+
+// Check.SuperThisChecker. Attribution resolves the calls and records
+// their lexical context. Each class owns its checks, including lambdas.
+priv fn check_init_calls(mut log: Diagnostics, mut trees: Trees, start: u64) {
+    for i in start..trees.init_checks.len() {
+        let (pos, kind) = trees.init_checks[i]
+        match kind {
+            .Outside => log.error(pos, "call.must.only.appear.in.ctor", "constructor invocation is only allowed in a constructor")
+            .Nested => log.error(pos, "ctor.calls.not.allowed.here", "constructor invocation must be a top-level statement")
+            .Duplicate => log.error(pos, "redundant.superclass.init", "redundant constructor invocation")
+            .EarlyReturn => log.error(pos, "return.before.superclass.initialized", "cannot return before superclass is initialized")
+        }
+    }
+    trees.init_checks.truncate(start)
+}
+
+// Each constructor can delegate to at most one other constructor. Walk
+// each edge once and report the first call to the repeated target.
+priv fn check_constructors(mut log: Diagnostics, symbols: Symbols, trees: Trees, decl: ClassDecl) {
+    let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
+    let edges: Map<Name, Name> = Map.new()
+    let first_call: Map<Name, Position> = Map.new()
+    for i in 0..decl.methods.len() {
+        let method = decl.methods[i]
+        if symbols.names.text(method.name) != "<init>" { continue }
+        let .Some(body) = method.body else { continue }
+        for j in body.start.to_u64()..body.limit.to_u64() {
+            let stmt = trees.statements[j]
+            let .Exec(id) = stmt.kind else { continue }
+            let expr = expression(trees, id)
+            if expr.ty == VOID && expr.kind is .Construct(ctor, _) && ctor.owner == decl.binary {
+                edges.insert(class.methods[i].descriptor, ctor.descriptor)
+                if !first_call.contains(ctor.descriptor) { first_call.insert(ctor.descriptor, stmt.pos) }
+            }
+        }
+    }
+    let visited: Map<Name, Name> = Map.new()
+    for root in edges.keys_view() {
+        let current = root
+        while edges.lookup(current) is .Some(next) {
+            if visited.lookup(current) is .Some(start) {
+                if start == root && first_call.lookup(current) is .Some(first) {
+                    log.error(first, "recursive.ctor.invocation", "recursive constructor invocation")
+                }
+                break
+            }
+            visited.insert(current, root)
+            current = next
+        }
+    }
+}
+
+@derive(Copy)
+priv enum HeaderState { Unseen, Active, Done, Cycle, Erroneous }
+
+// The last completed declaration closes a cycle. Check its dependencies
+// first, then publish errors in completion order. As in Check.handleCyclic,
+// invalidate every active header so it cannot cause further lookup errors.
+priv fn check_cycles(mut log: Diagnostics, symbols: Symbols, classes: [ClassDecl], order: [u64], edges: [Vec<u64>],
+    mut failures: Map<u64, Vec<Diagnostic>>) -> Vec<HeaderState> {
+    let states = Vec.filled<HeaderState>(classes.len(), .Unseen)
+    let pending: Vec<(u64, bool)> = []
+    for n in 0..order.len() {
+        pending.push((order[order.len() - 1 - n], false))
+        while (try pending.pop()).ok() is .Some((i, leave)) {
+            if leave {
+                states[i] = .Done
+                continue
+            }
+            if states[i] is .Active {
+                for (index, leaving) in pending {
+                    if leaving { states[index] = .Erroneous }
+                }
+                states[i] = .Cycle
+                pending.clear()
+                break
+            }
+            if !(states[i] is .Unseen) { continue }
+            states[i] = .Active
+            pending.push((i, true))
+            for target in edges[i] { pending.push((target, false)) }
+        }
+    }
+    for i in order {
+        if !(states[i] is .Done) && failures.remove(i) is .Some(messages) {
+            for message in move messages { log.report(move message) }
+        }
+        if !(states[i] is .Cycle) { continue }
+        let text = class_text(symbols, classes[i].binary)
+        log.error(classes[i].pos, "cyclic.inheritance", "cyclic inheritance involving $text", move text)
+    }
+    move states
+}
+
+// Even a constant that needs no pool entry is subject to javac's
+// UTF-16 length limit. The writer checks the encoded byte length separately.
+priv fn check_string_limit(mut log: Diagnostics, names: Names, pos: Position, value: Constant) {
+    let length = match value {
+        .String(name) => {
+            let text = names.text(name)
+            if text.len() < 65535 { return }
+            let n = 0u64
+            for c in text.chars() { n += if c > 0xffff { 2 } else { 1 } }
+            n
+        }
+        .StringUnits(i) => names.isolated.keys_view()[i.to_u64()].len()
+        _ => return
+    }
+    if length >= 65535 { log.error(pos, "limit.string", "constant string too long") }
+}
+
+priv fn class_kind(symbols: Symbols, name: Name) -> str {
+    let .Some(c) = symbols.classes.get_view(name) else { return "class" }
+    if c.flags & ENUM != 0 { "enum" }
+    else if c.flags & ANNOTATION != 0 { "annotation" }
+    else if c.flags & INTERFACE != 0 { "interface" }
+    else if c.components.is_some() { "record" }
+    else { "class" }
+}
+
+priv fn duplicate_class_name(mut log: Diagnostics, symbols: Symbols, pos: Position, binary: Name) {
+    let owner = class_container(symbols, binary)
+    let tag = if symbols.nests.inner.lookup(binary) is .Some(inner) { class_kind(symbols, inner.owner) } else { "package" }
+    let name = class_text(symbols, binary)
+    let kind = class_kind(symbols, binary)
+    log.error(pos, "already.defined", "$kind $name is already defined in $tag $owner", "kindname.$kind, $name, kindname.$tag, $owner")
+}
+
+// Check.checkUniqueClassName excludes an implicit enclosing class.
+priv fn check_enclosing_name(mut log: Diagnostics, symbols: Symbols, classes: [ClassDecl], decl: ClassDecl) {
+    if symbols.names.text(decl.simple).is_empty() { return }
+    let outer = decl.outer
+    while outer is .Some(owner) {
+        let .Some(symbol) = symbols.classes.get_view(owner) else { return }
+        let .Some(index) = symbol.source_decl else { return }
+        let parent = classes[index]
+        if parent.simple == decl.simple && !symbols.implicit.contains(owner) {
+            duplicate_class_name(mut log, symbols, decl.pos, owner)
+            return
+        }
+        outer = parent.outer
+    }
+}
+
+priv fn duplicate_parameter(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl, method: Name, pos: Position, name: Name, kind: str) {
+    let param = symbols.names.text(name)
+    let ctor = symbols.names.text(method) == "<init>"
+    let what = if ctor { "constructor" } else { "method" }
+    let owner = if ctor { class_text(symbols, decl.binary) } else { symbols.names.text(method).to_owned() }
+    log.error(pos, "already.defined", "$param is already defined in $what $owner", "kindname.$kind, $param, kindname.$what, $owner")
+}
+
+priv fn method_clash(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl, pos: Position, first: MethodSymbol, second: MethodSymbol) {
+    let ctor = symbols.names.text(first.name) == "<init>"
+    let owner = class_text(symbols, decl.binary)
+    let a = method_text(symbols, first).replace("<init>", owner)
+    let b = method_text(symbols, second).replace("<init>", owner)
+    if (first.flags ^ second.flags) & VARARGS != 0 {
+        log.error(pos, "array.and.varargs", "cannot declare both $b and $a in $owner", "$b, $a, $owner")
+    } else if !same_signature(symbols.types, first, second) {
+        log.error(pos, "name.clash.same.erasure", "$b and $a have the same erasure", "$b, $a")
+    } else {
+        duplicate_member(mut log, symbols, decl, pos, if ctor { "constructor" } else { "method" }, a)
+    }
+}
+
+priv fn check_parameter_names(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl, params: Parameters, method: Option<Name> = .None) {
+    if params.end - params.start < 2 { return }
+    let seen: Set<Name> = Set.new()
+    for i in params.start..params.end {
+        let var = symbols.types.variables[i.to_u64()]
+        if seen.insert(var.name) { continue }
+        if method is .Some(name) {
+            duplicate_parameter(mut log, symbols, decl, name, var.pos, var.name, "type.variable")
+        } else {
+            let owner = class_text(symbols, decl.binary)
+            let what = if decl.flags & INTERFACE == 0 { "class" } else { "interface" }
+            let text = symbols.names.text(var.name)
+            log.error(var.pos, "already.defined", "type variable $text is already defined in $what $owner",
+                "kindname.type.variable, $text, kindname.$what, $owner")
+        }
+    }
+}

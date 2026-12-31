@@ -1,0 +1,177 @@
+namespace jolt_cli
+
+@derive(cli.Command)
+pub struct CompileArgs {
+    /// Directory for generated classes (default .)
+    @cli.Command(short: "d")
+    pub output: Option<str>
+    /// Directories and JARs separated by the platform path separator (default .)
+    pub classpath: Option<str>
+    /// Modular archives, exploded modules or directories of modules
+    @cli.Command(short: "p")
+    pub module_path: Option<str>
+    /// JDK 25 installation (default JAVA_HOME)
+    pub java_home: Option<str>
+    /// Print javac diagnostic keys and counts
+    pub draw_diagnostics: bool
+    /// UTF-8 file of additional source paths, one per line, relative to the working directory
+    pub source_list: Option<str>
+    /// Java source files to compile together
+    @cli.Command(positional: true)
+    pub files: Vec<str>
+}
+
+priv fn append_snippet(mut out: str, text: str) {
+    for c in text.chars() {
+        if c == '\t' { out.push("    ") }
+        else if c < 32 || (c >= 127 && c <= 159) { out.push("�") }
+        else { std.text.push_scalar(mut out, c) }
+    }
+}
+
+// Show at most 48 characters on either side, even on generated lines.
+// javac columns are UTF-16 positions. The caret uses terminal cells.
+priv fn snippet(at: jolt_compiler.Location) -> str {
+    let start = at.byte_column
+    let end = start
+    for _ in 0..48 {
+        if start == 0 { break }
+        start = at.text.floor_char_boundary(start - 1)
+    }
+    for _ in 0..48 {
+        if end == at.text.len() { break }
+        end += std.text.decode_char(at.text, end).len
+    }
+    let line = if start == 0 { "" } else { "…" }
+    append_snippet(mut line, at.text[start..at.byte_column])
+    let spaces = std.text.str_width(line)
+    append_snippet(mut line, at.text[at.byte_column..end])
+    if end < at.text.len() { line.push("…") }
+    let out = "  | $line\n  | "
+    for _ in 0..spaces { out.push(" ") }
+    out.push("^")
+    out
+}
+
+priv fn print_diagnostics(result: jolt_compiler.Compilation, sources: [jolt_compiler.Source]) needs { std.sys.Stdio } {
+    for d in result.diagnostics.messages {
+        let label = match d.severity {
+            .Warning => "warning"
+            .Note => "note"
+            .Error => "error"
+            .Unsupported => "unsupported"
+        }
+        if d.position is .Some(pos) {
+            let index = pos.file.to_u64()
+            let source = sources[index]
+            let at = result.lines[index].location(source.text, pos.offset)
+            std.sys.Stdio.eprintln("${source.path}:${at.line}:${at.column}: $label: ${d.message}\n${snippet(at)}")
+        } else {
+            std.sys.Stdio.eprintln("$label: ${d.message}")
+        }
+    }
+    for d in result.diagnostics.notes { std.sys.Stdio.eprintln("note: ${d.message}") }
+}
+
+priv fn read_input(cwd: str, file: str) -> str needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.read_text(absolute(cwd, file)) catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "$file: ${kind.message()}" }
+        Malformed { .. } => fail Problem { message: "$file: expected UTF-8 input" }
+    }
+}
+
+priv fn compiler_inputs(cwd: str, mut options: CompileArgs) -> classpath.ClassPath
+    needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    if options.source_list is .Some(list) {
+        let text = read_input(cwd, list)?
+        for line in move text.lines() {
+            if !line.is_empty() { options.files.push(move line) }
+        }
+    }
+    if options.files.is_empty() { fail Problem { message: "expected at least one Java source file" } }
+    let home = options.java_home ?? (std.sys.Env.var("JAVA_HOME") ?? "")
+    if home.is_empty() { fail Problem { message: "set JAVA_HOME or pass --java-home pointing to JDK 25" } }
+    let entries = std.path.split_paths(options.classpath ?? ".")
+    let modules = if options.module_path is .Some(value) { std.path.split_paths(value) } else { [] }
+    for entry in mut entries { entry = absolute(cwd, entry) }
+    for entry in mut modules { entry = absolute(cwd, entry) }
+    classpath.ClassPath.open(absolute(cwd, home), entries, modules) catch {
+        classpath.Error { message } => fail Problem { message: "class or module path: $message" }
+    }
+}
+
+priv fn compile_sources(cwd: str, move options: CompileArgs) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Problem, std.sys.IoError } {
+    let path = compiler_inputs(cwd, mut options)?
+    defer classpath.ClassPath.close(move path)
+    let output = absolute(cwd, options.output ?? ".")
+    compile_files(cwd, move options.files, mut path, output, options.draw_diagnostics)?
+}
+
+priv fn compile_files(cwd: str, move files: Vec<str>, mut path: classpath.ClassPath, output: str, draw: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let sources: Vec<jolt_compiler.Source> = []
+    for file in move files {
+        let text = read_input(cwd, file)?
+        sources.push(jolt_compiler.Source { path: move file, text: move text })
+    }
+    let result = jolt_compiler.compile(sources, mut path) catch {
+        classpath.Error { message } => fail Problem { message: move message }
+    }
+    let created: Set<str> = Set.new()
+    for file in result.files {
+        if !classpath.valid_name(file.name) { fail Problem { message: "invalid binary name: ${file.name}" } }
+        let dest = join(output, "${file.name}.class")
+        if parent(dest) is .Some(dir) && created.insert_str_view(dir) { std.sys.Fs.make_dir_all(dir)? }
+        // Publish complete classes without syncing each build artifact to disk.
+        std.sys.Fs.write_atomic(dest, file.bytes)?
+    }
+    if draw {
+        let report = result.diagnostics.draw(sources, result.lines)
+        if !report.is_empty() { std.sys.Stdio.write_err_bytes(report)? }
+    } else {
+        print_diagnostics(result, sources)
+    }
+    if result.diagnostics.errors == 0 { 0 } else { 1 }
+}
+
+// Companion to tools/compiler/Warm.java. Each sample reads the sources
+// and writes a fresh directory. Only the binary class path survives.
+priv fn warm_builds(args: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if args.len() < 5 { fail Problem { message: "expected rounds, output, classpath, module path and sources" } }
+    let rounds = std.num.parse_u64(args[0]) ?? 0
+    if rounds == 0 { fail Problem { message: "expected a positive sample count" } }
+    let cwd = std.sys.Fs.resolve(".")?
+    let options = CompileArgs {
+        output: .None
+        classpath: .Some(args[2].clone())
+        module_path: if args[3].is_empty() { .None } else { .Some(args[3].clone()) }
+        java_home: .None
+        draw_diagnostics: true
+        source_list: .None
+        files: []
+    }
+    if args.len() == 6 && args[4] == "--source-list" { options.source_list = .Some(args[5].clone()) }
+    else { for file in args[4..args.len()] { options.files.push(file.clone()) } }
+    let path = compiler_inputs(cwd, mut options)?
+    defer classpath.ClassPath.close(move path)
+    for i in 0..rounds {
+        let output = join(args[1], "$i")
+        std.sys.Fs.make_dir_all(output)?
+        let files = options.files.clone()
+        let start = std.perf.now_ns()
+        let status = compile_files(cwd, move files, mut path, output, true)?
+        let elapsed = std.perf.now_ns() - start
+        if status != 0 { return status }
+        std.sys.Stdio.write_out("$elapsed\n")?
+    }
+    0
+}
+
+pub fn benchmark_compiler(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    warm_builds(args) catch {
+        Problem { message } => { std.sys.Stdio.eprintln(message); 2 }
+        error => fail error
+    }
+}

@@ -1,0 +1,228 @@
+// /*
+//  * Copyright (c) 2010, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/LambdaToMethod.java
+
+namespace jolt_compiler
+
+// A serialized lambda names its implementation across recompilations.
+// Include the generic signature, target method owner, assignment and
+// captured variables in the same order as LambdaToMethod.
+priv fn serialized_name(mut symbols: Symbols, site: LambdaSite, sam: MethodId, free: Map<FreeVariable, FreeSlot>,
+    types: [Type], trees: Trees, args: Arguments, instance: bool) -> Name {
+    let text = ""
+    if site.method is .Some(i) {
+        let method = symbols.classes.values_view()[site.class].methods[i]
+        let sig = method_signature(symbols, method, method.thrown)
+        if sig.is_empty() { text.push(symbols.names.text(method.descriptor)) } else { text.push(sig) }
+        text.push(":")
+    }
+    text.push(symbols.names.text(sam.site).to_owned().replace("/", "."))
+    text.push(" ")
+    if site.pending_var is .Some(name) { text.push("${symbols.names.text(name)}=") }
+    let captures = arguments(trees, args)
+    for i in 0..free.len() {
+        type_signature(mut text, symbols.names, symbols.types, symbols.nests, types[i])
+        text.push(" ")
+        let capture = expression(trees, captures[i + if instance { 1 } else { 0 }])
+        if capture.kind is .CaptureField(id) { capture = expression(trees, id) }
+        match free.keys_view()[i] {
+            .Receiver(_) => text.push("rec\u{24}")
+            .Local(name, _) => {
+                if capture.kind is .Field(_, member) { text.push(symbols.names.text(member.name)) }
+                else { text.push(symbols.names.text(name)) }
+            }
+            .Enclosing(_) => text.push("this\u{24}0")
+        }
+        text.push(",")
+    }
+    let prefix = std.text.Builder.new()
+    prefix.push_str(symbols.names.text(site.name))
+    prefix.push_byte(36)
+    prefix.push_hex(java_hash(text).to_u64(), 1, .Lower)
+    symbols.names.intern(std.text.Builder.finish(move prefix))
+}
+
+@derive(Copy)
+priv struct SerializedSite {
+    priv index: u32
+    priv target: Name
+    priv args: Arguments
+}
+
+priv fn register_closure(mut symbols: Symbols, mut trees: Trees, owner: Name, target: Type, args: Arguments, move closure: Closure) -> u32 {
+    let index = trees.closures.len().to_u32()
+    if closure.serializable && target.base is .Class(binary) && symbols.classes.index_of_opt(owner) is .Some(i) {
+        let classes = symbols.classes.values_view_mut()
+        classes[i].serialized.push(SerializedSite { index, target: binary, args })
+    }
+    trees.closures.push(move closure)
+    index
+}
+
+// Each capturing class has one synthetic method. Its string switch
+// groups overloads by implementation name, then checks all remaining
+// linkage fields before rebuilding the original invokedynamic call.
+@derive(Copy)
+priv struct Deserializer {
+    priv pos: Position
+    priv parameter: ExprId
+    priv serialized: Name
+    priv object: Name
+    priv string: Type
+}
+
+priv fn single_argument(mut trees: Trees, value: ExprId) -> Arguments {
+    let start = trees.arguments.len().to_u32()
+    trees.arguments.push(value)
+    Arguments { start, end: start + 1 }
+}
+
+priv fn Deserializer.getter(d: Deserializer, mut names: Names, mut trees: Trees, label: str, ty: Type, index: Option<u32> = .None) -> ExprId {
+    let args = Arguments { start: 0, end: 0 }
+    let descriptor = if index is .Some(i) {
+        let literal = add_expr(mut trees, Expr { pos: d.pos, ty: INT, kind: .Literal(.Integer(i)) })
+        args = single_argument(mut trees, literal)
+        method_descriptor(mut names, [INT], ty)
+    } else { method_descriptor(mut names, [], ty) }
+    let method = Member { owner: d.serialized, name: names.intern(label), descriptor, flags: PUBLIC }
+    add_expr(mut trees, Expr { pos: d.pos, ty, kind: .Invoke(.Some(d.parameter), method, args) })
+}
+
+priv fn Deserializer.guard(d: Deserializer, mut names: Names, mut trees: Trees, site: SerializedSite) -> ExprId {
+    let pos = d.pos
+    let closure = trees.closures[site.index.to_u64()]
+    let impl = closure.implementation
+    let checks = [
+        ("getFunctionalInterfaceClass", site.target)
+        ("getFunctionalInterfaceMethodName", closure.name)
+        ("getFunctionalInterfaceMethodSignature", closure.sam)
+        ("getImplClass", impl.owner)
+        ("getImplMethodSignature", impl.descriptor)
+    ]
+    let tag = d.getter(mut names, mut trees, "getImplMethodKind", INT)
+    let expected = add_expr(mut trees, Expr { pos, ty: INT, kind: .Literal(.Integer(impl.kind.to_u32())) })
+    let condition = add_expr(mut trees, Expr { pos, ty: BOOLEAN, kind: .Binary(.EqEq, tag, expected) })
+    let equals = Member { owner: d.object, name: names.intern("equals"), descriptor: names.intern("(Ljava/lang/Object;)Z"), flags: PUBLIC }
+    for (label, value) in checks {
+        let receiver = d.getter(mut names, mut trees, label, d.string)
+        let literal = add_expr(mut trees, Expr { pos, ty: d.string, kind: .Literal(.String(value)) })
+        let args = single_argument(mut trees, literal)
+        let check = add_expr(mut trees, Expr { pos, ty: BOOLEAN, kind: .Invoke(.Some(receiver), equals, args) })
+        condition = add_expr(mut trees, Expr { pos, ty: BOOLEAN, kind: .Binary(.AndAnd, condition, check) })
+    }
+    condition
+}
+
+priv fn Deserializer.restore(d: Deserializer, mut names: Names, mut trees: Trees, site: SerializedSite) -> Statement {
+    let pos = d.pos
+    let condition = d.guard(mut names, mut trees, site)
+    let values: Vec<ExprId> = []
+    for i in site.args.start..site.args.end {
+        let captured = trees.arguments[i.to_u64()]
+        let original = expression(trees, captured)
+        if original.kind is .Literal(_) {
+            values.push(captured)
+            continue
+        }
+        let ty = original.ty
+        let object = Type { base: .Class(d.object) }
+        let value = d.getter(mut names, mut trees, "getCapturedArg", object, .Some(i - site.args.start))
+        let boxed = if reference(ty) { Type { base: ty.base, rank: ty.rank } } else { wrapper(mut names, ty) }
+        if boxed != object {
+            let name = if boxed.rank == 0 && boxed.base is .Class(owner) { owner } else { field_descriptor(mut names, boxed) }
+            value = add_expr(mut trees, Expr { pos, ty: boxed, kind: .CheckCast(value, name) })
+        }
+        if !reference(ty) { let _ = unbox(mut trees, mut names, value) }
+        values.push(value)
+    }
+    let args = add_arguments(mut trees, move values)
+    let call = add_expr(mut trees, Expr { pos, ty: Type { base: .Class(site.target) }, kind: .Closure(site.index, args) })
+    let yes = finish_block(mut trees, [Statement { pos, kind: .Return(.Some(call)) }], pos, pos)
+    let no = finish_block(mut trees, [], pos, pos)
+    Statement { pos, kind: .If(condition, yes, no) }
+}
+
+priv fn Deserializer.reject(d: Deserializer, mut names: Names, mut trees: Trees) -> Statement {
+    let pos = d.pos
+    let name = names.intern("Invalid lambda deserialization")
+    let text = add_expr(mut trees, Expr { pos, ty: d.string, kind: .Literal(.String(name)) })
+    let args = single_argument(mut trees, text)
+    let owner = names.intern("java/lang/IllegalArgumentException")
+    let ctor = Member { owner, name: names.intern("<init>"), descriptor: names.intern("(Ljava/lang/String;)V"), flags: PUBLIC }
+    let value = add_expr(mut trees, Expr { pos, ty: Type { base: .Class(owner) }, kind: .Construct(ctor, args) })
+    Statement { pos, kind: .Throw(value) }
+}
+
+priv fn make_deserializer(mut names: Names, mut trees: Trees, mut decl: ClassDecl, sites: [SerializedSite]) -> MethodSymbol {
+    let pos = decl.pos
+    let serialized = names.intern("java/lang/invoke/SerializedLambda")
+    let input = Type { base: .Class(serialized) }
+    let object = names.intern("java/lang/Object")
+    let result = Type { base: .Class(object) }
+    let string = Type { base: .Class(names.intern("java/lang/String")) }
+    let parameter = add_expr(mut trees, Expr { pos, ty: input, kind: .Local(0) })
+    let d = Deserializer { pos, parameter, serialized, object, string }
+    let groups: Map<Name, Vec<Statement>> = Map.new()
+    for site in sites {
+        let key = trees.closures[site.index.to_u64()].implementation.name
+        let check = d.restore(mut names, mut trees, site)
+        if groups.index_of_opt(key) is .Some(i) {
+            let bucket = groups.values_view_mut()
+            bucket[i].push(check)
+        } else { groups.insert(key, [check]) }
+    }
+    // Java HashMap iteration is by final bucket, preserving source
+    // order within a bucket at each doubling of the table.
+    let capacity = 16u64
+    while groups.len() > capacity * 3 / 4 { capacity *= 2 }
+    let order: Vec<(u64, u64)> = []
+    for i in 0..groups.len() {
+        let hash = java_hash(names.text(groups.keys_view()[i]))
+        let bucket = (hash ^ (hash >> 16)).to_u64() & (capacity - 1)
+        order.push((bucket, i))
+    }
+    order.sort_by_key { entry => entry }
+    let selector = d.getter(mut names, mut trees, "getImplMethodName", string)
+    let dispatch = Switch { pos, end: pos, selector, dispatch: .String }
+    for (_, i) in order {
+        let key = groups.keys_view()[i]
+        let label = add_expr(mut trees, Expr { pos, ty: string, kind: .Literal(.String(key)) })
+        let buckets = groups.values_view_mut()
+        let statements = std.mem.take(mut buckets[i])
+        statements.push(Statement { pos, kind: .Break })
+        let body = finish_block(mut trees, move statements, pos, pos)
+        dispatch.cases.push(Case { pos, labels: [label], rule: false, body })
+    }
+    let index = trees.switches.len().to_u32()
+    trees.switches.push(move dispatch)
+    let reject = d.reject(mut names, mut trees)
+    let body = finish_block(mut trees, [Statement { pos, kind: .Switch(index) }, reject], pos, pos)
+    let name = names.intern("\u{24}deserializeLambda\u{24}")
+    let flags = PRIVATE | STATIC | SYNTHETIC
+    let descriptor = method_descriptor(mut names, [input], result)
+    let parameter_key = method_descriptor(mut names, [input], VOID)
+    decl.methods.push(MethodDecl { pos, flags, name, result, body: .Some(body) })
+    MethodSymbol { flags, name, descriptor, parameter_key, result, params: [input] }
+}

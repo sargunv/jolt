@@ -1,0 +1,910 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Flow.java
+
+namespace jolt_compiler
+
+// Flow.AliveAnalyzer distinguishes recovery from normal completion.
+// An unreachable statement may be followed by more code without a
+// second diagnostic, but cannot cause a missing return at method end.
+@derive(Copy, Eq)
+priv enum Liveness { Alive, Dead, Recovery }
+
+priv fn join_liveness(a: Liveness, b: Liveness) -> Liveness {
+    if a == .Alive || b == .Alive { .Alive }
+    else if a == .Recovery || b == .Recovery { .Recovery }
+    else { .Dead }
+}
+
+// Static initializers precede instance initializers, regardless of the
+// source order in which Attr visits the members.
+priv fn check_initializers(mut log: Diagnostics, decl: ClassDecl, stopped: Set<Position>) {
+    let dead = false
+    for shared in [true, false] {
+        for def in decl.definitions {
+            let pos = match def {
+                .Field(index) => {
+                    let field = decl.fields[index].variable
+                    if (field.flags & STATIC != 0) != shared { continue }
+                    field.pos
+                }
+                .Initializer(is_static, body) => {
+                    if is_static != shared { continue }
+                    opening(body)
+                }
+                .Method(_) | .Member(_) => continue
+            }
+            if dead { log.error(pos, "unreachable.stmt", "unreachable statement") }
+            dead = stopped.contains(pos)
+            if dead { log.error(pos, "initializer.must.be.able.to.complete.normally", "initializer must be able to complete normally") }
+        }
+    }
+}
+
+// JLS 16. A read needs definite assignment, a write to a final variable
+// needs definite unassignment. A join can establish neither property.
+@derive(Copy, Eq)
+priv enum Assignment { Unassigned, Assigned, Maybe, Dead, Recovered }
+
+// Both impossible edges and recovery after an unassigned read carry
+// DA and DU. Only the latter can contain a reachable loop assignment.
+priv fn Assignment.assigned(state: Assignment) -> bool {
+    state is .Assigned | .Dead | .Recovered
+}
+
+priv fn Assignment.unassigned(state: Assignment) -> bool {
+    state is .Unassigned | .Dead | .Recovered
+}
+
+@derive(Copy)
+priv enum VariableOrigin { Local, Field, OuterLocal }
+
+@derive(Copy)
+priv struct Tracked {
+    priv origin: VariableOrigin = .Local
+    priv binding: Option<(u16, Option<u64>)> = .None
+    priv pos: Position
+    priv name: Name
+    priv finality: Finality
+    priv last_write: u64 = 0
+}
+
+priv struct NamedExit {
+    priv name: Name
+    priv step: bool
+    priv state: Vec<Assignment>
+}
+
+priv struct Exits {
+    priv named: Vec<NamedExit> = []
+    priv breaks: Vec<Vec<Assignment>> = []
+    priv continues: Vec<Vec<Assignment>> = []
+    priv yields: Vec<Vec<Assignment>> = []
+    priv false_yields: Vec<Vec<Assignment>> = []
+    priv returns: Vec<(Position, Vec<Assignment>)> = []
+}
+
+priv struct FlowFacts {
+    priv anonymous: Map<Name, u64> = Map.new()
+    priv visited: Set<u64> = Set.new()
+    priv reassigned: Set<Position> = Set.new()
+    priv casts: Vec<(Name, Name, Position)> = []
+}
+
+priv struct Flow {
+    priv symbols: view Symbols
+    priv classes: [ClassDecl]
+    priv declarations: Map<Position, u64> = Map.new()
+    priv conditional_yield: bool = false
+    priv writes: u64 = 0
+    priv facts: FlowFacts
+    priv exits: Exits = Exits {}
+    priv trees: view Trees
+    priv names: view Names
+    priv decl: view ClassDecl
+    priv fields: Map<Name, u64> = Map.new()
+    priv locals: Map<u16, u64> = Map.new()
+    priv variables: Vec<Tracked> = []
+    priv state: Vec<Assignment> = []
+    priv loop_base: u64 = 0
+    priv loop_depth: u64 = 0
+    priv loop_writes: Vec<(u64, Position, u64)> = []
+}
+
+priv fn Flow.track(mut f: Flow, v: Parameter, assigned: bool, kind: Finality = .Blank) -> u64 {
+    let index = f.variables.len()
+    f.variables.push(Tracked { pos: v.pos, name: v.name, finality: finality(v, kind) })
+    f.state.push(if assigned { .Assigned } else { .Unassigned })
+    index
+}
+
+// A declaration is in scope in its own initializer. Temporaries such as
+// a catch parameter inside a switch expression can reuse its lexical slot.
+priv fn Flow.bind_local(mut f: Flow, slot: u16, v: Parameter, assigned: bool, kind: Finality = .Blank) {
+    let index = f.track(v, assigned, kind)
+    let previous = f.locals.lookup(slot)
+    f.variables[index].binding = .Some((slot, previous))
+    f.locals.insert(slot, index)
+}
+
+priv fn Flow.leave(mut f: Flow, base: u64) {
+    while f.variables.len() > base {
+        let .Some(v) = (try f.variables.pop()).ok() else { break }
+        let .Some((slot, previous)) = v.binding else { continue }
+        if previous is .Some(index) { f.locals.insert(slot, index) }
+        else { let _ = f.locals.remove(slot) }
+    }
+    f.state.truncate(base)
+}
+
+priv fn Flow.read(mut f: Flow, mut log: Diagnostics, pos: Position, i: u64) {
+    if f.state[i].assigned() { return }
+    let name = f.names.text(f.variables[i].name)
+    log.error(pos, "var.might.not.have.been.initialized", "variable $name might not have been initialized", name.to_owned())
+    // AssignAnalyzer.checkInit adds DA only on the path of this read.
+    f.state[i] = if f.state[i] == .Unassigned { .Recovered } else { .Assigned }
+}
+
+priv fn Flow.write(mut f: Flow, mut log: Diagnostics, pos: Position, i: u64) {
+    let v = f.variables[i]
+    // A final parameter is never assignable, even on a path where
+    // definite assignment and definite unassignment hold vacuously.
+    if v.finality is .Parameter | .MultiCatch {
+        final_assignment(mut log, pos, f.names.text(v.name), v.finality)
+        return
+    }
+    if f.state[i] == .Dead { f.state[i] = .Assigned; return }
+    if i < f.loop_base && f.state[i].unassigned() && (!(v.finality is .Mutable) || !f.trees.captures.is_empty()) {
+        f.loop_writes.push((i, pos, f.loop_depth))
+    }
+    if v.finality is .Mutable {
+        if !f.state[i].unassigned() && (!f.trees.captures.is_empty() || !f.trees.exception_regions.is_empty()) {
+            let _ = f.facts.reassigned.insert(v.pos)
+        }
+    } else if !f.state[i].unassigned() {
+        final_assignment(mut log, pos, f.names.text(v.name), v.finality)
+    }
+    f.writes += 1
+    f.variables[i].last_write = f.writes
+    f.state[i] = .Assigned
+}
+
+priv fn Flow.check_exit(mut f: Flow, mut log: Diagnostics, at: Option<Position>, generated: bool) {
+    for i in 0..f.fields.len() {
+        if f.state[i].assigned() { continue }
+        let v = f.variables[i]
+        let name = f.names.text(v.name)
+        if generated {
+            log.error(v.pos, "var.not.initialized.in.default.constructor", "variable $name not initialized in the default constructor", name.to_owned())
+        } else {
+            let pos = at ?? v.pos
+            log.error(pos, "var.might.not.have.been.initialized", "variable $name might not have been initialized", name.to_owned())
+        }
+        if !generated && at.is_some() { break }
+    }
+}
+
+priv fn joined(a: Assignment, b: Assignment) -> Assignment {
+    if a == .Dead { return b }
+    if b == .Dead { return a }
+    if a == .Recovered { b } else if b == .Recovered || a == b { a } else { .Maybe }
+}
+
+priv fn join_assignments(mut state: Vec<Assignment>, other: [Assignment]) {
+    for i in 0..other.len() { state[i] = joined(state[i], other[i]) }
+}
+
+priv fn Flow.variable(f: Flow, expr: Expr) -> Option<u64> {
+    match expr.kind {
+        .Local(index) => f.locals.lookup(index)
+        .Field(target, member) if member.owner == f.decl.binary => {
+            if target is .Some(id) && !(expression(f.trees, id).kind is .Local(0) | .Type(_)) { return .None }
+            f.fields.lookup(member.name)
+        }
+        _ => .None
+    }
+}
+
+priv fn Flow.bind_patterns(mut f: Flow, id: ExprId) -> u64 {
+    let base = f.variables.len()
+    let .Some(scope) = f.trees.pattern_scopes.index_of_opt(id) else { return base }
+    for i in 0..f.trees.pattern_scopes.values_view()[scope].indices.len() {
+        let index = f.trees.pattern_scopes.values_view()[scope].indices[i]
+        let p = f.trees.patterns[index.to_u64()]
+        if p.unnamed { continue }
+        f.bind_local(p.slot, p.variable, true)
+        if p.preserved { base += 1 }
+    }
+    base
+}
+
+// JLS 16.1. Leave the true edge in the current state and return the
+// false edge. A constant's impossible edge imposes no constraints at
+// joins. Every operand is analysed once, including assignments in it.
+priv fn Flow.condition(mut f: Flow, mut log: Diagnostics, id: ExprId) -> Vec<Assignment> {
+    let e = expression(f.trees, id)
+    match e.kind {
+        .Literal(.Integer(flag)) => {
+            let dead = f.state.clone()
+            for i in 0..dead.len() {
+                if !(f.variables[i].origin is .OuterLocal) { dead[i] = .Dead }
+            }
+            if flag == 0 { return std.mem.replace(mut f.state, move dead) }
+            return move dead
+        }
+        .Unary(.Bang, operand) => {
+            let other = f.condition(mut log, operand)
+            return std.mem.replace(mut f.state, move other)
+        }
+        .Binary(op, a, b) if op is .AndAnd | .OrOr => {
+            let operands = short_circuit_prefix(f.trees, a, op == .OrOr)
+            let skip: Vec<Assignment> = []
+            while (try operands.pop()).ok() is .Some(operand) {
+                let edge = f.condition(mut log, operand)
+                if op == .OrOr { edge = std.mem.replace(mut f.state, move edge) }
+                if skip.is_empty() { skip = move edge } else { join_assignments(mut skip, edge) }
+            }
+            let other = f.condition(mut log, b)
+            if op == .OrOr { join_assignments(mut f.state, skip) }
+            else { join_assignments(mut other, skip) }
+            return move other
+        }
+        .Conditional(cond, yes, no, _, _) => {
+            let entry = f.condition(mut log, cond)
+            let left_false = f.condition(mut log, yes)
+            let left_true = std.mem.replace(mut f.state, move entry)
+            let other = f.condition(mut log, no)
+            join_assignments(mut f.state, left_true)
+            join_assignments(mut other, left_false)
+            return move other
+        }
+        .Switch(index) => return f.switch_flow(mut log, index, true, true).1
+        _ => f.value(mut log, id)
+    }
+    f.state.clone()
+}
+
+priv fn Flow.expr(mut f: Flow, mut log: Diagnostics, id: ExprId) {
+    let base = f.bind_patterns(id)
+    f.value(mut log, id)
+    f.leave(base)
+}
+
+// A nested body needs the DA state of unassigned declarations and
+// the targets of captured stores. It has its own local slot numbers.
+priv fn Flow.enclosing(f: Flow) -> Vec<(Tracked, Assignment)> {
+    let outer: Vec<(Tracked, Assignment)> = []
+    if f.trees.flow_reads.is_empty() && f.trees.captured_stores.is_empty() { return move outer }
+    for i in 0..f.variables.len() {
+        let v = f.variables[i]
+        if f.state[i].assigned() && !f.trees.captured_stores.contains(v.pos) { continue }
+        outer.push((Tracked { pos: v.pos, name: v.name, origin: v.origin, finality: v.finality }, f.state[i]))
+    }
+    move outer
+}
+
+// visitClassDef and visitMethodDef reset firstadr for named classes
+// and ordinary methods. An anonymous initializer or a lambda keeps
+// the enclosing range, including its blank fields (JLS 16.1.10).
+priv fn Flow.inherit(mut f: Flow, outer: [(Tracked, Assignment)], reset: bool) {
+    for (variable, state) in outer {
+        let v = variable
+        if reset {
+            if v.origin is .Field { continue }
+            v.origin = .OuterLocal
+        }
+        f.declarations.insert(v.pos, f.variables.len())
+        f.variables.push(v)
+        f.state.push(state)
+    }
+}
+
+priv fn Flow.nested_class(mut f: Flow, mut log: Diagnostics, child: u64) {
+    let outer = f.enclosing()
+    flow(mut log, mut f.facts, f.symbols, f.trees, f.classes, child, outer)
+}
+
+// Analyze lambda bodies at the source expression. Their synthetic
+// methods have a separate local namespace and no enclosing jump targets.
+priv fn Flow.lambda_body(mut f: Flow, mut log: Diagnostics, index: u64, pruned: bool = false) {
+    let outer = f.enclosing()
+    let facts = std.mem.replace(mut f.facts, FlowFacts {})
+    let inner = Flow { symbols: f.symbols, classes: f.classes, names: f.names, trees: f.trees, decl: f.decl, facts: move facts }
+    inner.inherit(outer, false)
+    // No enclosing variable is definitely unassigned on lambda entry.
+    for state in mut inner.state { state = if state.assigned() { .Assigned } else { .Maybe } }
+    let (body, params) = if pruned {
+        let lambda = f.trees.lambdas[index]
+        let block: Option<Block> = if lambda.body is .Block(b) { .Some(b) } else { .None }
+        (block, lambda.params.view_of())
+    } else {
+        let method = f.decl.methods[index]
+        (method.body, method.params.view_of())
+    }
+    let slot = 1u16
+    for param in params {
+        inner.bind_local(slot, param, true, .Parameter)
+        slot += slots(param.ty)
+    }
+    if body is .Some(block) { let _ = inner.block(mut log, block) }
+    f.facts = move inner.facts
+}
+
+priv fn Flow.read_variable(mut f: Flow, mut log: Diagnostics, expr: Expr) {
+    if expr.capture_argument { return }
+    if expr.kind is .Local(slot) {
+        if f.locals.lookup(slot) is .Some(i) { f.read(mut log, expr.pos, i) }
+    } else if !f.declarations.is_empty() && f.trees.flow_reads.lookup(expr.pos) is .Some(declaration) &&
+        f.declarations.lookup(declaration) is .Some(index) {
+        f.read(mut log, expr.pos, index)
+    }
+}
+
+priv fn Flow.store(mut f: Flow, mut log: Diagnostics, dest: Expr) {
+    if f.variable(dest) is .Some(i) {
+        f.write(mut log, dest.pos, i)
+    } else if dest.kind is .CapturedTarget(pos) && f.declarations.lookup(pos) is .Some(index) {
+        let v = f.variables[index]
+        if v.origin is .Local { f.write(mut log, dest.pos, index) }
+        else if !(v.finality is .Mutable) { final_assignment(mut log, dest.pos, f.names.text(v.name), v.finality) }
+    }
+}
+
+priv fn Flow.value(mut f: Flow, mut log: Diagnostics, id: ExprId) {
+    // Evaluate the receiver or left operand before its selector,
+    // argument list, index or right operand. Keep scopes at their sites.
+    let steps: Vec<ExprId> = []
+    let current = id
+    loop {
+        let next = match expression(f.trees, current).kind {
+            .Field(.Some(x), _) | .Invoke(.Some(x), _, _) | .Index(x, _) | .Length(x) | .ErasedRead(x) | .Concat(x, _) => x
+            .Binary(op, x, _) if !(op is .AndAnd | .OrOr) => x
+            _ => { f.step(mut log, current); break }
+        }
+        steps.push(current)
+        if f.trees.pattern_scopes.contains(next) { f.expr(mut log, next); break }
+        current = next
+    }
+    while (try steps.pop()).ok() is .Some(step) { f.step(mut log, step) }
+}
+
+priv fn Flow.step(mut f: Flow, mut log: Diagnostics, id: ExprId) {
+    let e = expression(f.trees, id)
+    match e.kind {
+        .Switch(index) => {
+            let boolean = f.trees.switches[index.to_u64()].result == BOOLEAN
+            let (_, other) = f.switch_flow(mut log, index, true, boolean)
+            if boolean { join_assignments(mut f.state, other) }
+        }
+        .Conditional(cond, yes, no, _, _) => {
+            let entry = f.condition(mut log, cond)
+            f.expr(mut log, yes)
+            let left = std.mem.replace(mut f.state, move entry)
+            f.expr(mut log, no)
+            join_assignments(mut f.state, left)
+        }
+        .PrunedLambda(index) => f.lambda_body(mut log, index.to_u64(), true)
+        .Array(_, args, _) | .Closure(_, args) => {
+            for i in args.start..args.end {
+                let arg = f.trees.arguments[i.to_u64()]
+                f.expr(mut log, arg)
+            }
+            if e.kind is .Closure(index, _) && f.trees.closures[index.to_u64()].method is .Some(method) {
+                f.lambda_body(mut log, method)
+            }
+        }
+        .Index(_, index) | .Concat(_, index) => f.expr(mut log, index)
+        .ErasedRead(value) => {
+            let from = expression(f.trees, value).ty
+            if (from.base != e.ty.base || from.rank != e.ty.rank) && e.ty.base is .Class(name) {
+                f.facts.casts.push((f.decl.binary, name, e.pos))
+            }
+        }
+        .Deferred(value) | .RequireNonNull(value) | .Match(value, _) | .InstanceOf(value, _) | .QualifiedConstant(value, _, _) | .CheckCast(value, _) | .Convert(value) | .Unary(_, value) => f.expr(mut log, value)
+        .Binary(op, _, _) if op is .AndAnd | .OrOr => {
+            let other = f.condition(mut log, id)
+            join_assignments(mut f.state, other)
+        }
+        .Binary(_, _, right) => f.expr(mut log, right)
+        .Let(defs, exec, value) => {
+            for i in defs.start..defs.end {
+                let init = f.trees.arguments[i.to_u64()]
+                f.expr(mut log, init)
+            }
+            if exec is .Some(store) { f.expr(mut log, store) }
+            f.expr(mut log, value)
+        }
+        .ReadTarget(left) => f.read_variable(mut log, expression(f.trees, left))
+        .Pruned | .CapturedTarget(_) | .CaptureParam(_) | .CaptureField(_) | .Local(_) | .Field(_, _) =>
+            f.read_variable(mut log, e)
+        .Assign(_, left, right) => {
+            let dest = expression(f.trees, left)
+            if dest.kind is .Field(.Some(target), _) { f.expr(mut log, target) }
+            if dest.kind is .Index(_, _) { f.expr(mut log, left) }
+            f.expr(mut log, right)
+            f.store(mut log, dest)
+        }
+        .Update(value, _, _) => {
+            f.expr(mut log, value)
+            let dest = expression(f.trees, value)
+            f.store(mut log, dest)
+        }
+        .Invoke(_, _, args) => {
+            for i in args.start..args.end {
+                let arg = f.trees.arguments[i.to_u64()]
+                f.expr(mut log, arg)
+            }
+        }
+        .Construct(ctor, args) => {
+            for i in args.start..args.end {
+                let arg = f.trees.arguments[i.to_u64()]
+                f.expr(mut log, arg)
+            }
+            if e.ty != VOID && f.facts.anonymous.lookup(ctor.owner) is .Some(child) { f.nested_class(mut log, child) }
+            if e.ty == VOID && ctor.owner == f.decl.binary {
+                for i in 0..f.fields.len() { f.write(mut log, e.pos, i) }
+            }
+        }
+        _ => {}
+    }
+}
+
+// Keep one running intersection for an if/else chain. An abrupt
+// branch normally has both DA and DU, but a finally can remove DU
+// even on a path that cannot complete normally.
+priv fn Flow.if_chain(mut f: Flow, mut log: Diagnostics, first: ExprId, then_body: Block, else_body: Block) -> bool {
+    let keep = f.bind_patterns(first)
+    let exits: Option<Vec<Assignment>> = .None
+    let falls = false
+    let cond = first
+    let yes = then_body
+    let no = else_body
+    loop {
+        let entry = f.condition(mut log, cond)
+        if !f.block(mut log, yes) { falls = true }
+        if exits is .Some(previous) { join_assignments(mut f.state, previous) }
+        exits = .Some(std.mem.replace(mut f.state, move entry))
+        let .Some((next, left, right)) = else_if(f.trees, no) else { break }
+        cond = next
+        yes = left
+        no = right
+    }
+    let abrupt = f.block(mut log, no)
+    if exits is .Some(previous) { join_assignments(mut f.state, previous) }
+    f.leave(keep)
+    abrupt && !falls
+}
+
+// AssignAnalyzer's speculative iteration can only change writes to a
+// variable that lost DU on the back edge. Visit those writes in source
+// order, once per enclosing loop (bounded by the parser nesting limit).
+// A nested loop starts in normal mode, even on a speculative iteration.
+priv fn Flow.check_back_edge(mut f: Flow, mut log: Diagnostics, start: u64) {
+    for j in start..f.loop_writes.len() {
+        let (index, pos, depth) = f.loop_writes[j]
+        if index >= f.loop_base || f.state[index].unassigned() { continue }
+        let v = f.variables[index]
+        if v.finality is .Mutable {
+            let _ = f.facts.reassigned.insert(v.pos)
+        } else if depth != f.loop_depth {
+            final_assignment(mut log, pos, f.names.text(v.name), v.finality)
+        } else {
+            let name = f.names.text(v.name)
+            log.error(pos, "var.might.be.assigned.in.loop", "variable $name might be assigned in loop", name.to_owned())
+        }
+    }
+}
+
+priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool = false) -> bool {
+    let base = f.variables.len()
+    let abrupt = false
+    for i in body.start.to_u64()..body.limit.to_u64() {
+        let s = f.trees.statements[i]
+        match s.kind {
+            .Block(inner) => abrupt = f.block(mut log, inner)
+            .Initializer(inner) => {
+                let outer = std.mem.replace(mut f.locals, Map.new())
+                abrupt = f.block(mut log, inner)
+                f.locals = move outer
+            }
+            .Declare(var, slot) => {
+                let index = f.variables.len()
+                f.bind_local(slot, var.variable, false)
+                if var.init is .Some(init) {
+                    f.expr(mut log, init)
+                    f.state[index] = .Assigned
+                }
+            }
+            .Assert(cond, message) => {
+                let keep = f.bind_patterns(cond)
+                let exit = f.state.clone()
+                let failed = f.condition(mut log, cond)
+                join_assignments(mut exit, f.state)
+                if message is .Some(id) {
+                    f.state = move failed
+                    f.expr(mut log, id)
+                }
+                f.state = move exit
+                f.leave(keep)
+            }
+            .If(cond, yes, no) => abrupt = f.if_chain(mut log, cond, yes, no)
+            .Try(index) => abrupt = f.try_flow(mut log, index.to_u64())
+            .Switch(index) => abrupt = f.switch_flow(mut log, index, false).0
+            .Throw(id) => { f.expr(mut log, id); abrupt = true }
+            .Label(name, child, _) => {
+                let falls = !f.block(mut log, child, true)
+                abrupt = !f.join_label(name, false, falls)
+            }
+            .Jump(name, step) => {
+                f.exits.named.push(NamedExit { name, step, state: f.state.clone() })
+                abrupt = true
+            }
+            .Break => { f.exits.breaks.push(f.state.clone()); abrupt = true }
+            .Continue => { f.exits.continues.push(f.state.clone()); abrupt = true }
+            .Yield(id) => {
+                if f.conditional_yield {
+                    let base = f.bind_patterns(id)
+                    let other = f.condition(mut log, id)
+                    f.leave(base)
+                    f.exits.false_yields.push(move other)
+                } else { f.expr(mut log, id) }
+                f.exits.yields.push(f.state.clone())
+                abrupt = true
+            }
+            .Loop(cond, inner, update, kind) => {
+                let post = kind is .Do(_)
+                let exits = f.exits.breaks.len()
+                let steps = f.exits.continues.len()
+                let outer = f.loop_base
+                f.loop_depth += 1
+                let keep = if cond is .Some(id) { f.bind_patterns(id) } else { f.variables.len() }
+                if kind is .For(init) { let _ = f.block(mut log, init, true) }
+                let writes = f.loop_writes.len()
+                let errors = log.errors
+                f.loop_base = f.variables.len()
+                let entry = if !post && cond is .Some(id) { f.condition(mut log, id) } else { f.state.clone() }
+                let falls = !f.block(mut log, inner)
+                let reaches = join_exits(mut f.state, mut f.exits.continues, steps, falls)
+                if f.trees.loop_labels.lookup(s.pos) is .Some(name) { reaches = f.join_label(name, true, reaches) }
+                let _ = f.block(mut log, update)
+                if post && cond is .Some(id) { entry = f.condition(mut log, id) }
+                if log.errors == errors { f.check_back_edge(mut log, writes) }
+                f.loop_depth -= 1
+                if outer == 0 { f.loop_writes.truncate(writes) }
+                f.state = move entry
+                if cond.is_none() { for state in mut f.state { state = .Dead } }
+                f.leave(keep)
+                f.loop_base = outer
+                let infinite = cond.is_none() || (cond is .Some(id) && expression(f.trees, id).kind is .Literal(.Integer(1)))
+                abrupt = !join_exits(mut f.state, mut f.exits.breaks, exits, !infinite && (!post || reaches))
+            }
+            .Exec(id) => f.expr(mut log, id)
+            .Return(value) => {
+                if value is .Some(id) { f.expr(mut log, id) }
+                for j in 0..f.fields.len() {
+                    if !f.state[j].assigned() {
+                        f.exits.returns.push((s.pos, f.state.slice(0, f.fields.len())))
+                        break
+                    }
+                }
+                abrupt = true
+            }
+            .ForEach(_) => log.error(s.pos, "jolt.unsupported", "unlowered enhanced for loop")
+            .LocalClass(child) => f.nested_class(mut log, child)
+            .Empty => {}
+        }
+        if abrupt {
+            // AssignAnalyzer.recordExit saves the state at the jump and
+            // marks the path past it both assigned and unassigned.
+            if s.kind is .Break | .Continue | .Jump(_, _) | .Yield(_) | .Throw(_) | .Return(_) {
+                for state in mut f.state { state = .Dead }
+            }
+            break
+        }
+    }
+    if !shared {
+        f.leave(base)
+    }
+    abrupt
+}
+
+priv fn flow(mut log: Diagnostics, mut facts: FlowFacts, symbols: Symbols, trees: Trees, classes: [ClassDecl],
+    index: u64, outer: [(Tracked, Assignment)]) {
+    let first = facts.visited.insert(index)
+    let decl = classes[index]
+    // Each super() runs instance initializers with the assignments of
+    // its own constructor prologue. Only an anonymous constructor can
+    // still read an enclosing blank field on a repeated visit.
+    if !first && (!facts.anonymous.contains(decl.binary) || !outer.any({ v => v.0.origin is .Field })) { return }
+    let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
+    let names = symbols.names
+    let has_static_init = !decl.methods.is_empty() && names.text(decl.methods[decl.methods.len() - 1].name) == "<clinit>"
+    if !has_static_init {
+        for i in 0..class.fields.len() {
+            let v = decl.fields[i].variable
+            if class.fields[i].flags & (STATIC | FINAL) == (STATIC | FINAL) && decl.fields[i].init.is_none() {
+                let name = names.text(v.name)
+                log.error(v.pos, "var.might.not.have.been.initialized", "variable $name might not have been initialized", name.to_owned())
+            }
+        }
+    }
+    // Class initialization precedes analysis of each constructor.
+    for step in 0..decl.methods.len() {
+        let i = if !has_static_init { step } else if step == 0 { decl.methods.len() - 1 } else { step - 1 }
+        let method = decl.methods[i]
+        let .Some(body) = method.body else { continue }
+        if !first && method.role != .Anonymous { continue }
+        if class.methods[i].lambda_captures.is_some() { continue }
+        let f = Flow { symbols, classes, names, trees, decl, facts: std.mem.replace(mut facts, FlowFacts {}) }
+        let ctor = names.text(method.name) == "<init>"
+        let shared = names.text(method.name) == "<clinit>"
+        if ctor || shared {
+            for j in 0..class.fields.len() {
+                let field = class.fields[j]
+                if field.flags & FINAL == 0 || field.initialized || (field.flags & STATIC != 0) != shared { continue }
+                let v = decl.fields[j].variable
+                let variable = f.track(v, false)
+                f.variables[variable].origin = .Field
+                f.declarations.insert(v.pos, variable)
+                f.fields.insert(v.name, variable)
+            }
+        }
+        f.inherit(outer, method.role != .Anonymous)
+        let slot: u16 = if method.flags & STATIC != 0 { 0 } else if ctor && decl.flags & ENUM != 0 { 3 } else if ctor && enclosing_type(symbols.nests, decl.binary).is_some() { 2 } else { 1 }
+        for p in method.params {
+            f.bind_local(slot, p, true, .Parameter)
+            slot += slots(p.ty)
+        }
+        if !f.block(mut log, body) {
+            f.check_exit(mut log, if shared { .None } else { .Some(body.end) }, ctor && method.pos == decl.pos)
+        }
+        facts = move f.facts
+        for (pos, state) in f.exits.returns {
+            for j in 0..state.len() {
+                if state[j].assigned() { continue }
+                let name = names.text(f.variables[j].name)
+                log.error(pos, "var.might.not.have.been.initialized", "variable $name might not have been initialized", name.to_owned())
+                break
+            }
+        }
+    }
+    if !first { return }
+    for def in decl.definitions {
+        if def is .Member(child) { flow(mut log, mut facts, symbols, trees, classes, child, outer) }
+    }
+}
+
+// Each exit carries the state at the actual jump. Ignore locals whose
+// scope ends before the destination and keep only facts true on all paths.
+priv fn join_exits(mut state: Vec<Assignment>, mut exits: Vec<Vec<Assignment>>, base: u64, falls: bool) -> bool {
+    let live = falls
+    for j in base..exits.len() {
+        for i in 0..state.len() {
+            state[i] = joined(state[i], exits[j][i])
+        }
+        live = true
+    }
+    exits.truncate(base)
+    live
+}
+
+priv fn Flow.switch_flow(mut f: Flow, mut log: Diagnostics, index: u32, value: bool, condition: bool = false) -> (bool, Vec<Assignment>) {
+    let i = index.to_u64()
+    let selector = f.trees.switches[i].selector
+    f.expr(mut log, selector)
+    let entry = f.state.clone()
+    let outer = f.conditional_yield
+    if value { f.conditional_yield = condition }
+    let no = f.exits.false_yields.len()
+    let base = if value { f.exits.yields.len() } else { f.exits.breaks.len() }
+    let falls = false
+    let fallback = f.trees.switches[i].exhaustive
+    for j in 0..f.trees.switches[i].cases.len() {
+        let body = f.trees.switches[i].cases[j].body
+        fallback = fallback || f.trees.switches[i].cases[j].fallback.is_some()
+        // A direct jump to this label starts with the selector's DA.
+        // DU must also hold after the previous arm (Flow.handleSwitch).
+        for k in 0..f.state.len() {
+            let initial: Assignment = if k < entry.len() { entry[k] } else { .Unassigned }
+            f.state[k] = if f.state[k].unassigned() { initial }
+                else if initial.assigned() { .Assigned } else { .Maybe }
+        }
+        let base = f.variables.len()
+        if f.trees.switches[i].cases[j].patterns.len() == 1 {
+            let p = f.trees.switches[i].cases[j].patterns[0]
+            if !p.unnamed { f.bind_local(p.slot, p.variable, true) }
+        }
+        if f.trees.switches[i].cases[j].guard is .Some(guard) {
+            let _ = f.bind_patterns(guard)
+            let _ = f.condition(mut log, guard)
+        }
+        let shared = !f.trees.switches[i].cases[j].rule && f.trees.switches[i].cases[j].patterns.is_empty()
+        falls = !f.block(mut log, body, shared)
+        if !shared { f.leave(base) }
+        if falls && f.trees.switches[i].cases[j].rule {
+            f.exits.breaks.push(f.state.clone())
+            for state in mut f.state { state = .Dead }
+            falls = false
+        }
+    }
+    f.leave(entry.len())
+    if value {
+        f.conditional_yield = outer
+        let live = join_exits(mut f.state, mut f.exits.yields, base, false)
+        if condition {
+            for state in mut entry { state = .Dead }
+            let _ = join_exits(mut entry, mut f.exits.false_yields, no, false)
+            return (!live, move entry)
+        }
+        return (!live, [])
+    }
+    if !fallback { f.exits.breaks.push(move entry) }
+    (!join_exits(mut f.state, mut f.exits.breaks, base, falls), [])
+}
+
+// A catch or finally may run after any prefix of the protected block.
+// AssignAnalyzer also intersects DU with the end of the block. A write
+// on an impossible edge can remove DU at a join without being reachable.
+priv fn Flow.end_try(mut f: Flow, entry: [Assignment]) {
+    f.writes += 1
+    for i in 0..entry.len() {
+        if entry[i].unassigned() && !f.state[i].unassigned() { f.variables[i].last_write = f.writes }
+    }
+}
+
+priv fn Flow.exception_entry(mut f: Flow, entry: [Assignment], before: u64) {
+    f.state.clear()
+    for i in 0..entry.len() {
+        let v = entry[i]
+        let written = f.variables[i].last_write > before
+        f.state.push(if !written { v } else if v.assigned() { .Assigned } else { .Maybe })
+    }
+}
+
+priv fn Flow.try_flow(mut f: Flow, mut log: Diagnostics, i: u64) -> bool {
+    let block = f.trees.tries[i].body
+    if f.trees.tries[i].monitor is .Some(monitor) {
+        f.expr(mut log, monitor)
+        return f.block(mut log, block)
+    }
+    // The synthetic close and suppression handlers in a lowered
+    // try-with-resources are not source-level assignments.
+    if f.trees.tries[i].body_only { return f.block(mut log, block) }
+    let cleanup = f.trees.tries[i].cleanup
+    let outer = if cleanup.is_some() { std.mem.replace(mut f.exits, Exits {}) } else { Exits {} }
+    let entry = f.state.clone()
+    let before = f.writes
+    let falls = !f.block(mut log, block)
+    f.end_try(entry)
+    let normal = std.mem.take(mut f.state)
+    let count = f.trees.tries[i].catches.len()
+    if count != 0 { f.exception_entry(entry, before) }
+    let catch_entry = if count > 1 { f.state.clone() } else { [] }
+    for j in 0..count {
+        let handler = f.trees.tries[i].catches[j].body
+        let param = f.trees.tries[i].catches[j].parameter
+        let slot = f.trees.tries[i].catches[j].slot
+        if j != 0 { f.state = catch_entry.clone() }
+        let var = f.variables.len()
+        f.bind_local(slot, param, true, if f.trees.tries[i].catches[j].alternatives.len() > 1 { .MultiCatch } else { .Parameter })
+        let stops = f.block(mut log, handler)
+        f.leave(var)
+        join_assignments(mut normal, f.state)
+        if !stops { falls = true }
+    }
+    let .Some(last) = cleanup else {
+        f.state = move normal
+        f.end_try(entry)
+        return !falls
+    }
+    let pending = std.mem.replace(mut f.exits, move outer)
+    f.exception_entry(entry, before)
+    // A finally that cannot complete normally discards all pending
+    // transfers. Otherwise its assignments apply to each path separately.
+    let stops = f.block(mut log, last)
+    if stops { f.end_try(entry); return true }
+    // A pending exit retains its own DA. Its DU is also constrained by
+    // the normal paths through the try and all catch blocks.
+    for j in 0..normal.len() {
+        if !normal[j].unassigned() {
+            f.state[j] = if f.state[j].assigned() { .Assigned } else { .Maybe }
+        }
+    }
+    for exit in mut pending.named { after_cleanup(mut exit.state, f.state) }
+    f.exits.named.append_move(move pending.named)
+    for state in mut pending.breaks { after_cleanup(mut state, f.state) }
+    for state in mut pending.continues { after_cleanup(mut state, f.state) }
+    // A boolean yield records the two states after its operand
+    // (JLS 16.1.6), unlike an ordinary value transfer.
+    if !f.conditional_yield {
+        for state in mut pending.yields { after_cleanup(mut state, f.state) }
+    }
+    for exit in mut pending.returns { after_cleanup(mut exit.1, f.state) }
+    f.exits.breaks.append_move(move pending.breaks)
+    f.exits.continues.append_move(move pending.continues)
+    f.exits.yields.append_move(move pending.yields)
+    f.exits.false_yields.append_move(move pending.false_yields)
+    f.exits.returns.append_move(move pending.returns)
+    after_cleanup(mut normal, f.state)
+    f.state = move normal
+    f.end_try(entry)
+    !falls
+}
+
+priv fn after_cleanup(mut state: Vec<Assignment>, cleanup: [Assignment]) {
+    for i in 0..std.num.min(state.len(), cleanup.len()) {
+        // DA is the union at this join, DU the intersection (JLS 16.2.15).
+        let assigned = state[i].assigned() || cleanup[i].assigned()
+        let unassigned = state[i].unassigned() && cleanup[i].unassigned()
+        if !unassigned { state[i] = if assigned { .Assigned } else { .Maybe } }
+        else if state[i] == .Unassigned { state[i] = cleanup[i] }
+    }
+}
+
+priv fn Flow.join_label(mut f: Flow, name: Name, step: bool, falls: bool) -> bool {
+    let live = falls
+    let pending = std.mem.take(mut f.exits.named)
+    for exit in move pending {
+        if exit.name != name || exit.step != step { f.exits.named.push(move exit); continue }
+        for i in 0..f.state.len() {
+            f.state[i] = joined(f.state[i], exit.state[i])
+        }
+        live = true
+    }
+    live
+}
+
+priv fn final_assignment(mut log: Diagnostics, pos: Position, name: view str, kind: Finality) {
+    match kind {
+        .Parameter => log.error(pos, "final.parameter.may.not.be.assigned", "final parameter $name may not be assigned", name.to_owned())
+        .MultiCatch => log.error(pos, "multicatch.parameter.may.not.be.assigned", "multi-catch parameter $name may not be assigned", name.to_owned())
+        _ => log.error(pos, "var.might.already.be.assigned", "variable $name might already have been assigned", name.to_owned())
+    }
+}
+
+// Visit source uses in attribution order. Lowering combines repeated
+// references into a single argument and can reverse the order of lambdas.
+// Assignment checks precede the effectively-final pass (JLS 4.12.4).
+priv fn check_captures(mut log: Diagnostics, names: Names, uses: [CaptureUse], reassigned: Set<Position>) {
+    for item in uses {
+        if item.access is .Read(declaration) && !reassigned.contains(declaration) { continue }
+        let pos = item.pos
+        let text = names.text(item.name)
+        let kind = match item.site {
+            .Resource => {
+                log.error(pos, "try.with.resources.expr.effectively.final.var", "resource $text must be final or effectively final", text.to_owned())
+                continue
+            }
+            .Guard if item.access is .Write => {
+                log.error(pos, "cannot.assign.not.declared.guard", "cannot assign to $text in a guard", text.to_owned())
+                continue
+            }
+            .Guard => "guard"
+            .Class => "inner.cls"
+            .Lambda => "lambda"
+        }
+        log.error(pos, "cant.ref.non.effectively.final.var", "captured variable $text must be final or effectively final", "$text, (compiler.misc.$kind)")
+    }
+}

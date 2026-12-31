@@ -1,0 +1,580 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2010, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2015, 2022, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2015, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2003, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2012, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Resolve.java, comp/LambdaToMethod.java, comp/Attr.java, comp/ArgumentAttr.java, comp/InferenceContext.java, code/Types.java, comp/DeferredAttr.java, comp/Check.java
+
+namespace jolt_compiler
+
+priv enum ReferenceForm {
+    None
+    Array
+    Missing
+    Exact(MethodId, bool)
+    Overloaded(Vec<MethodId>, bool)
+}
+
+priv fn exact_method(info: FunctionArgument) -> bool {
+    info.reference is .Exact(_, _) | .Array
+}
+
+// ArgumentAttr.visitReference and Resolve.getMemberReference use a
+// method check that accepts all arities. Overrides and inherited
+// abstract contracts can still identify a unique declaration.
+priv fn exact_reference(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, caller: Name,
+    site: Type, name: Name, unbound: bool, super_call: bool) -> FunctionArgument needs { std.sys.Fs } fails { classpath.Error } {
+    let constructor = symbols.names.text(name) == "<init>"
+    if array_operation(symbols.names, site, name) {
+        let info = FunctionArgument { exact: true, reference: .Array, referent: site }
+        if constructor { info.inputs.push(INT) }
+        else if unbound { info.inputs.push(site) }
+        return info
+    }
+    let owner = if site.rank != 0 { symbols.names.intern("java/lang/Object") }
+        else if site.base is .Class(binary) { binary } else { return FunctionArgument {} }
+    let ids = methods_named(mut symbols, mut path, owner, name, site)?
+    let params = applied_parameters(symbols, owner)
+    let raw = unbound && site.form == 0 && params.start != params.end
+    if ids.is_empty() && !constructor { return FunctionArgument { reference: .Missing } }
+    let overloads: Vec<MethodId> = []
+    let candidates: Vec<Candidate> = []
+    for id in ids {
+        if !method_accessible(mut symbols, mut path, caller, site, id, super_call)? { continue }
+        overloads.push(id)
+        if raw { continue }
+        let ty = function_type(mut symbols, mut path, site, id)?
+        candidates.push(Candidate { id, ty: move ty })
+    }
+    // Leave access failures to the full lookup and its diagnostic.
+    if overloads.is_empty() { return FunctionArgument {} }
+    let .Some((index, .None)) = select_best(mut symbols, mut path, trees, [], mut candidates, [], .Any, site)? else {
+        return FunctionArgument { reference: .Overloaded(move overloads, unbound && !constructor) }
+    }
+    let method = method_at(symbols.classes.values_view(), candidates[index].id)
+    if variable_arity(method) || method.type_params.start != method.type_params.end {
+        return FunctionArgument { reference: .Overloaded(move overloads, unbound && !constructor) }
+    }
+    let info = FunctionArgument { exact: true, reference: .Exact(candidates[index].id, unbound), referent: site }
+    if !constructor && method.flags & STATIC == 0 && unbound { info.inputs.push(site) }
+    for input in candidates[index].ty.params { info.inputs.push(input) }
+    info.thrown = std.mem.take(mut candidates[index].ty.thrown)
+    if !constructor { info.referent = invocation_result(mut symbols, site, candidates[index].id, candidates[index].ty.result) }
+    info.accepts_value = info.referent != VOID
+    move info
+}
+
+// DeferredAttr.StructuralStuckChecker and Resolve.structuralReferenceChooser.
+// An inexact reference participates in overload selection by arity. The
+// second search consumes the first parameter as an instance receiver.
+// Each search tries fixed arity before variable arity (JLS 15.12.2.1).
+priv fn reference_shape(symbols: Symbols, ids: [MethodId], selector: bool, arity: u64) -> Option<FunctionFailureKind> {
+    let failure: Option<FunctionFailureKind> = .None
+    for indirect in [false, true] {
+        if indirect && (!selector || arity == 0) { break }
+        let count = if indirect { arity - 1 } else { arity }
+        for expanded in [false, true] {
+            let first: Option<MethodId> = .None
+            let second: Option<MethodId> = .None
+            for id in ids {
+                let method = method_at(symbols.classes.values_view(), id)
+                if expanded {
+                    if !variable_arity(method) || count + 1 < method.params.len() { continue }
+                } else if count != method.params.len() { continue }
+                if (method.flags & STATIC != 0) == (selector && !indirect) { return .None }
+                if first.is_none() { first = .Some(id) }
+                else if second.is_none() { second = .Some(id) }
+            }
+            if first is .Some(id) {
+                if failure.is_none() {
+                    failure = if second is .Some(other) { .Some(.ReferenceAmbiguity(id, other)) }
+                        else { .Some(.ReferenceKind(id, !selector, false)) }
+                }
+                break
+            }
+        }
+    }
+    .Some(failure ?? FunctionFailureKind.ReferenceArity)
+}
+
+priv fn reference_kind_reason(symbols: Symbols, id: MethodId, bound: bool) -> str {
+    let method = method_at(symbols.classes.values_view(), id)
+    let reason = if bound { "bad.static.method.in.bound.lookup" }
+        else if method.flags & STATIC != 0 { "bad.static.method.in.unbound.lookup" }
+        else { "bad.instance.method.in.unbound.lookup" }
+    "(compiler.misc.$reason: kindname.method, ${method_text(symbols, method)})"
+}
+
+// Array creation and array clone have function types, but neither
+// corresponds to a declaration in a class file.
+priv struct ReferenceTarget {
+    priv unchecked: bool = false
+    priv id: Option<MethodId>
+    priv ty: MethodType
+    priv expanded: bool = false
+}
+
+priv fn array_operation(names: Names, site: Type, name: Name) -> bool {
+    site.rank != 0 && (names.text(name) == "<init>" || names.text(name) == "clone")
+}
+
+priv enum ReferenceResolution {
+    Found(ReferenceTarget)
+    Inference(InferenceError)
+    Ambiguous(MethodId, MethodId)
+    WrongKind(MethodId)
+    Inapplicable(MethodLookup)
+    Missing
+}
+
+priv struct ReferenceSearch {
+    priv selected: Candidate
+    priv other: Option<MethodId> = .None
+    priv expanded: bool
+    priv shared: bool
+    priv mixed: bool
+}
+
+priv fn reference_search(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, caller: Name,
+    ids: [MethodId], call: CallSite, params: [Type], kinds: [ArgumentKind], mut failed: Option<MethodLookup>) -> Option<ReferenceSearch> needs { std.sys.Fs } fails { classpath.Error } {
+    let lookup = lookup_methods(mut symbols, mut path, trees, caller, ids, call, params, kinds)?
+    let .Some((index, tie)) = lookup.best else {
+        // Resolve.ReferenceLookupResult.canIgnore. Prefer the direct
+        // lookup unless only the unbound search matched the arity.
+        if failed.is_none() || failed is .Some(first) && first.results.all({ r => r is .Arity }) &&
+            lookup.results.any({ r => !(r is .Arity) }) { failed = .Some(move lookup) }
+        return .None
+    }
+    let classes = symbols.classes.values_view()
+    let shared = method_at(classes, lookup.candidates[index].id).flags & STATIC != 0
+    let mixed = for i in 0..lookup.results.len() {
+        if lookup.results[i] is .Applicable && (method_at(classes, lookup.candidates[i].id).flags & STATIC != 0) != shared { break true }
+    } else { false }
+    let other: Option<MethodId> = if tie is .Some(i) { .Some(lookup.candidates[i].id) } else { .None }
+    let .Some(selected) = (try lookup.candidates.swap_remove(index)).ok() else { return .None }
+    .Some(ReferenceSearch { selected: move selected, expanded: lookup.expanded, shared, mixed, other })
+}
+
+// InferenceContext.cachedCapture. The implicit arguments of a method
+// reference share one tree. Keep separate captures for the receiver
+// (slot zero) and each parameter across speculative and final checks.
+priv fn reference_capture(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees,
+    tree: Option<ExprId>, slot: u64, ty: Type) -> Type needs { std.sys.Fs } fails { classpath.Error } {
+    if ty.form == 0 { return ty }
+    if tree is .Some(id) && trees.reference_captures.lookup((id, slot)) is .Some((original, captured)) && original == ty {
+        return captured
+    }
+    let result = capture_type(mut symbols, mut path, ty)?
+    if result != ty && tree is .Some(id) { trees.reference_captures.insert((id, slot), (ty, result)) }
+    result
+}
+
+// A type-qualified reference may be a static call or an unbound
+// instance call. Only the latter consumes the first function parameter
+// as a receiver. A bound receiver is evaluated at the capture site.
+priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, caller: Name, mut call: CallSite, name: Name, params: [Type], bound: bool)
+    -> ReferenceResolution needs { std.sys.Fs } fails { classpath.Error } {
+    let site = call.receiver
+    let constructor = symbols.names.text(name) == "<init>"
+    if array_operation(symbols.names, site, name) {
+        if constructor {
+            if bound || params.len() != 1 || (!convertible(mut symbols, mut path, params[0], INT)? &&
+                !boxing_conversion(mut symbols, mut path, params[0], INT)?) { return .Missing }
+            return .Found(ReferenceTarget { id: .None, ty: MethodType { params: [INT], result: site } })
+        }
+        if bound && !params.is_empty() || !bound && (params.len() != 1 || !convertible(mut symbols, mut path, params[0], site)?) { return .Missing }
+        return .Found(ReferenceTarget { id: .None, ty: MethodType { result: site } })
+    }
+    let owner = if site.rank != 0 { symbols.names.intern("java/lang/Object") }
+        else if site.base is .Class(binary) { binary } else { return .Missing }
+    let ids = methods_named(mut symbols, mut path, owner, name, site)?
+    // Resolve.resolveMemberReference (JLS 15.13.1). The searches
+    // have independent applicability phases. Do not filter by static
+    // kind until both searches have selected their best method.
+    if constructor && site.form == 0 { call.receiver.form = intern_form(mut symbols.types, .Applied(ERROR, [])) }
+    let failed: Option<MethodLookup> = .None
+    // Descriptor parameters are implicit arguments. Unlike ordinary
+    // expressions, they have not yet undergone capture conversion.
+    // Reuse each capture when checking the selected return type.
+    let kinds: Vec<ArgumentKind> = []
+    if params.any({ ty => ty.form != 0 }) {
+        for i in 0..params.len() {
+            let ty = params[i]
+            let upper = if captured_argument(symbols.types, ty) { upper_bound(symbols.types, ty) } else { ty }
+            let value = reference_capture(mut symbols, mut path, mut trees, call.tree, i + 1, upper)?
+            kinds.push(if value == ty { .Standalone } else { .Captured(value) })
+        }
+    }
+    let tail = if kinds.is_empty() { 0 } else { 1 }
+    let direct = reference_search(mut symbols, mut path, trees, caller, ids, call, params, kinds, mut failed)?
+    let indirect: Option<ReferenceSearch> = .None
+    let unbound = if bound || constructor {
+        if direct is .Some(found) && found.shared && found.other.is_none() { return .WrongKind(found.selected.id) }
+        false
+    } else {
+        if !params.is_empty() && convertible(mut symbols, mut path, params[0], site)? {
+            // Even a non-generic subclass can specialize a raw qualifier.
+            let variables = applied_parameters(symbols, owner)
+            if site.form == 0 && variables.start != variables.end {
+                let receiver = as_super(mut symbols, mut path, params[0], owner)?
+                call.receiver = reference_capture(mut symbols, mut path, mut trees, call.tree, 0, receiver)?
+            }
+            indirect = reference_search(mut symbols, mut path, trees, caller, ids, call, params[1..params.len()], kinds[tail..kinds.len()], mut failed)?
+        }
+        let static_match = direct is .Some(d) && (d.shared || d.mixed)
+        let instance_match = indirect is .Some(u) && (!u.shared || u.mixed)
+        if direct is .Some(d) && d.shared && !instance_match {
+            call.receiver = site
+            false
+        } else if indirect is .Some(u) && !u.shared && !static_match {
+            true
+        } else if direct is .Some(d) && indirect is .Some(u) {
+            return .Ambiguous(d.selected.id, u.selected.id)
+        } else if direct is .Some(d) { return .WrongKind(d.selected.id) }
+        else if indirect is .Some(u) { return .WrongKind(u.selected.id) }
+        else { false }
+    }
+    let chosen = if unbound { move indirect } else { move direct }
+    let .Some(search) = chosen else {
+        if failed is .Some(lookup) { return .Inapplicable(move lookup) }
+        return .Missing
+    }
+    if search.other is .Some(other) { return .Ambiguous(search.selected.id, other) }
+    let expanded = search.expanded
+    let selected = move search.selected
+    let method = method_at(symbols.classes.values_view(), selected.id)
+    let variables = method.type_params
+    if selected.merged.is_some() || call.expected != ERROR && call.expected != VOID && call.explicit.is_empty() && !selected.raw && !selected.unchecked &&
+        (selected.diamond || variables.start != variables.end) {
+        let actual = if unbound { params[1..params.len()] } else { params }
+        let target = if selected.unchecked { ERROR } else { call.expected }
+        let inputs = if unbound { kinds[tail..kinds.len()] } else { kinds.view_of() }
+        selected = candidate(mut symbols, mut path, selected.id, call, actual, inputs, expanded, target, selected.merged)?
+        if std.mem.replace(mut selected.problem, .None) is .Some(problem) { return .Inference(move problem) }
+        if !(selected.failure is .Applicable) { return .Missing }
+    }
+    if selected.unchecked { erase_invocation(mut selected) }
+    if constructor && !selected.diamond { selected.ty.result = site }
+    if !constructor { selected.ty.result = invocation_result(mut symbols, site, selected.id, selected.ty.result) }
+    .Found(ReferenceTarget { unchecked: selected.unchecked, id: .Some(selected.id), ty: move selected.ty, expanded })
+}
+
+priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env,
+    id: ExprId, receiver: ExprId, name: Name, pos: Position, target: Type, mut problem: Option<ArgumentFailure>) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
+    let error = Expr { pos, kind: .Error }
+    check_code_annotations(mut symbols, mut path, mut trees, mut log, mut env, pos)?
+    let descriptor = function_descriptor(mut symbols, mut path, target)?
+    let sam = match move descriptor {
+        .Found(value) => move value
+        .Failed(kind) => {
+            if target == ERROR { log.error(pos, "unexpected.mref", "method reference requires a functional interface") }
+            else { problem = .Some(ArgumentFailure { reason: function_reason(symbols, kind), deferred: kind is .Inconvertible(_, _) }) }
+            return error
+        }
+    }
+    // Argument attribution already resolved the qualifier in its own
+    // scope. A parsed type name or array creation can carry a written
+    // type before attribution changes it to a Type or Array expression.
+    let original = expression(trees, receiver)
+    let site = if original.ty == ERROR || original.kind is .Ident(_) | .NewArray(_, _, _) {
+        attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
+    } else { original.ty }
+    let qualifier = expression(trees, receiver).kind
+    let nonnull = !trees.parenthesized.contains(receiver) && (qualifier is .Construct(_, _) || !env.is_static && qualifier is .Local(0))
+    let bound = !(qualifier is .Type(_))
+    check_function(mut symbols, mut path, mut log, env, sam, pos)?
+    let function_type = sam.ty
+    let constructor = symbols.names.text(name) == "<init>"
+    let implicit: Option<Name> = .None
+    if constructor && !check_class_type(mut log, symbols, expression(trees, receiver).pos, site, true, true) { return error }
+    if constructor && site.rank == 0 && site.base is .Class(owner) {
+        if !instantiable(mut log, symbols, expression(trees, receiver).pos, owner, false) { return error }
+        let before = log.errors
+        implicit = resolve_enclosing(mut symbols, mut path, mut log, env, owner, pos)?
+        if log.errors != before { return error }
+    }
+    let call = call_site(mut symbols, mut path, mut log, trees, env, id, pos, site, function_type.result)?
+    place_code_type(mut log, symbols, mut trees.annotations, pos, site, call.explicit)
+    call.super_call = expression(trees, receiver).kind is .Super(_)
+    let super_call = call.super_call
+    if constructor && site.rank != 0 && !reifiable(symbols, site) {
+        log.error(expression(trees, receiver).pos, "generic.array.creation", "generic array creation")
+        return error
+    }
+    if constructor && site.rank == 0 && site.base is .Class(owner) {
+        let variables = applied_parameters(symbols, owner)
+        if site.form == 0 && variables.start != variables.end && !call.explicit.is_empty() {
+            log.error(pos, "invalid.mref", "cannot infer class arguments with explicit constructor arguments",
+                "kindname.constructor, (compiler.misc.mref.infer.and.explicit.params)")
+            return error
+        }
+    }
+    let resolution = reference_method(mut symbols, mut path, mut trees, env.owner, mut call, name, function_type.params, bound)?
+    let .Found(selected) = resolution else {
+        if resolution is .Inference(failure) {
+            let captures: Map<u32, u64> = Map.new()
+            let reason = inference_reason(symbols, failure, mut captures)
+            problem = .Some(ArgumentFailure { reason: "(compiler.misc.incompatible.ret.type.in.lambda: $reason)", deferred: true })
+            return error
+        }
+        let kind = if constructor { "kindname.constructor" } else { "kindname.method" }
+        let detail = if resolution is .Inapplicable(lookup) && site.base is .Class(owner) {
+            let (key, _, args) = lookup_diagnostic(mut symbols, mut path, pos, owner, name, call, function_type.params,
+                lookup.candidates, lookup.results, trees, .None, env)?
+            let detail = "(compiler.misc.$key: $args)"
+            if lookup.candidates.is_empty() {
+                log.error(pos, "invalid.mref", "missing method in reference", "$kind, $detail")
+                return error
+            }
+            move detail
+        } else if resolution is .Ambiguous(left, right) {
+            let (_, details) = ambiguity(symbols, name, left, right)
+            "(compiler.misc.ref.ambiguous: $details)"
+        } else if resolution is .WrongKind(method) {
+            reference_kind_reason(symbols, method, bound)
+        } else if constructor && site.rank != 0 {
+            let params = function_type.params
+            let reason = if params.len() == 1 {
+                let why = conversion_reason(symbols, params[0], INT)
+                "(compiler.misc.no.conforming.assignment.exists: $why)"
+            } else { "(compiler.misc.arg.length.mismatch)" }
+            let args = type_list(symbols, params)
+            "(compiler.misc.cant.apply.array.ctor: int, $args, $reason)"
+        } else {
+            log.error(pos, "prob.found.req", "invalid method reference")
+            return error
+        }
+        problem = .Some(ArgumentFailure { reason: "(compiler.misc.invalid.mref: $kind, $detail)", deferred: false })
+        return error
+    }
+    if selected.unchecked { note_unchecked(mut log, pos) }
+    let result = selected.ty.result
+    let required = function_type.result
+    if required != VOID && !convertible(mut symbols, mut path, result, required)? && !boxing_conversion(mut symbols, mut path, result, required)? {
+        problem = .Some(ArgumentFailure { reason: function_reason(symbols, .ReferenceReturn(result, required)), deferred: false })
+        return error
+    }
+    let unchecked_result = required != VOID && unchecked_conversion(mut symbols, mut path, result, required)?
+    if unchecked_result { note_unchecked(mut log, pos) }
+    for ty in selected.ty.thrown {
+        if unchecked(mut symbols, mut path, ty)? { continue }
+        let handled = for allowed in function_type.thrown {
+            if convertible(mut symbols, mut path, ty, allowed)? { break true }
+        } else { false }
+        if handled { continue }
+        let list = type_list(symbols, selected.ty.thrown)
+        log.error(pos, "incompatible.thrown.types.in.mref", "incompatible thrown types in method reference: $list", move list)
+        return error
+    }
+    if selected.id is .Some(chosen) {
+        check_method_use(mut log, symbols, pos, env.owner, chosen)
+        let method = method_at(symbols.classes.values_view(), chosen)
+        // A type variable only inherits non-private members of its bound.
+        if method.flags & PRIVATE != 0 && type_variable(symbols.types, site).is_some() {
+            let signature = method_text(symbols, method)
+            let owner = class_text(symbols, symbols.classes.keys_view()[chosen.class])
+            log.error(pos, "report.access", "$signature has private access in $owner", "$signature, private, $owner")
+            return error
+        }
+        if method.flags & STATIC != 0 && type_arguments(symbols.types, site).is_some() {
+            log.error(expression(trees, receiver).pos, "invalid.mref", "static method reference with type arguments", "kindname.method, (compiler.misc.static.mref.with.targs)")
+            return error
+        }
+        if super_call { check_super_method(mut symbols, mut path, mut log, env.owner, chosen, pos, pos)? }
+    }
+    check_identity(mut log, symbols, expression(trees, receiver).pos, target)
+    if selected.id is .Some(chosen) { check_identity_call(mut log, symbols, trees, chosen, id, call.explicit) }
+    if env.discarded {
+        return Expr { pos, unchecked_result, ty: sam.primary, kind: if bound { .Convert(receiver) } else { .Pruned } }
+    }
+    let adapter = super_call || needs_adapter(symbols, env.owner, selected, function_type.params, constructor)
+    let arg: Option<ExprId> = .None
+    if bound && !super_call {
+        // For a compound receiver a direct handle must accept the
+        // declaring class. An adapter captures the first bound and
+        // converts to the declaring class inside the synthetic method.
+        let ty = site
+        let value = receiver
+        if compound_bounds(symbols.types, site).is_some() && selected.id is .Some(chosen) {
+            if adapter && site.base is .Class(first) {
+                value = add_expr(mut trees, Expr { pos, kind: .CheckCast(receiver, first), ty })
+            } else {
+                ty = Type { base: .Class(symbols.classes.keys_view()[chosen.class]) }
+                convert_reference(mut symbols, mut path, mut trees, receiver, ty)?
+            }
+        }
+        // Gen.genExpr loads a constant string directly at both the
+        // capture site and the deserialization site.
+        if !nonnull && !(expression(trees, value).kind is .Literal(.String(_)) | .Literal(.StringUnits(_))) { value = null_checked(mut trees, value) }
+        arg = .Some(value)
+    }
+    if adapter {
+        let value = reference_adapter(mut symbols, mut path, mut trees, mut log, mut env, pos, move sam,
+            selected, receiver, arg, name, constructor, implicit)?
+        value.unchecked_result = unchecked_result
+        return value
+    }
+    let .Some(chosen) = selected.id else { return error }
+    let start = trees.arguments.len().to_u32()
+    let captured: Vec<Type> = []
+    if arg is .Some(value) {
+        trees.arguments.push(value)
+        captured.push(expression(trees, value).ty)
+    }
+    let args = Arguments { start, end: trees.arguments.len().to_u32() }
+    let descriptor = method_descriptor(mut symbols.names, captured, sam.primary)
+    let owner = symbols.classes.values_view()[chosen.class]
+    let method = owner.methods[chosen.index]
+    let interface = owner.flags & INTERFACE != 0
+    let kind: u8 = if constructor { 8 } else if method.flags & STATIC != 0 { 6 } else if interface { 9 } else { 5 }
+    let implementation = Implementation { owner: owner.name, name, descriptor: method.descriptor, kind, interface }
+    if symbols.names.text(owner.name) == "java/lang/Object" &&
+        symbols.classes.get_view(chosen.site) is .Some(qualifier) && qualifier.flags & INTERFACE != 0 {
+        implementation.lookup = .Some((chosen.site, pos.offset, true))
+    } else if chosen.synthetic_lookup {
+        implementation.lookup = .Some((owner.name, pos.offset, interface))
+    }
+    let instantiated = method_descriptor(mut symbols.names, function_type.params, required)
+    let closure = make_closure(symbols, sam, descriptor, instantiated, implementation)
+    let ordinal = register_closure(mut symbols, mut trees, env.owner, sam.primary, args, move closure)
+    Expr { pos, unchecked_result, ty: sam.primary, kind: .Closure(ordinal, args) }
+}

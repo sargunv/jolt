@@ -1,0 +1,34 @@
+namespace classpath
+
+test "JMOD and JIMAGE expose the same Java base class" {
+    provide { std.sys.Host } {
+        let home = std.os.env("JAVA_HOME")?
+        let archive = Archive.open(std.path.join(home, "jmods/java.base.jmod"), true)?
+        let image = Image.open(std.path.join(home, "lib/modules"))?
+        defer Image.close(move image)
+        let object = archive.load("java/lang/Object")?.unwrap_or([])
+        assert !object.is_empty()
+        assert object == image.resource("/java.base/java/lang/Object.class")?.unwrap_or([])
+        assert archive.packages.contains("java/lang")
+        let info = archive.load("module-info")?.unwrap_or([])
+        assert Descriptor.read(info)?.name == "java.base"
+    }
+}
+
+test "a multi-release JAR selects the highest applicable overlay regardless of entry order" {
+    let jar = zip.Archive.new()
+    jar.put("META-INF/versions/25/p/B.class", "current", .Deflated)?
+    jar.put("META-INF/versions/26/p/B.class", "future", .Stored)?
+    jar.put("META-INF/versions/9/p/B.class", "older", .Stored)?
+    jar.put("p/B.class", "base", .Stored)?
+    jar.put("META-INF/MANIFEST.MF", "Multi-Release: tr\r\n ue\r\nAutomatic-Module-Name: abc\r\n\r\nMulti-Release: false\r\n", .Stored)?
+    let archive = Archive.read(jar.to_bytes(), false)?
+    let selected = archive.load("p/B")?.unwrap_or([])
+    assert std.bytes.to_str(selected)? == "current"
+    assert archive.automatic_name == .Some("abc")
+    assert archive.packages.contains("p")
+    assert jar.remove("META-INF/MANIFEST.MF")
+    let flat = Archive.read(jar.to_bytes(), false)?
+    let base = flat.load("p/B")?.unwrap_or([])
+    assert std.bytes.to_str(base)? == "base"
+}

@@ -1,0 +1,82 @@
+// /*
+//  * Copyright (c) 2010, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/LambdaToMethod.java, jvm/Gen.java
+
+namespace jolt_compiler
+
+priv fn emit_closure(mut code: Code, mut pool: Pool, mut names: Names, closure: Closure, ty: Type, width: u16) fails { Limit } {
+    let factory = names.intern("java/lang/invoke/LambdaMetafactory")
+    let name = names.intern("metafactory")
+    let signature = names.intern("(Ljava/lang/invoke/MethodHandles\u{24}Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;")
+    let impl = closure.implementation
+    let handle: Constant = if impl.lookup is .Some((owner, pos, interface)) {
+        .MethodLookup(owner, impl.name, impl.descriptor, pos, interface, true)
+    } else { .Handle(impl.owner, impl.name, impl.descriptor, impl.kind, impl.interface) }
+    let args: Vec<Constant> = [.MethodType(closure.sam), handle, .MethodType(closure.instantiated)]
+    if closure.serializable || !closure.markers.is_empty() || !closure.bridges.is_empty() {
+        name = names.intern("altMetafactory")
+        signature = names.intern("(Ljava/lang/invoke/MethodHandles\u{24}Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;")
+        // FLAG_BRIDGES is present even if the sole descriptor is the SAM.
+        let flags = 4u32
+        if closure.serializable { flags |= 1 }
+        if !closure.markers.is_empty() { flags |= 2 }
+        args.push(.Integer(flags))
+        if !closure.markers.is_empty() {
+            args.push(.Integer(closure.markers.len().to_u32()))
+            for marker in closure.markers { args.push(.Class(marker)) }
+        }
+        args.push(.Integer(closure.bridges.len().to_u32()))
+        for bridge in closure.bridges { args.push(.MethodType(bridge)) }
+    }
+    let entry = Bootstrap {
+        handle: .Handle(factory, name, signature, 6, false)
+        arguments: move args
+    }
+    emit_dynamic(mut code, mut pool, names, move entry, closure.name, closure.descriptor, width, ty)?
+}

@@ -1,5 +1,11 @@
 namespace jolt
 
+// In compiler mode retain illegal array dimensions on an inferred
+// local so the declaration can report the restricted element type.
+priv fn inferred_variable_type(a: Lookahead) -> bool {
+    a.at_contextual("var") && a.nth(1) != .Dot && !(a.parser.mode == .Compiler && a.nth(1) is .LBracket | .At)
+}
+
 priv fn starts_local_variable_declaration(p: Parser) -> bool {
     let lookahead = p.lookahead()
     lookahead.skip_variable_modifiers()
@@ -8,7 +14,7 @@ priv fn starts_local_variable_declaration(p: Parser) -> bool {
         return false
     }
 
-    if lookahead.at_contextual("var") && lookahead.nth(1) != .Dot {
+    if inferred_variable_type(lookahead) {
         return (lookahead.nth(1) is .Identifier | .UnderscoreKw) && !(lookahead.nth(2) is .LParen | .Dot)
     }
 
@@ -25,11 +31,39 @@ priv fn starts_labeled_statement(p: Parser) -> bool {
 }
 
 priv fn starts_yield_statement(p: Parser) -> bool {
-    let position = p.pos
-    p.at_contextual("yield")
-        && !is_assignment_operator(p.nth(1))
-        && !(p.nth(1) is .LBracket | .Dot | .PlusPlus | .MinusMinus | .Semicolon)
-        && (p.nth(1) != .LParen || !tokens_touch(p, position))
+    if !p.at_contextual("yield") { return false }
+    // In "yield ++n" the increment belongs to the operand. In "yield++;"
+    // the identifier itself is the operand of a postfix increment.
+    if p.nth(1) is .PlusPlus | .MinusMinus {
+        let next = p.lookahead()
+        next.bump()
+        next.bump()
+        return next.starts_expression()
+    }
+    // A parenthesized operand can touch the keyword. Empty or multiple
+    // arguments indicate an invocation unless they introduce a lambda.
+    if p.nth(1) == .LParen {
+        let after = p.table[p.pos + 1].bracket.to_u64()
+        if p.kind_at(after) == .Arrow { return true }
+        if p.nth(2) == .RParen { return false }
+        let i = p.pos + 2
+        let angles = 0u64
+        while i < after {
+            match p.kind_at(i) {
+                .LParen | .LBrace | .LBracket => {
+                    i = p.table[i].bracket.to_u64()
+                    continue
+                }
+                .Lt => angles += 1
+                .Gt if angles > 0 => angles -= 1
+                .Comma if angles == 0 => return false
+                _ => {}
+            }
+            i += 1
+        }
+        return true
+    }
+    !is_assignment_operator(p.nth(1)) && !(p.nth(1) is .LBracket | .Dot | .Semicolon)
 }
 
 /// Whether the statement at the current token is an explicit constructor
@@ -62,7 +96,8 @@ priv fn first_top_level_colon_or(p: Parser, start: u64, ends: TokenSet) -> Kind 
         let kind = p.kind_at(index)
         match kind {
             .Eof => return kind
-            .LParen | .LBracket => {
+            // A switch guard can contain an anonymous class or another switch.
+            .LParen | .LBracket | .LBrace => {
                 index = p.table[index].bracket.to_u64()
                 continue
             }

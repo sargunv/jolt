@@ -1,0 +1,237 @@
+namespace classpath
+
+/// A search path is stable across compilation rounds. A named compilation
+/// selects its readable modules and package owners after resolving requires.
+pub linear struct ClassPath {
+    priv platform: Platform
+    priv classes: Vec<Root>
+    priv modules: Modules
+    priv graph: Option<Graph> = .None
+    priv packages: Map<str, Package> = Map.new()
+    priv binaries: Map<str, Option<Binary>> = Map.new()
+}
+
+priv struct Graph {
+    priv resolved: Vec<u64>
+    priv owners: Map<str, str>
+}
+
+pub struct Binary {
+    pub bytes: Vec<u8>
+    // ClassReader resolves jdk.internal annotation types in the
+    // module that owns the class file, not the client's module.
+    pub internal_annotations: bool
+    pub proprietary: bool
+    pub hidden: bool
+}
+
+priv enum Source {
+    System(str)
+    DirectoryOrJar(u64)
+    Named(u64)
+}
+
+// Only the visible prefix participates in imports. Hidden classes remain
+// available to complete signatures of exported types.
+priv struct Package {
+    priv sources: Vec<Source> = []
+    priv visible: u64 = 0
+    priv exported: bool = false
+}
+
+pub fn ClassPath.open(home: str, classes: [str], modules: [str]) -> ClassPath needs { std.sys.Fs } fails { Error } {
+    let platform = Platform.open(home)?
+    errdefer Platform.close(move platform)
+    let roots = class_roots(classes)?
+    let discovered = discover(mut platform, modules)?
+    ClassPath { platform: move platform, classes: move roots, modules: move discovered }
+}
+
+pub fn ClassPath.close(move path: ClassPath) needs { std.sys.Fs } {
+    let ClassPath { platform, .. } = move path
+    Platform.close(move platform)
+}
+
+pub fn ClassPath.module(mut path: ClassPath, name: str) -> Option<view Descriptor> from { path } needs { std.sys.Fs } fails { Error } {
+    if path.modules.entries.index_of_opt(name) is .Some(index) {
+        let entries = path.modules.entries.values_view_mut()
+        return .Some(module_descriptor(mut entries[index])?)
+    }
+    path.platform.module(name)?
+}
+
+pub fn ClassPath.default_module(mut path: ClassPath, name: str) -> Option<view Descriptor> from { path } needs { std.sys.Fs } fails { Error } {
+    if !path.platform.is_default(name)? { return .None }
+    path.platform.module(name)?
+}
+
+pub fn ClassPath.automatic_modules(path: ClassPath) -> [str] from { path } {
+    path.modules.automatic.view_of()
+}
+
+pub fn ClassPath.named(mut path: ClassPath, resolved: [str], move owners: Map<str, str>) needs { std.sys.Fs } fails { Error } {
+    let names: Set<str> = Set.new()
+    let indices: Vec<u64> = []
+    for name in resolved {
+        if !names.insert(name.clone()) { continue }
+        if path.modules.entries.index_of_opt(name) is .Some(index) {
+            indices.push(index)
+        } else if path.platform.module(name)?.is_none() {
+            fail Error { message: "module not found: $name" }
+        }
+    }
+    for owner in owners.values_view() {
+        if !names.contains(owner) { fail Error { message: "unresolved package owner: $owner" } }
+    }
+    path.graph = .Some(Graph { resolved: move indices, owners: move owners })
+    path.packages.clear()
+    path.binaries.clear()
+}
+
+pub fn ClassPath.unnamed(mut path: ClassPath) {
+    if path.graph.is_some() {
+        path.graph = .None
+        path.packages.clear()
+        path.binaries.clear()
+    }
+}
+
+priv fn search(mut path: ClassPath, name: str) -> Package needs { std.sys.Fs } fails { Error } {
+    if !name.is_empty() && !valid_name(name) { fail Error { message: "invalid package name: $name" } }
+    let package = Package {}
+    if path.graph is .Some(graph) {
+        if graph.owners.get_view(name) is .Some(owner) {
+            let source: Source = if path.modules.entries.index_of_opt(owner) is .Some(index) {
+                .Named(index)
+            } else {
+                .System(owner.to_owned())
+            }
+            package.sources.push(move source)
+            package.visible = 1
+            package.exported = true
+        } else {
+            for module in path.platform.owners(name)? { package.sources.push(.System(module.clone())) }
+            let modules = path.modules.entries.values_view_mut()
+            for index in graph.resolved {
+                if root_package(mut modules[index].root, name)? {
+                    package.sources.push(.Named(index))
+                }
+            }
+        }
+        return package
+    }
+    let owners = path.platform.owners(name)?.to_vec()
+    for owner in owners {
+        let .Some(module) = path.platform.module(owner)? else { fail bad_image() }
+        if !module.excluded_by_default && module.exports_to(name, "") {
+            package.sources.push(.System(owner.clone()))
+        }
+    }
+    package.exported = !package.sources.is_empty()
+    // Class path entries can extend a hidden platform package, but never
+    // one exported by a readable module.
+    if !package.exported {
+        for i in 0..path.classes.len() {
+            if name.is_empty() || root_package(mut path.classes[i], name)? {
+                package.sources.push(.DirectoryOrJar(i))
+            }
+        }
+    }
+    package.visible = package.sources.len()
+    if !package.exported {
+        for owner in owners { package.sources.push(.System(owner.clone())) }
+    }
+    package
+}
+
+priv fn package_index(mut path: ClassPath, name: view str) -> u64 from {} needs { std.sys.Fs } fails { Error } {
+    if path.packages.index_of_opt(name) is .Some(index) { return index }
+    let key = name.to_owned()
+    let package = search(mut path, key)?
+    let index = path.packages.len()
+    path.packages.insert(move key, move package)
+    index
+}
+
+pub fn ClassPath.exported_package(mut path: ClassPath, name: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let index = package_index(mut path, name)?
+    path.packages.values_view()[index].exported
+}
+
+pub fn ClassPath.visible_package(mut path: ClassPath, name: str) -> bool needs { std.sys.Fs } fails { Error } {
+    if name.is_empty() { return false }
+    let index = package_index(mut path, name)?
+    path.packages.values_view()[index].visible != 0
+}
+
+pub fn ClassPath.is_package(mut path: ClassPath, name: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let index = package_index(mut path, name)?
+    !path.packages.values_view()[index].sources.is_empty()
+}
+
+priv fn lookup(mut path: ClassPath, name: str) -> Option<Binary> needs { std.sys.Fs } fails { Error } {
+    if !valid_name(name) { fail Error { message: "invalid JVM class name: $name" } }
+    let package: view str = name[0..name.rfind("/") ?? 0]
+    let index = package_index(mut path, package)?
+    let entry = path.packages.values_view()[index]
+    for i in 0..entry.sources.len() {
+        let source = entry.sources[i]
+        let found = match source {
+            .System(module) => path.platform.read(module, name)?
+            .DirectoryOrJar(root) => root_read(mut path.classes[root], name)?
+            .Named(root) => {
+                let modules = path.modules.entries.values_view_mut()
+                root_read(mut modules[root].root, name)?
+            }
+        }
+        if move found is .Some(bytes) {
+            let owner = match source {
+                .System(module) => module
+                .Named(root) => path.modules.entries.keys_view()[root]
+                .DirectoryOrJar(_) => ""
+            }
+            let internal_annotations = owner == "java.base" ||
+                path.platform.module("java.base")? is .Some(base) && base.exports_to("jdk/internal", owner)
+            return .Some(Binary { bytes: move bytes, internal_annotations, hidden: i >= entry.visible,
+                proprietary: source is .System("jdk.unsupported") })
+        }
+    }
+    .None
+}
+
+pub fn ClassPath.load(mut path: ClassPath, name: str) -> Option<view Binary> from { path } needs { std.sys.Fs } fails { Error } {
+    if !path.binaries.contains(name) {
+        let found = lookup(mut path, name)?
+        path.binaries.insert(name.clone(), move found)
+    }
+    let .Some(entry) = path.binaries.get_view(name) else { return .None }
+    let .Some(binary) = entry else { return .None }
+    .Some(binary)
+}
+
+/// Identify the module declaring a package, including a package that
+/// cannot be imported. An empty owner denotes the ordinary class path.
+pub fn ClassPath.package_owner(mut path: ClassPath, name: view str) -> Option<str> from {} needs { std.sys.Fs } fails { Error } {
+    let index = package_index(mut path, name)?
+    let sources = path.packages.values_view()[index].sources
+    if !sources.is_empty() {
+        return match sources[0] {
+            .System(module) => .Some(module.clone())
+            .DirectoryOrJar(_) => .Some("")
+            .Named(i) => .Some(path.modules.entries.keys_view()[i].clone())
+        }
+    }
+    // Diagnostics also distinguish an unresolved module or an unreadable
+    // class path from a package that does not exist at all.
+    let package = name.to_owned()
+    for i in 0..path.modules.entries.len() {
+        let modules = path.modules.entries.values_view_mut()
+        if root_package(mut modules[i].root, package)? { return .Some(path.modules.entries.keys_view()[i].clone()) }
+    }
+    if path.graph.is_some() {
+        for root in mut path.classes {
+            if root_package(mut root, package)? { return .Some("") }
+        }
+    }
+    .None
+}

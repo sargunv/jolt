@@ -1,0 +1,32 @@
+namespace jolt_compiler
+
+test "read JDK members with array and primitive signatures" {
+    provide { std.sys.Host } {
+        let path = classpath.ClassPath.open(std.os.env("JAVA_HOME")?, [], [])?
+        defer classpath.ClassPath.close(move path)
+        let symbols = Symbols {}
+        let name = symbols.names.intern("java/lang/System")
+        assert complete(mut symbols, mut path, name)?
+        let .Some(system) = symbols.classes.get_view(name) else { fail NotFound {} }
+        let found = false
+        for method in system.methods {
+            if symbols.names.text(method.name) == "arraycopy" {
+                assert method.params.len() == 5
+                assert method.params[1] == INT
+                assert method.result == VOID
+                found = true
+            }
+        }
+        assert found
+        let math = symbols.names.intern("java/util/Arrays")
+        assert complete(mut symbols, mut path, math)?
+        let .Some(arrays) = symbols.classes.get_view(math) else { fail NotFound {} }
+        for method in arrays.methods {
+            let desc = "("
+            for t in method.params { descriptor(mut desc, symbols.names, t) }
+            desc.push(")")
+            descriptor(mut desc, symbols.names, method.result)
+            assert desc == symbols.names.text(method.descriptor)
+        }
+    }
+}

@@ -1,0 +1,83 @@
+// /*
+//  * Copyright (c) 1999, 2020, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: util/Position.java
+
+namespace jolt_compiler
+
+/// Jolt nodes refer to byte offsets in the original input. Convert to
+/// javac's one-based UTF-16 columns only when displaying a diagnostic.
+pub struct Source {
+    pub path: str
+    pub text: str
+}
+
+@derive(Copy, Eq, Hash)
+pub struct Position {
+    pub file: u32
+    pub offset: u32
+}
+
+pub struct Lines {
+    priv starts: Vec<u32>
+}
+
+pub fn Lines.of(text: str) -> Lines {
+    let starts: Vec<u32> = [0]
+    let pos = 0u64
+    while pos < text.len() {
+        let at = std.bytes.find_byte2(text, pos, text.len(), 10, 13)
+        if at == text.len() { break }
+        pos = at + 1
+        if text.byte(at) == '\r' && pos < text.len() && text.byte(pos) == '\n' { pos += 1 }
+        starts.push(pos.to_u32())
+    }
+    Lines { starts: move starts }
+}
+
+pub fn Lines.number(lines: Lines, offset: u32) -> u64 {
+    lines.starts.view_of().partition_point { start => start <= offset }
+}
+
+@derive(Copy)
+pub struct Location {
+    pub line: u64
+    pub column: u64
+    pub byte_column: u64
+    pub text: view str
+}
+
+pub fn Lines.location(lines: Lines, text: str, offset: u32) -> Location from { text } {
+    let line = lines.number(offset)
+    let start = lines.starts[line - 1].to_u64()
+    let end = if line < lines.starts.len() { lines.starts[line].to_u64() } else { text.len() }
+    while end > start && text.byte(end - 1) is '\r' | '\n' { end -= 1 }
+    let point = text.floor_char_boundary(std.num.min(offset.to_u64(), end))
+    let column = 0u64
+    for c in text[start..point].chars() {
+        if c == '\t' { column += 8 - column % 8 }
+        else { column += if c > 0xffff { 2 } else { 1 } }
+    }
+    Location { line, column: column + 1, byte_column: point - start, text: text[start..end] }
+}

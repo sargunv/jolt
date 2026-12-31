@@ -1,0 +1,256 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2023, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: code/Symbol.java, code/Scope.java
+
+namespace jolt_compiler
+
+@derive(Copy)
+priv enum FieldValue { Ordinary, Pending(Initializer), NonConstant, Constant(Constant) }
+
+@derive(Copy)
+priv struct FieldSymbol {
+    priv value: FieldValue = .Ordinary
+    priv deprecation: classpath.Deprecation = .None
+    priv owner: Name
+    priv name: Name
+    priv descriptor: Name
+    priv ty: Type
+    priv offset: u32 = 0
+    priv flags: u16
+    priv initialized: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+priv enum IdentityOwner { Class(Name), Method(Name, u64) }
+
+@derive(Copy, Eq)
+priv enum IdentityParameter { Type(u32), Argument(u32) }
+
+priv struct MethodSymbol {
+    priv next_overload: Option<u64> = .None
+    priv deprecation: classpath.Deprecation = .None
+    priv thrown: Vec<Type> = []
+    priv has_default: bool = false
+    priv type_params: Parameters = Parameters {}
+    priv signature: Option<Name> = .None
+    priv lambda_captures: Option<u64> = .None
+    priv exceptions: Vec<Name> = []
+    priv parameter_key: Name
+    priv flags: u16
+    priv name: Name
+    priv descriptor: Name
+    priv params: Vec<Type>
+    priv result: Type
+}
+
+priv struct LambdaMethod {
+    priv closure: u32
+    priv end: u32
+    priv declaration: MethodDecl
+    priv symbol: MethodSymbol
+}
+
+@derive(Copy)
+priv enum Repeatability { Single, Invalid, Container(Name) }
+
+priv struct ClassSymbol {
+    // Field indices in the order of the record header or Record attribute.
+    priv components: Option<Vec<u64>> = .None
+    priv serialized: Vec<SerializedSite> = []
+    priv source_decl: Option<u64> = .None
+    priv value_based: bool = false
+    priv proprietary: bool = false
+    priv hidden: bool = false
+    priv deprecation: classpath.Deprecation = .None
+    priv assertion: Option<Member> = .None
+    priv sealed: bool = false
+    priv permitted: Set<Name> = Set.new()
+    priv bridges: Vec<(MethodId, MethodId)> = []
+    priv bridge_start: u64 = 0
+    priv retention: Retention = .Binary
+    // No @Target and an explicit @Target({}) have different meanings.
+    priv targets: Option<u16> = .None
+    priv documented: bool = false
+    priv inherited: bool = false
+    priv repeatability: Repeatability = .Single
+    priv type_params: Parameters = Parameters {}
+    priv bases: Vec<Type> = []
+    priv signature: Option<Name> = .None
+    priv accessors: Vec<AccessMethod> = []
+    priv lambdas: Vec<LambdaMethod> = []
+    priv pruned: Vec<Reference> = []
+    priv captures: Vec<Capture> = []
+    priv flags: u16
+    priv name: Name
+    priv parent: Option<Name>
+    priv interfaces: Vec<Name> = []
+    priv fields: Vec<FieldSymbol> = []
+    priv methods: Vec<MethodSymbol> = []
+    priv field_indices: Map<Name, u64> = Map.new()
+    priv method_indices: Map<Name, u64> = Map.new()
+}
+
+// Freeze the source-visible scope after member entry. Lowering appends
+// synthetic members to the same vectors without exposing them to lookup.
+priv fn index_members(mut class: ClassSymbol) {
+    for i in 0..class.fields.len() {
+        let field = class.fields[i]
+        if field.flags & SYNTHETIC == 0 && !class.field_indices.contains(field.name) {
+            class.field_indices.insert(field.name, i)
+        }
+    }
+    // Prepend in reverse order so overload resolution sees declarations
+    // in source order, including when a class is loaded from a binary.
+    for i in 0..class.methods.len() {
+        let index = class.methods.len() - 1 - i
+        if class.methods[index].flags & (BRIDGE | SYNTHETIC) != 0 { continue }
+        let name = class.methods[index].name
+        class.methods[index].next_overload = class.method_indices.lookup(name)
+        class.method_indices.insert(name, index)
+    }
+}
+
+priv struct ImportClause {
+    priv pos: Position
+    priv path: Vec<(Name, u32)>
+    priv star: bool
+    priv is_static: bool
+}
+
+@derive(Copy)
+priv struct StaticImport {
+    priv pos: Position
+    priv owner: Name
+    priv member: Option<Name>
+}
+
+@derive(Copy)
+priv enum ImportScope { Package(Name), Members(Name, bool) }
+
+@derive(Copy)
+priv struct PackageDecl {
+    priv name: Name
+    priv pos: Position
+    priv name_pos: Position
+    priv info: bool
+    priv annotated: bool
+}
+
+priv struct Imports {
+    priv package: Option<PackageDecl> = .None
+    priv modules: Vec<(Name, Position)> = []
+    priv module_packages: Set<Name> = Set.new()
+    priv uses: Vec<(Name, Position, bool)> = []
+    priv on_demand: Vec<ImportScope> = []
+    priv clauses: Vec<ImportClause> = []
+    priv named: Map<Name, Name> = Map.new()
+    priv statics: Vec<StaticImport> = []
+}
+
+@derive(Copy)
+priv struct Initializer {
+    priv package: Name
+    priv index: u64
+    priv expr: ExprId
+}
+
+@derive(Copy)
+priv struct Inner {
+    priv local: bool = false
+    priv static_context: bool = false
+    priv early: bool = false
+    priv method: Option<(Name, Name)> = .None
+    priv owner: Name
+    priv host: Name
+    priv simple: Name
+    priv flags: u16
+}
+
+@derive(Copy)
+priv struct Capture {
+    priv read: ExprId
+    priv declaration: Position
+    priv pos: Position
+    priv name: Name
+    priv ty: Type
+    priv field: Member
+    priv slot: u32
+}
+
+priv struct Nests {
+    priv access_number: u32 = 0
+    priv diamonds: Set<Name> = Set.new()
+    priv member_names: Set<Name> = Set.new()
+    priv reserved: Set<Name> = Set.new()
+    priv numbering: Map<(Name, Name), u32> = Map.new()
+    priv local_types: Map<Name, Name> = Map.new()
+    priv shadowed: Vec<(Name, Option<Name>)> = []
+    priv scopes: Vec<CaptureScope> = []
+    priv outer_fields: Map<Name, Member> = Map.new()
+    priv inner: Map<Name, Inner> = Map.new()
+    priv members: Map<(Name, Name), Name> = Map.new()
+    priv children: Map<Name, Vec<Name>> = Map.new()
+}
+
+priv struct Symbols {
+    priv module: Option<ModuleScope> = .None
+    priv implicit: Set<Name> = Set.new()
+    // Other source declarations completed while reading a signature.
+    priv references: Map<Name, Set<Name>> = Map.new()
+    // MemberEnter resolves signatures. Attr validates their applications
+    // when it reaches the corresponding declaration.
+    priv bound_checks: Map<Position, Vec<TypeCheck>> = Map.new()
+    priv checked_annotations: Set<Name> = Set.new()
+    priv types: Types = Types {}
+    priv nests: Nests = Nests {}
+    priv imports: Vec<Imports> = []
+    priv packages: Map<Name, Position> = Map.new()
+    priv names: Names = Names {}
+    priv classes: Map<Name, ClassSymbol> = Map.new()
+}

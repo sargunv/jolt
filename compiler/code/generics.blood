@@ -1,0 +1,289 @@
+// /*
+//  * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2003, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: code/Type.java, code/Types.java
+
+namespace jolt_compiler
+
+// A type's base is the JVM erasure. The optional index describes its
+// source type without growing an argument tree at each occurrence.
+@derive(Copy, Eq, Hash)
+priv enum Variance { Any, Extends, Super }
+
+@derive(Eq, Hash)
+priv enum Generic {
+    Variable(u32)
+    // A parameterized member class has its own arguments and the
+    // enclosing instance type. Static and top-level classes have no outer.
+    Applied(Type, Vec<Type>)
+    Wildcard(Variance, Type)
+    Capture(u32, Type)
+    Intersection(Vec<Type>)
+}
+
+@derive(Copy)
+priv struct Parameters {
+    priv start: u32 = 0
+    priv end: u32 = 0
+}
+
+priv struct TypeVariable {
+    priv scope: Option<Name> = .None
+    priv synthetic: bool = false
+    priv interface_bound: bool = false
+    priv throws: bool = false
+    priv name: Name
+    priv pos: Position
+    priv bound_sites: Vec<TypePosition> = []
+    priv bounds: Vec<Type> = []
+    priv erasure: Name
+}
+
+// A parameterized type names its class at the identifier or dot,
+// but the type application itself starts at '<'. Arrays use '['.
+@derive(Copy)
+priv struct TypePosition {
+    priv name: u32
+    priv tree: u32
+}
+
+priv struct ArgumentSite {
+    priv diamond: bool = false
+    priv selection: Option<Position> = .None
+    priv member: Option<Name> = .None
+    priv open: Position
+    priv positions: Vec<TypePosition> = []
+}
+
+// In a qualified type O<A>.I<B>, resolution reads O<A> first.
+// Check.Validator visits I, then B, then O<A>. Store the two child
+// ranges in one buffer so each application needs no child allocation.
+priv struct TypeCheck {
+    priv site: ArgumentSite
+    priv ty: Type = ERROR
+    priv arguments: u64 = 0
+    priv end: u64 = 0
+}
+
+// Keep the lexical context of a type use until member declarations
+// are available. A static boundary restricts the first segment only.
+@derive(Copy)
+priv struct TypeUse {
+    priv first: u32 = 0
+    priv end: u32 = 0
+    priv annotated_owner: Option<(Name, Position)> = .None
+    priv application: Option<Position> = .None
+    priv start: Position
+    priv static_only: bool
+    priv qualifier: Option<u32>
+}
+
+priv struct Types {
+    // Declarators in a comma-separated declaration share one type tree.
+    priv shared_declarations: Map<Position, Option<Type>> = Map.new()
+    // Most declarations have no identity requirements.
+    priv identity: Map<IdentityOwner, Vec<IdentityParameter>> = Map.new()
+    // Type names resolve at an identifier or dot. Diagnostics on the
+    // complete type point at the outermost argument list or dimension.
+    priv tree_offsets: Map<Position, u32> = Map.new()
+    priv selections: Vec<u32> = []
+    priv uses: Map<Position, TypeUse> = Map.new()
+    // Recursive bounds can mention their capture. Keep bounds outside
+    // the interned forms so completing a capture never changes a key.
+    priv capture_bounds: Vec<Type> = []
+    priv sites: Map<(Position, u32), ArgumentSite> = Map.new()
+    // Store the expanded size alongside each interned form.
+    priv forms: Map<Generic, u32> = Map.new()
+    priv variables: Vec<TypeVariable> = []
+}
+
+// A chain of members returning Pair<T,T> can double the number of
+// occurrences at each selection. Count once per form, saturating just
+// above the limit. Variable and capture bounds are separate graphs.
+priv const TYPE_LIMIT: u32 = 1024
+
+priv fn type_size(types: Types, ty: Type) -> u32 {
+    let size = if ty.form == 0 { 1u32 } else { types.forms.values_view()[ty.form.to_u64() - 1] }
+    size + ty.rank.to_u32()
+}
+
+priv fn intern_form(mut types: Types, move entry: Generic) -> u32 {
+    if types.forms.index_of_opt(entry) is .Some(i) { return i.to_u32() + 1 }
+    let size = 1u32
+    match entry {
+        .Applied(outer, args) => {
+            if outer != ERROR { size += type_size(types, outer) }
+            for arg in args {
+                if size > TYPE_LIMIT { break }
+                size += type_size(types, arg)
+            }
+        }
+        .Wildcard(_, bound) => size += type_size(types, bound)
+        .Intersection(bounds) => {
+            for bound in bounds {
+                if size > TYPE_LIMIT { break }
+                size += type_size(types, bound)
+            }
+        }
+        .Variable(_) | .Capture(_, _) => {}
+    }
+    types.forms.insert(move entry, std.num.min(size, TYPE_LIMIT + 1))
+    types.forms.len().to_u32()
+}
+
+priv fn generic(types: Types, ty: Type) -> view Generic from { types } {
+    let forms = types.forms.keys_view()
+    let entry: view Generic = forms[ty.form.to_u64() - 1]
+    entry
+}
+
+priv fn declared_bound(mut types: Types, index: u32) -> Type {
+    let variable = types.variables[index.to_u64()]
+    let base = Base.Class(variable.erasure)
+    if variable.bounds.is_empty() { return Type { base } }
+    if variable.bounds.len() == 1 { return variable.bounds[0] }
+    let parts = variable.bounds.clone()
+    Type { base, form: intern_form(mut types, .Intersection(move parts)) }
+}
+
+priv fn variable_type(mut types: Types, index: u32) -> Type {
+    let name = types.variables[index.to_u64()].erasure
+    Type { base: .Class(name), form: intern_form(mut types, .Variable(index)) }
+}
+
+// A variable can inherit an intersection through another variable.
+// Bound the walk by the declaration count for erroneous cyclic bounds.
+priv fn compound_bounds(types: Types, input: Type) -> Option<[Type]> from { types } {
+    let ty = upper_bound(types, input)
+    for _ in 0..types.variables.len() + 1 {
+        if ty.rank != 0 || ty.form == 0 { break }
+        match generic(types, ty) {
+            .Intersection(bounds) => return .Some(bounds.view_of())
+            .Variable(index) => {
+                let bounds = types.variables[index.to_u64()].bounds
+                if bounds.is_empty() { break }
+                if bounds.len() > 1 { return .Some(bounds.view_of()) }
+                ty = bounds[0]
+            }
+            _ => break
+        }
+    }
+    .None
+}
+
+// A dependent intersection can have a variable as its first bound.
+// For member lookup include all of that variable's own bounds, in order.
+// Keep its identity intact in the original type for subtype checks.
+priv fn member_bounds(types: Types, site: Type) -> Option<Vec<Name>> {
+    let .Some(bounds) = compound_bounds(types, site) else { return .None }
+    let pending: Vec<Type> = []
+    for i in 0..bounds.len() { pending.push(bounds[bounds.len() - 1 - i]) }
+    let seen: Set<u32> = Set.new()
+    let result: Vec<Name> = []
+    while (try pending.pop()).ok() is .Some(ty) {
+        if compound_bounds(types, ty) is .Some(parts) {
+            if !seen.insert(ty.form) { continue }
+            for i in 0..parts.len() { pending.push(parts[parts.len() - 1 - i]) }
+        } else if upper_bound(types, ty).base is .Class(name) { result.push(name) }
+    }
+    .Some(move result)
+}
+
+priv fn type_variable(types: Types, ty: Type) -> Option<u32> {
+    if ty.form != 0 && generic(types, ty) is .Variable(index) { return .Some(index) }
+    .None
+}
+
+// JLS 8.4.2. Compare type variables by position in the respective method.
+// Erased descriptors alone cannot distinguish f(X) from f(Y) or recognize
+// equivalent intersections with different first interface bounds.
+priv fn same_parameter(types: Types, a: Type, left: Parameters, b: Type, right: Parameters) -> bool {
+    if a == b { return true }
+    if a.rank != b.rank || a.form == 0 || b.form == 0 { return false }
+    match generic(types, a) {
+        .Capture(_, _) | .Intersection(_) => false
+        .Variable(x) => {
+            let .Variable(y) = generic(types, b) else { return false }
+            x >= left.start && x < left.end && y >= right.start && y < right.end && x - left.start == y - right.start
+        }
+        .Applied(outer, xs) => {
+            let .Applied(other, ys) = generic(types, b) else { return false }
+            if a.base != b.base || xs.len() != ys.len() || !same_parameter(types, outer, left, other, right) { return false }
+            for i in 0..xs.len() {
+                if !same_parameter(types, xs[i], left, ys[i], right) { return false }
+            }
+            true
+        }
+        .Wildcard(v, x) => {
+            let .Wildcard(w, y) = generic(types, b) else { return false }
+            // An unbounded wildcard has the same upper bound as
+            // ? extends Object, even though their signatures differ.
+            (v == w || (v != .Super && w != .Super)) && same_parameter(types, x, left, y, right)
+        }
+    }
+}
+
+priv fn same_signature(types: Types, a: MethodSymbol, b: MethodSymbol) -> bool {
+    same_parameters(types, a.params, a.type_params, b.params, b.type_params)
+}
+
+priv fn same_parameters(types: Types, a: [Type], left: Parameters, b: [Type], right: Parameters) -> bool {
+    if a.len() != b.len() || left.end - left.start != right.end - right.start { return false }
+    for i in 0..a.len() {
+        if !same_parameter(types, a[i], left, b[i], right) { return false }
+    }
+    for i in 0..left.end - left.start {
+        let xs = types.variables[(left.start + i).to_u64()].bounds
+        let ys = types.variables[(right.start + i).to_u64()].bounds
+        if xs.len() != ys.len() { return false }
+        for x in xs {
+            if !ys.any({ y => same_parameter(types, x, left, y, right) }) { return false }
+        }
+    }
+    true
+}

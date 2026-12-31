@@ -1,0 +1,13 @@
+namespace classpath
+
+test "automatic modules derive Java names and expose only named packages" {
+    let jar = zip.Archive.new()
+    jar.put("p/sub/Test.class", "data", .Stored)?
+    jar.put("class/Invalid.class", "data", .Stored)?
+    let archive = Archive.read(jar.to_bytes(), false)?
+    let module = automatic("tiny--util-2.3-beta.jar", archive)?
+    assert module.name == "tiny.util"
+    assert module.exports_to("p/sub", "app")
+    assert !module.exports_to("class", "app")
+    assert (try automatic("bad-class.jar", archive)).is_err()
+}

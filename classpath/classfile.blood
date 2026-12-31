@@ -1,0 +1,137 @@
+namespace classpath
+
+/// A bounded window into a class file. Each attribute gets its own window
+/// so a bad length or count cannot consume bytes from the next attribute.
+@derive(Copy)
+pub struct Input {
+    priv reader: std.bytes.Reader
+}
+
+pub fn Input.new(bytes: [u8]) -> Input from { bytes } {
+    Input { reader: std.bytes.Reader.new(bytes) }
+}
+
+pub fn Input.u1(mut input: Input) -> u8 fails { Malformed } {
+    let .Some(v) = input.reader.u8() else { fail Malformed { at: input.reader.pos() } }
+    v
+}
+
+pub fn Input.u2(mut input: Input) -> u16 fails { Malformed } {
+    let .Some(v) = input.reader.u16_be() else { fail Malformed { at: input.reader.pos() } }
+    v
+}
+
+pub fn Input.u4(mut input: Input) -> u32 fails { Malformed } {
+    let .Some(v) = input.reader.u32_be() else { fail Malformed { at: input.reader.pos() } }
+    v
+}
+
+pub fn Input.skip(mut input: Input, size: u64) fails { Malformed } {
+    if input.reader.skip(size).is_none() { fail Malformed { at: input.reader.pos() } }
+}
+
+pub fn Input.end(input: Input) fails { Malformed } {
+    if !input.reader.is_empty() { fail Malformed { at: input.reader.pos() } }
+}
+
+pub fn Input.attribute(mut input: Input) -> (u16, Input) from { input } fails { Malformed } {
+    let name = input.u2()?
+    let len = input.u4()?.to_u64()
+    let .Some(bytes) = input.reader.take(len) else { fail Malformed { at: input.reader.pos() } }
+    (name, Input.new(bytes))
+}
+
+/// JVMS 4.4. Index each constant once. Decode only constants referenced by
+/// the declarations being loaded, leaving method bodies and their data alone.
+pub struct ClassFile {
+    pub major: u16
+    pub minor: u16
+    priv bytes: [u8]
+    priv offsets: Vec<u32>
+    pub declarations: Input
+    pub expansion: Expansion
+}
+
+pub fn ClassFile.read(bytes: [u8]) -> ClassFile from { bytes } fails { Malformed } {
+    let input = Input.new(bytes)
+    if input.u4()? != 0xcafebabe { fail Malformed { at: 0 } }
+    let minor = input.u2()?
+    let major = input.u2()?
+    if major < 45 || major > 69 || (major >= 56 && minor != 0) { fail Malformed { at: 4 } }
+    let count = input.u2()?.to_u64()
+    let offsets = Vec.with_capacity<u32>(count)
+    offsets.push(0)
+    while offsets.len() < count {
+        let at = input.reader.pos()
+        offsets.push(at.to_u32())
+        let size: u64 = match input.u1()? {
+            1 => input.u2()?.to_u64()
+            3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => 4
+            5 | 6 => {
+                // Longs and doubles reserve the following index.
+                offsets.push(0)
+                8
+            }
+            7 | 8 | 16 | 19 | 20 => 2
+            15 => 3
+            _ => fail Malformed { at }
+        }
+        input.skip(size)?
+    }
+    if offsets.len() != count { fail Malformed { at: 8 } }
+    ClassFile { major, minor, bytes, offsets: move offsets, declarations: input, expansion: Expansion { remaining: 64 << 20 } }
+}
+
+// Repeated references can expand a small pool into much more text.
+// Charge each use before decoding, including names built from signatures.
+pub struct Expansion { priv remaining: u64 }
+
+pub fn Expansion.charge(mut budget: Expansion, size: u64) fails { Malformed } {
+    if size > budget.remaining { fail Malformed { at: 0 } }
+    budget.remaining -= size
+}
+
+priv fn ClassFile.offset(file: ClassFile, index: u16, tag: u8) -> u64 fails { Malformed } {
+    let at = (file.offsets.get(index.to_u64()) ?? 0).to_u64()
+    if at == 0 || file.bytes[at] != tag { fail Malformed { at } }
+    at + 1
+}
+
+priv fn ClassFile.utf8(mut file: ClassFile, index: u16) -> [u8] from { file } fails { Malformed } {
+    let at = file.offset(index, 1)?
+    let len = std.bytes.load_u16_be(file.bytes, at).to_u64()
+    file.expansion.charge(len)?
+    file.bytes[at + 2..at + 2 + len]
+}
+
+pub fn ClassFile.text(mut file: ClassFile, index: u16) -> str fails { Malformed } {
+    decode_text(file.utf8(index)?)?
+}
+
+pub fn ClassFile.symbol(mut file: ClassFile, index: u16, tag: u8) -> str fails { Malformed } {
+    let at = file.offset(index, tag)?
+    file.text(std.bytes.load_u16_be(file.bytes, at))?
+}
+
+/// Read the literal in a ConstantValue attribute (JVMS 4.7.2). Keep
+/// floating-point bit patterns and the UTF-16 contents of Java strings.
+pub enum Literal {
+    Integer(u32)
+    Float(u32)
+    Long(u64)
+    Double(u64)
+    String(Vec<u16>)
+}
+
+pub fn ClassFile.literal(mut file: ClassFile, index: u16) -> Literal fails { Malformed } {
+    let at = (file.offsets.get(index.to_u64()) ?? 0).to_u64()
+    if at == 0 { fail Malformed { at } }
+    match file.bytes[at] {
+        3 => .Integer(std.bytes.load_u32_be(file.bytes, at + 1))
+        4 => .Float(std.bytes.load_u32_be(file.bytes, at + 1))
+        5 => .Long(std.bytes.load_u64_be(file.bytes, at + 1))
+        6 => .Double(std.bytes.load_u64_be(file.bytes, at + 1))
+        8 => .String(decode_units(file.utf8(std.bytes.load_u16_be(file.bytes, at + 1))?)?)
+        _ => fail Malformed { at }
+    }
+}

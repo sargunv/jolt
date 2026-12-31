@@ -10,7 +10,8 @@ class InvalidExpressions {
         new C;
         new C {};
         new int();
-        Object invalidQualifiedCreation = new Outer<String>.Inner();
+        Object invalidQualifiedCreation = new Outer<>.Inner();
+        Object validMemberCreation = new Outer<String>.Inner();
         Object validQualifiedCreation = new Outer.Inner<String>();
         int[] xs = new int[][3];
         int[] ys = new int[3] {1, 2};
@@ -190,35 +191,28 @@ CompilationUnit
                         Identifier "invalidQualifiedCreation" @ 228..252 trailing=[Whitespace " "]
                         Assign "=" @ 253..254 trailing=[Whitespace " "]
                         VariableInitializer
-                          MethodInvocationExpression
-                            QualifiedMethodInvocation
-                              ObjectCreationExpression
-                                NewKw "new" @ 255..258 trailing=[Whitespace " "]
-                                ClassType
-                                  ClassTypeSegmentList
-                                    ClassTypeSegmentNode
-                                      AnnotationList
-                                      Name
-                                        Identifier "Outer" @ 259..264
-                                      TypeArgumentList
-                                        Lt "<" @ 264..265
-                                        TypeArgumentSeparatedList
-                                          TypeArgument
-                                            AnnotationList
-                                            ClassType
-                                              ClassTypeSegmentList
-                                                ClassTypeSegmentNode
-                                                  AnnotationList
-                                                  Name
-                                                    Identifier "String" @ 265..271
-                                        Gt ">" @ 271..272
-                              Dot "." @ 272..273
-                              Identifier "Inner" @ 273..278
-                              ArgumentList
-                                LParen "(" @ 278..279
-                                ExpressionList
-                                RParen ")" @ 279..280
-                  Semicolon ";" @ 280..281
+                          ObjectCreationExpression
+                            NewKw "new" @ 255..258 trailing=[Whitespace " "]
+                            ClassType
+                              ClassTypeSegmentList
+                                ClassTypeSegmentNode
+                                  AnnotationList
+                                  Name
+                                    Identifier "Outer" @ 259..264
+                                  TypeArgumentList
+                                    Lt "<" @ 264..265
+                                    TypeArgumentSeparatedList
+                                    Gt ">" @ 265..266
+                                Dot "." @ 266..267
+                                ClassTypeSegmentNode
+                                  AnnotationList
+                                  Name
+                                    Identifier "Inner" @ 267..272
+                            ArgumentList
+                              LParen "(" @ 272..273
+                              ExpressionList
+                              RParen ")" @ 273..274
+                  Semicolon ";" @ 274..275
                 BlockStatement
                   LocalVariableDeclaration
                     ParameterModifierList
@@ -227,29 +221,22 @@ CompilationUnit
                         ClassTypeSegmentNode
                           AnnotationList
                           Name
-                            Identifier "Object" @ 290..296 leading=[Newline "\n", Whitespace "        "] trailing=[Whitespace " "]
+                            Identifier "Object" @ 284..290 leading=[Newline "\n", Whitespace "        "] trailing=[Whitespace " "]
                     VariableDeclaratorList
                       VariableDeclarator
-                        Identifier "validQualifiedCreation" @ 297..319 trailing=[Whitespace " "]
-                        Assign "=" @ 320..321 trailing=[Whitespace " "]
+                        Identifier "validMemberCreation" @ 291..310 trailing=[Whitespace " "]
+                        Assign "=" @ 311..312 trailing=[Whitespace " "]
                         VariableInitializer
                           ObjectCreationExpression
-                            NewKw "new" @ 322..325 trailing=[Whitespace " "]
+                            NewKw "new" @ 313..316 trailing=[Whitespace " "]
                             ClassType
                               ClassTypeSegmentList
                                 ClassTypeSegmentNode
                                   AnnotationList
-                                  QualifiedName
-                                    QualifiedNameSegmentNode
-                                      AnnotationList
-                                      Identifier "Outer" @ 326..331
-                                    Dot "." @ 331..332
-                                    NameSegmentDotList
-                                      QualifiedNameSegmentNode
-                                        AnnotationList
-                                        Identifier "Inner" @ 332..337
+                                  Name
+                                    Identifier "Outer" @ 317..322
                                   TypeArgumentList
-                                    Lt "<" @ 337..338
+                                    Lt "<" @ 322..323
                                     TypeArgumentSeparatedList
                                       TypeArgument
                                         AnnotationList
@@ -258,111 +245,162 @@ CompilationUnit
                                             ClassTypeSegmentNode
                                               AnnotationList
                                               Name
-                                                Identifier "String" @ 338..344
-                                    Gt ">" @ 344..345
+                                                Identifier "String" @ 323..329
+                                    Gt ">" @ 329..330
+                                Dot "." @ 330..331
+                                ClassTypeSegmentNode
+                                  AnnotationList
+                                  Name
+                                    Identifier "Inner" @ 331..336
                             ArgumentList
-                              LParen "(" @ 345..346
+                              LParen "(" @ 336..337
                               ExpressionList
-                              RParen ")" @ 346..347
-                  Semicolon ";" @ 347..348
+                              RParen ")" @ 337..338
+                  Semicolon ";" @ 338..339
+                BlockStatement
+                  LocalVariableDeclaration
+                    ParameterModifierList
+                    ClassType
+                      ClassTypeSegmentList
+                        ClassTypeSegmentNode
+                          AnnotationList
+                          Name
+                            Identifier "Object" @ 348..354 leading=[Newline "\n", Whitespace "        "] trailing=[Whitespace " "]
+                    VariableDeclaratorList
+                      VariableDeclarator
+                        Identifier "validQualifiedCreation" @ 355..377 trailing=[Whitespace " "]
+                        Assign "=" @ 378..379 trailing=[Whitespace " "]
+                        VariableInitializer
+                          ObjectCreationExpression
+                            NewKw "new" @ 380..383 trailing=[Whitespace " "]
+                            ClassType
+                              ClassTypeSegmentList
+                                ClassTypeSegmentNode
+                                  AnnotationList
+                                  QualifiedName
+                                    QualifiedNameSegmentNode
+                                      AnnotationList
+                                      Identifier "Outer" @ 384..389
+                                    Dot "." @ 389..390
+                                    NameSegmentDotList
+                                      QualifiedNameSegmentNode
+                                        AnnotationList
+                                        Identifier "Inner" @ 390..395
+                                  TypeArgumentList
+                                    Lt "<" @ 395..396
+                                    TypeArgumentSeparatedList
+                                      TypeArgument
+                                        AnnotationList
+                                        ClassType
+                                          ClassTypeSegmentList
+                                            ClassTypeSegmentNode
+                                              AnnotationList
+                                              Name
+                                                Identifier "String" @ 396..402
+                                    Gt ">" @ 402..403
+                            ArgumentList
+                              LParen "(" @ 403..404
+                              ExpressionList
+                              RParen ")" @ 404..405
+                  Semicolon ";" @ 405..406
                 BlockStatement
                   LocalVariableDeclaration
                     ParameterModifierList
                     ArrayType
                       PrimitiveType
                         AnnotationList
-                        IntKw "int" @ 357..360 leading=[Newline "\n", Whitespace "        "]
+                        IntKw "int" @ 415..418 leading=[Newline "\n", Whitespace "        "]
                       ArrayDimensions
                         ArrayDimension
                           AnnotationList
-                          LBracket "[" @ 360..361
-                          RBracket "]" @ 361..362 trailing=[Whitespace " "]
+                          LBracket "[" @ 418..419
+                          RBracket "]" @ 419..420 trailing=[Whitespace " "]
                     VariableDeclaratorList
                       VariableDeclarator
-                        Identifier "xs" @ 363..365 trailing=[Whitespace " "]
-                        Assign "=" @ 366..367 trailing=[Whitespace " "]
+                        Identifier "xs" @ 421..423 trailing=[Whitespace " "]
+                        Assign "=" @ 424..425 trailing=[Whitespace " "]
                         VariableInitializer
                           ArrayCreationExpression
-                            NewKw "new" @ 368..371 trailing=[Whitespace " "]
+                            NewKw "new" @ 426..429 trailing=[Whitespace " "]
                             ArrayType
                               PrimitiveType
                                 AnnotationList
-                                IntKw "int" @ 372..375
+                                IntKw "int" @ 430..433
                               ArrayDimensions
                                 ArrayDimension
                                   AnnotationList
-                                  LBracket "[" @ 375..376
-                                  RBracket "]" @ 376..377
+                                  LBracket "[" @ 433..434
+                                  RBracket "]" @ 434..435
                             DimExpressionList
                               DimExpression
                                 AnnotationList
-                                LBracket "[" @ 377..378
+                                LBracket "[" @ 435..436
                                 LiteralExpression
-                                  IntegerLiteral "3" @ 378..379
-                                RBracket "]" @ 379..380
-                  Semicolon ";" @ 380..381
+                                  IntegerLiteral "3" @ 436..437
+                                RBracket "]" @ 437..438
+                  Semicolon ";" @ 438..439
                 BlockStatement
                   LocalVariableDeclaration
                     ParameterModifierList
                     ArrayType
                       PrimitiveType
                         AnnotationList
-                        IntKw "int" @ 390..393 leading=[Newline "\n", Whitespace "        "]
+                        IntKw "int" @ 448..451 leading=[Newline "\n", Whitespace "        "]
                       ArrayDimensions
                         ArrayDimension
                           AnnotationList
-                          LBracket "[" @ 393..394
-                          RBracket "]" @ 394..395 trailing=[Whitespace " "]
+                          LBracket "[" @ 451..452
+                          RBracket "]" @ 452..453 trailing=[Whitespace " "]
                     VariableDeclaratorList
                       VariableDeclarator
-                        Identifier "ys" @ 396..398 trailing=[Whitespace " "]
-                        Assign "=" @ 399..400 trailing=[Whitespace " "]
+                        Identifier "ys" @ 454..456 trailing=[Whitespace " "]
+                        Assign "=" @ 457..458 trailing=[Whitespace " "]
                         VariableInitializer
                           ArrayCreationExpression
-                            NewKw "new" @ 401..404 trailing=[Whitespace " "]
+                            NewKw "new" @ 459..462 trailing=[Whitespace " "]
                             PrimitiveType
                               AnnotationList
-                              IntKw "int" @ 405..408
+                              IntKw "int" @ 463..466
                             DimExpressionList
                               DimExpression
                                 AnnotationList
-                                LBracket "[" @ 408..409
+                                LBracket "[" @ 466..467
                                 LiteralExpression
-                                  IntegerLiteral "3" @ 409..410
-                                RBracket "]" @ 410..411 trailing=[Whitespace " "]
+                                  IntegerLiteral "3" @ 467..468
+                                RBracket "]" @ 468..469 trailing=[Whitespace " "]
                             ArrayInitializer
-                              LBrace "{" @ 412..413
+                              LBrace "{" @ 470..471
                               VariableInitializerList
                                 LiteralExpression
-                                  IntegerLiteral "1" @ 413..414
-                                Comma "," @ 414..415 trailing=[Whitespace " "]
+                                  IntegerLiteral "1" @ 471..472
+                                Comma "," @ 472..473 trailing=[Whitespace " "]
                                 LiteralExpression
-                                  IntegerLiteral "2" @ 416..417
-                              RBrace "}" @ 417..418
-                  Semicolon ";" @ 418..419
+                                  IntegerLiteral "2" @ 474..475
+                              RBrace "}" @ 475..476
+                  Semicolon ";" @ 476..477
                 BlockStatement
                   LocalVariableDeclaration
                     ParameterModifierList
                     PrimitiveType
                       AnnotationList
-                      BooleanKw "boolean" @ 428..435 leading=[Newline "\n", Whitespace "        "] trailing=[Whitespace " "]
+                      BooleanKw "boolean" @ 486..493 leading=[Newline "\n", Whitespace "        "] trailing=[Whitespace " "]
                     VariableDeclaratorList
                       VariableDeclarator
-                        Identifier "primitiveInstanceof" @ 436..455 trailing=[Whitespace " "]
-                        Assign "=" @ 456..457 trailing=[Whitespace " "]
+                        Identifier "primitiveInstanceof" @ 494..513 trailing=[Whitespace " "]
+                        Assign "=" @ 514..515 trailing=[Whitespace " "]
                         VariableInitializer
                           InstanceofExpression
                             NameExpression
-                              Identifier "x" @ 458..459 trailing=[Whitespace " "]
-                            InstanceofKw "instanceof" @ 460..470 trailing=[Whitespace " "]
+                              Identifier "x" @ 516..517 trailing=[Whitespace " "]
+                            InstanceofKw "instanceof" @ 518..528 trailing=[Whitespace " "]
                             Bogus
                               PrimitiveType
                                 AnnotationList
-                                IntKw "int" @ 471..474
-                  Semicolon ";" @ 474..475
-              RBrace "}" @ 480..481 leading=[Newline "\n", Whitespace "    "]
-        RBrace "}" @ 482..483 leading=[Newline "\n"]
-  Eof "" @ 484..484 leading=[Newline "\n"]
+                                IntKw "int" @ 529..532
+                  Semicolon ";" @ 532..533
+              RBrace "}" @ 538..539 leading=[Newline "\n", Whitespace "    "]
+        RBrace "}" @ 540..541 leading=[Newline "\n"]
+  Eof "" @ 542..542 leading=[Newline "\n"]
 
 diagnostics:
 code=java.parse.expected_syntax range=72..73 message=expected expression
@@ -376,7 +414,7 @@ code=java.parse.expected_syntax range=156..157 message=expected assignment left-
 code=java.parse.expected_syntax range=174..175 message=expected constructor arguments
 code=java.parse.expected_syntax range=190..191 message=expected constructor arguments
 code=java.parse.expected_syntax range=206..209 message=expected class type in object creation
-code=java.parse.expected_syntax range=272..273 message=expected constructor arguments
-code=java.parse.unexpected_syntax range=377..378 message=sized array dimension cannot follow unsized dimensions
-code=java.parse.unexpected_syntax range=412..413 message=array initializer cannot follow dimension expressions
-code=java.parse.expected_syntax range=474..475 message=expected reference type
+code=java.parse.unexpected_syntax range=266..267 message=diamond must appear on the final type segment
+code=java.parse.unexpected_syntax range=435..436 message=sized array dimension cannot follow unsized dimensions
+code=java.parse.unexpected_syntax range=470..471 message=array initializer cannot follow dimension expressions
+code=java.parse.expected_syntax range=532..533 message=expected reference type

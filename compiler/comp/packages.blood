@@ -1,0 +1,109 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2003, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Enter.java, comp/TypeEnter.java
+
+namespace jolt_compiler
+
+// Enter.visitTopLevel. Prefixes of a declared package also exist.
+// A class in the unnamed package may have the same name as a package.
+priv fn enter_packages(mut ctx: Context, mut path: classpath.ClassPath) needs { std.sys.Fs } fails { classpath.Error } {
+    if ctx.trees.module is .Some(module) && ctx.symbols.imports[module.pos.file.to_u64()].package is .Some(pkg) {
+        ctx.log.error(pkg.pos, "no.pkg.in.module-info.java", "package declaration not allowed in module-info.java")
+    }
+    let descriptors: Map<Name, bool> = Map.new()
+    for unit in ctx.symbols.imports {
+        let .Some(pkg) = unit.package else { continue }
+        let package = ctx.symbols.names.text(pkg.name)
+        if path.exported_package(package)? && path.package_owner(package)? is .Some(owner) {
+            ctx.log.error(pkg.pos, "package.in.other.module", "package exists in another module: $owner", move owner)
+        }
+        if pkg.info {
+            if descriptors.lookup(pkg.name) is .Some(annotated) {
+                let name = ctx.symbols.names.text(pkg.name).to_owned().replace("/", ".")
+                ctx.log.report(Diagnostic {
+                    severity: .Warning, position: .Some(pkg.name_pos), key: "compiler.warn.pkg-info.already.seen",
+                    message: "a package-info.java file has already been seen for package $name", arguments: name.clone()
+                })
+                if annotated && pkg.annotated {
+                    ctx.log.error(pkg.pos, "already.annotated", "package $name has already been annotated", "kindname.package, $name")
+                }
+                if annotated { continue }
+            }
+            descriptors.insert(pkg.name, pkg.annotated)
+        }
+        // Cache each distinct prefix once. Bound the expansion of a
+        // single deeply segmented name into class-path lookup keys.
+        let budget: u64 = 64 << 20
+        let prefix = pkg.name
+        while !ctx.symbols.packages.contains(prefix) {
+            ctx.symbols.packages.insert(prefix, pkg.pos)
+            let text = ctx.symbols.names.text(prefix).to_owned()
+            if text.len() > budget { fail classpath.Error { message: "package name expansion exceeds 64 MiB" } }
+            budget -= text.len()
+            let .Some(end) = (try text.rfind("/")).ok() else { break }
+            if path.load(text)?.is_some() {
+                let name = text.replace("/", ".")
+                ctx.log.error(pkg.pos, "pkg.clashes.with.class.of.same.name", "package $name clashes with class of same name", move name)
+                break
+            }
+            prefix = ctx.symbols.names.intern(text[0..end])
+        }
+    }
+}
+
+priv fn check_packages(mut ctx: Context) {
+    for decl in ctx.classes {
+        if ctx.symbols.names.text(decl.package).is_empty() { continue }
+        let .Some(pos) = ctx.symbols.packages.lookup(decl.binary) else { continue }
+        let name = class_text(ctx.symbols, decl.binary)
+        let kind = class_kind(ctx.symbols, decl.binary)
+        ctx.log.error(decl.pos, "clash.with.pkg.of.same.name", "$kind $name clashes with package of same name", "kindname.$kind, $name")
+        ctx.log.error(pos, "pkg.clashes.with.class.of.same.name", "package $name clashes with class of same name", move name)
+    }
+}

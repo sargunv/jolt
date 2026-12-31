@@ -1,0 +1,207 @@
+// /*
+//  * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2009, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: code/Type.java, code/Printer.java
+
+namespace jolt_compiler
+
+// Binary and source signatures share the same primitive tags and internal
+// names. Store array rank once, even for a 255-dimensional descriptor.
+@derive(Copy, Eq, Hash)
+priv enum Base {
+    Boolean
+    Byte
+    Short
+    Char
+    Int
+    Long
+    Float
+    Double
+    Void
+    Class(Name)
+    // The parser already selected a local class or a synthetic self
+    // reference. Entry resolves arguments and produces an ordinary Class.
+    BoundClass(Name)
+    Null
+    Uninitialized(u16)
+    UninitializedThis(Name)
+    Error
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Type {
+    priv form: u32 = 0
+    priv base: Base
+    priv rank: u8 = 0
+}
+
+priv const VOID: Type = Type { base: .Void }
+priv const INT: Type = Type { base: .Int }
+priv const ERROR: Type = Type { base: .Error }
+
+priv fn slots(t: Type) -> u16 {
+    if t.rank > 0 { return 1 }
+    match t.base {
+        .Void => 0
+        .Long | .Double => 2
+        _ => 1
+    }
+}
+
+priv fn descriptor(mut text: str, names: Names, t: Type) {
+    for _ in 0..t.rank { text.push("[") }
+    match t.base {
+        .Boolean => text.push("Z")
+        .Byte => text.push("B")
+        .Short => text.push("S")
+        .Char => text.push("C")
+        .Int => text.push("I")
+        .Long => text.push("J")
+        .Float => text.push("F")
+        .Double => text.push("D")
+        .Void => text.push("V")
+        .Class(name) | .BoundClass(name) => text.push("L${names.text(name)};")
+        .Null | .Error | .Uninitialized(_) | .UninitializedThis(_) => text.push("Ljava/lang/Object;")
+    }
+}
+
+priv fn read_type(mut names: Names, text: str, mut at: u64, allow_void: bool) -> Type fails { Malformed } {
+    let start = at
+    while at < text.len() && text.byte(at) == '[' { at += 1 }
+    if at - start > 255 || at == text.len() { fail Malformed { at } }
+    let rank = (at - start).to_u8()
+    let tag = text.byte(at)
+    at += 1
+    let base: Base = match tag {
+        'Z' => .Boolean
+        'B' => .Byte
+        'S' => .Short
+        'C' => .Char
+        'I' => .Int
+        'J' => .Long
+        'F' => .Float
+        'D' => .Double
+        'V' if rank == 0 && allow_void => .Void
+        'L' => {
+            let end = text.find_from(";", at) ?? text.len()
+            if end == text.len() || !classpath.valid_name(text[at..end]) { fail Malformed { at } }
+            let name = names.intern(text[at..end])
+            at = end + 1
+            .Class(name)
+        }
+        _ => fail Malformed { at: at - 1 }
+    }
+    Type { base, rank }
+}
+
+priv fn type_text(symbols: Symbols, ty: Type) -> str {
+    let captures: Map<u32, u64> = Map.new()
+    display_type(symbols, ty, mut captures)
+}
+
+priv fn display_type(symbols: Symbols, ty: Type, mut captures: Map<u32, u64>) -> str {
+    let text = if ty.form == 0 { erased_text(symbols, ty.base) } else {
+        match generic(symbols.types, ty) {
+            .Intersection(bounds) => {
+                let result = ""
+                if !bounds.is_empty() && bounds[0].base is .Class(first) &&
+                    symbols.classes.get_view(first) is .Some(class) && class.flags & INTERFACE != 0 {
+                    result.push("java.lang.Object")
+                }
+                for bound in bounds {
+                    if !result.is_empty() { result.push("&") }
+                    result.push(display_type(symbols, bound, mut captures))
+                }
+                result
+            }
+            .Capture(id, wildcard) => {
+                let number = captures.lookup(id) ?? (captures.len() + 1)
+                captures.insert(id, number)
+                "compiler.misc.type.captureof: $number, ${display_type(symbols, wildcard, mut captures)}"
+            }
+            .Variable(index) => symbols.names.text(symbols.types.variables[index.to_u64()].name).to_owned()
+            .Applied(outer, args) => {
+                let name = if outer.form != 0 && ty.base is .Class(binary) && symbols.nests.inner.lookup(binary) is .Some(inner) && !inner.local {
+                    "${display_type(symbols, outer, mut captures)}.${symbols.names.text(inner.simple)}"
+                } else { erased_text(symbols, ty.base) }
+                if !args.is_empty() { name.push("<${display_types(symbols, args, mut captures)}>") }
+                name
+            }
+            .Wildcard(.Any, _) => "?"
+            .Wildcard(.Super, bound) => "? super ${display_type(symbols, bound, mut captures)}"
+            .Wildcard(.Extends, bound) => "? extends ${display_type(symbols, bound, mut captures)}"
+        }
+    }
+    for _ in 0..ty.rank { text.push("[]") }
+    text
+}
+
+priv fn erased_text(symbols: Symbols, base: Base) -> str {
+    match base {
+        .Byte => "byte"
+        .Char => "char"
+        .Short => "short"
+        .Int => "int"
+        .Long => "long"
+        .Float => "float"
+        .Double => "double"
+        .Boolean => "boolean"
+        .Void => "void"
+        .Null => "compiler.misc.type.null"
+        .Class(name) | .BoundClass(name) => {
+            if symbols.nests.inner.lookup(name) is .Some(inner) && symbols.names.text(inner.simple).is_empty() &&
+                symbols.classes.get_view(name) is .Some(class) && !class.bases.is_empty() {
+                return "compiler.misc.anonymous.class: ${type_text(symbols, class.bases[0])}"
+            }
+            class_text(symbols, name)
+        }
+        .Error | .Uninitialized(_) | .UninitializedThis(_) => "<any>"
+    }
+}
+
+priv fn component_type(array: Type) -> Type { Type { base: array.base, rank: array.rank - 1, form: array.form } }

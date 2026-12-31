@@ -1,0 +1,357 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2003, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: main/JavaCompiler.java, comp/TransTypes.java, comp/Enter.java, comp/TypeEnter.java
+
+namespace jolt_compiler
+
+pub struct ClassFile {
+    pub name: str
+    pub bytes: Vec<u8>
+}
+
+pub struct Compilation {
+    pub files: Vec<ClassFile>
+    pub diagnostics: Diagnostics
+    pub lines: Vec<Lines>
+}
+
+priv struct Context {
+    priv yields: Vec<ExprId> = []
+    priv static_boundary: u64 = 0
+    priv variables: Vec<u32> = []
+    priv symbols: Symbols = Symbols {}
+    priv trees: Trees = Trees {}
+    priv log: Diagnostics = Diagnostics {}
+    // The parser finishes nested classes first for bytecode emission.
+    // Enter declarations in source order, with each owner in scope.
+    priv order: Vec<u64> = []
+    priv classes: Vec<ClassDecl> = []
+}
+
+// Enter completes symbols even after reporting a bad class modifier
+// or file name. Two declarations sharing one symbol cannot both
+// supply its members.
+priv fn enter(mut ctx: Context) -> bool {
+    let unique = true
+    for i in ctx.order {
+        let decl = ctx.classes[i]
+        if decl.flags & PUBLIC != 0 && decl.outer.is_none() {
+            let simple = ctx.symbols.names.text(decl.simple)
+            if ctx.symbols.names.text(decl.source) != "$simple.java" {
+                let kind = if decl.flags & ENUM != 0 { "enum" } else if decl.flags & INTERFACE != 0 { "interface" } else { "class" }
+                ctx.log.error(decl.pos, "class.public.should.be.in.file",
+                    "$kind $simple is public, should be declared in a file named $simple.java", "kindname.$kind, $simple")
+            }
+        }
+        if ctx.symbols.classes.get_view(decl.binary) is .Some(existing) && existing.source_decl is .Some(first) {
+            unique = false
+            let previous = ctx.classes[first]
+            if decl.outer.is_none() {
+                let name = class_text(ctx.symbols, decl.binary)
+                ctx.log.error(decl.pos, "duplicate.class", "duplicate class: $name", move name)
+            } else if previous.simple != decl.simple {
+                let a = ctx.symbols.names.text(previous.simple)
+                let b = ctx.symbols.names.text(decl.simple)
+                ctx.log.error(decl.pos, "same.binary.name", "$a and $b have the same binary name", "$a, $b")
+            } else { duplicate_class_name(mut ctx.log, ctx.symbols, decl.pos, decl.binary) }
+        } else {
+            // Attr enters local classes when it reaches their statements.
+            let local = ctx.symbols.nests.inner.lookup(decl.binary) is .Some(inner) && inner.local
+            if !local && decl.target & ON_TYPE != 0 {
+                check_enclosing_name(mut ctx.log, ctx.symbols, ctx.classes, decl)
+                check_class_flags(mut ctx.log, ctx.symbols.nests, decl)
+                check_parameter_names(mut ctx.log, ctx.symbols, decl, decl.type_params)
+            }
+            let parent = ctx.symbols.names.intern("java/lang/Object")
+            let components: Option<Vec<u64>> = .None
+            if decl.components is .Some(count) {
+                let fields: Vec<u64> = []
+                for i in 0..count { fields.push(i) }
+                components = .Some(move fields)
+            }
+            ctx.symbols.classes.insert(decl.binary, ClassSymbol {
+                components: move components
+                source_decl: .Some(i)
+                sealed: decl.sealing == .Sealed
+                type_params: decl.type_params
+                name: decl.binary
+                flags: decl.flags
+                parent: .Some(parent)
+            })
+        }
+    }
+    unique
+}
+
+priv fn report_limit(mut log: Diagnostics, pos: Position, limit: Limit) {
+    match limit {
+        Limit.Pool => log.error(pos, "limit.pool", "too many constants")
+        Limit.Utf8 => log.error(pos, "limit.string", "constant string too long")
+        Limit.Members => log.error(pos, "limit.members", "too many members")
+        Limit.MethodCode(at) => log.error(at, "limit.code", "code too large")
+        Limit.Code | Limit.Stack => log.error(pos, "limit.code", "code too large")
+    }
+}
+
+pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation needs { std.sys.Fs } fails { classpath.Error } {
+    path.unnamed()
+    let ctx = Context {}
+    parse_sources(mut ctx, sources)?
+    if ctx.log.errors == 0 { init_module(mut ctx.symbols, mut ctx.trees, mut path, mut ctx.log)? }
+    if ctx.log.errors == 0 { enter_packages(mut ctx, mut path)? }
+    let files: Vec<ClassFile> = []
+    if ctx.log.errors == 0 && enter(mut ctx) {
+        check_packages(mut ctx)
+        let object = ctx.symbols.names.intern("java/lang/Object")
+        if !complete(mut ctx.symbols, mut path, object)? { fail classpath.Error { message: "missing java.lang.Object" } }
+        let named = enter_hierarchy(mut ctx, mut path)?
+        enter_permits(mut ctx.symbols, mut path, mut ctx.log, ctx.classes)?
+        finish_imports(mut ctx.log, ctx.symbols, ctx.classes, named)
+        if !ctx.trees.annotations.lists.is_empty() || !ctx.trees.annotations.values.is_empty() { enter_annotations(mut ctx, mut path)? }
+        for decl in ctx.classes {
+            if decl.flags & ENUM != 0 && decl.sealing == .Sealed {
+                enter_enum_flags(mut ctx.symbols, mut path, ctx.trees.annotations, decl)?
+            }
+        }
+        if ctx.symbols.module.is_some() { check_source_module(mut ctx, mut path)? }
+        compile_queue(mut ctx, mut path, mut files)?
+    }
+    mandatory_notes(mut ctx.log, sources)
+    Compilation { files: move files, diagnostics: move ctx.log, lines: move ctx.trees.lines }
+}
+
+@derive(Copy)
+priv struct Nest {
+    priv start: u64
+    priv root: u64
+}
+
+// TypeEnter queues a top-level class when its imports are completed.
+// Resolving a member signature can complete another source early.
+// References in method bodies are attributed after this queue is built.
+priv fn compilation_order(symbols: Symbols, classes: [ClassDecl], roots: Map<Name, Nest>) -> Vec<Nest> {
+    let result: Vec<Nest> = []
+    let pending: Vec<(Name, bool)> = []
+    let seen: Set<Name> = Set.new()
+    let imported: Set<u32> = Set.new()
+    for root in roots.keys_view() {
+        pending.push((root, false))
+        while (try pending.pop()).ok() is .Some((name, ready)) {
+            let .Some(nest) = roots.lookup(name) else { continue }
+            if !ready {
+                if !seen.insert(name) { continue }
+                let file = classes[nest.root].pos.file
+                // ImportsPhase completes the classes whose member scopes
+                // it opens before queuing the importer. Visit each unit
+                // once, including when two static imports form a cycle.
+                if imported.insert(file) {
+                    let uses = symbols.imports[file.to_u64()].uses
+                    pending.push((name, true))
+                    for i in 0..uses.len() {
+                        let (owner, _, qualifier) = uses[uses.len() - 1 - i]
+                        if qualifier { pending.push((nest_host(symbols.nests, owner), false)) }
+                    }
+                    continue
+                }
+            }
+            result.push(nest)
+            if !classes[nest.root].permits.is_empty() && symbols.classes.get_view(name) is .Some(class) {
+                let children = class.permitted.items_view()
+                for i in 0..children.len() { pending.push((nest_host(symbols.nests, children[children.len() - 1 - i]), false)) }
+            }
+            if symbols.references.get_view(name) is .Some(references) {
+                let deps = references.items_view()
+                for i in 0..deps.len() { pending.push((deps[deps.len() - 1 - i], false)) }
+            }
+        }
+    }
+    result
+}
+
+// Attr.attribClass visits supertypes first. JavaCompiler generates
+// each nest only when it reaches the front of the queue. In particular,
+// a superclass analyzed for a failing subclass produces no output.
+priv fn compile_queue(mut ctx: Context, mut path: classpath.ClassPath, mut files: Vec<ClassFile>)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let roots: Map<Name, Nest> = Map.new()
+    let start = 0u64
+    for i in 0..ctx.classes.len() {
+        let name = ctx.classes[i].binary
+        if ctx.symbols.nests.inner.contains(name) { continue }
+        roots.insert(name, Nest { start, root: i })
+        start = i + 1
+    }
+    let object = ctx.symbols.names.intern("java/lang/Object")
+    let queue = compilation_order(ctx.symbols, ctx.classes, roots)
+    check_imports(mut ctx.log, ctx.symbols, ctx.classes, queue)
+    let visited: Set<u64> = Set.new()
+    let translated: Set<Name> = Set.new()
+    let helpers: Map<u64, EnumMaps> = Map.new()
+    let pending: Vec<(Nest, bool)> = []
+    for next in queue {
+        pending.push((next, false))
+        while (try pending.pop()).ok() is .Some((nest, ready)) {
+            if ready {
+                analyze(mut ctx, mut path, nest, mut helpers)?
+            } else {
+                if !visited.insert(nest.root) { continue }
+                pending.push((nest, true))
+            }
+            // Attr.attribClass visits known superclasses before the body.
+            // JavaCompiler.ScanNested revisits anonymous creations after
+            // attribution has determined their actual superclass.
+            for offset in 0..nest.root - nest.start {
+                let decl = ctx.classes[nest.root - 1 - offset]
+                if ready && decl.creation.is_none() { continue }
+                if ctx.symbols.classes.get_view(decl.binary) is .Some(child) && child.parent is .Some(base) {
+                    let host = nest_host(ctx.symbols.nests, base)
+                    if roots.lookup(host) is .Some(parent) && parent.root != nest.root { pending.push((parent, false)) }
+                }
+                // Attr installs the inferred base only if creation succeeds.
+                if !ready && decl.creation.is_some() { reset_bases(mut ctx.symbols, decl.binary, object) }
+            }
+            if ready { continue }
+            let .Some(class) = ctx.symbols.classes.get_view(ctx.classes[nest.root].binary) else { continue }
+            for i in 0..class.bases.len() {
+                let .Class(base) = class.bases[class.bases.len() - 1 - i].base else { continue }
+                let host = nest_host(ctx.symbols.nests, base)
+                if roots.lookup(host) is .Some(parent) { pending.push((parent, false)) }
+            }
+        }
+        if ctx.log.errors == 0 {
+            translate_bridges(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.classes, next, mut translated)?
+            write_nest(mut ctx, mut path, next, helpers.remove(next.root), mut files)?
+        }
+    }
+}
+
+priv fn report_flow(mut log: Diagnostics, move pending: Diagnostics) {
+    for message in move pending.messages { log.report(move message) }
+    if pending.errors > MAX_DIAGNOSTICS { log.errors += pending.errors - MAX_DIAGNOSTICS }
+    if pending.warnings > MAX_DIAGNOSTICS { log.warnings += pending.warnings - MAX_DIAGNOSTICS }
+}
+
+priv fn analyze(mut ctx: Context, mut path: classpath.ClassPath, nest: Nest, mut helpers: Map<u64, EnumMaps>)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let root = nest.root
+    let start = nest.start
+    ctx.trees.captures.clear()
+    ctx.trees.interface_assertion = .None
+    ctx.trees.enum_switches.clear()
+    ctx.trees.maker_pos = Position { file: ctx.classes[root].pos.file, offset: 0 }
+    ctx.symbols.nests.access_number = 0
+    attribute(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, ctx.classes, root)?
+    // Only roots that complete attribution reach Flow. Liveness
+    // precedes definite assignment, exception analysis follows it.
+    let liveness = std.mem.replace(mut ctx.trees.liveness, Diagnostics {})
+    let exceptions = std.mem.take(mut ctx.trees.exceptions)
+    let first = root + 1
+    if ctx.log.errors != 0 { return }
+    for i in start..first {
+        if ctx.symbols.classes.index_of_opt(ctx.classes[i].binary) is .Some(index) {
+            finish_capture_fields(mut ctx.symbols, mut ctx.trees, index)
+        }
+    }
+    report_flow(mut ctx.log, move liveness)
+    let facts = FlowFacts {}
+    for i in start..first {
+        if ctx.classes[i].flags & ENUM != 0 { lower_enum(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i]) }
+        enter_assertion_field(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
+        lower_accessors(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
+        lower_lambdas(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
+        lower_initializers(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
+        if !ctx.classes[i].methods.is_empty() && ctx.classes[i].methods[0].role == .Anonymous {
+            facts.anonymous.insert(ctx.classes[i].binary, i)
+        }
+    }
+    flow(mut ctx.log, mut facts, ctx.symbols, ctx.trees, ctx.classes, root, [])
+    let precise: Map<Position, Vec<Type>> = Map.new()
+    check_exceptions(mut ctx.symbols, mut path, mut ctx.log, ctx.trees, facts.reassigned, mut precise, exceptions)?
+    check_captures(mut ctx.log, ctx.symbols.names, ctx.trees.captures, facts.reassigned)
+    // A flow error anywhere in a nest suppresses every class file
+    // for that top-level declaration.
+    if ctx.log.errors != 0 { return }
+    // TransTypes.cast checks the actual checkcast target after flow.
+    // The source may have mentioned only an accessible subtype.
+    for (owner, name, pos) in facts.casts {
+        if complete(mut ctx.symbols, mut path, name)? {
+            let _ = check_class_access(mut ctx.symbols, mut path, mut ctx.log, owner, name, pos)?
+        }
+    }
+    if ctx.log.errors != 0 { return }
+    for i in start..first { lower_enclosing(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.classes[i])? }
+    for i in start..first { check_synthetic_fields(mut ctx.log, ctx.symbols, ctx.classes[i]) }
+    lower_logical(mut ctx.trees)
+    let maps = lower_enum_switches(mut ctx.symbols, mut ctx.trees, ctx.classes[root].binary)
+    if maps.helper.is_some() { helpers.insert(root, move maps) }
+}
+
+priv fn write_nest(mut ctx: Context, mut path: classpath.ClassPath, nest: Nest, helper: Option<EnumMaps>, mut files: Vec<ClassFile>)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let root = nest.root
+    if helper is .Some(maps) && maps.helper is .Some(name) {
+        let decl = ctx.classes[root]
+        let bytes = emit_enum_maps(mut ctx.symbols.names, ctx.trees, ctx.symbols.nests, maps, name, decl.source) catch {
+            limit => { report_limit(mut ctx.log, decl.pos, limit); return }
+        }
+        files.push(ClassFile { name: ctx.symbols.names.text(name).to_owned(), bytes: move bytes })
+    }
+    for i in nest.start..root + 1 {
+        let decl = ctx.classes[i]
+        let .Some(class) = ctx.symbols.classes.get_view(decl.binary) else { continue }
+        let (pool, info) = generate(mut ctx.symbols.names, ctx.symbols.types, ctx.trees, decl, class, ctx.symbols.nests) catch {
+            limit => { report_limit(mut ctx.log, decl.pos, limit); break }
+        }
+        complete_pool_types(mut ctx.symbols, mut path, pool)?
+        let bytes = write_class(mut ctx.symbols.names, move pool, info, ctx.symbols.nests, ctx.trees.annotations, ctx.trees.module) catch {
+            limit => { report_limit(mut ctx.log, decl.pos, limit); break }
+        }
+        files.push(ClassFile { name: ctx.symbols.names.text(decl.binary).to_owned(), bytes: move bytes })
+    }
+}

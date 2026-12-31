@@ -1,0 +1,322 @@
+// /*
+//  * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2003, 2021, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2005, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: tree/JCTree.java, code/Attribute.java, util/Constants.java, util/Convert.java
+
+namespace jolt_compiler
+
+@derive(Copy, Eq, Ord)
+priv enum Retention { Source, Binary, Runtime }
+
+priv struct Annotation {
+    priv inner_depth: u32 = 0
+    priv name_offset: Option<u32> = .None
+    priv pos: Position
+    priv name: Name
+    priv pairs: Vec<AnnotationPair> = []
+    priv retention: Retention = .Binary
+    priv targets: u16 = ON_DECLARATION
+}
+
+@derive(Copy)
+priv struct AnnotationPair {
+    priv name: Name
+    priv pos: Position
+    priv value: u32
+}
+
+priv enum ElementValue {
+    Expression(ExprId, Position)
+    Literal(u8, Constant)
+    Class(Type)
+    Enum(Name, Name, Position)
+    Nested(u32)
+    Array(Position, Vec<u32>)
+}
+
+// Index zero denotes an empty modifier list. The values of annotations
+// and element defaults share an arena, including arrays and nested uses.
+priv struct Annotations {
+    priv local_signatures: Map<Name, Vec<AnnotationSite>> = Map.new()
+    // Annotate groups repeated uses before validating required elements.
+    priv validation: Vec<Diagnostic> = []
+    priv locations: Map<Position, TypeLocations> = Map.new()
+    priv code: Map<Position, CodeLocations> = Map.new()
+    priv deprecated: Map<u32, classpath.Deprecation> = Map.new()
+    priv lists: Vec<Vec<u32>> = []
+    priv entries: Vec<Annotation> = []
+    priv values: Vec<ElementValue> = []
+}
+
+priv fn retention_label(policy: Retention) -> str {
+    match policy {
+        .Source => "SOURCE"
+        .Binary => "CLASS"
+        .Runtime => "RUNTIME"
+    }
+}
+
+priv fn retention_policy(name: str) -> Retention {
+    match name {
+        "RUNTIME" => .Runtime
+        "SOURCE" => .Source
+        _ => .Binary
+    }
+}
+
+// JLS 9.6.4.1. A declaration modifier can be both a declaration
+// annotation and an annotation on the declared type.
+priv const ON_TYPE: u16 = 1
+priv const ON_FIELD: u16 = 2
+priv const ON_METHOD: u16 = 4
+priv const ON_PARAMETER: u16 = 8
+priv const ON_CONSTRUCTOR: u16 = 16
+priv const ON_LOCAL: u16 = 32
+priv const ON_ANNOTATION: u16 = 64
+priv const ON_PACKAGE: u16 = 128
+priv const ON_MODULE: u16 = 256
+priv const ON_COMPONENT: u16 = 512
+priv const ON_DECLARATION: u16 = 1023
+priv const ON_TYPE_USE: u16 = 1024
+priv const ON_TYPE_PARAMETER: u16 = 2048
+
+priv fn element_target(name: str) -> u16 {
+    match name {
+        "TYPE" => ON_TYPE
+        "FIELD" => ON_FIELD
+        "METHOD" => ON_METHOD
+        "PARAMETER" => ON_PARAMETER
+        "CONSTRUCTOR" => ON_CONSTRUCTOR
+        "LOCAL_VARIABLE" => ON_LOCAL
+        "ANNOTATION_TYPE" => ON_ANNOTATION
+        "PACKAGE" => ON_PACKAGE
+        "MODULE" => ON_MODULE
+        "RECORD_COMPONENT" => ON_COMPONENT
+        "TYPE_USE" => ON_TYPE_USE
+        "TYPE_PARAMETER" => ON_TYPE_PARAMETER
+        _ => 0
+    }
+}
+
+@derive(Copy)
+priv enum TypeSite {
+    TypeParameter(bool, u8)
+    Bound(bool, u8, u8)
+    Supertype(u16)
+    Field
+    Return
+    Receiver
+    Parameter(u8)
+    Throws(u16)
+    Local(u64)
+    LocalType(u64)
+    Exception(u16)
+    Code(CodeTarget, u16)
+}
+
+// The boolean distinguishes a constructor from a method.
+@derive(Copy)
+priv enum CodeTarget {
+    InstanceOf
+    New
+    Reference(bool)
+    Cast(u8)
+    InvocationArgument(bool, u8)
+    ReferenceArgument(bool, u8)
+}
+
+priv struct CodeLocations {
+    priv anonymous: bool = false
+    priv sites: Vec<CodeLocation> = []
+}
+
+priv struct CodeLocation {
+    priv target: CodeTarget
+    priv uses: Vec<LocatedList>
+}
+
+priv struct TypeAnnotation {
+    priv id: u32
+    priv site: TypeSite
+    priv path: Vec<u16> = []
+}
+
+// Attribute.Compound and Attribute.Array print the attributed values,
+// including implicit array initializers and folded constant expressions.
+priv fn print_annotation(mut out: str, symbols: Symbols, entries: [Annotation], values: [ElementValue], ann: Annotation) {
+    out.push("@${class_text(symbols, ann.name)}")
+    if ann.pairs.is_empty() { return }
+    out.push("(")
+    for i in 0..ann.pairs.len() {
+        if i != 0 { out.push(", ") }
+        let pair = ann.pairs[i]
+        let name = symbols.names.text(pair.name)
+        if ann.pairs.len() != 1 || name != "value" { out.push("$name=") }
+        print_element(mut out, symbols, entries, values, pair.value)
+    }
+    out.push(")")
+}
+
+priv fn print_element(mut out: str, symbols: Symbols, entries: [Annotation], values: [ElementValue], id: u32) {
+    match values[id.to_u64()] {
+        .Expression(_, _) => out.push("<error>")
+        .Class(ty) => out.push("${type_text(symbols, ty)}.class")
+        .Enum(_, name, _) => out.push(symbols.names.text(name))
+        .Nested(index) => print_annotation(mut out, symbols, entries, values, entries[index.to_u64()])
+        .Array(_, items) => {
+            out.push("{")
+            for i in 0..items.len() {
+                if i != 0 { out.push(", ") }
+                print_element(mut out, symbols, entries, values, items[i])
+            }
+            out.push("}")
+        }
+        .Literal(tag, constant) => match constant {
+            .Integer(n) if tag == 'Z' => out.push(if n == 0 { "false" } else { "true" })
+            .Integer(n) if tag == 'B' => {
+                out.push("(byte)0x")
+                print_hex(mut out, n & 255, 2)
+            }
+            .Integer(n) if tag == 'C' => print_quoted(mut out, [n.to_u16()], '\'')
+            .Integer(n) => out.push("${n.cast_signed()}")
+            .Long(n) => out.push("${n.cast_signed()}L")
+            .Float(bits) => print_decimal(mut out, java_float(bits), "f")
+            .Double(bits) => print_decimal(mut out, java_double(bits), "")
+            .Utf8(name) => print_quoted(mut out, std.utf16.utf8_to_utf16(symbols.names.text(name)), '"')
+            .Utf8Units(index) => print_quoted(mut out, symbols.names.isolated.keys_view()[index.to_u64()], '"')
+            _ => out.push("<error>")
+        }
+    }
+}
+
+priv fn print_decimal(mut out: str, text: str, suffix: str) {
+    match text {
+        "NaN" => out.push("0.0$suffix/0.0$suffix")
+        "Infinity" => out.push("1.0$suffix/0.0$suffix")
+        "-Infinity" => out.push("-1.0$suffix/0.0$suffix")
+        _ => { out.push(text); out.push(suffix) }
+    }
+}
+
+priv fn print_hex(mut out: str, value: u32, width: u32) {
+    for i in 0..width {
+        let digit = (value >> ((width - i - 1) * 4)) & 15
+        let at = digit.to_u64()
+        out.push("0123456789abcdef"[at..at + 1])
+    }
+}
+
+priv fn print_quoted(mut out: str, units: [u16], quote: u8) {
+    out.push_char(std.text.Char(quote.to_u32()))
+    for unit in units {
+        match unit {
+            8 => out.push("\\b")
+            9 => out.push("\\t")
+            10 => out.push("\\n")
+            12 => out.push("\\f")
+            13 => out.push("\\r")
+            _ if unit < 32 || unit > 126 => {
+                out.push("\\u")
+                print_hex(mut out, unit.to_u32(), 4)
+            }
+            _ => {
+                if unit.to_u8() == quote || unit.to_u8() == '\\' { out.push("\\") }
+                out.push_char(std.text.Char(unit.to_u32()))
+            }
+        }
+    }
+    out.push_char(std.text.Char(quote.to_u32()))
+}

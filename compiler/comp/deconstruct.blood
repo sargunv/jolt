@@ -1,0 +1,216 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2017, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Attr.java, comp/TransPatterns.java, comp/Infer.java
+
+namespace jolt_compiler
+
+// JLS 18.5.5. A raw deconstructor gets its arguments from the
+// selector. Match a record's parameterized supertype against the
+// captured selector, projecting unconstrained parameters to wildcards.
+priv fn pattern_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, env: Env, p: TypePattern, source: Type) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let v = p.variable
+    if v.inferred { return source }
+    let pos = Position { file: v.pos.file, offset: v.type_offset }
+    let ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, v.ty, pos)?
+    if p.record.is_none() { check_identity(mut log, symbols, pos, ty); return ty }
+    if ty.form != 0 { return ty }
+    let .Class(owner) = ty.base else { return ty }
+    let params = applied_parameters(symbols, owner)
+    if params.start == params.end { return ty }
+    let site = as_super(mut symbols, mut path, source, owner)?
+    if site != ERROR { return site }
+    let decl = self_type(mut symbols, owner)
+    // Each parameterized bound of the selector constrains the same
+    // record parameters, including bounds inherited through a variable.
+    let selector = skip_type_vars(mut symbols.types, source)
+    let bounds: Vec<Type> = if compound_bounds(symbols.types, selector) is .Some(parts) { parts.to_vec() } else { [selector] }
+    let bindings = Bindings {}
+    for bound in bounds {
+        let expected = capture_type(mut symbols, mut path, bound)?
+        constrain_result(mut symbols, mut path, params, decl, expected, mut bindings)?
+    }
+    let object = Type { base: .Class(symbols.names.intern("java/lang/Object")) }
+    for index in params.start..params.end {
+        if bindings.values.contains(index) { continue }
+        let form = intern_form(mut symbols.types, .Wildcard(.Any, object))
+        bindings.values.insert(index, Type { base: object.base, form })
+    }
+    let inferred = substitute(mut symbols.types, bindings, decl)
+    project_type(mut symbols, mut path, inferred)?
+}
+
+// Keep the first test on the left so processCases can peel off
+// one shared accessor at a time without walking the entire guard.
+priv fn component_guard(mut trees: Trees, tests: [ExprId], tail: Option<ExprId>) -> Option<ExprId> {
+    let result = tail
+    for i in 0..tests.len() {
+        let head = tests[tests.len() - 1 - i]
+        let pos = expression(trees, head).pos
+        result = if result is .Some(rest) {
+            .Some(add_expr(mut trees, Expr { pos, ty: BOOLEAN, kind: .Binary(.AndAnd, head, rest) }))
+        } else { .Some(head) }
+    }
+    result
+}
+
+// Keep the invocation distinct from its conversion. Only the invoke
+// instruction belongs to the MatchException handler (JLS 14.30.2).
+priv fn component_value(mut names: Names, mut trees: Trees, receiver: ExprId, field: FieldSymbol, ty: Type, pos: Position, try_body: Option<u32>) -> ExprId {
+    let raw = Type { base: field.ty.base, rank: field.ty.rank }
+    let descriptor = method_descriptor(mut names, [], raw)
+    let method = Member { owner: field.owner, name: field.name, descriptor, flags: PUBLIC }
+    let args = Arguments { start: 0, end: 0 }
+    let call = add_expr(mut trees, Expr { pos, ty: raw, kind: .Invoke(.Some(receiver), method, args) })
+    trees.deconstructors.insert(call, try_body)
+    if try_body is .Some(index) { trees.tries[index.to_u64()].deconstructs = true }
+    if raw.base == ty.base && raw.rank == ty.rank { return call }
+    let name = if ty.rank > 0 { field_descriptor(mut names, ty) }
+        else if ty.base is .Class(owner) { owner } else { return call }
+    add_expr(mut trees, Expr { pos, ty, kind: .CheckCast(call, name) })
+}
+
+// TransPatterns.unrollRecordPattern. Test all immediate components
+// left to right before evaluating the guards of any nested records.
+priv fn unroll_record(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, pattern: TypePattern, mut names: Set<Name>, mut tests: Vec<ExprId>)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let .Some(record) = pattern.record else { return }
+    let ty = pattern.variable.ty
+    let pos = pattern.variable.pos
+    let .Class(owner) = ty.base else { return }
+    let .Some(class) = symbols.classes.get_view(owner) else { return }
+    let .Some(indices) = class.components else {
+        let text = type_text(symbols, ty)
+        log.error(pos, "deconstruction.pattern.only.records", "record type required, found $text", move text)
+        return
+    }
+    let fields: Vec<FieldSymbol> = []
+    for index in indices { fields.push(class.fields[index]) }
+    let captured = capture_type(mut symbols, mut path, ty)?
+    let bindings = member_bindings(mut symbols, mut path, captured, owner)?
+    let receiver = add_expr(mut trees, Expr { pos, ty, kind: .Local(pattern.slot) })
+    let count = trees.records[record.to_u64()].children.len()
+    let expected: Vec<Type> = []
+    let actual: Vec<Type> = []
+    for i in 0..std.num.max(count, fields.len()) {
+        let source = ERROR
+        if i < fields.len() {
+            let member = substitute(mut symbols.types, bindings, fields[i].ty)
+            source = project_type(mut symbols, mut path, member)?
+            expected.push(source)
+        }
+        if i >= count { continue }
+        let index = trees.records[record.to_u64()].children[i]
+        let child = trees.patterns[index.to_u64()]
+        let target = pattern_type(mut symbols, mut path, mut log, env, child, source)?
+        if count != fields.len() { actual.push(target) }
+        let v = child.variable
+        let at = Position { file: v.pos.file, offset: v.type_offset }
+        if source != target {
+            check_pattern_cast(mut symbols, mut path, mut log, at, source, target)?
+        }
+        if !child.unnamed && child.record.is_none() {
+            if !names.insert(v.name) { log.error(v.pos, "match.binding.exists", "illegal attempt to redefine an existing match binding") }
+            else if duplicate_local(symbols.nests, env, v.name) { duplicate_variable(mut log, symbols, env, v) }
+        }
+        if i >= fields.len() || target == ERROR { continue }
+        child.variable.ty = target
+        child.cast = !convertible(mut symbols, mut path, Type { base: source.base, rank: source.rank }, Type { base: target.base, rank: target.rank })?
+        child.allow_null = child.record.is_none() && !child.cast && reference(source)
+        if !child.unnamed {
+            if env.slot > std.u16.MAX - slots(target) { log.error(at, "limit.locals", "too many local variables"); return }
+            child.slot = env.slot
+            env.slot += slots(target)
+        }
+        // A typed underscore is a binding pattern. A bare underscore
+        // is an any pattern and has no binding to hoist.
+        if !child.unnamed || v.flags & SYNTHETIC == 0 { env.patterns.push(index) }
+        trees.patterns[index.to_u64()] = child
+        let value = component_value(mut symbols.names, mut trees, receiver, fields[i], source, pos, env.pattern_region)
+        let guard_expr = add_expr(mut trees, Expr { pos, ty: BOOLEAN, kind: .Match(value, index) })
+        tests.push(guard_expr)
+    }
+    if count != fields.len() {
+        let a = type_list(symbols, expected)
+        let b = type_list(symbols, actual)
+        log.error(pos, "incorrect.number.of.nested.patterns", "incorrect number of nested patterns", "$a, $b")
+    }
+    trees.records[record.to_u64()].types = move expected
+    for i in 0..count {
+        let index = trees.records[record.to_u64()].children[i]
+        let child = trees.patterns[index.to_u64()]
+        if child.record.is_none() { continue }
+        unroll_record(mut symbols, mut path, mut trees, mut log, mut env, child, mut names, mut tests)?
+    }
+}

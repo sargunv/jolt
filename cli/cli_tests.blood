@@ -117,6 +117,21 @@ test "CLI write mode rewrites files in place" {
     }
 }
 
+test "compile combines positional sources with a UTF-8 list of paths" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "compile" }
+        c.write("src dir/A.java", "class A { B field; }")?
+        c.write("B.java", "class B { A field; }")?
+        c.write("lists/files", "\r\nsrc dir/A.java\r\n")?
+        let args: Vec<str> = ["compile", "--source-list", "lists/files", "B.java"]
+        assert execute(c.root, args.map { arg => std.text.into_bytes(arg.clone()) }) == 0
+        assert std.sys.Fs.exists(join(c.root, "A.class"))?
+        assert std.sys.Fs.exists(join(c.root, "B.class"))?
+    }
+}
+
 test "CLI check mode" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.new()?

@@ -1,0 +1,222 @@
+// /*
+//  * Copyright (c) 2003, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/TypeEnter.java, comp/Lower.java, comp/Attr.java
+
+namespace jolt_compiler
+
+priv fn component_parameters(decl: ClassDecl) -> Vec<Parameter> {
+    let params: Vec<Parameter> = []
+    for i in 0..(decl.components ?? 0) {
+        let param = decl.fields[i].variable
+        param.flags = 0
+        params.push(param)
+    }
+    params
+}
+
+priv fn component_expr(mut trees: Trees, field: FieldSymbol, pos: Position) -> ExprId {
+    let member = Member { owner: field.owner, name: field.name, descriptor: field.descriptor, flags: field.flags }
+    add_expr(mut trees, Expr { pos, kind: .Field(.None, member), ty: field.ty })
+}
+
+priv fn generated_method(mut symbols: Symbols, mut decl: ClassDecl, mut methods: Vec<MethodSymbol>, move method: MethodDecl, move params: Vec<Type>) {
+    let descriptor = method_descriptor(mut symbols.names, params, method.result)
+    let key = method_descriptor(mut symbols.names, params, VOID)
+    let flags = method.flags | if method.varargs { VARARGS } else { 0 }
+    let symbol = MethodSymbol { parameter_key: key, name: method.name, flags, descriptor, params: move params, result: method.result }
+    let sig = method_signature(symbols, symbol, [])
+    if !sig.is_empty() { symbol.signature = .Some(symbols.names.intern(sig)) }
+    methods.push(move symbol)
+    decl.methods.push(move method)
+}
+
+// JLS 8.10.3-4. Match constructors and accessors after resolving the
+// header types. A source overload does not suppress the canonical form.
+priv fn enter_record(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut decl: ClassDecl, components: [FieldSymbol],
+    mut methods: Vec<MethodSymbol>, signatures: Map<(Name, Name), u64>) {
+    let init = symbols.names.intern("<init>")
+    let params: Vec<Type> = []
+    for field in components { params.push(field.ty) }
+    let key = method_descriptor(mut symbols.names, params, VOID)
+    let pos = decl.pos
+    if signatures.lookup((init, key)) is .Some(index) {
+        if decl.methods[index].role != .Compact { decl.methods[index].role = .Canonical }
+    } else {
+        let call = implicit_super(mut trees, pos)
+        let body = finish_block(mut trees, [call], pos, pos)
+        let method = MethodDecl {
+            role: .Implicit, pos, name: init, flags: decl.flags & ACCESS, result: VOID,
+            params: component_parameters(decl), varargs: decl.component_varargs, body: .Some(body)
+        }
+        decl.definitions.push(.Method(methods.len()))
+        generated_method(mut symbols, mut decl, mut methods, move method, move params)
+    }
+    let string = Type { base: .Class(symbols.names.intern("java/lang/String")) }
+    let object = Type { base: .Class(symbols.names.intern("java/lang/Object")) }
+    for (label, result) in [("toString", string), ("hashCode", INT), ("equals", Type { base: .Boolean })] {
+        let name = symbols.names.intern(label)
+        let args: Vec<Type> = if label == "equals" { [object] } else { [] }
+        let key = method_descriptor(mut symbols.names, args, VOID)
+        if signatures.contains((name, key)) { continue }
+        let method = MethodDecl { role: .ObjectMethod, pos, name, flags: PUBLIC | FINAL, result }
+        generated_method(mut symbols, mut decl, mut methods, move method, move args)
+    }
+    let empty = symbols.names.intern("()V")
+    for i in 0..components.len() {
+        let field = components[i]
+        let name = field.name
+        let text = symbols.names.text(name)
+        if text is "clone" | "finalize" | "getClass" | "hashCode" | "notify" | "notifyAll" | "toString" | "wait" {
+            log.error(decl.fields[i].variable.pos, "illegal.record.component.name", "illegal record component name $text", text.to_owned())
+            continue
+        }
+        if signatures.lookup((name, empty)) is .Some(index) {
+            decl.methods[index].role = .ExplicitAccessor(i)
+            continue
+        }
+        let expr = component_expr(mut trees, field, pos)
+        let body = finish_block(mut trees, [Statement { pos, kind: .Return(.Some(expr)) }], pos, pos)
+        let annotations = decl.fields[i].variable.annotations
+        let method = MethodDecl { role: .Accessor, pos, annotations, name, flags: PUBLIC, result: field.ty,
+            result_offset: decl.fields[i].variable.pos.offset, body: .Some(body) }
+        generated_method(mut symbols, mut decl, mut methods, move method, [])
+    }
+}
+
+// The assignments follow the compact constructor body and read the
+// possibly reassigned parameters. Flow sees ordinary final-field stores.
+priv fn lower_record(mut trees: Trees, mut decl: ClassDecl, class: ClassSymbol, n: u64) {
+    for method in mut decl.methods {
+        if !(method.role is .Implicit | .Compact) { continue }
+        let .Some(body) = method.body else { continue }
+        let items = trees.statements.slice(body.start.to_u64(), body.limit.to_u64())
+        let pos = method.pos
+        let slot = 1u16
+        for i in 0..n {
+            let field = class.fields[i]
+            let left = component_expr(mut trees, field, pos)
+            let right = add_expr(mut trees, Expr { pos, kind: .Local(slot), ty: field.ty })
+            let store = add_expr(mut trees, Expr { pos, kind: .Assign(.Assign, left, right), ty: field.ty })
+            items.push(Statement { pos, kind: .Exec(store) })
+            slot += slots(field.ty)
+        }
+        method.body = .Some(finish_block(mut trees, move items, opening(body), body.end))
+    }
+}
+
+priv fn protection(flags: u16) -> u8 {
+    if flags & PUBLIC != 0 { 0 } else if flags & PROTECTED != 0 { 1 } else if flags & PRIVATE != 0 { 3 } else { 2 }
+}
+
+priv fn canonical_error(mut log: Diagnostics, pos: Position, name: str, reason: str) {
+    log.error(pos, "invalid.canonical.constructor.in.record", "invalid canonical constructor in record $name",
+        "(compiler.misc.canonical), $name, (compiler.misc.$reason)")
+}
+
+priv fn check_record_constructor(mut log: Diagnostics, symbols: Symbols, trees: Trees, decl: ClassDecl, method: MethodDecl, symbol: MethodSymbol, components: [FieldSymbol]) {
+    let .Some(body) = method.body else { return }
+    let explicit = false
+    let delegates = false
+    for i in body.start.to_u64()..body.limit.to_u64() {
+        let stmt = trees.statements[i]
+        let .Exec(id) = stmt.kind else { continue }
+        let call = expression(trees, id)
+        let .Constructor(target, _) = call.kind else { continue }
+        if target is .New(_, _, _) { continue }
+        delegates = target is .This
+        // An explicit invocation has its own opening parenthesis.
+        explicit = call.pos != stmt.pos
+        break
+    }
+    let pos = method.pos
+    if method.role == .Ordinary {
+        if !delegates {
+            let name = class_text(symbols, decl.binary)
+            log.error(pos, "non.canonical.constructor.invoke.another.constructor",
+                "a non-canonical record constructor must invoke another constructor of $name", move name)
+        }
+        return
+    }
+    let name = symbols.names.text(decl.simple)
+    if protection(method.flags) > protection(decl.flags) {
+        let access = if decl.flags & ACCESS == 0 { "package" } else { modifiers_text(decl.flags & ACCESS) }
+        canonical_error(mut log, pos, name, "canonical.must.not.have.stronger.access: $access")
+    }
+    if explicit { canonical_error(mut log, pos, name, "canonical.must.not.contain.explicit.constructor.invocation") }
+    if method.type_params.start != method.type_params.end {
+        canonical_error(mut log, pos, name, "canonical.must.not.declare.type.variables")
+    }
+    let mismatch = false
+    for i in 0..components.len() {
+        let p = method.params[i]
+        let varargs = i + 1 == components.len() && decl.component_varargs != method.varargs
+        if varargs || !same_parameter(symbols.types, symbol.params[i], Parameters {}, components[i].ty, Parameters {}) {
+            canonical_error(mut log, p.pos, name, "type.must.be.identical.to.corresponding.record.component.type")
+        }
+        mismatch = mismatch || p.name != components[i].name
+    }
+    if mismatch { canonical_error(mut log, pos, name, "canonical.with.name.mismatch") }
+    if !method.exceptions.is_empty() {
+        canonical_error(mut log, pos, name, "throws.clause.not.allowed.for.canonical.constructor: (compiler.misc.canonical)")
+    }
+}
+
+priv fn check_accessor(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl, method: MethodDecl, symbol: MethodSymbol, field: FieldSymbol) {
+    let label = symbols.names.text(field.name)
+    let reason = if symbol.flags & PUBLIC == 0 { "method.must.be.public" }
+        else if !same_parameter(symbols.types, field.ty, Parameters {}, symbol.result, Parameters {}) {
+            "accessor.return.type.doesnt.match: ${method_text(symbols, symbol)}, $label"
+        }
+        else if !method.exceptions.is_empty() { "accessor.method.cant.throw.exception" }
+        else if method.type_params.start != method.type_params.end { "accessor.method.must.not.be.generic" }
+        else if symbol.flags & STATIC != 0 { "accessor.method.must.not.be.static" }
+        else { return }
+    let name = class_text(symbols, decl.binary)
+    log.error(method.pos, "invalid.accessor.method.in.record", "invalid accessor $label in record $name", "$name, (compiler.misc.$reason)")
+}

@@ -1,0 +1,155 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Flow.java, comp/Check.java
+
+namespace jolt_compiler
+
+// Record patterns cover a product of component types. A guarded row
+// can be dominated, but contributes nothing to this product. Limit
+// work on adversarial products of sealed hierarchies. Hitting the limit
+// cannot establish coverage.
+priv struct PatternCoverage {
+    priv by_type: Map<Type, Vec<u32>> = Map.new()
+    priv types: Set<Type> = Set.new()
+}
+
+priv fn covers_pattern(coverage: PatternCoverage, mut symbols: Symbols, mut path: classpath.ClassPath,
+    trees: Trees, ty: Type, pattern: TypePattern, mut remaining: u64) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    if dominated(mut symbols, mut path, coverage.types, ty)? { return true }
+    let .Some(record) = pattern.record else { return false }
+    let .Some(previous) = coverage.by_type.get_view(ty) else { return false }
+    for other in previous {
+        if record_dominates(mut symbols, mut path, trees, other, record, mut remaining)? { return true }
+        if remaining == 0 { break }
+    }
+    false
+}
+
+priv fn record_dominates(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, earlier: u32, later: u32,
+    mut remaining: u64) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    let a = trees.records[earlier.to_u64()].children
+    let b = trees.records[later.to_u64()].children
+    if a.len() != b.len() { return false }
+    if remaining <= a.len() { remaining = 0; return false }
+    remaining -= a.len() + 1
+    for i in 0..a.len() {
+        let one = trees.patterns[a[i].to_u64()]
+        let two = trees.patterns[b[i].to_u64()]
+        let x = one.variable.ty
+        let y = two.variable.ty
+        if one.record is .Some(left) {
+            let .Some(right) = two.record else { return false }
+            if x.base != y.base || !record_dominates(mut symbols, mut path, trees, left, right, mut remaining)? { return false }
+        } else if !pattern_covers(mut symbols, mut path, y, x)? { return false }
+    }
+    true
+}
+
+priv fn pattern_covers(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, target: Type) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if source == ERROR || target == ERROR { return false }
+    if !reference(source) || !reference(target) { return source == target }
+    convertible(mut symbols, mut path, Type { base: source.base, rank: source.rank }, Type { base: target.base, rank: target.rank })?
+}
+
+priv fn reduce_records(mut coverage: PatternCoverage, mut symbols: Symbols, mut path: classpath.ClassPath,
+    trees: Trees, mut remaining: u64) needs { std.sys.Fs } fails { classpath.Error } {
+    for i in 0..coverage.by_type.len() {
+        let records = coverage.by_type.values_view()[i]
+        let types = trees.records[records[0].to_u64()].types
+        let rows: Vec<Vec<u32>> = []
+        for index in records {
+            let parts = trees.records[index.to_u64()].children
+            if parts.len() == types.len() { rows.push(parts.clone()) }
+        }
+        if covers_tuple(mut symbols, mut path, trees, types, rows, mut remaining, 0)? {
+            let _ = coverage.types.insert(coverage.by_type.keys_view()[i])
+        }
+    }
+}
+
+// Specialize the first column, preserving the suffix of each row.
+// A type pattern matching the whole column leaves the suffix alone.
+// A record expands to its component columns. A sealed type requires
+// a proof for each permitted subtype, with the same row correlations.
+priv fn covers_tuple(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, types: [Type],
+    rows: [Vec<u32>], mut remaining: u64, depth: u32) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    if rows.is_empty() { return false }
+    if types.is_empty() { return true }
+    let cost = types.len() * rows.len()
+    if cost > remaining || depth >= 512 { remaining = 0; return false }
+    remaining -= cost
+    let head = types[0]
+    let tail = types[1..types.len()]
+    let rest: Vec<Vec<u32>> = []
+    let nested: Option<u32> = .None
+    for row in rows {
+        if row[0] != std.u32.MAX {
+            let p = trees.patterns[row[0].to_u64()]
+            if p.record is .Some(record) {
+                if p.variable.ty.base == head.base { nested = .Some(record) }
+                continue
+            }
+            if !pattern_covers(mut symbols, mut path, head, p.variable.ty)? { continue }
+        }
+        rest.push(row[1..row.len()].to_vec())
+    }
+    if covers_tuple(mut symbols, mut path, trees, tail, rest, mut remaining, depth + 1)? { return true }
+    if remaining == 0 || rest.len() == rows.len() || head.rank != 0 { return false }
+    let .Class(name) = head.base else { return false }
+    if nested is .Some(record) {
+        let columns = trees.records[record.to_u64()].types.clone()
+        let width = columns.len()
+        if width * rows.len() > remaining { remaining = 0; return false }
+        for ty in tail { columns.push(ty) }
+        for suffix in mut rest {
+            let parts: Vec<u32> = []
+            for _ in 0..width { parts.push(std.u32.MAX) }
+            parts.append_move(std.mem.take(mut suffix))
+            suffix = move parts
+        }
+        for row in rows {
+            if row[0] == std.u32.MAX { continue }
+            let p = trees.patterns[row[0].to_u64()]
+            let .Some(index) = p.record else { continue }
+            if p.variable.ty.base != head.base { continue }
+            let parts = trees.records[index.to_u64()].children.clone()
+            if parts.len() != width { continue }
+            for value in row[1..row.len()] { parts.push(value) }
+            rest.push(move parts)
+        }
+        return covers_tuple(mut symbols, mut path, trees, columns, rest, mut remaining, depth + 1)?
+    }
+    if !complete(mut symbols, mut path, name)? { return false }
+    let .Some(class) = symbols.classes.get_view(name) else { return false }
+    if class.flags & ABSTRACT == 0 || class.permitted.is_empty() { return false }
+    let children = class.permitted.items_view().to_vec()
+    let columns = types.to_vec()
+    for child in children {
+        columns[0] = Type { base: .Class(child) }
+        if !covers_tuple(mut symbols, mut path, trees, columns, rows, mut remaining, depth + 1)? { return false }
+    }
+    true
+}

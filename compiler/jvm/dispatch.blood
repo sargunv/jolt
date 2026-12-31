@@ -1,0 +1,264 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2017, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Lower.java, comp/TransPatterns.java, jvm/Gen.java
+
+namespace jolt_compiler
+
+// Java String.hashCode multiplies by 31 once per UTF-16 code unit,
+// including each half of a surrogate pair and unpaired surrogates.
+priv fn string_hash(names: Names, value: Constant, mut units: Vec<u16>) -> i32 fails { Limit } {
+    units.clear()
+    match value {
+        .String(name) => std.utf16.utf8_to_utf16_into(names.text(name), mut units)
+        .StringUnits(i) => {
+            for unit in names.isolated.keys_view()[i.to_u64()] { units.push(unit) }
+        }
+        _ => fail .Code
+    }
+    hash_units(units).cast_signed()
+}
+
+priv fn java_hash(text: str) -> u32 {
+    let units: Vec<u16> = []
+    std.utf16.utf8_to_utf16_into(text, mut units)
+    hash_units(units)
+}
+
+priv fn hash_units(units: [u16]) -> u32 {
+    let hash = 0u32
+    for unit in units { hash = hash.wrapping_mul(31).wrapping_add(unit.to_u32()) }
+    hash
+}
+
+// The first switch narrows the search by hash. Equality guards against
+// collisions and selects the source-order label for the second switch.
+priv fn string_index(mut code: Code, mut pool: Pool, mut names: Names, ty: Type, input: u16, state: u16, labels: [Constant]) fails { Limit } {
+    let .Class(owner) = ty.base else { fail .Code }
+    let groups: Map<i32, Vec<u32>> = Map.new()
+    let units: Vec<u16> = []
+    let keys: Vec<(i32, u64)> = []
+    for i in 0..labels.len() {
+        let hash = string_hash(names, labels[i], mut units)?
+        if groups.index_of_opt(hash) is .Some(j) {
+            let buckets = groups.values_view_mut()
+            buckets[j].push(i.to_u32())
+        } else {
+            keys.push((hash, groups.len()))
+            groups.insert(hash, [i.to_u32()])
+        }
+    }
+    local_access(mut code, ty, input, false)?
+    let hash = Constant.Method(owner, names.intern("hashCode"), names.intern("()I"))
+    let method = pool.put(names, hash)?
+    emit(mut code, 0xb6, 1, INT)?
+    code.instructions.push_u16_be(method)
+    if keys.is_empty() { drop_value(mut code, INT)?; return }
+    let table = switch_table(mut code, move keys, groups.len())?
+    let equals = Constant.Method(owner, names.intern("equals"), names.intern("(Ljava/lang/Object;)Z"))
+    let done: Vec<u64> = []
+    let offsets: Vec<u32> = []
+    for i in 0..groups.len() {
+        let bucket = groups.values_view()[i]
+        offsets.push((code.instructions.len() - table.pc).to_u32())
+        code.pending_frame = true
+        for j in 0..bucket.len() {
+            let ordinal = bucket[bucket.len() - 1 - j]
+            local_access(mut code, ty, input, false)?
+            load_constant(mut code, mut pool, names, labels[ordinal.to_u64()], ty)?
+            let call = pool.put(names, equals)?
+            emit(mut code, 0xb6, 2, BOOLEAN)?
+            code.instructions.push_u16_be(call)
+            let miss = jump(mut code, 0x99, 1)?
+            load_constant(mut code, mut pool, names, .Integer(ordinal), INT)?
+            local_access(mut code, INT, state, true)?
+            if j + 1 < bucket.len() || i + 1 < groups.len() { done.push(jump(mut code, 0xa7, 0)?) }
+            if j + 1 < bucket.len() { code.pending.push(miss) }
+            else { done.push(miss) }
+        }
+    }
+    patch_table(mut code, table, offsets, (code.instructions.len() - table.pc).to_u32())
+    bind(mut code, done)
+}
+
+priv fn type_switch(mut code: Code, mut pool: Pool, mut names: Names, ty: Type, input: u16, move labels: Vec<Constant>, enumeration: bool) fails { Limit } {
+    let factory = names.intern("java/lang/runtime/SwitchBootstraps")
+    let name = names.intern(if enumeration { "enumSwitch" } else { "typeSwitch" })
+    let signature = names.intern("(Ljava/lang/invoke/MethodHandles\u{24}Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;")
+    let entry = Bootstrap { handle: .Handle(factory, name, signature, 6, false), arguments: move labels }
+    let descriptor = method_descriptor(mut names, [ty, INT], INT)
+    code.pending_frame = true
+    local_access(mut code, ty, input, false)?
+    local_access(mut code, INT, input + slots(ty), false)?
+    emit_dynamic(mut code, mut pool, names, move entry, name, descriptor, slots(ty) + 1, INT)?
+}
+
+// A pattern switch can become non-exhaustive if a permitted class
+// changes after compilation. The synthetic default throws MatchException.
+priv fn match_error(mut code: Code, mut pool: Pool, mut names: Names, cause: Option<(Type, u16)> = .None) fails { Limit } {
+    let owner = names.intern("java/lang/MatchException")
+    let ctor = Constant.Method(owner, names.intern("<init>"), names.intern("(Ljava/lang/String;Ljava/lang/Throwable;)V"))
+    let index = pool.put(names, .Class(owner))?
+    let exception = Type { base: .Class(owner) }
+    if cause.is_none() { code.pending_frame = true }
+    emit(mut code, 0xbb, 0, exception)?
+    code.instructions.push_u16_be(index)
+    emit(mut code, 0x59, 0, exception)?
+    if cause is .Some((ty, slot)) && ty.base is .Class(throwable) {
+        local_access(mut code, ty, slot, false)?
+        let call = Constant.Method(throwable, names.intern("toString"), names.intern("()Ljava/lang/String;"))
+        let method = pool.put(names, call)?
+        emit(mut code, 0xb6, 1, Type { base: .Class(names.intern("java/lang/String")) })?
+        code.instructions.push_u16_be(method)
+        local_access(mut code, ty, slot, false)?
+    } else {
+        emit(mut code, 0x01, 0, Type { base: .Null })?
+        emit(mut code, 0x01, 0, Type { base: .Null })?
+    }
+    let method = pool.put(names, ctor)?
+    emit(mut code, 0xb7, 3, VOID)?
+    code.instructions.push_u16_be(method)
+    emit(mut code, 0xbf, 1, VOID)?
+}
+
+// The bootstrap chooses a matching type. If a guard fails, restart at
+// the next label without evaluating the selector again.
+priv fn emit_case_test(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, arm: Case,
+    ty: Type, input: u16, restart: u64, ordinal: u32) -> bool fails { Limit } {
+    if arm.test_input is .Some(slot) {
+        map_slot(mut code, slot, input)
+    } else {
+        let p = arm.patterns[0]
+        if !p.unnamed {
+            load_pattern(mut code, mut pool, mut names, p, ty, input)?
+            let target = p.variable.ty
+            let slot = store_temp(mut code, target)?
+            map_slot(mut code, p.slot, slot)
+        }
+        if arm.guard.is_none() { return false }
+    }
+    let retry = Retry { state: input + 1, restart, ordinal, line: line_number(trees, arm.pos) }
+    emit_guard(mut code, mut pool, mut names, trees, arm.guard, retry, true)?
+}
+
+priv fn load_pattern(mut code: Code, mut pool: Pool, mut names: Names, p: TypePattern, ty: Type, input: u16) fails { Limit } {
+    local_access(mut code, ty, input, false)?
+    let target = p.variable.ty
+    if p.cast {
+        let key = pattern_constant(mut pool, mut names, target)?
+        let index = pool.put(names, key)?
+        emit(mut code, 0xc0, 1, target)?
+        code.instructions.push_u16_be(index)
+    }
+}
+
+@derive(Copy)
+priv struct Retry {
+    priv state: u16
+    priv restart: u64
+    priv ordinal: u32
+    priv line: u64
+    priv jump_line: u64 = 0
+}
+
+priv fn retry_case(mut code: Code, mut pool: Pool, names: Names, retry: Retry) fails { Limit } {
+    mark_line(mut code, retry.line)
+    load_constant(mut code, mut pool, names, .Integer(retry.ordinal), INT)?
+    local_access(mut code, INT, retry.state, true)?
+    if retry.jump_line != 0 { mark_line(mut code, retry.jump_line) }
+    let again = jump(mut code, 0xa7, 0)?
+    patch(mut code, again, retry.restart)?
+}
+
+priv fn emit_guard(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, condition: Option<ExprId>,
+    retry: Retry, reserve: bool) -> bool fails { Limit } {
+    let matched: Vec<Type> = []
+    let success: Vec<u64> = []
+    if condition is .Some(guard) {
+        if reserve && trees.pattern_scopes.get_view(guard) is .Some(scope) { let _ = reserve_patterns(mut code, trees, scope)? }
+        matched = branch_if(mut code, mut pool, mut names, trees, guard, true, mut success)?
+        if !reachable(code) {
+            if !matched.is_empty() { code.locals = move matched }
+            join_here(mut code, success)
+            return false
+        }
+    }
+    retry_case(mut code, mut pool, names, retry)?
+    if !matched.is_empty() { code.locals = move matched }
+    bind(mut code, success)
+    true
+}
+
+// A qualified enum label for a general reference selector is an EnumDesc,
+// itself constructed with a ClassDesc. Both are CONSTANT_Dynamic (JVMS 4.4.10).
+priv fn descriptor_constant(mut pool: Pool, mut names: Names, descriptor: Name, move args: Vec<Constant>) -> Constant fails { Limit } {
+    let factory = names.intern("java/lang/invoke/ConstantBootstraps")
+    let name = names.intern("invoke")
+    let signature = names.intern("(Ljava/lang/invoke/MethodHandles\u{24}Lookup;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/invoke/MethodHandle;[Ljava/lang/Object;)Ljava/lang/Object;")
+    let entry = Bootstrap { handle: .Handle(factory, name, signature, 6, false), arguments: move args }
+    let index = pool.dynamic.index_of_opt(entry) ?? pool.dynamic.len()
+    if index >= 65535 { fail .Pool }
+    if index == pool.dynamic.len() { pool.dynamic.insert(move entry, ()) }
+    .Dynamic(index.to_u16(), name, descriptor)
+}
+
+priv fn enum_descriptor_constant(mut pool: Pool, mut names: Names, owner: Name, label: Name) -> Constant fails { Limit } {
+    let of = names.intern("of")
+    let text = names.text(owner).to_owned().replace("/", ".")
+    let binary = names.intern(text)
+    let class_desc = names.intern("java/lang/constant/ClassDesc")
+    let class_type = names.intern("Ljava/lang/constant/ClassDesc;")
+    let signature = names.intern("(Ljava/lang/String;)Ljava/lang/constant/ClassDesc;")
+    let class = descriptor_constant(mut pool, mut names, class_type,
+        [.Handle(class_desc, of, signature, 6, true), .String(binary)])?
+    let enum_desc = names.intern("java/lang/Enum\u{24}EnumDesc")
+    let enum_type = names.intern("Ljava/lang/Enum\u{24}EnumDesc;")
+    let method = names.intern("(Ljava/lang/constant/ClassDesc;Ljava/lang/String;)Ljava/lang/Enum\u{24}EnumDesc;")
+    descriptor_constant(mut pool, mut names, enum_type,
+        [.Handle(enum_desc, of, method, 6, false), class, .String(label)])?
+}

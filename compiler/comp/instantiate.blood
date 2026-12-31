@@ -1,0 +1,662 @@
+// /*
+//  * Copyright (c) 2003, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: code/Types.java, comp/Infer.java, comp/Check.java, code/Type.java, comp/Resolve.java, comp/Enter.java
+
+namespace jolt_compiler
+
+// A use of a generic member has a source type at the receiver site and
+// the original JVM descriptor at its declaration. Never mutate the latter.
+priv struct Bindings {
+    priv raw: bool = false
+    priv values: Map<u32, Type> = Map.new()
+}
+
+priv fn type_arguments(types: Types, ty: Type) -> Option<[Type]> from { types } {
+    if ty.form != 0 && generic(types, ty) is .Applied(_, args) { return .Some(args.view_of()) }
+    .None
+}
+
+priv fn bind_arguments(mut bindings: Bindings, params: Parameters, args: [Type]) {
+    if args.len() != (params.end - params.start).to_u64() { return }
+    for i in 0..args.len() { bindings.values.insert(params.start + i.to_u32(), args[i]) }
+}
+
+priv fn substitute(mut types: Types, bindings: Bindings, ty: Type) -> Type {
+    if ty.form == 0 { return ty }
+    // JLS 4.8 erases the entire member type, including parameterized
+    // types which mention none of the declaring class's variables.
+    if bindings.raw { return Type { base: ty.base, rank: ty.rank } }
+    if bindings.values.is_empty() { return ty }
+    let result = ty
+    match generic(types, ty) {
+        .Capture(_, _) => return ty
+        .Intersection(bounds) => {
+            let parts = bounds.clone()
+            for i in 0..parts.len() { parts[i] = substitute(mut types, bindings, parts[i]) }
+            result.form = intern_form(mut types, .Intersection(move parts))
+        }
+        .Variable(index) => {
+            let .Some(bound) = bindings.values.lookup(index) else { return ty }
+            if ty.rank > 255 - bound.rank { return ERROR }
+            result = bound
+            result.rank += ty.rank
+        }
+        .Wildcard(variance, bound) => {
+            let value = substitute(mut types, bindings, bound)
+            if value != bound {
+                // Types.Subst.visitWildcardType. Repeated substitution in
+                // F-bounds must not grow a new extends layer on each visit.
+                if variance == .Extends && value.form != 0 && generic(types, value) is .Wildcard(.Extends, inner) {
+                    value = inner
+                }
+                result.form = intern_form(mut types, .Wildcard(variance, value))
+            }
+        }
+        .Applied(outer, args) => {
+            let values = args.clone()
+            let parent = substitute(mut types, bindings, outer)
+            for i in 0..values.len() {
+                let arg = values[i]
+                values[i] = substitute(mut types, bindings, arg)
+            }
+            result.form = intern_form(mut types, .Applied(parent, move values))
+        }
+    }
+    result
+}
+
+priv fn applied_parameters(symbols: Symbols, owner: Name) -> Parameters {
+    if symbols.classes.get_view(owner) is .Some(class) { class.type_params } else { Parameters {} }
+}
+
+priv fn enclosing_argument(types: Types, ty: Type) -> Type {
+    if ty.form != 0 && generic(types, ty) is .Applied(outer, _) { outer } else { ERROR }
+}
+
+priv fn with_enclosing(mut types: Types, ty: Type, outer: Type) -> Type {
+    let enclosing = if outer.form == 0 { ERROR } else { outer }
+    if enclosing == enclosing_argument(types, ty) { return ty }
+    let args = if type_arguments(types, ty) is .Some(items) { items.to_vec() } else { [] }
+    let result = ty
+    result.form = if enclosing == ERROR && args.is_empty() { 0 }
+        else { intern_form(mut types, .Applied(enclosing, move args)) }
+    result
+}
+
+priv fn diamond_owner(symbols: Symbols, ty: Type) -> Option<Name> {
+    let .Class(name) = ty.base else { return .None }
+    if !(type_arguments(symbols.types, ty) is .Some(args) && args.is_empty()) { return .None }
+    let params = applied_parameters(symbols, name)
+    if params.start != params.end { .Some(name) } else { .None }
+}
+
+// A use of this in Outer<T>.Inner<U> has both sets of variables.
+// Local and anonymous classes also have a parameterized enclosing
+// type when declared in an instance context (Enter.visitClassDef).
+priv fn self_type(mut symbols: Symbols, owner: Name) -> Type {
+    let params = applied_parameters(symbols, owner)
+    let ty = Type { base: .Class(owner) }
+    let outer = ERROR
+    if enclosing_type(symbols.nests, owner) is .Some(parent) {
+        let enclosing = self_type(mut symbols, parent)
+        if enclosing.form != 0 { outer = enclosing }
+    }
+    if params.start == params.end && outer == ERROR { return ty }
+    let args: Vec<Type> = []
+    for index in params.start..params.end { args.push(variable_type(mut symbols.types, index)) }
+    ty.form = intern_form(mut symbols.types, .Applied(outer, move args))
+    ty
+}
+
+// Type.allparams includes enclosing classes up to a static boundary.
+priv fn parameterized(types: Types, ty: Type) -> bool {
+    let site = ty
+    while site.form != 0 && generic(types, site) is .Applied(outer, args) {
+        if !args.is_empty() { return true }
+        site = outer
+    }
+    false
+}
+
+priv fn generic_declaration(symbols: Symbols, owner: Name) -> bool {
+    let name = owner
+    for _ in 0..symbols.nests.inner.len() + 1 {
+        let params = applied_parameters(symbols, name)
+        if params.start != params.end { return true }
+        let .Some(inner) = symbols.nests.inner.lookup(name) else { break }
+        if inner.local || inner.flags & STATIC != 0 { break }
+        name = inner.owner
+    }
+    false
+}
+
+priv fn bind_site(symbols: Symbols, mut bindings: Bindings, site: Type) {
+    let .Class(owner) = site.base else { return }
+    if !parameterized(symbols.types, site) {
+        bindings.raw = generic_declaration(symbols, owner) && diamond_owner(symbols, site).is_none()
+        return
+    }
+    let ty = site
+    while ty.base is .Class(name) && type_arguments(symbols.types, ty) is .Some(args) {
+        bind_arguments(mut bindings, applied_parameters(symbols, name), args)
+        ty = enclosing_argument(symbols.types, ty)
+    }
+}
+
+// Types.memberType / asOuterSuper. Capture a variable's upper bound
+// before lookup. An intersection can also inherit wildcard arguments
+// through its component types, so capture the projected base there.
+priv fn member_bindings(mut symbols: Symbols, mut path: classpath.ClassPath, site: Type, owner: Name) -> Bindings
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let bindings = Bindings {}
+    if !generic_declaration(symbols, owner) { return bindings }
+    let receiver = skip_type_vars(mut symbols.types, site)
+    if receiver != site { receiver = capture_type(mut symbols, mut path, receiver)? }
+    while receiver.base is .Class(_) {
+        let base = as_super(mut symbols, mut path, receiver, owner)?
+        if base != ERROR {
+            if compound_bounds(symbols.types, receiver).is_some() { base = capture_type(mut symbols, mut path, base)? }
+            bind_site(symbols, mut bindings, base)
+            break
+        }
+        receiver = enclosing_argument(symbols.types, receiver)
+    }
+    bindings
+}
+
+priv fn method_bindings(mut symbols: Symbols, mut path: classpath.ClassPath, site: Type, id: MethodId) -> Bindings
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if method_at(symbols.classes.values_view(), id).flags & STATIC != 0 { return Bindings {} }
+    let owner = symbols.classes.keys_view()[id.class]
+    member_bindings(mut symbols, mut path, site, owner)?
+}
+
+// Walk the declared supertypes with the substitutions from the previous
+// edge. A diamond visits each declaration at most once.
+priv fn as_super(mut symbols: Symbols, mut path: classpath.ClassPath, site: Type, owner: Name) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let receiver = upper_bound(symbols.types, site)
+    if receiver.base == .Class(owner) && receiver.form == 0 { return receiver }
+    let seen: Set<Name> = Set.new()
+    let variables: Set<u32> = Set.new()
+    let pending: Vec<Type> = [receiver]
+    while (try pending.pop()).ok() is .Some(ty) {
+        if ty.form != 0 && generic(symbols.types, ty) is .Capture(id, _) {
+            if variables.insert(ty.form) { pending.push(symbols.types.capture_bounds[id.to_u64()]) }
+            continue
+        }
+        if ty.form != 0 && generic(symbols.types, ty) is .Intersection(bounds) {
+            for i in 0..bounds.len() { pending.push(bounds[bounds.len() - 1 - i]) }
+            continue
+        }
+        if type_variable(symbols.types, ty) is .Some(index) {
+            if !variables.insert(ty.form) { continue }
+            let bounds = symbols.types.variables[index.to_u64()].bounds
+            if !bounds.is_empty() {
+                for i in 0..bounds.len() { pending.push(bounds[bounds.len() - 1 - i]) }
+                continue
+            }
+        }
+        let .Class(name) = ty.base else { continue }
+        if !seen.insert(name) || !complete(mut symbols, mut path, name)? { continue }
+        if name == owner { return ty }
+        push_supertypes(mut symbols, mut pending, name, ty)
+    }
+    ERROR
+}
+
+// Push in reverse visitation order for Check.checkClassBounds. The
+// interfaces precede the superclass, in declaration order.
+priv fn push_supertypes(mut symbols: Symbols, mut pending: Vec<Type>, name: Name, ty: Type) {
+    let .Some(entry) = symbols.classes.get_view(name) else { return }
+    let count = entry.bases.len()
+    if count == 0 {
+        if entry.parent is .Some(parent) { pending.push(Type { base: .Class(parent) }) }
+        for i in 0..entry.interfaces.len() {
+            pending.push(Type { base: .Class(entry.interfaces[entry.interfaces.len() - 1 - i]) })
+        }
+        return
+    }
+    let bindings = Bindings {}
+    bind_site(symbols, mut bindings, ty)
+    let first = 0u64
+    if entry.parent is .Some(parent) && entry.bases[0].base == .Class(parent) {
+        let base = entry.bases[0]
+        pending.push(substitute(mut symbols.types, bindings, base))
+        first = 1
+    }
+    for i in first..count {
+        let base = entry.bases[count - 1 - i + first]
+        pending.push(substitute(mut symbols.types, bindings, base))
+    }
+}
+
+priv struct MethodType {
+    priv thrown: Vec<Type> = []
+    priv params: Vec<Type> = []
+    priv result: Type
+}
+
+priv fn instantiate(mut types: Types, method: MethodSymbol, bindings: Bindings) -> MethodType {
+    let params: Vec<Type> = []
+    for ty in method.params { params.push(substitute(mut types, bindings, ty)) }
+    let thrown: Vec<Type> = []
+    if method.thrown.is_empty() {
+        for name in method.exceptions { thrown.push(Type { base: .Class(name) }) }
+    } else {
+        for ty in method.thrown { thrown.push(substitute(mut types, bindings, ty)) }
+    }
+    MethodType { params: move params, result: substitute(mut types, bindings, method.result), thrown: move thrown }
+}
+
+// The instantiated descriptor of a functional interface uses the ground
+// target type. Its erased descriptor remains the first metafactory argument.
+priv fn function_type(mut symbols: Symbols, mut path: classpath.ClassPath, target: Type, sam: MethodId) -> MethodType
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let owner = symbols.classes.keys_view()[sam.class]
+    let bindings = member_bindings(mut symbols, mut path, target, owner)?
+    instantiate(mut symbols.types, method_at(symbols.classes.values_view(), sam), bindings)
+}
+
+priv struct CallSite {
+    priv tree: Option<ExprId> = .None
+    priv qualifier: Option<ExprId> = .None
+    priv functions: Vec<FunctionArgument> = []
+    priv argument: bool = false
+    priv lambda_result: bool = false
+    priv super_call: bool = false
+    priv receiver: Type = ERROR
+    priv expected: Type = ERROR
+    priv explicit: Vec<Type> = []
+}
+
+priv struct Candidate {
+    // A merged generic signature needs fresh exception variables
+    // whenever the winning declaration is opened for target inference.
+    priv merged: Option<Vec<Type>> = .None
+    // Member signature before invocation inference. The same fresh
+    // variables are rigid on the left of a specificity comparison
+    // and solved independently on the right.
+    priv variables: Parameters = Parameters {}
+    priv original: MethodType = MethodType { result: ERROR }
+    priv unchecked: bool = false
+    priv problem: Option<InferenceError> = .None
+    priv partial: Option<ArgumentKind> = .None
+    priv raw: bool = false
+    priv diamond: bool = false
+    priv id: MethodId
+    priv ty: MethodType
+    priv failure: Applicability = .Applicable
+}
+
+priv fn infer_arguments(types: Types, params: Parameters, formal: Type, actual: Type, mut values: Bindings) {
+    if actual == ERROR || actual.base == .Null || formal.form == 0 || actual.rank < formal.rank { return }
+    match generic(types, formal) {
+        .Capture(_, _) | .Intersection(_) => {}
+        .Variable(index) => {
+            if index < params.start || index >= params.end || values.values.contains(index) { return }
+            let item = actual
+            item.rank -= formal.rank
+            values.values.insert(index, item)
+        }
+        .Wildcard(variance, bound) => {
+            let arg = if actual.form != 0 && generic(types, actual) is .Capture(_, wildcard) { wildcard } else { actual }
+            let value = if arg.form != 0 && generic(types, arg) is .Wildcard(other, ty) && variance == other { ty } else { arg }
+            infer_arguments(types, params, bound, value, mut values)
+        }
+        .Applied(outer, args) => {
+            if formal.base != actual.base || formal.rank != actual.rank { return }
+            infer_arguments(types, params, outer, enclosing_argument(types, actual), mut values)
+            let .Some(items) = type_arguments(types, actual) else { return }
+            if items.len() != args.len() { return }
+            for i in 0..args.len() { infer_arguments(types, params, args[i], items[i], mut values) }
+        }
+    }
+}
+
+// JLS 4.5. Substitute all arguments before testing any bound, so
+// dependent bounds such as B extends A see the chosen value of A.
+priv fn violated_bound(mut symbols: Symbols, mut path: classpath.ClassPath, bindings: Bindings, index: u32, value: Type) -> Option<Type>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if value == ERROR { return .None }
+    for i in 0..symbols.types.variables[index.to_u64()].bounds.len() {
+        let bound = symbols.types.variables[index.to_u64()].bounds[i]
+        let limit = substitute(mut symbols.types, bindings, bound)
+        if limit == ERROR { continue }
+        if !check_extends(mut symbols, mut path, value, limit)? { return .Some(limit) }
+    }
+    .None
+}
+
+// Check.checkExtends. The lower bound of ? super T can itself be
+// a variable. Use the same disjointness test as a cast between generic
+// types so we reject it only when no instantiation can satisfy the bound.
+priv fn check_extends(mut symbols: Symbols, mut path: classpath.ClassPath, value: Type, limit: Type) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if value.form != 0 && generic(symbols.types, value) is .Wildcard(variance, arg) {
+        if variance == .Any || arg == ERROR { return true }
+        if variance == .Extends { return possible_cast(mut symbols, mut path, limit, arg)? }
+        let pending: Vec<(Type, Type)> = []
+        if !soft_subtype(mut symbols, mut path, arg, limit, mut pending)? { return false }
+        for (source, target) in pending {
+            if !possible_cast(mut symbols, mut path, source, target)? { return false }
+        }
+        return true
+    }
+    let actual = if captured_argument(symbols.types, value) { upper_bound(symbols.types, value) } else { value }
+    convertible(mut symbols, mut path, actual, limit)?
+}
+
+// Check.isTypeArgErroneous. A missing wildcard bound or type variable
+// bound already has a diagnostic. Capture cannot establish a conflict
+// unless both the written argument and its declared bound resolved.
+priv fn erroneous_argument(mut types: Types, value: Type) -> bool {
+    let ty = if value.form != 0 && generic(types, value) is .Wildcard(variance, bound) {
+        if variance == .Any { return false }
+        bound
+    } else { value }
+    skip_type_vars(mut types, ty).base == .Error
+}
+
+// Check.firstIncompatibleTypeArg checks the written arguments first.
+// Capture may then reveal two unrelated class bounds, as in
+// Pair<T, U extends T> instantiated with <?, ? extends String>.
+priv fn incompatible_argument(mut symbols: Symbols, mut path: classpath.ClassPath, ty: Type, params: Parameters) -> Option<(u32, Type)>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let bindings = Bindings {}
+    bind_site(symbols, mut bindings, ty)
+    let capture = false
+    for index in params.start..params.end {
+        let .Some(value) = bindings.values.lookup(index) else { continue }
+        if erroneous_argument(mut symbols.types, value) { continue }
+        if violated_bound(mut symbols, mut path, bindings, index, value)?.is_some() { return .Some((index, value)) }
+        if value.form != 0 && generic(symbols.types, value) is .Wildcard(.Extends, _) { capture = true }
+    }
+    if !capture { return .None }
+    let site = Type { base: ty.base, form: ty.form }
+    let captured = capture_type(mut symbols, mut path, site)?
+    for index in params.start..params.end {
+        let .Some(args) = type_arguments(symbols.types, captured) else { return .None }
+        let i = (index - params.start).to_u64()
+        if i >= args.len() { break }
+        let arg = args[i]
+        if captured_argument(symbols.types, arg) && upper_bound(symbols.types, arg) == ERROR {
+            let .Some(value) = bindings.values.lookup(index) else { continue }
+            if erroneous_argument(mut symbols.types, value) { continue }
+            let bound = declared_bound(mut symbols.types, index)
+            if substitute(mut symbols.types, bindings, bound).base != .Error { return .Some((index, value)) }
+        }
+    }
+    .None
+}
+
+// Check.Validator.visitTypeApply / visitSelectInternal. A static
+// selection rejects the parameterized qualifier without visiting it.
+priv fn validate_applications(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    checks: [TypeCheck], start: u64, end: u64) needs { std.sys.Fs } fails { classpath.Error } {
+    let next = start
+    while next < end {
+        let check = checks[next]
+        let qualifier = next + 1
+        next = check.end
+        let ty = check.ty
+        let .Class(owner) = ty.base else { continue }
+        let params = applied_parameters(symbols, owner)
+        let site = check.site
+        if !site.positions.is_empty() && incompatible_argument(mut symbols, mut path, ty, params)? is .Some((index, value)) {
+            let offset = site.positions[(index - params.start).to_u64()].tree
+            let name = symbols.names.text(symbols.types.variables[index.to_u64()].name)
+            let text = type_text(symbols, value)
+            log.error(Position { file: site.open.file, offset }, "not.within.bounds", "$text is not within bounds of $name", "$text, $name")
+        }
+        if check.arguments < next { validate_applications(mut symbols, mut path, mut log, checks, check.arguments, next)? }
+        let .Some(dot) = site.selection else { continue }
+        let .Some(inner) = symbols.nests.inner.lookup(owner) else { continue }
+        let outer = enclosing_argument(symbols.types, ty)
+        let parent = applied_parameters(symbols, inner.owner)
+        let applied = site.diamond || !site.positions.is_empty()
+        if site.member.is_some() && inner.flags & STATIC != 0 {
+            log.error(dot, "cant.select.static.class.from.param.type", "cannot select a static class from a parameterized type")
+            continue
+        }
+        if inner.flags & STATIC == 0 && outer.form == 0 && parent.start != parent.end && applied {
+            log.error(site.open, "improperly.formed.type.inner.raw.param", "type arguments given on a raw type")
+        }
+        if qualifier < check.arguments { validate_applications(mut symbols, mut path, mut log, checks, qualifier, check.arguments)? }
+        if outer.form != 0 && params.start != params.end && !applied {
+            log.error(dot, "improperly.formed.type.param.missing", "some type parameters are missing")
+        }
+    }
+}
+
+// Resolve.rawInstantiate and Types.newInstances. Every invocation owns
+// its inference variables. Allocate the whole group before substituting
+// recursive bounds. A diamond constructor has one signature with the
+// class parameters followed by the constructor's own parameters.
+// Resolve.findDiamond takes the class parameters and result from the
+// creation site. An interface borrows just the constructor from Object.
+priv fn open_method(mut symbols: Symbols, id: MethodId, diamond: Option<Name>, mut site: Bindings, merged: Option<Vec<Type>>)
+    -> (Parameters, MethodType) {
+    let class = if diamond is .Some(owner) { applied_parameters(symbols, owner) } else { Parameters {} }
+    let method = method_at(symbols.classes.values_view(), id).type_params
+    let start = symbols.types.variables.len().to_u32()
+    for group in [class, method] {
+        for index in group.start..group.end {
+            let original = symbols.types.variables[index.to_u64()]
+            let fresh = TypeVariable { name: original.name, pos: original.pos, erasure: original.erasure,
+                interface_bound: original.interface_bound, throws: original.throws }
+            let next = symbols.types.variables.len().to_u32()
+            symbols.types.variables.push(move fresh)
+            site.values.insert(index, variable_type(mut symbols.types, next))
+        }
+    }
+    let next = start
+    for group in [class, method] {
+        for index in group.start..group.end {
+            for j in 0..symbols.types.variables[index.to_u64()].bounds.len() {
+                let bound = symbols.types.variables[index.to_u64()].bounds[j]
+                let value = substitute(mut symbols.types, site, bound)
+                symbols.types.variables[next.to_u64()].bounds.push(value)
+            }
+            next += 1
+        }
+    }
+    let ty = instantiate(mut symbols.types, method_at(symbols.classes.values_view(), id), site)
+    if merged is .Some(thrown) {
+        ty.thrown.clear()
+        for t in thrown { ty.thrown.push(substitute(mut symbols.types, site, t)) }
+    }
+    if diamond is .Some(owner) {
+        let result = self_type(mut symbols, owner)
+        ty.result = substitute(mut symbols.types, site, result)
+    }
+    (Parameters { start, end: next }, move ty)
+}
+
+priv fn apply_solution(mut types: Types, mut ty: MethodType, solution: Bindings) {
+    for param in mut ty.params { param = substitute(mut types, solution, param) }
+    for thrown in mut ty.thrown { thrown = substitute(mut types, solution, thrown) }
+    ty.result = substitute(mut types, solution, ty.result)
+}
+
+priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: MethodId, call: CallSite, actual: [Type], kinds: [ArgumentKind] = [], expanded: bool = false, target: Type = ERROR, merged: Option<Vec<Type>> = .None) -> Candidate
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let bindings = method_bindings(mut symbols, mut path, call.receiver, id)?
+    let method = method_at(symbols.classes.values_view(), id)
+    let params = method.type_params
+    if bindings.raw {
+        return Candidate { id, raw: true, ty: instantiate(mut symbols.types, method, bindings) }
+    }
+    let diamond = diamond_owner(symbols, call.receiver)
+    let implicit = call.explicit.is_empty()
+    if diamond.is_none() && params.start == params.end {
+        let ty = instantiate(mut symbols.types, method_at(symbols.classes.values_view(), id), bindings)
+        return Candidate { id, ty: move ty }
+    }
+    // An explicit witness fixes the applicability parameters, but
+    // specificity still compares the two generic member declarations.
+    let (variables, ty) = open_method(mut symbols, id, diamond, mut bindings, merged)
+    let original = ty.clone()
+    let entry = Candidate { id, variables, original: move original, ty: move ty, diamond: diamond.is_some() }
+    if implicit {
+        infer_inputs(mut symbols, mut path, mut entry, actual, kinds, target, call, expanded)?
+    } else if call.explicit.len() != (variables.end - variables.start).to_u64() {
+        entry.failure = .TypeArity
+    } else {
+        let solution = Bindings {}
+        bind_arguments(mut solution, variables, call.explicit)
+        entry.failure = invocation_bounds(mut symbols, mut path, variables, solution)?
+        apply_solution(mut symbols.types, mut entry.ty, solution)
+    }
+    move entry
+}
+
+// JLS 15.12.2.6. Keep the instantiated parameter types for checking
+// the arguments. Erase only the result and the declared exceptions.
+priv fn erase_invocation(mut entry: Candidate) {
+    entry.ty.result.form = 0
+    for ty in mut entry.ty.thrown { ty.form = 0 }
+    entry.partial = .None
+}
+
+priv fn invocation_bounds(mut symbols: Symbols, mut path: classpath.ClassPath, params: Parameters, bindings: Bindings)
+    -> Applicability needs { std.sys.Fs } fails { classpath.Error } {
+    for index in params.start..params.end {
+        let .Some(value) = bindings.values.lookup(index) else { continue }
+        if violated_bound(mut symbols, mut path, bindings, index, value)? is .Some(limit) { return .Bound(value, limit) }
+    }
+    .Applicable
+}
+
+priv fn call_site(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, trees: Trees,
+    env: Env, id: ExprId, pos: Position, receiver: Type, expected: Type) -> CallSite
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let call = CallSite { tree: .Some(id), receiver, expected }
+    if trees.witnesses.get_view(id) is .Some(args) {
+        for (arg, site) in args {
+            let at = Position { file: pos.file, offset: site.name }
+            call.explicit.push(resolve_type(mut symbols, mut path, mut log, env.owner, env.package, arg, at)?)
+        }
+    }
+    call
+}
+
+priv fn erased_operand(trees: Trees, id: ExprId) -> ExprId {
+    if expression(trees, id).kind is .ErasedRead(operand) { operand } else { id }
+}
+
+// Keep the erased call or field access until its use determines the
+// required checkcast. Widening a List<String>.get to CharSequence tests
+// CharSequence, even when the list contains a non-String at runtime.
+priv fn specialized_read(mut trees: Trees, expr: Expr, ty: Type) -> Expr {
+    let value = expr
+    value.ty = ty
+    if reference(ty) && (ty.base != expr.ty.base || ty.rank != expr.ty.rank) {
+        value.kind = .ErasedRead(add_expr(mut trees, expr))
+    }
+    value
+}
+
+// Resolve.findDiamond treats C(...) as a generic method returning
+// C<X,...>. A target that names a supertype constrains the corresponding
+// projection of that result. Wildcards supply bounds, not equalities.
+priv fn constrain_result(mut symbols: Symbols, mut path: classpath.ClassPath, params: Parameters, result: Type,
+    expected: Type, mut bindings: Bindings) needs { std.sys.Fs } fails { classpath.Error } {
+    let .Class(target) = expected.base else { return }
+    if expected.form == 0 || type_arguments(symbols.types, result).is_none() { return }
+    let base = if result.base == expected.base { result } else { as_super(mut symbols, mut path, result, target)? }
+    let start = bindings.values.len()
+    infer_arguments(symbols.types, params, base, expected, mut bindings)
+    let i = start
+    while i < bindings.values.len() {
+        let value = bindings.values.values_view()[i]
+        if value.form != 0 && generic(symbols.types, value) is .Wildcard(_, _) {
+            let index = bindings.values.keys_view()[i]
+            let _ = bindings.values.remove(index)
+        } else { i += 1 }
+    }
+}
+
+// Unchecked subtyping can satisfy inference, but cannot establish a
+// proper bound on the ground target of a lambda (JLS 9.9).
+priv fn unchecked_bound(mut symbols: Symbols, mut path: classpath.ClassPath, bindings: Bindings, params: Parameters) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    for index in params.start..params.end {
+        let .Some(actual) = bindings.values.lookup(index) else { continue }
+        for j in 0..symbols.types.variables[index.to_u64()].bounds.len() {
+            let bound = symbols.types.variables[index.to_u64()].bounds[j]
+            if unchecked_conversion(mut symbols, mut path, actual, bound)? { return true }
+        }
+    }
+    false
+}

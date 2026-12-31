@@ -1,0 +1,246 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2017, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2017, 2022, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Attr.java, comp/TransPatterns.java, comp/MatchBindingsComputer.java, comp/Check.java
+
+namespace jolt_compiler
+
+// A pattern needs a local even when the match is part of a larger
+// expression. Its name, however, is only visible on matching paths.
+priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, id: ExprId, usage: Use = .Value, expected: Type = ERROR) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if trees.patterns.is_empty() || env.collecting || !(expression(trees, id).kind is .Binary(_, _, _) | .Conditional(_, _, _, _, _) | .Unary(.Bang, _) | .Match(_, _)) {
+        let ty = if receiver_step(expression(trees, id).kind).is_some() {
+            attr_chain(mut symbols, mut path, mut trees, mut log, mut env, id, usage, expected)?
+        } else { attr_tree(mut symbols, mut path, mut trees, mut log, mut env, id, usage, expected)? }
+        let expr = expression(trees, id)
+        if expr.kind is .Type(_) | .Package(_) && trees.parenthesized.contains(id) {
+            log.error(expression_start(expr), "illegal.parenthesized.expression", "illegal parenthesized expression")
+        }
+        return ty
+    }
+    let start = env.patterns.len()
+    let saved = env.slot
+    env.collecting = true
+    let ty = attr_tree(mut symbols, mut path, mut trees, mut log, mut env, id, usage, expected)?
+    finish_patterns(mut env, mut trees, start, saved, id, false)
+    ty
+}
+
+priv fn attr_pattern(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, operand: ExprId, source: Type, index: u32) -> Option<ExprId>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let pattern = trees.patterns[index.to_u64()]
+    let v = pattern.variable
+    let pos = Position { file: v.pos.file, offset: v.type_offset }
+    let ty = pattern_type(mut symbols, mut path, mut log, env, pattern, source)?
+    check_instanceof(mut symbols, mut path, mut log, diagnostic_position(trees, operand), pos, source, ty)?
+    if pattern.record.is_none() && !pattern.unnamed && duplicate_local(symbols.nests, env, v.name) {
+        if immediate_binding(env, v.name) { binding_clash(mut log, mut pattern, v.pos) }
+        else { duplicate_variable(mut log, symbols, env, v) }
+    }
+    if env.slot == std.u16.MAX { log.error(pos, "limit.locals", "too many local variables"); return .None }
+    let raw = expression(trees, erased_operand(trees, operand)).ty
+    pattern.cast = !convertible(mut symbols, mut path, Type { base: raw.base, rank: raw.rank }, Type { base: ty.base, rank: ty.rank })?
+    pattern.variable.ty = ty
+    pattern.slot = env.slot
+    env.slot += 1
+    env.patterns.push(index)
+    trees.patterns[index.to_u64()] = pattern
+    if pattern.record.is_none() { return .None }
+    let names: Set<Name> = Set.new()
+    let tests: Vec<ExprId> = []
+    unroll_record(mut symbols, mut path, mut trees, mut log, mut env, pattern, mut names, mut tests)?
+    component_guard(mut trees, tests, .None)
+}
+
+// JLS 6.3.1. A conjunction proves both operands true, a disjunction
+// proves both false. Negation exchanges the two cases.
+priv fn matching_patterns(trees: Trees, id: ExprId, outcome: bool) -> Vec<u32> {
+    let result: Vec<u32> = []
+    if trees.patterns.is_empty() { return move result }
+    let pending: Vec<(ExprId, bool)> = [(id, outcome)]
+    while (try pending.pop()).ok() is .Some((current, truth)) {
+        match expression(trees, current).kind {
+            .Unary(.Bang, operand) => pending.push((operand, !truth))
+            .Binary(op, left, right) if op == (if truth { .AndAnd } else { .OrOr }) => {
+                pending.push((right, truth))
+                pending.push((left, truth))
+            }
+            .Match(_, index) if truth => {
+                let p = trees.patterns[index.to_u64()]
+                if !p.unnamed && p.record.is_none() { result.push(index) }
+            }
+            _ => {
+                if trees.recovered_bindings.get_view((current, truth)) is .Some(indices) {
+                    for index in indices { result.push(index) }
+                }
+            }
+        }
+    }
+    move result
+}
+
+priv fn expose_patterns(mut env: Env, trees: Trees, id: ExprId, truth: bool) {
+    if env.patterns.is_empty() { return }
+    for index in matching_patterns(trees, id, truth) {
+        let p = trees.patterns[index.to_u64()]
+        let v = p.variable
+        if env.locals.index_of_opt(v.name) is .Some(at) && at < env.binding_base { continue }
+        env.locals.insert(v.name, Local { pos: v.pos, ty: v.ty, index: p.slot, finality: finality(v), binding: !p.clash && !p.preserved })
+    }
+}
+
+priv fn preserve_patterns(mut env: Env, mut trees: Trees, id: ExprId, truth: bool) {
+    if env.patterns.is_empty() { return }
+    for index in matching_patterns(trees, id, truth) { trees.patterns[index.to_u64()].preserved = true }
+    expose_patterns(mut env, trees, id, truth)
+}
+
+// javac hoists bindings that survive an abrupt arm into the enclosing
+// block. All remaining locals die together at the end of the statement.
+priv fn finish_patterns(mut env: Env, mut trees: Trees, start: u64, saved: u16, id: ExprId, statement: bool) {
+    env.collecting = false
+    if env.patterns.len() == start { return }
+    let indices: Vec<u32> = []
+    env.slot = saved
+    for kept in [true, false] {
+        for i in start..env.patterns.len() {
+            let index = env.patterns[i]
+            let pattern = trees.patterns[index.to_u64()]
+            // TransPatterns.decorateExpression wraps all typed bindings,
+            // while bindingVars omits unnamed declarations in statements.
+            if pattern.preserved != kept || statement && pattern.unnamed { continue }
+            if kept { env.slot = std.num.max(env.slot, pattern.slot + slots(pattern.variable.ty)) }
+            indices.push(index)
+        }
+    }
+    env.patterns.truncate(start)
+    trees.pattern_scopes.insert(id, PatternScope { indices: move indices, statement })
+}
+
+// Check.checkUnique only considers bindings introduced by the immediate
+// scope. A declaration hoisted past an abrupt branch behaves like a local.
+priv fn immediate_binding(env: Env, name: Name) -> bool {
+    env.locals.index_of_opt(name) is .Some(at) && at >= env.binding_base && env.locals.values_view()[at].binding
+}
+
+priv fn binding_clash(mut log: Diagnostics, mut pattern: TypePattern, pos: Position) {
+    log.error(pos, "match.binding.exists", "illegal attempt to redefine an existing match binding")
+    pattern.clash = true
+}
+
+// The intersection is empty in a valid program. Keep the right binding
+// after a clash so subsequent reads can still be checked against its type.
+priv fn intersect_bindings(mut trees: Trees, mut log: Diagnostics, pos: Position,
+    left: (ExprId, bool), right: (ExprId, bool), mut common: Vec<u32>) {
+    let names: Set<Name> = Set.new()
+    for i in matching_patterns(trees, left.0, left.1) {
+        let p = trees.patterns[i.to_u64()]
+        if !p.clash { let _ = names.insert(p.variable.name) }
+    }
+    if names.is_empty() { return }
+    for i in matching_patterns(trees, right.0, right.1) {
+        let p = trees.patterns[i.to_u64()]
+        if !p.clash && names.contains(p.variable.name) {
+            binding_clash(mut log, mut trees.patterns[i.to_u64()], pos)
+            common.push(i)
+        }
+    }
+}
+
+// The left operand's bindings on the continuation path are already in
+// scope. Use that index for the disjoint union, even in a long && chain.
+priv fn check_binary_bindings(mut trees: Trees, mut log: Diagnostics, env: Env, id: ExprId,
+    pos: Position, left: ExprId, right: ExprId, continuation: bool) {
+    for index in matching_patterns(trees, right, continuation) {
+        let p = trees.patterns[index.to_u64()]
+        if !p.clash && immediate_binding(env, p.variable.name) {
+            binding_clash(mut log, mut trees.patterns[index.to_u64()], pos)
+        }
+    }
+    let common: Vec<u32> = []
+    intersect_bindings(mut trees, mut log, pos, (left, !continuation), (right, !continuation), mut common)
+    if !common.is_empty() { trees.recovered_bindings.insert((id, !continuation), move common) }
+}
+
+// MatchBindingsComputer.conditional. Each arm sees one side of the
+// condition. Intersect it with the opposite side and with the other arm.
+priv fn check_conditional_bindings(mut trees: Trees, mut log: Diagnostics, id: ExprId, cond: ExprId, yes: ExprId, no: ExprId) {
+    let pos = expression(trees, id).pos
+    for truth in [true, false] {
+        let common: Vec<u32> = []
+        intersect_bindings(mut trees, mut log, pos, (cond, true), (no, truth), mut common)
+        intersect_bindings(mut trees, mut log, pos, (cond, false), (yes, truth), mut common)
+        intersect_bindings(mut trees, mut log, pos, (yes, truth), (no, truth), mut common)
+        if !common.is_empty() { trees.recovered_bindings.insert((id, truth), move common) }
+    }
+}

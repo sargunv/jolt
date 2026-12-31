@@ -1,0 +1,331 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2017, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Attr.java, comp/Check.java, comp/TransPatterns.java
+
+namespace jolt_compiler
+
+// JLS 14.11.1. Check a label against the supertypes it can match,
+// independently of the number of labels preceding it.
+priv fn dominated(mut symbols: Symbols, mut path: classpath.ClassPath, covered: Set<Type>, target: Type) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if covered.is_empty() { return false }
+    for rank in 0..target.rank {
+        for text in ["java/lang/Object", "java/lang/Cloneable", "java/io/Serializable"] {
+            if covered.contains(Type { base: .Class(symbols.names.intern(text)), rank }) { return true }
+        }
+    }
+    let .Class(name) = target.base else { return covered.contains(target) }
+    let order = hierarchy_order(mut symbols, mut path, name)?
+    for index in order {
+        let base = Base.Class(symbols.classes.keys_view()[index])
+        if covered.contains(Type { base, rank: target.rank }) { return true }
+    }
+    false
+}
+
+// TransPatterns.handleSwitch combines each label with its own accessor
+// tests. The bootstrap proves the outer type only if every label agrees.
+// Evaluate the user guard once, after any one alternative matched.
+priv fn alternative_guard(mut trees: Trees, mut log: Diagnostics, alternatives: [(u32, Option<ExprId>)], pos: Position, input: u16, source: Type) -> ExprId {
+    let selector = add_expr(mut trees, Expr { pos, ty: source, kind: .Local(input) })
+    let first = trees.patterns[alternatives[0].0.to_u64()].variable.ty
+    let same = alternatives.all { entry =>
+        let ty = trees.patterns[entry.0.to_u64()].variable.ty
+        ty.base == first.base && ty.rank == first.rank
+    }
+    let result = selector
+    for k in 0..alternatives.len() {
+        let (index, components) = alternatives[k]
+        trees.patterns[index.to_u64()].allow_null = same
+        let condition = add_expr(mut trees, Expr { pos, ty: BOOLEAN, kind: .Match(selector, index) })
+        if components is .Some(rest) {
+            condition = add_expr(mut trees, Expr { pos, ty: BOOLEAN, kind: .Binary(.AndAnd, condition, rest) })
+        }
+        if k == 0 { result = condition; continue }
+        let common: Vec<u32> = []
+        let at = pattern_position(trees.patterns[index.to_u64()])
+        intersect_bindings(mut trees, mut log, at, (result, true), (condition, true), mut common)
+        result = add_expr(mut trees, Expr { pos, ty: BOOLEAN, kind: .Binary(.OrOr, result, condition) })
+        if !common.is_empty() { trees.recovered_bindings.insert((result, true), move common) }
+    }
+    result
+}
+
+@derive(Copy)
+priv struct CaseBindings {
+    priv named: bool = false
+    priv guard: bool = false
+}
+
+priv fn pattern_position(p: TypePattern) -> Position {
+    Position { file: p.variable.pos.file, offset: p.variable.type_offset }
+}
+
+priv fn attr_case(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, i: u64, j: u64, source: Type, mut bindings: CaseBindings)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let count = trees.switches[i].cases[j].patterns.len()
+    let start = env.patterns.len()
+    let outer = (env.collecting, env.guard_slot)
+    let components: Vec<ExprId> = []
+    let alternatives: Vec<(u32, Option<ExprId>)> = []
+    let input = env.slot
+    if count > 1 {
+        if input == std.u16.MAX { log.error(trees.switches[i].cases[j].pos, "limit.locals", "too many local variables"); return }
+        env.slot += 1
+        trees.switches[i].cases[j].test_input = .Some(input)
+    }
+    let outer_locals = env.locals.len()
+    for k in 0..count {
+        let p = trees.switches[i].cases[j].patterns[k]
+        let v = p.variable
+        let pos = pattern_position(p)
+        let ty = pattern_type(mut symbols, mut path, mut log, env, p, source)?
+        if primitive(ty) { primitive_pattern(mut log, pos) }
+        check_pattern_cast(mut symbols, mut path, mut log, pos, source, ty)?
+        let target = Type { base: ty.base, rank: ty.rank }
+        p.variable.ty = ty
+        p.cast = !convertible(mut symbols, mut path, Type { base: source.base, rank: source.rank }, target)?
+        if source.base == .Null { p.cast = true }
+        let binds = !p.unnamed && p.record.is_none()
+        let index = trees.patterns.len().to_u32()
+        if count > 1 { trees.patterns.push(p) }
+        if !p.unnamed {
+            if env.slot == std.u16.MAX { log.error(pos, "limit.locals", "too many local variables"); return }
+            p.slot = env.slot
+            env.slot += 1
+            if count > 1 { env.patterns.push(index) }
+            if p.record.is_some() {
+                let names: Set<Name> = Set.new()
+                unroll_record(mut symbols, mut path, mut trees, mut log, mut env, p, mut names, mut components)?
+                binds = !names.is_empty()
+                if binds { for id in components { expose_patterns(mut env, trees, id, true) } }
+            } else if duplicate_local(symbols.nests, env, v.name) { duplicate_variable(mut log, symbols, env, v) }
+            else { env.locals.insert(v.name, Local { pos: v.pos, ty, index: p.slot, finality: finality(v), binding: true }) }
+        }
+        bindings.named = bindings.named || binds
+        // Alternatives introduce no common variable in a valid case.
+        if count > 1 { leave_locals(mut env, outer_locals) }
+        trees.switches[i].cases[j].patterns[k] = p
+        if count > 1 {
+            trees.patterns[index.to_u64()] = p
+            let condition = component_guard(mut trees, components, .None)
+            alternatives.push((index, condition))
+            components.clear()
+        }
+    }
+    if count > 1 {
+        let pos = trees.switches[i].cases[j].pos
+        let condition = alternative_guard(mut trees, mut log, alternatives, pos, input, source)
+        expose_patterns(mut env, trees, condition, true)
+        components.push(condition)
+    }
+    let user = trees.switches[i].cases[j].guard
+    if user is .Some(guard) {
+        env.collecting = true
+        env.guard_slot = .Some(env.slot)
+        let before = env.patterns.len()
+        attr_condition(mut symbols, mut path, mut trees, mut log, mut env, guard)?
+        for n in before..env.patterns.len() {
+            let binding = trees.patterns[env.patterns[n].to_u64()]
+            if !binding.unnamed && binding.record.is_none() { bindings.guard = true }
+        }
+        expose_patterns(mut env, trees, guard, true)
+        let condition = expression(trees, guard)
+        if condition.kind is .Literal(.Integer(value)) {
+            if value == 0 { log.error(condition.pos, "guard.has.constant.expression.false", "guard is always false") }
+            else { user = .None }
+        }
+    }
+    trees.switches[i].cases[j].user_guard = user
+    let guard_expr = component_guard(mut trees, components, user)
+    trees.switches[i].cases[j].guard = guard_expr
+    if guard_expr is .Some(guard) { finish_patterns(mut env, mut trees, start, env.slot, guard, true) }
+    env.collecting = outer.0
+    env.guard_slot = outer.1
+}
+
+// Check.checkSwitchCaseStructure. An empty group with a binding can
+// only be followed by other empty groups. Compute the last statement
+// once so a long chain of labels takes linear time.
+priv fn check_case_structure(mut log: Diagnostics, trees: Trees, cases: [Case], bindings: [CaseBindings]) {
+    let last = 0u64
+    for i in 0..cases.len() {
+        let arm = cases[i]
+        if arm.body.start != arm.body.limit { last = i }
+        if arm.patterns.len() > 1 && bindings[i].named {
+            log.error(pattern_position(arm.patterns[1]), "flows.through.from.pattern", "a pattern binding cannot be shared between alternatives")
+        }
+        if arm.labels.len() > 1 {
+            let first_null = expression(trees, arm.labels[0]).kind is .Null
+            for k in 1..arm.labels.len() {
+                let label = expression(trees, arm.labels[k])
+                if first_null || label.kind is .Null {
+                    log.error(expression_start(label), "invalid.case.label.combination", "null may only be combined with default")
+                    break
+                }
+            }
+        }
+    }
+    if cases.is_empty() || cases[0].rule { return }
+    for i in 0..cases.len() {
+        if !bindings[i].named && !bindings[i].guard { continue }
+        let arm = cases[i]
+        let pos = pattern_position(arm.patterns[0])
+        if arm.body.start == arm.body.limit {
+            if i < last { log.error(pos, "flows.through.from.pattern", "cannot fall through from a pattern binding") }
+        } else if i > 0 && cases[i - 1].completes {
+            log.error(pos, "flows.through.to.pattern", "cannot fall through to a pattern binding")
+        }
+    }
+}
+
+priv fn add_pattern(mut coverage: PatternCoverage, key: Type, pattern: TypePattern) {
+    if pattern.record is .Some(record) {
+        if coverage.by_type.index_of_opt(key) is .Some(at) { let sets = coverage.by_type.values_view_mut(); sets[at].push(record) }
+        else { coverage.by_type.insert(key, [record]) }
+    } else { let _ = coverage.types.insert(key) }
+}
+
+// Check.checkSwitchCaseLabelDominated. A guarded case only dominates
+// later alternatives of the same case. The unguarded index also supplies
+// the initial rows for exhaustiveness checking.
+priv fn check_dominance(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, trees: Trees,
+    cases: [Case], mut coverage: PatternCoverage, mut remaining: u64) needs { std.sys.Fs } fails { classpath.Error } {
+    let fallback = false
+    let null_default = false
+    let warned = false
+    for arm in cases {
+        for id in arm.labels {
+            let label = expression(trees, id)
+            let pos = expression_start(label)
+            if label.kind is .Null {
+                if fallback { log.error(pos, "pattern.dominated", "null label follows default") }
+                continue
+            }
+            let by_default = null_default && !warned
+            warned = warned || by_default
+            let target = if primitive(label.ty) { wrapper(mut symbols.names, label.ty) } else { label.ty }
+            if by_default || dominated(mut symbols, mut path, coverage.types, target)? {
+                log.error(pos, "pattern.dominated", "case label is dominated by a preceding case")
+            }
+        }
+        if arm.fallback.is_some() {
+            fallback = true
+            null_default = null_default || !arm.labels.is_empty()
+        }
+        if arm.patterns.is_empty() { continue }
+        let local = PatternCoverage {}
+        for pattern in arm.patterns {
+            let ty = pattern.variable.ty
+            let key = Type { base: ty.base, rank: ty.rank }
+            let by_default = fallback && !warned
+            warned = warned || by_default
+            let guarded = arm.user_guard.is_some()
+            if by_default || covers_pattern(coverage, mut symbols, mut path, trees, key, pattern, mut remaining)? ||
+                guarded && covers_pattern(local, mut symbols, mut path, trees, key, pattern, mut remaining)? {
+                log.error(pattern_position(pattern), "pattern.dominated", "case label is dominated by a preceding case")
+            }
+            if !guarded { add_pattern(mut coverage, key, pattern) }
+            else if arm.patterns.len() > 1 { add_pattern(mut local, key, pattern) }
+        }
+    }
+}
+
+// Unqualified constants of an enum selector resolve in the enum itself.
+// A qualified enum constant also works with a supertype selector, where
+// its owner is part of the label's identity (JLS 14.11.1).
+priv fn case_constant(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, id: ExprId, selector: Type, enumeration: bool) -> Option<Constant>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let label = expression(trees, id)
+    if enumeration && selector.base is .Class(owner) && label.kind is .Ident(name) {
+        if find_field(mut symbols, mut path, mut log, owner, name, label.pos, .Some(env.owner))? is .Some(lookup) && lookup.field.flags & ENUM != 0 {
+            let field = lookup.field
+            let member = Member { owner, name, flags: field.flags, descriptor: field.descriptor }
+            trees.expressions[id.index.to_u64()] = Expr { pos: label.pos, ty: selector, kind: .Field(.None, member) }
+            return .Some(.Field(owner, name, field.descriptor))
+        }
+    }
+    let actual = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, .Value, selector)?
+    if actual == ERROR { return .None }
+    let expr = expression(trees, id)
+    if expr.kind is .Type(_) {
+        log.error(expr.pos, "pattern.expected", "pattern expected")
+        return .None
+    }
+    if assignment_conversion(mut symbols, mut path, expr, selector)? is .Invalid {
+        report_conversion(mut log, symbols, ConversionFailure { pos: expr.pos, source: actual, target: selector })
+        return .None
+    }
+    if expr.kind is .Field(_, member) && member.flags & ENUM != 0 {
+        return .Some(.Field(member.owner, member.name, member.descriptor))
+    }
+    let string = is_string(symbols.names, selector)
+    let ty = unboxed(symbols.names, selector)
+    let integer = integral(ty) && ty != LONG
+    if enumeration {
+        log.error(expr.pos, "enum.label.must.be.enum.constant", "enum constant required")
+    } else if expr.kind is .Literal(key) {
+        if actual == BOOLEAN || actual == LONG || actual == DOUBLE || actual == FLOAT {
+            primitive_pattern(mut log, expression_start(label))
+            if actual != ty { return .None }
+        } else if !string && !integer {
+            let from_type = type_text(symbols, actual)
+            let to_type = type_text(symbols, selector)
+            log.error(expression_start(label), "constant.label.not.compatible", "constant label $from_type is incompatible with $to_type",
+                "$from_type, $to_type")
+            return .None
+        }
+        return .Some(key)
+    } else if string { log.error(expr.pos, "string.const.req", "constant string required") }
+    else if integer { log.error(expr.pos, "const.expr.req", "constant expression required") }
+    else { log.error(expr.pos, "pattern.or.enum.req", "pattern or enum constant required") }
+    .None
+}

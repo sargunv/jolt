@@ -1,0 +1,145 @@
+namespace classpath
+
+/// The platform has one source of classes, either the runtime image or
+/// the JDK's JMODs. Resolve owners and descriptors lazily. In particular,
+/// compiling a class using java.lang need only open java.base.
+pub linear struct Platform {
+    priv image: Option<Image>
+    priv jmods: Vec<Root>
+    priv names: Vec<str> = []
+    priv modules: Map<str, Descriptor> = Map.new()
+    priv packages: Map<str, Vec<str>> = Map.new()
+    priv defaults: Option<Set<str>> = .None
+}
+
+priv fn runtime_image(home: str) -> Option<Image> needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(home, "lib/modules")
+    let image = Image.open(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { return .None }
+            fail io_error(path, kind)
+        }
+        Malformed { .. } => return .None
+    }
+    if image.uncompressed() {
+        .Some(move image)
+    } else {
+        Image.close(move image)
+        .None
+    }
+}
+
+pub fn Platform.open(home: str) -> Platform needs { std.sys.Fs } fails { Error } {
+    if runtime_image(home)? is .Some(image) {
+        return Platform { image: .Some(move image), jmods: [] }
+    }
+    let dir = std.path.join(home, "jmods")
+    let names: Vec<str> = []
+    for entry in children(dir)? {
+        if entry.name.ends_with(".jmod") {
+            let name: view str = entry.name[0..entry.name.len() - 5]
+            names.push(name.to_owned())
+        }
+    }
+    if !names.contains("java.base") { fail Error { message: "$dir: missing java.base.jmod" } }
+    names.sort()
+    let roots: Vec<Root> = []
+    for name in names { roots.push(Root { path: std.path.join(dir, "$name.jmod"), format: .Jmod }) }
+    Platform { image: .None, jmods: move roots, names: move names }
+}
+
+pub fn Platform.close(move platform: Platform) needs { std.sys.Fs } {
+    let Platform { image, .. } = move platform
+    if move image is .Some(file) { Image.close(move file) }
+}
+
+priv fn bad_image() -> Error { Error { message: "invalid JDK runtime image" } }
+
+pub fn Platform.read(mut p: Platform, module: str, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    if p.image is .Some(image) {
+        return image.resource("/$module/$name.class") catch {
+            Malformed { .. } => fail bad_image()
+            std.sys.IoError { kind, .. } => fail io_error("lib/modules", kind)
+        }
+    }
+    for i in 0..p.names.len() {
+        if p.names[i] == module { return root_read(mut p.jmods[i], name)? }
+    }
+    .None
+}
+
+pub fn Platform.owners(mut p: Platform, package: str) -> [str] from { p } needs { std.sys.Fs } fails { Error } {
+    if !package.is_empty() && !valid_name(package) { fail Error { message: "invalid package $package" } }
+    if !p.packages.contains(package) {
+        let names: Vec<str> = []
+        if package.is_empty() {
+            // The unnamed package is never part of a system module.
+        } else if p.image is .Some(image) {
+            names = image.owners(package) catch {
+                Malformed { .. } => fail bad_image()
+                std.sys.IoError { kind, .. } => fail io_error("lib/modules", kind)
+            }
+        } else {
+            for i in 0..p.jmods.len() {
+                if root_package(mut p.jmods[i], package)? { names.push(p.names[i].clone()) }
+            }
+        }
+        p.packages.insert(package.clone(), move names)
+    }
+    let .Some(owners) = p.packages.get_view(package) else { fail bad_image() }
+    owners.view_of()
+}
+
+pub fn Platform.module(mut p: Platform, name: str) -> Option<view Descriptor> from { p } needs { std.sys.Fs } fails { Error } {
+    if !p.modules.contains(name) {
+        let .Some(bytes) = p.read(name, "module-info")? else { return .None }
+        let descriptor = Descriptor.read(bytes) catch {
+            Malformed { .. } => fail Error { message: "$name: malformed module descriptor" }
+        }
+        if name != descriptor.name { fail Error { message: "$name: unexpected module ${descriptor.name}" } }
+        p.modules.insert(name.clone(), move descriptor)
+    }
+    p.modules.get_view(name)
+}
+
+priv fn default_root(module: Descriptor) -> bool {
+    if module.excluded_by_default { return false }
+    for targets in module.exports.values_view() {
+        if targets.is_empty() { return true }
+    }
+    false
+}
+
+// JEP 261. An aggregator may have no exports itself. To decide whether it
+// is reachable, start at all default roots and follow their dependencies.
+priv fn default_graph(mut p: Platform) -> Set<str> needs { std.sys.Fs } fails { Error } {
+    if p.image is .Some(image) {
+        p.names = image.modules() catch {
+            Malformed { .. } => fail bad_image()
+            std.sys.IoError { kind, .. } => fail io_error("lib/modules", kind)
+        }
+    }
+    let pending: Vec<str> = []
+    for i in 0..p.names.len() {
+        let name = p.names[i].clone()
+        let .Some(module) = p.module(name)? else { fail bad_image() }
+        if default_root(module) { pending.push(move name) }
+    }
+    let resolved: Set<str> = Set.new()
+    while (try pending.pop()).ok() is .Some(name) {
+        if !resolved.insert(name.clone()) { continue }
+        let .Some(module) = p.modules.get_view(name) else { continue }
+        for dep in module.dependencies {
+            if !dep.optional { pending.push(dep.name.clone()) }
+        }
+    }
+    resolved
+}
+
+pub fn Platform.is_default(mut p: Platform, name: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let .Some(module) = p.module(name)? else { return false }
+    if module.excluded_by_default { return false }
+    if default_root(module) { return true }
+    if p.defaults.is_none() { p.defaults = .Some(default_graph(mut p)?) }
+    p.defaults is .Some(graph) && graph.contains(name)
+}

@@ -1,0 +1,291 @@
+// /*
+//  * Copyright (c) 2003, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: code/Types.java
+
+namespace jolt_compiler
+
+// JLS 5.1.10. Capture the enclosing instance before its member.
+// Two reads of List<?> introduce different unknown element types.
+priv fn capture_type(mut symbols: Symbols, mut path: classpath.ClassPath, ty: Type) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if ty.rank != 0 { return ty }
+    if ty.form != 0 && generic(symbols.types, ty) is .Capture(id, _) && symbols.types.capture_bounds[id.to_u64()] == ERROR { return ERROR }
+    let .Class(name) = ty.base else { return ty }
+    let outer = enclosing_argument(symbols.types, ty)
+    let parent = if outer.form == 0 { outer } else { capture_type(mut symbols, mut path, outer)? }
+    let .Some(args) = type_arguments(symbols.types, ty) else { return ty }
+    if !args.any({ t => t.form != 0 && generic(symbols.types, t) is .Wildcard(_, _) }) {
+        return with_enclosing(mut symbols.types, ty, parent)
+    }
+    let values = args.to_vec()
+    // A binary signature can mention a class before its declaration
+    // has been read. Capture needs the bounds of that declaration.
+    if !complete(mut symbols, mut path, name)? { return ERROR }
+    let params = applied_parameters(symbols, name)
+    if values.len() != (params.end - params.start).to_u64() { return Type { base: ty.base } }
+    let start = symbols.types.capture_bounds.len()
+    // Create all fresh variables before substituting any bound.
+    // In T extends Comparable<T>, T must denote the capture itself.
+    for i in 0..values.len() {
+        let arg = values[i]
+        if arg.form == 0 { continue }
+        let .Wildcard(variance, bound) = generic(symbols.types, arg) else { continue }
+        let upper = if variance == .Extends { bound }
+            else { Type { base: .Class(symbols.types.variables[params.start.to_u64() + i].erasure) } }
+        let id = symbols.types.capture_bounds.len().to_u32()
+        symbols.types.capture_bounds.push(upper)
+        let form = intern_form(mut symbols.types, .Capture(id, arg))
+        values[i] = Type { base: upper.base, form, rank: upper.rank }
+    }
+    let bindings = Bindings {}
+    if parent.form != 0 { bind_site(symbols, mut bindings, parent) }
+    bind_arguments(mut bindings, params, values)
+    for i in 0..values.len() {
+        if values[i].form == 0 { continue }
+        let .Capture(id, wildcard) = generic(symbols.types, values[i]) else { continue }
+        if id.to_u64() < start { continue }
+        let .Wildcard(variance, arg) = generic(symbols.types, wildcard) else { continue }
+        let bound = declared_bound(mut symbols.types, params.start + i.to_u32())
+        let upper = substitute(mut symbols.types, bindings, bound)
+        if variance == .Extends {
+            upper = greatest_lower_bound(mut symbols, mut path, [arg, upper])?
+        }
+        symbols.types.capture_bounds[id.to_u64()] = upper
+        if variance == .Super && upper == arg { values[i] = upper }
+        else {
+            values[i].base = upper.base
+            values[i].rank = upper.rank
+        }
+        // Later bounds can refer to this capture. Keep the resolved
+        // erasure (or the exact type if both bounds coincide).
+        bindings.values.insert(params.start + i.to_u32(), values[i])
+    }
+    Type { base: ty.base, form: intern_form(mut symbols.types, .Applied(parent, move values)) }
+}
+
+priv fn upper_bound(types: Types, ty: Type) -> Type {
+    let value = ty
+    // A dependent bound can itself be a capture. Bound the chain by
+    // the number of fresh variables in case of a cyclic declaration.
+    for _ in 0..types.capture_bounds.len() {
+        if value.form == 0 { break }
+        let .Capture(id, _) = generic(types, value) else { break }
+        let upper = types.capture_bounds[id.to_u64()]
+        value = Type { base: upper.base, form: upper.form, rank: ty.rank }
+    }
+    value
+}
+
+// Types.cvarUpperBound applies only to the capture itself. In CAP[]
+// the component type must retain its identity. A capture of ? extends
+// int[] also has rank one, but represents a single type variable.
+priv fn captured_argument(types: Types, ty: Type) -> bool {
+    ty.form != 0 && generic(types, ty) is .Capture(id, _) && types.capture_bounds[id.to_u64()].rank == ty.rank
+}
+
+// Types.cvarLowerBound. Preserve any array dimensions outside the
+// capture when comparing component types.
+priv fn capture_lower_bound(types: Types, ty: Type) -> Option<Type> {
+    if ty.form == 0 { return .None }
+    let .Capture(id, wildcard) = generic(types, ty) else { return .None }
+    let .Wildcard(.Super, bound) = generic(types, wildcard) else { return .None }
+    let rank = types.capture_bounds[id.to_u64()].rank
+    if ty.rank < rank || ty.rank - rank > 255 - bound.rank { return .None }
+    .Some(Type { base: bound.base, form: bound.form, rank: ty.rank - rank + bound.rank })
+}
+
+// JLS 4.10.5. The type of a var declaration cannot name captures
+// or synthetic variables created by inference. Declared type variables
+// stay in scope and must retain their identity.
+priv fn project_type(mut symbols: Symbols, mut path: classpath.ClassPath, ty: Type) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if !restricted(symbols.types, ty) { return ty }
+    let active: Set<u32> = Set.new()
+    project(mut symbols, mut path, ty, true, mut active)?
+}
+
+priv fn restricted(types: Types, ty: Type) -> bool {
+    if ty.form == 0 { return false }
+    match generic(types, ty) {
+        .Variable(index) => types.variables[index.to_u64()].synthetic
+        .Capture(_, _) => true
+        .Wildcard(_, bound) => restricted(types, bound)
+        .Applied(outer, args) => restricted(types, outer) || args.any({ arg => restricted(types, arg) })
+        .Intersection(parts) => parts.any({ part => restricted(types, part) })
+    }
+}
+
+// Types.TypeProjection. The null type denotes an undefined downward
+// projection. An array projects its element and retains the dimensions
+// outside that element, including when a capture has an array bound.
+priv fn project(mut symbols: Symbols, mut path: classpath.ClassPath, ty: Type, up: bool, mut active: Set<u32>) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if ty.form == 0 { return ty }
+    let bottom = Type { base: .Null }
+    match generic(symbols.types, ty) {
+        .Capture(_, _) | .Variable(_) => {
+            if !restricted(symbols.types, ty) { return ty }
+            let additional = ty.rank
+            if generic(symbols.types, ty) is .Capture(id, _) {
+                let rank = symbols.types.capture_bounds[id.to_u64()].rank
+                if rank > additional { return ty }
+                additional -= rank
+            }
+            if !active.insert(ty.form) {
+                if !up { return bottom }
+                return Type { base: .Class(symbols.names.intern("java/lang/Object")), rank: additional }
+            }
+            let bound = match generic(symbols.types, ty) {
+                .Variable(index) => if up { declared_bound(mut symbols.types, index) } else { bottom }
+                .Capture(id, wildcard) => if up { symbols.types.capture_bounds[id.to_u64()] }
+                    else if generic(symbols.types, wildcard) is .Wildcard(.Super, lower) { lower } else { bottom }
+                _ => bottom
+            }
+            let value = project(mut symbols, mut path, bound, up, mut active)?
+            let _ = active.remove(ty.form)
+            if value == bottom || value.rank > 255 - additional { return bottom }
+            value.rank += additional
+            value
+        }
+        .Intersection(bounds) => {
+            let parts = bounds.clone()
+            for i in 0..parts.len() {
+                parts[i] = project(mut symbols, mut path, parts[i], up, mut active)?
+                if parts[i] == bottom { return bottom }
+            }
+            Type { base: parts[0].base, rank: ty.rank, form: intern_form(mut symbols.types, .Intersection(move parts)) }
+        }
+        .Applied(outer, args) => {
+            let values = args.clone()
+            let parent = project(mut symbols, mut path, outer, up, mut active)?
+            if parent == bottom { return bottom }
+            let params = if ty.base is .Class(name) { applied_parameters(symbols, name) } else { Parameters {} }
+            for i in 0..values.len() {
+                let arg = values[i]
+                if !restricted(symbols.types, arg) { continue }
+                values[i] = project_argument(mut symbols, mut path, params, i.to_u32(), arg, up, mut active)?
+                if values[i] == bottom { return bottom }
+            }
+            Type { base: ty.base, rank: ty.rank, form: intern_form(mut symbols.types, .Applied(parent, move values)) }
+        }
+        .Wildcard(_, _) => ty
+    }
+}
+
+// Wildcard lower bounds reverse the direction of projection. For an
+// invariant argument, prefer an upper bound only if it narrows the
+// declared bound, or the declaration mentions its own type parameters.
+priv fn project_argument(mut symbols: Symbols, mut path: classpath.ClassPath, params: Parameters, offset: u32,
+    arg: Type, up: bool, mut active: Set<u32>) -> Type needs { std.sys.Fs } fails { classpath.Error } {
+    let object = Type { base: .Class(symbols.names.intern("java/lang/Object")) }
+    let kind = Variance.Any
+    let bound = object
+    if generic(symbols.types, arg) is .Wildcard(variance, constraint) {
+        kind = variance
+        bound = project(mut symbols, mut path, constraint, if kind == .Super { !up } else { up }, mut active)?
+        if bound.base == .Null {
+            if kind != .Super { return bound }
+            kind = .Any
+            bound = object
+        }
+    } else {
+        if !up { return Type { base: .Null } }
+        let upper = project(mut symbols, mut path, arg, true, mut active)?
+        if upper != object {
+            let declared = if offset < params.end - params.start { declared_bound(mut symbols.types, params.start + offset) } else { object }
+            let free: Vec<u32> = []
+            free_variables(symbols.types, params, declared, mut free)
+            if !free.is_empty() || !convertible(mut symbols, mut path, declared, upper)? {
+                kind = .Extends
+                bound = upper
+            }
+        }
+        if kind == .Any {
+            let lower = project(mut symbols, mut path, arg, false, mut active)?
+            if lower.base != .Null { kind = .Super; bound = lower }
+        }
+    }
+    Type { base: object.base, form: intern_form(mut symbols.types, .Wildcard(kind, bound)) }
+}
+
+priv fn unbounded_argument(symbols: Symbols, arg: Type) -> bool {
+    if arg.form == 0 { return false }
+    let .Wildcard(variance, bound) = generic(symbols.types, arg) else { return false }
+    variance == .Any || variance == .Extends && bound.form == 0 && bound.rank == 0 &&
+        bound.base is .Class(name) && symbols.names.text(name) == "java/lang/Object"
+}
+
+priv fn contains_argument(symbols: Symbols, target: Type, source: Type, mut pending: Vec<ConversionStep>) -> bool {
+    if target == source { return true }
+    // A recursive bound can mention its variable before the erasure
+    // of that same declaration has been resolved.
+    if target.rank == source.rank && target.form == source.form && type_variable(symbols.types, target).is_some() { return true }
+    if target.form == 0 { return false }
+    let .Wildcard(variance, bound) = generic(symbols.types, target) else {
+        // Invariant arguments still compare their nested wildcards by
+        // type equivalence, independently of JVM signature spelling.
+        return same_parameter(symbols.types, target, Parameters {}, source, Parameters {})
+    }
+    if unbounded_argument(symbols, target) { return true }
+    // Types.isCaptureOf. A capture satisfies its own wildcard, but
+    // other comparisons must preserve the fresh variable's identity.
+    if source.form != 0 && generic(symbols.types, source) is .Capture(_, wildcard) && wildcard == target { return true }
+    let value = source
+    if source.form != 0 && generic(symbols.types, source) is .Wildcard(other, ty) {
+        if variance != other { return false }
+        value = ty
+    }
+    if variance == .Extends { pending.push(ConversionStep { source: value, target: bound }) }
+    else { pending.push(ConversionStep { source: bound, target: value }) }
+    true
+}
+
+priv fn compatible_arguments(mut symbols: Symbols, source: Type, target: Type, mut pending: Vec<ConversionStep>) -> bool {
+    let .Some(args) = type_arguments(symbols.types, source) else { return true }
+    let .Some(params) = type_arguments(symbols.types, target) else { return true }
+    let owner = enclosing_argument(symbols.types, target)
+    let outer = enclosing_argument(symbols.types, source)
+    if owner != ERROR && outer != ERROR && owner != outer { pending.push(ConversionStep { source: outer, target: owner }) }
+    if args.is_empty() || params.is_empty() { return true }
+    if args.len() != params.len() { return false }
+    let count = args.len()
+    for i in 0..count {
+        let .Some(xs) = type_arguments(symbols.types, source) else { return false }
+        let .Some(ys) = type_arguments(symbols.types, target) else { return false }
+        let x = xs[i]
+        let y = ys[i]
+        // Types.wildUpperBound. Both ? and ? super L inherit the
+        // formal upper bound. Array components retain wildcards
+        // because capture conversion does not descend into arrays.
+        if y.form != 0 && generic(symbols.types, y) is .Wildcard(.Extends, _) &&
+            x.form != 0 && generic(symbols.types, x) is .Wildcard(variance, _) && variance != .Extends &&
+            target.base is .Class(name) {
+            let formals = applied_parameters(symbols, name)
+            if i < (formals.end - formals.start).to_u64() { x = declared_bound(mut symbols.types, formals.start + i.to_u32()) }
+        }
+        if !contains_argument(symbols, y, x, mut pending) { return false }
+    }
+    true
+}

@@ -1,0 +1,707 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2003, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Check.java, code/Symbol.java, code/Types.java, comp/Attr.java, code/Symtab.java
+
+namespace jolt_compiler
+
+// Visit a superclass and its interfaces before continuing up the chain.
+// Only after that do we visit the interfaces of the current class.
+priv fn hierarchy_order(mut symbols: Symbols, mut path: classpath.ClassPath, owner: Name) -> Vec<u64>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let order: Vec<u64> = []
+    let pending: Vec<Name> = [owner]
+    let seen: Set<Name> = Set.new()
+    while (try pending.pop()).ok() is .Some(name) {
+        if !seen.insert(name) || !complete(mut symbols, mut path, name)? { continue }
+        let .Some(index) = symbols.classes.index_of_opt(name) else { continue }
+        order.push(index)
+        let class = symbols.classes.values_view()[index]
+        if name != owner && class.flags & INTERFACE == 0 && class.parent is .Some(parent) { pending.push(parent) }
+        for i in 0..class.interfaces.len() { pending.push(class.interfaces[class.interfaces.len() - 1 - i]) }
+        if name == owner && class.parent is .Some(parent) { pending.push(parent) }
+    }
+    order
+}
+
+// Types.substBounds followed by erasure. In Base<T>.<E extends T>m(E),
+// the parameter at Base<String> erases to String for overriding. The
+// declaration descriptor used by a bridge still names Object.
+priv fn member_erasure(types: Types, params: Parameters, site: Bindings, ty: Type) -> Type {
+    let value = ty
+    if !site.raw {
+        // Follow only leftmost bounds of method variables. A class
+        // variable is substituted once at the receiver site.
+        for _ in params.start..params.end {
+            let .Some(index) = type_variable(types, value) else { break }
+            if index < params.start || index >= params.end { break }
+            let .Some(bound) = types.variables[index.to_u64()].bounds.get_view(0) else { break }
+            if bound.rank > 255 - value.rank { return ERROR }
+            value = Type { base: bound.base, rank: value.rank + bound.rank, form: bound.form }
+        }
+        if type_variable(types, value) is .Some(index) && site.values.lookup(index) is .Some(bound) {
+            if bound.rank > 255 - value.rank { return ERROR }
+            return Type { base: bound.base, rank: value.rank + bound.rank }
+        }
+    }
+    Type { base: value.base, rank: value.rank }
+}
+
+// An inherited method and an overriding method must be compared at the
+// same site, even when their declarations have different erasures.
+priv fn override_key(types: Types, mut names: Names, method: MethodSymbol, bindings: Bindings) -> Name {
+    if bindings.values.is_empty() || method.params.is_empty() { return method.parameter_key }
+    let params: Vec<Type> = []
+    for ty in method.params { params.push(member_erasure(types, method.type_params, bindings, ty)) }
+    method_descriptor(mut names, params, VOID)
+}
+
+// MethodSymbol.implementation retries a failed search at the declaration
+// of a raw superclass. Recover that view once for all its contracts.
+priv fn raw_contracts(mut symbols: Symbols, order: [u64], bindings: [Bindings]) -> Map<Name, Bindings> {
+    let result: Map<Name, Bindings> = Map.new()
+    let pending: Vec<Type> = []
+    for j in 1..order.len() {
+        if !bindings[j].raw { continue }
+        let base = symbols.classes.values_view()[order[j]]
+        if base.flags & INTERFACE == 0 {
+            pending.push(self_type(mut symbols, base.name))
+            break
+        }
+    }
+    while (try pending.pop()).ok() is .Some(ty) {
+        let .Class(name) = ty.base else { continue }
+        if result.contains(name) { continue }
+        let site = Bindings {}
+        bind_site(symbols, mut site, ty)
+        result.insert(name, move site)
+        push_supertypes(mut symbols, mut pending, name, ty)
+    }
+    move result
+}
+
+// A member has both its declaration's JVM descriptor and a signature
+// obtained by substituting the receiver's type arguments.
+@derive(Copy)
+priv struct SuperMethod {
+    priv id: MethodId
+    priv level: u64
+    priv params: Name
+    priv warn: bool = false
+}
+
+priv fn clash_arguments(symbols: Symbols, method: MethodSymbol, params: [Type], owner: Name) -> str {
+    let name = symbols.names.text(method.name)
+    let types = if params.is_empty() { "" } else { type_list(symbols, params) }
+    "$name, $types, ${class_text(symbols, owner)}"
+}
+
+// Check.checkOverrideClashes. Different Java signatures can require
+// the same erased bridge. Compare the two contracts at this receiver.
+priv fn bridge_clash(mut symbols: Symbols, mut log: Diagnostics, decl: ClassDecl, pos: Position, sites: [Bindings],
+    left: SuperMethod, right: SuperMethod) {
+    let classes = symbols.classes.values_view()
+    let a = method_at(classes, left.id)
+    let b = method_at(classes, right.id)
+    let x = instantiate(mut symbols.types, a, sites[left.level])
+    let y = instantiate(mut symbols.types, b, sites[right.level])
+    let first = clash_arguments(symbols, a, x.params, left.id.site)
+    let second = clash_arguments(symbols, b, y.params, right.id.site)
+    let kind = if decl.flags & INTERFACE != 0 { "interface" } else { "class" }
+    let name = symbols.names.text(decl.simple)
+    log.error(pos, "name.clash.same.erasure.no.override.1", "name clash in $name",
+        "$kind, $name, $first, $second")
+}
+
+// Check.cannotOverride chooses the diagnostic from the two declarations,
+// even when the implementation was inherited from a third class.
+priv fn cannot_override(symbols: Symbols, id: MethodId, base: MethodId, hiding: bool = false) -> str {
+    let classes = symbols.classes.values_view()
+    let kind = if hiding { "cant.hide" }
+        else if classes[base.class].flags & INTERFACE == 0 { "cant.override" }
+        else if classes[id.class].flags & INTERFACE == 0 { "cant.implement" }
+        else { "clashes.with" }
+    let method = method_text(symbols, method_at(classes, id))
+    let original = method_text(symbols, method_at(classes, base))
+    "(compiler.misc.$kind: $method, ${class_text(symbols, id.site)}, $original, ${class_text(symbols, base.site)})"
+}
+
+// JLS 8.4.2. A subsignature is the same signature after renaming, or
+// exactly the erasure of the other. This second case lets a raw method
+// override one whose library declaration was later made generic.
+priv fn subsignature(mut types: Types, method: MethodSymbol, site: Bindings, other: MethodSymbol, parent: Bindings,
+    mut rename: Bindings) -> bool {
+    if method.params.len() != other.params.len() { return false }
+    let a = method.type_params
+    let b = other.type_params
+    if a.start == a.end && method.params.all({ ty => ty.form == 0 }) {
+        for i in 0..method.params.len() {
+            if method.params[i] != member_erasure(types, b, parent, other.params[i]) { return false }
+        }
+        return true
+    }
+    if a.end - a.start != b.end - b.start { return false }
+    for i in 0..a.end - a.start {
+        let ty = variable_type(mut types, a.start + i)
+        rename.values.insert(a.start + i, ty)
+        rename.values.insert(b.start + i, ty)
+    }
+    for i in 0..a.end - a.start {
+        let x = descriptor_bounds(mut types, a.start + i, site, rename)
+        let y = descriptor_bounds(mut types, b.start + i, parent, rename)
+        if x.len() != y.len() || !x.items_view().all({ ty => y.contains(ty) }) { return false }
+    }
+    for i in 0..method.params.len() {
+        let x = substitute(mut types, site, method.params[i])
+        let y = substitute(mut types, parent, other.params[i])
+        if !same_parameter(types, x, a, y, b) { return false }
+    }
+    true
+}
+
+priv fn signature_clash(mut symbols: Symbols, mut log: Diagnostics, pos: Position,
+    id: MethodId, site: Bindings, base: MethodId, parent: Bindings) {
+    let classes = symbols.classes.values_view()
+    let a = method_at(classes, id)
+    let b = method_at(classes, base)
+    if a.flags & STATIC != 0 {
+        let first = method_text(symbols, a)
+        let second = method_text(symbols, b)
+        log.error(pos, "name.clash.same.erasure.no.hide", "methods have the same erasure but neither hides the other",
+            "$first, ${class_text(symbols, id.site)}, $second, ${class_text(symbols, base.site)}")
+        return
+    }
+    let x = instantiate(mut symbols.types, a, site)
+    let y = instantiate(mut symbols.types, b, parent)
+    let first = clash_arguments(symbols, a, x.params, id.site)
+    let second = clash_arguments(symbols, b, y.params, base.site)
+    log.error(pos, "name.clash.same.erasure.no.override", "methods have the same erasure but neither overrides the other",
+        "$first, $second")
+}
+
+@derive(Copy)
+priv enum OverrideResult { Clash, Incompatible(Type, Type), Unchecked, Compatible }
+
+// MethodSymbol.overrides requires a substitutable result for
+// checkAllDefined. checkImplementations also needs the method with
+// an incompatible result so it can explain the conflict.
+priv fn override_result(mut symbols: Symbols, mut path: classpath.ClassPath,
+    id: MethodId, site: Bindings, base: MethodId, parent: Bindings, mut rename: Bindings)
+    -> OverrideResult needs { std.sys.Fs } fails { classpath.Error } {
+    let method = method_at(symbols.classes.values_view(), id)
+    let other = method_at(symbols.classes.values_view(), base)
+    if !subsignature(mut symbols.types, method, site, other, parent, mut rename) { return .Clash }
+    let actual = substitute(mut symbols.types, site, method.result)
+    let result = substitute(mut symbols.types, parent, other.result)
+    let expected = substitute(mut symbols.types, rename, result)
+    let a = method.type_params
+    let b = other.type_params
+    if actual == expected { return .Compatible }
+    if !reference(actual) || !reference(expected) { return .Incompatible(actual, expected) }
+    let captured = capture_type(mut symbols, mut path, actual)?
+    if !convertible(mut symbols, mut path, captured, expected)? {
+        // JLS 8.4.5. An erased subsignature can override a parameterized
+        // method even if neither method declares its own type parameters.
+        let method = method_at(symbols.classes.values_view(), id)
+        let other = method_at(symbols.classes.values_view(), base)
+        let erased = a.start == a.end && (b.start != b.end || for i in 0..method.params.len() {
+            if substitute(mut symbols.types, site, method.params[i]) != substitute(mut symbols.types, parent, other.params[i]) { break true }
+        } else { false })
+        let required = member_erasure(symbols.types, b, parent, other.result)
+        if erased && convertible(mut symbols, mut path, captured, required)? { return .Unchecked }
+        return .Incompatible(actual, expected)
+    }
+    if unchecked_conversion(mut symbols, mut path, actual, expected)? { return .Unchecked }
+    .Compatible
+}
+
+// JLS 8.4.8.3. Compare return and throws types after adapting the
+// overridden method's type variables to the overriding declaration.
+priv fn check_override(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, pos: Position,
+    id: MethodId, site: Bindings, member: SuperMethod, parent: Bindings) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let base = member.id
+    let rename = Bindings {}
+    let result = override_result(mut symbols, mut path, id, site, base, parent, mut rename)?
+    if result is .Clash { return false }
+    let classes = symbols.classes.values_view()
+    let method = method_at(classes, id)
+    let other = method_at(classes, base)
+    let flags = method.flags
+    let inherited = other.flags
+    // Check.isOverrider asks only about the signature and result.
+    // An override can still be illegal, e.g. due to weaker access.
+    let overrides = (flags | inherited) & STATIC == 0 && !(result is .Incompatible(_, _))
+    if flags & STATIC != 0 && inherited & STATIC == 0 {
+        log.error(pos, "override.static", "a static method cannot override an instance method", cannot_override(symbols, id, base))
+        return overrides
+    }
+    if inherited & FINAL != 0 || flags & STATIC == 0 && inherited & STATIC != 0 {
+        let mods = modifiers_text(inherited & (STATIC | FINAL))
+        log.error(pos, "override.meth", "cannot override $mods method ${method_text(symbols, other)}",
+            "${cannot_override(symbols, id, base)}, $mods")
+        return overrides
+    }
+    if classes[id.class].flags & ANNOTATION != 0 { return overrides }
+    if protection(flags) > protection(inherited) {
+        let access = if inherited & ACCESS == 0 { "package" } else { modifiers_text(inherited & ACCESS) }
+        log.error(pos, "override.weaker.access", "overriding method has weaker access than $access",
+            "${cannot_override(symbols, id, base)}, $access")
+        return overrides
+    }
+    if result is .Incompatible(actual, expected) {
+        let got = type_text(symbols, actual)
+        let want = type_text(symbols, expected)
+        let detail = cannot_override(symbols, id, base, flags & inherited & STATIC != 0)
+        log.error(pos, "override.incompatible.ret", "return type $got is incompatible with $want", "$detail, $got, $want")
+        return false
+    }
+    if result is .Unchecked { note_unchecked(mut log, pos) }
+    let method = method_at(symbols.classes.values_view(), id)
+    let other = method_at(symbols.classes.values_view(), base)
+    let thrown = if method.exceptions.is_empty() { [] } else { instantiate(mut symbols.types, method, site).thrown }
+    let allowed = if thrown.is_empty() { [] } else { instantiate(mut symbols.types, other, parent).thrown }
+    for ty in thrown {
+        if unchecked(mut symbols, mut path, ty)? { continue }
+        let covered = for exception in allowed {
+            let bound = substitute(mut symbols.types, rename, exception)
+            if convertible(mut symbols, mut path, ty, bound)? { break true }
+            if bound.form != 0 && convertible(mut symbols, mut path, ty, Type { base: bound.base })? {
+                note_unchecked(mut log, pos)
+                break true
+            }
+        } else { false }
+        if !covered {
+            let name = type_text(symbols, ty)
+            log.error(pos, "override.meth.doesnt.throw", "overridden method does not throw $name",
+                "${cannot_override(symbols, id, base)}, $name")
+            return overrides
+        }
+    }
+    if member.warn { check_method_use(mut log, symbols, pos, id.site, base) }
+    overrides
+}
+
+// A package-private abstract method can only be overridden in its
+// package. Check the signature at the intervening declaration, before
+// any substitution made by the foreign subclass (JLS 8.4.8.1).
+priv fn hidden_implementation(mut symbols: Symbols, mut path: classpath.ClassPath, order: [u64], member: SuperMethod) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let name = method_at(symbols.classes.values_view(), member.id).name
+    for i in 1..member.level {
+        let class = symbols.classes.values_view()[order[i]]
+        let owner = class.name
+        let count = class.methods.len()
+        if class.flags & INTERFACE != 0 || !accessible(symbols, owner, member.id.site, 0) { continue }
+        if !class.methods.any({ method => method.name == name }) { continue }
+        let site = self_type(mut symbols, owner)
+        let bindings = member_bindings(mut symbols, mut path, site, member.id.site)?
+        let base = method_at(symbols.classes.values_view(), member.id)
+        let params = override_key(symbols.types, mut symbols.names, base, bindings)
+        for j in 0..count {
+            let method = symbols.classes.values_view()[order[i]].methods[j]
+            if method.flags & (SYNTHETIC | STATIC | PRIVATE) != 0 || method.name != name { continue }
+            // A redeclaration (including an abstract one) takes over
+            // the obligation and is itself checked in the member pass.
+            if method.parameter_key == params { return true }
+        }
+    }
+    false
+}
+
+priv fn missing_implementation(mut symbols: Symbols, mut log: Diagnostics, decl: ClassDecl, member: SuperMethod, site: Bindings) {
+    let method = method_at(symbols.classes.values_view(), member.id)
+    let ty = instantiate(mut symbols.types, method, site)
+    let captures: Map<u32, u64> = Map.new()
+    let signature = display_method(symbols, method, ty.params, mut captures)
+    let text = class_text(symbols, decl.binary)
+    let parent = class_text(symbols, member.id.site)
+    log.error(decl.pos, "does.not.override.abstract", "$text does not implement $signature in $parent",
+        "$text, $signature, $parent")
+}
+
+priv struct Overrides {
+    priv implemented: Set<u64> = Set.new()
+    priv clashes: Map<u64, SuperMethod> = Map.new()
+    priv contracts: Map<u64, Vec<SuperMethod>> = Map.new()
+    priv sites: Vec<Bindings> = []
+}
+
+priv fn Overrides.defer_override(mut overrides: Overrides, index: u64, member: SuperMethod) {
+    if overrides.contracts.index_of_opt(index) is .Some(slot) {
+        let lists = overrides.contracts.values_view_mut()
+        lists[slot].push(member)
+    } else { overrides.contracts.insert(index, [member]) }
+}
+
+priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, store: Annotations, decl: ClassDecl) -> Overrides
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let order = hierarchy_order(mut symbols, mut path, decl.binary)?
+    let deferred = Overrides {}
+    if order.is_empty() { return deferred }
+    // Compute the receiver substitution once per declaring class. In
+    // Source<String>.copy(T) the override key is copy(String), while the
+    // JVM still invokes the bridge through copy(Object).
+    let substitutions: Vec<Bindings> = []
+    let receiver = self_type(mut symbols, decl.binary)
+    if receiver.form != 0 && !decl.bases.is_empty() && !decl.bases[0].interface &&
+        subclass_of(mut symbols, mut path, receiver, "java/lang/Throwable")? {
+        log.error(decl.bases[0].pos, "generic.throwable", "a generic class cannot extend java.lang.Throwable")
+    }
+    let bases = check_class_bounds(mut symbols, mut log, decl.pos, [receiver])
+    for index in order {
+        let name = symbols.classes.keys_view()[index]
+        let bindings = Bindings {}
+        if bases.lookup(name) is .Some(ty) { bind_site(symbols, mut bindings, ty) }
+        substitutions.push(move bindings)
+    }
+    let raw = raw_contracts(mut symbols, order, substitutions)
+    let classes = symbols.classes.values_view()
+    let owner = classes[order[0]]
+    let hidden: Vec<SuperMethod> = []
+    let abstract_methods: Vec<(MethodId, SuperMethod)> = []
+    let collapsed: Vec<(SuperMethod, SuperMethod)> = []
+    let levels: Map<u64, u64> = Map.new()
+    let declared: Map<(Name, Name), MethodId> = Map.new()
+    let inherited_methods: Vec<SuperMethod> = []
+    let erased: Map<(Name, Name), SuperMethod> = Map.new()
+    let conflicting: Map<(Name, Name), SuperMethod> = Map.new()
+    let generic_methods: Map<Name, Vec<MethodId>> = Map.new()
+    let implementations: Map<(Name, Name), MethodId> = Map.new()
+    let emitted: Set<(Name, Name)> = Set.new()
+    for j in 0..order.len() {
+        let index = order[j]
+        let class = classes[index]
+        levels.insert(index, j)
+        for i in 0..class.methods.len() {
+            let n = class.methods.len() - 1 - i
+            let method = class.methods[n]
+            if method.flags & SYNTHETIC != 0 || symbols.names.text(method.name) == "<init>" { continue }
+            let id = MethodId { site: class.name, class: index, index: n }
+            if j == 0 {
+                if owner.flags & ABSTRACT == 0 && method.flags & (ABSTRACT | PRIVATE) == ABSTRACT {
+                    let member = SuperMethod { id, level: j, params: method.parameter_key }
+                    missing_implementation(mut symbols, mut log, decl, member, substitutions[j])
+                }
+                let _ = emitted.insert((method.name, method.descriptor))
+                declared.insert((method.name, method.parameter_key), id)
+            } else if method.flags & PRIVATE != 0 || method.flags & STATIC != 0 && class.flags & INTERFACE != 0 { continue }
+            let key = (method.name, override_key(symbols.types, mut symbols.names, method, substitutions[j]))
+            if j != 0 {
+                if owner.flags & INTERFACE != 0 && method.flags & PUBLIC == 0 { continue }
+                let member = SuperMethod { id, level: j, params: key.1 }
+                if method.flags & ACCESS == 0 && !accessible(symbols, owner.name, class.name, method.flags) {
+                    if method.flags & ABSTRACT != 0 { hidden.push(member) }
+                    continue
+                }
+                // Check.checkOverrideClashes compares declaration erasures,
+                // but checks subsignatures at the receiver type. Substituting T
+                // in Base<T>.f(T) changes only the latter.
+                if declared.lookup((method.name, method.parameter_key)) is .Some(local) &&
+                    !deferred.clashes.contains(local.index) {
+                    let rename = Bindings {}
+                    if !subsignature(mut symbols.types, method_at(classes, local), substitutions[0], method, substitutions[j], mut rename) {
+                        deferred.clashes.insert(local.index, member)
+                    }
+                }
+                if method.flags & STATIC != 0 {
+                    if declared.lookup(key) is .Some(local) { deferred.defer_override(local.index, member) }
+                    continue
+                }
+                inherited_methods.push(member)
+                let binary = (method.name, method.parameter_key)
+                if erased.lookup(binary) is .Some(first) {
+                    if first.params != member.params { conflicting.insert(binary, member) }
+                } else { erased.insert(binary, member) }
+            }
+            if index == order[0] || class.flags & INTERFACE == 0 {
+                // Types.implementation stops at the nearest declaring class.
+                // Substitution can give two of its methods the same signature.
+                if implementations.lookup(key) is .Some(prior) {
+                    let previous = method_at(classes, prior)
+                    if prior.class != order[0] && previous.parameter_key != method.parameter_key &&
+                        (prior.class == index || (previous.flags | method.flags) & ABSTRACT == 0) {
+                        let first = SuperMethod { id: prior, level: levels.lookup(prior.class) ?? j, params: key.1 }
+                        collapsed.push((first, SuperMethod { id, level: j, params: key.1 }))
+                    }
+                    if prior.class != index || previous.flags & ABSTRACT == 0 { continue }
+                }
+                implementations.insert(key, id)
+                if method.type_params.start != method.type_params.end {
+                    if generic_methods.index_of_opt(method.name) is .Some(slot) {
+                        let lists = generic_methods.values_view_mut()
+                        lists[slot].push(id)
+                    } else { generic_methods.insert(method.name, [id]) }
+                }
+            }
+        }
+    }
+    for (nearer, farther) in collapsed {
+        let classes = symbols.classes.values_view()
+        if method_at(classes, nearer.id).flags & method_at(classes, farther.id).flags & ABSTRACT != 0 {
+            if !compatible_contracts(mut symbols, mut path, mut log, decl.pos, substitutions, bases, nearer, farther)? { break }
+            continue
+        }
+        if concrete_conflict(mut symbols, mut path, mut log, decl, bases, substitutions, nearer, farther)? { break }
+    }
+    let defaults = interface_defaults(mut symbols, mut path, mut log, Type { base: .Class(decl.binary) }, decl.pos, substitutions, bases, inherited_methods, implementations)?
+    let classes = symbols.classes.values_view()
+    let owner = classes[order[0]]
+    let bridges: Vec<(MethodId, MethodId)> = []
+    let derived: Map<(Name, Name), bool> = Map.new()
+    let inherited: Set<(Name, Name)> = Set.new()
+    let concrete = decl.flags & (ABSTRACT | INTERFACE) == 0
+    let obligations: Vec<(SuperMethod, Option<MethodId>)> = []
+    let enumeration = decl.flags & ENUM != 0 && decl.sealing == .Sealed
+    let clashes: Set<u64> = Set.new()
+    for member in inherited_methods {
+        let index = member.id.class
+        let class = classes[index]
+        let n = member.id.index
+        let method = class.methods[n]
+        let key = (method.name, member.params)
+        let selected = implementations.lookup(key)
+        if selected.is_none() && raw.get_view(class.name) is .Some(site) {
+            let params = override_key(symbols.types, mut symbols.names, method, site)
+            if implementations.lookup((method.name, params)) is .Some(id) && raw.contains(id.site) {
+                selected = .Some(id)
+            }
+        }
+        // Permuting interface bounds changes the JVM descriptor
+        // without changing the Java signature (JLS 4.9, 8.4.2).
+        if method.type_params.start != method.type_params.end &&
+            generic_methods.get_view(method.name) is .Some(candidates) {
+            for candidate in candidates {
+                if same_signature(symbols.types, method_at(classes, candidate), method) {
+                    selected = .Some(candidate)
+                    break
+                }
+            }
+        }
+        // A class implementation must also be compatible with a default
+        // method, even though the default creates no abstract obligation.
+        if selected is .Some(impl_id) && impl_id.class != order[0] &&
+            method_at(classes, impl_id).flags & ABSTRACT == 0 &&
+            owner.flags & INTERFACE == 0 && class.flags & INTERFACE != 0 {
+            abstract_methods.push((impl_id, member))
+        }
+        if method.flags & ABSTRACT != 0 && concrete && !(selected.is_none() && defaults.contains(key)) {
+            obligations.push((member, selected))
+        }
+        let .Some(id) = selected else { continue }
+        let target = method_at(classes, id)
+        // A projected erasure only identifies a possible implementation.
+        // In B<List<?>>, m(List<String>) overloads B<T>.m(T). A bridge
+        // would incorrectly redirect calls through the base class.
+        if target.parameter_key != method.parameter_key && levels.lookup(id.class) is .Some(level) {
+            let rename = Bindings {}
+            // Check an implementation found through a raw superclass
+            // with the same declaration bindings used to select it.
+            let matches = if raw.get_view(id.site) is .Some(derived) && raw.get_view(member.id.site) is .Some(parent) {
+                subsignature(mut symbols.types, target, derived, method, parent, mut rename)
+            } else {
+                subsignature(mut symbols.types, target, substitutions[level], method, substitutions[member.level], mut rename)
+            }
+            if !matches { continue }
+        }
+        if id.class == order[0] && method.params.len() == target.params.len() {
+            let binary = (method.name, method.parameter_key)
+            if method.parameter_key != target.parameter_key && conflicting.lookup(binary) is .Some(other) &&
+                erased.lookup(binary) is .Some(first) && clashes.insert(id.index) {
+                let conflict = if first.params == member.params { other } else { first }
+                bridge_clash(mut symbols, mut log, decl, decl.methods[id.index].pos, substitutions, member, conflict)
+            }
+            // Check.isDeprecatedOverrideIgnorable. A superclass that
+            // already implements a contract owns the warning, unless
+            // the subclass explicitly lists that interface again.
+            let direct = if class.flags & INTERFACE == 0 { inherited.insert(key) }
+                else { !inherited.contains(key) || owner.interfaces.contains(class.name) }
+            let check = member
+            check.warn = direct && method.deprecation != .None
+            // javac includes interface defaults in checkImplementations.
+            if !concrete_candidate(classes, member.id) { abstract_methods.push((id, check)) }
+            else { deferred.defer_override(id.index, check) }
+        }
+        // MethodSymbol.overrides accepts an abstract method if it
+        // directly overrides the contract in its declaring class.
+        if id.class != order[0] && target.flags & ABSTRACT != 0 && target.descriptor != method.descriptor &&
+            !more_derived(symbols, mut derived, id.site, class.name) { continue }
+        // Reflection needs a public declaring class to invoke a method
+        // inherited unchanged from a package-private superclass.
+        let same = id.class == index && id.index == n
+        let expose = same && owner.flags & PUBLIC != 0 && class.flags & PUBLIC == 0 &&
+            method.flags & (PUBLIC | ABSTRACT | FINAL) == PUBLIC
+        if !expose && (target.descriptor == method.descriptor || same) { continue }
+        if target.result != method.result && (!reference(target.result) || !reference(method.result)) { continue }
+        if !emitted.insert((method.name, method.descriptor)) { continue }
+        bridges.push((member.id, id))
+    }
+    let missing: Option<SuperMethod> = .None
+    if concrete {
+        for (member, selected) in obligations {
+            if selected is .Some(id) && method_at(symbols.classes.values_view(), id).flags & ABSTRACT == 0 &&
+                levels.lookup(id.class) is .Some(level) {
+                let rename = Bindings {}
+                let result = if raw.get_view(id.site) is .Some(derived) && raw.get_view(member.id.site) is .Some(parent) {
+                    override_result(mut symbols, mut path, id, derived, member.id, parent, mut rename)?
+                } else {
+                    override_result(mut symbols, mut path, id, substitutions[level], member.id, substitutions[member.level], mut rename)?
+                }
+                if result is .Compatible | .Unchecked { continue }
+            }
+            missing = .Some(member)
+            break
+        }
+        for member in hidden {
+            if missing is .Some(first) && first.level <= member.level { break }
+            if !hidden_implementation(mut symbols, mut path, order, member)? {
+                missing = .Some(member)
+                break
+            }
+        }
+        if !enumeration && missing is .Some(member) {
+            missing_implementation(mut symbols, mut log, decl, member, substitutions[member.level])
+        }
+    }
+    // Check.checkImplementations visits abstract methods in Types.closure
+    // order. Attr.visitMethodDef checks concrete overrides in source order.
+    if abstract_methods.len() > 1 {
+        let ranks: Map<Name, u32> = Map.new()
+        for (_, member) in abstract_methods { let _ = class_rank(symbols, mut ranks, member.id.site) }
+        abstract_methods.sort_by { a, b =>
+            let x = a.1.id
+            let y = b.1.id
+            if x.site == y.site { y.index.cmp(x.index) } else { closure_order(symbols, ranks, x.site, y.site) }
+        }
+    }
+    for (id, member) in abstract_methods {
+        if id.class != order[0] {
+            let .Some(level) = levels.lookup(id.class) else { continue }
+            // A raw superclass erases an inherited implementation's
+            // result. A non-generic interface keeps its parameterized
+            // return type, so implementing it can require an unchecked
+            // conversion even without a declaration in this class.
+            if substitutions[level].raw && !substitutions[member.level].raw {
+                let required = method_at(symbols.classes.values_view(), member.id).result
+                if required.base is .Class(name) && type_arguments(symbols.types, required).is_some() && !reifiable(symbols, required) {
+                    let result = method_at(symbols.classes.values_view(), id).result
+                    let projected = as_super(mut symbols, mut path, Type { base: result.base }, name)?
+                    if projected != ERROR && projected.form == 0 { note_unchecked(mut log, decl.pos) }
+                }
+            }
+            if raw.get_view(id.site) is .Some(derived) && raw.get_view(member.id.site) is .Some(parent) {
+                let _ = check_override(mut symbols, mut path, mut log, decl.pos, id, derived, member, parent)?
+            } else {
+                let _ = check_override(mut symbols, mut path, mut log, decl.pos, id, substitutions[level], member, substitutions[member.level])?
+            }
+        } else {
+            let method = decl.methods[id.index]
+            let saved = log.suppressed
+            log.suppressed |= suppressions(symbols.names, store, method.annotations)
+            if check_override(mut symbols, mut path, mut log, method.pos, id, substitutions[0], member, substitutions[member.level])? {
+                let _ = deferred.implemented.insert(id.index)
+            }
+            log.suppressed = saved
+        }
+    }
+    if !deferred.contracts.is_empty() || !deferred.clashes.is_empty() { deferred.sites = move substitutions }
+    let entries = symbols.classes.values_view_mut()
+    entries[order[0]].bridges = move bridges
+    entries[order[0]].bridge_start = decl.methods.len()
+    if enumeration && missing.is_some() { entries[order[0]].flags |= ABSTRACT }
+    deferred
+}
+
+priv fn check_method_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    decl: ClassDecl, store: Annotations, overrides: Overrides, id: MethodId) needs { std.sys.Fs } fails { classpath.Error } {
+    let method = decl.methods[id.index]
+    if overrides.clashes.lookup(id.index) is .Some(member) {
+        signature_clash(mut symbols, mut log, method.pos, id, overrides.sites[0], member.id, overrides.sites[member.level])
+    }
+    // Symtab.enumFinalFinalize has no arguments or type parameters.
+    // Check.checkOverride compares the signature without the result.
+    if decl.flags & ENUM != 0 && symbols.names.text(method.name) == "finalize" &&
+        method.params.is_empty() && method.type_params.start == method.type_params.end {
+        log.error(method.pos, "enum.no.finalize", "enums cannot have finalize methods")
+        return
+    }
+    if method.role is .ExplicitAccessor(_) { return }
+    let found = overrides.implemented.contains(id.index)
+    if overrides.contracts.get_view(id.index) is .Some(contracts) {
+        for member in contracts {
+            if !check_override(mut symbols, mut path, mut log, method.pos, id, overrides.sites[0], member, overrides.sites[member.level])? { continue }
+            found = true
+            if method.flags & DEFAULT != 0 && symbols.names.text(member.id.site) == "java/lang/Object" {
+                let name = symbols.names.text(method.name)
+                let text = class_text(symbols, decl.binary)
+                log.error(method.pos, "default.overrides.object.member", "default method $name overrides a member of Object",
+                    "$name, kindname.interface, $text")
+            }
+        }
+    }
+    if !found { check_override_annotation(mut log, symbols, decl, store, method) }
+}
+
+priv fn check_override_annotation(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl, store: Annotations, method: MethodDecl) {
+    if method.annotations != 0 {
+        for item in store.lists[method.annotations.to_u64() - 1] {
+            let ann = store.entries[item.to_u64()]
+            if symbols.names.text(ann.name) != "java/lang/Override" { continue }
+            if method.flags & STATIC != 0 {
+                log.error(ann.pos, "static.methods.cannot.be.annotated.with.override", "a static method cannot be annotated with @Override")
+            } else {
+                log.error(ann.pos, "method.does.not.override.superclass", "method does not override a method from a supertype")
+            }
+            return
+        }
+    }
+    if method.flags & PRIVATE == 0 && symbols.nests.diamonds.contains(decl.binary) {
+        log.error(method.pos, "anonymous.diamond.method.does.not.override.superclass",
+            "method must override a supertype method when using diamond", "(compiler.misc.diamond.anonymous.methods.implicitly.override)")
+    }
+}

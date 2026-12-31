@@ -64,7 +64,7 @@ priv fn parse_expression_until(mut p: Parser, stops: TokenSet) {
 
 /// Preserve any unexpected suffix up to a delimiter or statement end
 /// in a bogus node with the expression it follows.
-priv fn parse_until(mut p: Parser, boundaries: TokenSet, parse: (mut Parser) -> Completed) {
+priv fn parse_until(mut p: Parser, boundaries: TokenSet, parse: (mut Parser) -> Completed, expected: ExpectedSyntax = .None) {
     let stops = boundaries.union(statement_ends())
     if p.at_eof() || p.at_any(stops) {
         let _ = expected_bogus_expression(mut p, "expected expression", false)
@@ -74,7 +74,7 @@ priv fn parse_until(mut p: Parser, boundaries: TokenSet, parse: (mut Parser) -> 
     let expression = parse(mut p)
     if !p.at_eof() && !p.at_any(stops) {
         let error = expression.first
-        p.error_unexpected("unexpected token in expression")
+        p.error_unexpected("unexpected token in expression", expected)
         p.skip_balanced(stops)
         p.reduce(error, .Bogus)
     }
@@ -94,10 +94,10 @@ priv fn parse_expression(mut p: Parser) -> Completed {
 }
 
 priv fn parse_expression_inner(mut p: Parser) -> Completed {
-    if starts_lambda_expression(p) {
-        return parse_lambda_expression(mut p)
-    }
-
+    if p.mode != .Compiler && starts_lambda_expression(p) { return parse_lambda_expression(mut p) }
+    let previous = p.no_lambda
+    p.no_lambda = false
+    defer p.no_lambda = previous
     parse_assignment(mut p)
 }
 
@@ -108,7 +108,9 @@ priv fn parse_assignment(mut p: Parser) -> Completed {
     }
 
     let assignment = lhs.first
-    if !is_assignment_target_syntax(lhs.kind) {
+    // In compiler mode attribution diagnoses a non-variable target at
+    // the operator of the offending expression (javac Parser.termRest).
+    if p.mode != .Compiler && (!is_assignment_target_syntax(lhs.kind) || lhs.kind == .ParenthesizedExpression) {
         p.error_expected("expected assignment left-hand side")
         p.reduce(assignment, .Bogus)
     }
@@ -126,8 +128,18 @@ priv fn parse_conditional_expression(mut p: Parser) -> Completed {
     let conditional = condition.first
     let _ = parse_expression(mut p)
     p.expect(.Colon, "expected `:` in conditional expression")
-    let _ = parse_expression(mut p)
+    // JLS 15.25. An unparenthesized assignment after the colon
+    // assigns to the entire conditional. The last arm can be a lambda.
+    if p.mode != .Compiler {
+        let _ = parse_expression(mut p)
+    } else if p.nested(parse_conditional_arm).is_none() {
+        let _ = p.recover_too_deep(expression_stops())
+    }
     p.complete(conditional, .ConditionalExpression)
+}
+
+priv fn parse_conditional_arm(mut p: Parser) -> Completed {
+    parse_conditional_expression(mut p)
 }
 
 priv fn parse_binary_expression(mut p: Parser, minimum_precedence: u8) -> Completed {
@@ -150,7 +162,7 @@ priv fn parse_binary_expression(mut p: Parser, minimum_precedence: u8) -> Comple
                     token_set([.Semicolon, .RParen, .RBracket, .RBrace, .Comma, .Colon, .Question, .Arrow])
                 )
             } else {
-                parse_reference_type(mut p)
+                parse_test_type(mut p)
             }
         } else {
             let _ = parse_binary_expression(mut p, precedence + 1)
@@ -168,6 +180,9 @@ priv fn parse_binary_expression(mut p: Parser, minimum_precedence: u8) -> Comple
 }
 
 priv fn parse_unary_expression(mut p: Parser) -> Completed {
+    // JavacParser.term3 leaves block lambdas available as operands.
+    // The body already enters a nested expression or block.
+    if p.mode == .Compiler && !p.no_lambda && starts_lambda_expression(p) { return parse_lambda_expression(mut p) }
     if p.nested(parse_unary_expression_inner) is .Some(expression) {
         return expression
     }
@@ -210,7 +225,7 @@ priv fn parse_cast_expression(mut p: Parser) -> Completed {
     parse_compound_type(mut p, .Cast)
     p.expect(.RParen, "expected `)` after cast type")
 
-    if !is_primitive_cast && starts_lambda_expression(p) {
+    if p.mode != .Compiler && !is_primitive_cast && starts_lambda_expression(p) {
         let _ = parse_lambda_expression(mut p)
     } else {
         let _ = parse_unary_expression(mut p)
@@ -220,6 +235,7 @@ priv fn parse_cast_expression(mut p: Parser) -> Completed {
 }
 
 priv fn parse_postfix_expression(mut p: Parser) -> Completed {
+    let annotated = p.mode == .Compiler && p.at(.At)
     let expression = parse_primary_expression(mut p)
     let type_name_like = expression.kind == .NameExpression
 
@@ -234,6 +250,9 @@ priv fn parse_postfix_expression(mut p: Parser) -> Completed {
                 p.reduce(expression.first, .UnqualifiedMethodInvocation)
                 expression = p.complete(expression.first, .MethodInvocationExpression)
                 type_name_like = false
+            }
+            .At if p.mode == .Compiler && type_name_like && starts_array_dimensions(p) => {
+                parse_array_dimensions(mut p)
             }
             .LBracket if p.nth(1) == .RBracket => {
                 parse_array_dimensions(mut p)
@@ -267,6 +286,11 @@ priv fn parse_postfix_expression(mut p: Parser) -> Completed {
         }
     }
 
+    // JavacParser.term3 allows an annotated reference qualifier.
+    // Class literal annotations have a separate diagnostic.
+    if annotated && !(expression.kind is .MethodReferenceExpression | .ClassLiteralExpression | .Bogus) {
+        p.error_expected("expected expression")
+    }
     expression
 }
 
@@ -283,7 +307,7 @@ priv fn parse_dot_suffix(mut p: Parser, expression: Completed, type_name_like: b
 
     if p.at(.NewKw) {
         let suffix = expression.first
-        parse_object_creation_after_new(mut p)
+        parse_object_creation_after_new(mut p, true)
         return p.complete(suffix, .ObjectCreationExpression)
     }
 
@@ -292,14 +316,16 @@ priv fn parse_dot_suffix(mut p: Parser, expression: Completed, type_name_like: b
         return p.complete(suffix, .ThisExpression)
     }
 
-    if p.eat(.SuperKw) {
+    if p.at(.SuperKw) && !(p.mode == .Compiler && p.nth(1) == .LParen) {
+        p.bump()
         let suffix = expression.first
         return p.complete(suffix, .SuperExpression)
     }
 
     let suffix = expression.first
     parse_optional_type_argument_list(mut p)
-    p.expect(.Identifier, "expected member name")
+    if p.mode == .Compiler && p.at(.SuperKw) && p.nth(1) == .LParen { p.bump() }
+    else { p.expect(.Identifier, "expected member name") }
     if p.at(.Lt) && type_arguments_followed_by(p, .DoubleColon) {
         parse_optional_type_argument_list(mut p)
     }
@@ -326,6 +352,16 @@ priv fn parse_primary_expression(mut p: Parser) -> Completed {
 
     if p.lookahead().starts_literal_expression() {
         return parse_literal_expression(mut p)
+    }
+
+    if p.mode == .Compiler && (p.at(.Lt) || p.current() is .ThisKw | .SuperKw && p.nth(1) == .LParen) {
+        let call = p.pending
+        parse_optional_type_argument_list(mut p)
+        if p.current() is .ThisKw | .SuperKw { p.bump() }
+        else { p.error_expected("expected `this` or `super` in constructor invocation") }
+        parse_argument_list(mut p)
+        p.reduce(call, .UnqualifiedMethodInvocation)
+        return p.complete(call, .MethodInvocationExpression)
     }
 
     if p.at(.ThisKw) {
@@ -364,12 +400,13 @@ priv fn parse_primary_expression(mut p: Parser) -> Completed {
         return parse_type(mut p)
     }
 
-    if p.lookahead().starts_primitive_or_void_class_literal() {
+    if p.lookahead().starts_primitive_or_void_class_literal() || (p.mode == .Compiler && annotated_primitive_literal(p)) {
         let literal = p.pending
         if p.at(.VoidKw) {
             parse_void_type(mut p)
         } else {
             let primitive = p.pending
+            parse_annotations(mut p, true)
             p.bump()
             p.reduce(primitive, .PrimitiveType)
             parse_array_dimensions(mut p)
@@ -399,6 +436,13 @@ priv fn parse_primary_expression(mut p: Parser) -> Completed {
 
     let consume = !is_expression_recovery_boundary(p.current())
     expected_bogus_expression(mut p, "expected expression", consume)
+}
+
+// Retain disallowed annotations for javac's diagnostic after .class.
+priv fn annotated_primitive_literal(p: Parser) -> bool {
+    let a = p.lookahead()
+    let _ = a.skip_annotations()
+    a.at_primitive_type_start() && a.skip_type() && a.at(.Dot) && a.nth(1) == .ClassKw
 }
 
 priv fn starts_array_method_reference_type(p: Parser) -> bool {
@@ -594,32 +638,29 @@ priv fn parse_object_creation_expression(mut p: Parser) -> Completed {
     p.complete(creation, .ObjectCreationExpression)
 }
 
-priv fn parse_object_creation_after_new(mut p: Parser) {
+priv fn parse_object_creation_after_new(mut p: Parser, qualified: bool = false) {
     p.bump()
     parse_optional_type_argument_list(mut p)
-    parse_object_creation_type(mut p)
+    parse_object_creation_type(mut p, qualified)
     if p.at(.LParen) {
         parse_argument_list(mut p)
     } else {
-        p.error_expected("expected constructor arguments")
+        p.error_expected("expected constructor arguments", .Token(.LParen))
     }
     if p.at(.LBrace) {
         parse_type_body(mut p, .ClassBody, .None)
     }
 }
 
-priv fn parse_object_creation_type(mut p: Parser) {
+priv fn parse_object_creation_type(mut p: Parser, qualified: bool) {
     let ty = p.pending
     let lookahead = p.lookahead()
     let _ = lookahead.skip_annotations()
 
     if lookahead.at_name_segment() {
-        let segments = p.pending
-        let segment = p.pending
         parse_annotations(mut p)
-        parse_class_type_to_instantiate_tail(mut p)
-        p.reduce(segment, .ClassTypeSegmentNode)
-        p.reduce(segments, .ClassTypeSegmentList)
+        // JLS 15.9 permits a single identifier after expr.new.
+        parse_class_type_tail(mut p, ty, if qualified && p.mode == .Compiler { .InnerCreation } else { .Creation })
         return p.reduce(ty, .ClassType)
     }
 
@@ -630,52 +671,6 @@ priv fn parse_object_creation_type(mut p: Parser) {
     }
 
     p.reduce(ty, .Bogus)
-}
-
-priv fn parse_class_type_to_instantiate_tail(mut p: Parser) {
-    if p.nth(1) != .Dot {
-        let name = p.pending
-        p.bump()
-        p.reduce(name, .Name)
-        parse_optional_type_argument_list(mut p)
-        return
-    }
-
-    let name = p.pending
-    let first_segment = p.pending
-    parse_annotations(mut p)
-    p.bump()
-    p.reduce(first_segment, .QualifiedNameSegmentNode)
-    p.bump()
-
-    let remaining_segments = p.pending
-    // Unguarded: every further iteration first bumps a `.`.
-    loop {
-        let segment = p.pending
-        parse_annotations(mut p)
-        expect_type_identifier(mut p, "expected class type segment")
-        if p.at(.Lt) && type_arguments_followed_by(p, .Dot) {
-            p.error_unexpected(
-                "type arguments in class instance creation must appear on the final type segment"
-            )
-            parse_optional_type_argument_list(mut p)
-        }
-        p.reduce(segment, .QualifiedNameSegmentNode)
-
-        if !p.at(.Dot) {
-            break
-        }
-
-        if !dot_is_followed_by_annotated_name(p) {
-            break
-        }
-
-        p.bump()
-    }
-
-    p.reduce(remaining_segments, .NameSegmentDotList)
-    p.reduce(name, .QualifiedName)
-    parse_optional_type_argument_list(mut p)
 }
 
 priv fn parse_array_creation_expression(mut p: Parser) -> Completed {
@@ -733,6 +728,7 @@ priv fn parse_array_initializer(mut p: Parser) {
 
 priv fn parse_array_values(mut p: Parser) {
     let values = p.pending
+    if p.mode == .Compiler && p.at(.Comma) && p.nth(1) == .RBrace { p.bump() }
     let guard = std.u64.MAX
     while !at_expression_list_close(p, .RBrace) && p.advance_loop(mut guard) {
         if p.at(.LBrace) {
@@ -756,12 +752,12 @@ priv fn parse_argument_list(mut p: Parser) {
         "expected argument",
         { parser => at_expression_list_close(parser, .RParen) }
         { mut parser =>
-            parse_expression_until(mut parser, token_set([.Comma, .RParen]))
+            parse_until(mut parser, token_set([.Comma, .RParen]), parse_expression, .ArgumentSeparator)
             .Parsed
         }
     )
     p.reduce(expressions, .ExpressionList)
-    p.expect(.RParen, "expected `)` after arguments")
+    if !p.eat(.RParen) { p.error_expected("expected `)` after arguments", .ArgumentSeparator) }
     p.reduce(arguments, .ArgumentList)
 }
 

@@ -1,0 +1,130 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Lower.java
+
+namespace jolt_compiler
+
+// Lower.abstractLval. Remember source-level stability before attribution
+// replaces identifiers with slots and expands enclosing instance accesses.
+@derive(Copy)
+priv struct StableAddress {
+    priv base: bool = false
+    priv index: bool = false
+}
+
+priv fn stable_rval(trees: Trees, env: Env, id: ExprId) -> bool {
+    match expression(trees, id).kind {
+        .Literal(_) | .Null | .This | .Super(_) | .QualifiedThis(_) | .QualifiedSuper(_) => true
+        .Ident(name) => env.locals.get_view(name) is .Some(local) && local.finality is .Initialized | .Resource
+        _ => false
+    }
+}
+
+priv fn stable_address(trees: Trees, env: Env, id: ExprId) -> StableAddress {
+    match expression(trees, id).kind {
+        .Select(base, _) => StableAddress { base: stable_rval(trees, env, base) }
+        .Index(base, index) => StableAddress { base: stable_rval(trees, env, base), index: stable_rval(trees, env, index) }
+        _ => StableAddress { base: true }
+    }
+}
+
+// An address has at most two components, both single-slot. Postfix
+// operators also bind the original wrapper to preserve object identity.
+priv fn bind_temp(mut trees: Trees, mut temps: Vec<ExprId>, value: ExprId) -> ExprId {
+    let expr = expression(trees, value)
+    let offset = temps.len().to_u16()
+    temps.push(value)
+    add_expr(mut trees, Expr { pos: expr.pos, ty: expr.ty, kind: .Temp(offset) })
+}
+
+priv fn stabilize_address(mut trees: Trees, mut temps: Vec<ExprId>, id: ExprId, stable: StableAddress) -> Expr {
+    let target = expression(trees, id)
+    match target.kind {
+        .Field(.Some(base), field) if !stable.base && !(expression(trees, base).kind is .Type(_)) => {
+            target.kind = .Field(.Some(bind_temp(mut trees, mut temps, base)), field)
+        }
+        .Index(base, index) => {
+            let array = if stable.base { base } else { bind_temp(mut trees, mut temps, base) }
+            let offset = if stable.index { index } else { bind_temp(mut trees, mut temps, index) }
+            target.kind = .Index(array, offset)
+        }
+        _ => {}
+    }
+    target
+}
+
+priv fn boxed_read(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env, expr: Expr,
+    target: Expr, mut access: Option<AccessSite>) -> ExprId {
+    let read = target
+    if access is .Some(site) {
+        read = field_accessor(mut symbols, mut trees, mut log, mut env, expr.pos, target, site, .Read, .None)
+        access = .Some(access_site(mut symbols.nests, site.owner, site.special))
+    }
+    read = specialized_read(mut trees, read, expr.ty)
+    add_expr(mut trees, read)
+}
+
+// Lower.visitAssignop and lowerBoxedPostop. The store uses the erased
+// address. Both reads use the substituted type, including any checkcast.
+priv fn boxed_update(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env, expr: Expr,
+    left: ExprId, stable: StableAddress, initial: Option<AccessSite>, op: jolt.Kind, right: ExprId) -> Expr {
+    let temps: Vec<ExprId> = []
+    let target = stabilize_address(mut trees, mut temps, left, stable)
+    let pos = expr.pos
+    let ty = expr.ty
+    let access = initial
+    let old: Option<ExprId> = if expr.kind is .Update(_, _, false) {
+        let value = boxed_read(mut symbols, mut trees, mut log, mut env, expr, target, mut access)
+        .Some(bind_temp(mut trees, mut temps, value))
+    } else { .None }
+    let load = boxed_read(mut symbols, mut trees, mut log, mut env, expr, target, mut access)
+    let rhs_pos = diagnostic_position(trees, right)
+    let operation = Expr { pos, kind: .Binary(op, load, right) }
+    binary(mut trees, mut log, mut symbols, mut operation, op, load, right)
+    if operation.ty == ERROR { return operation }
+    let primitive = unboxed(symbols.names, ty)
+    if expr.kind is .Assign(_, _, _) && operation.ty != primitive {
+        report_conversion(mut log, symbols, ConversionFailure { pos: rhs_pos, source: operation.ty, target: ty })
+        return Expr { pos, kind: .Error }
+    }
+    let value = add_expr(mut trees, operation)
+    convert(mut trees, value, primitive)
+    box_value(mut trees, mut symbols.names, value)
+    let write = if access is .Some(site) {
+        let call = field_accessor(mut symbols, mut trees, mut log, mut env, pos, target, site, .Write, .Some(value))
+        if old.is_none() { specialized_read(mut trees, call, ty) } else { call }
+    } else {
+        let address = add_expr(mut trees, target)
+        Expr { pos, ty, kind: .Assign(.Assign, address, value) }
+    }
+    if temps.is_empty() {
+        write.start = expr.start
+        return write
+    }
+    let defs = add_arguments(mut trees, move temps)
+    let store = add_expr(mut trees, write)
+    let kind: ExprKind = if old is .Some(previous) { .Let(defs, .Some(store), previous) } else { .Let(defs, .None, store) }
+    Expr { pos, start: expr.start, ty, kind }
+}

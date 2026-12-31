@@ -1,0 +1,370 @@
+// /*
+//  * Copyright (c) 2003, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: code/Types.java, comp/Attr.java, comp/TransTypes.java, comp/Check.java, comp/Infer.java
+
+namespace jolt_compiler
+
+// Types.findDescriptorInternal. Check inherited declarations at the
+// interface declaration first. Specializing G<T> to G<String> at a cast
+// cannot turn two unrelated abstract methods into a single function.
+priv struct FunctionDescriptor {
+    priv id: MethodId
+    priv ty: MethodType
+    priv contracts: Vec<MethodId>
+    priv target: Type
+    priv primary: Type
+    priv serializable: bool
+    priv weaker: Option<(MethodId, MethodId)>
+}
+
+priv struct AbstractMethod {
+    priv site: Bindings
+    priv ty: MethodType
+}
+
+// Rename method variables by declaration position (JLS 8.4.4) before
+// comparing return types or intersecting exception types.
+priv fn align_method(mut symbols: Symbols, from_id: MethodId, to_id: MethodId, mut ty: MethodType) {
+    let from_params = method_at(symbols.classes.values_view(), from_id).type_params
+    let to_params = method_at(symbols.classes.values_view(), to_id).type_params
+    if from_params.start == to_params.start || from_params.end - from_params.start != to_params.end - to_params.start { return }
+    let bindings = Bindings {}
+    for i in 0..from_params.end - from_params.start {
+        bindings.values.insert(from_params.start + i, variable_type(mut symbols.types, to_params.start + i))
+    }
+    ty.result = substitute(mut symbols.types, bindings, ty.result)
+    for i in 0..ty.thrown.len() { ty.thrown[i] = substitute(mut symbols.types, bindings, ty.thrown[i]) }
+}
+
+// The declarations on Object and Annotation are fixed-size platform
+// scopes. Compare erased parameters, independently of the return type.
+priv fn matching_method(symbols: Symbols, owner: Name, method: MethodSymbol) -> Option<MethodId> {
+    let .Some(class) = symbols.classes.index_of_opt(owner) else { return .None }
+    let methods = symbols.classes.values_view()[class].methods
+    for i in 0..methods.len() {
+        let other = methods[i]
+        if other.name == method.name && other.parameter_key == method.parameter_key &&
+            other.flags & (PUBLIC | PROTECTED) != 0 && other.flags & STATIC == 0 {
+            return .Some(MethodId { site: owner, class, index: i })
+        }
+    }
+    .None
+}
+
+priv enum DescriptorLookup {
+    Failed(FunctionFailureKind)
+    Found(FunctionDescriptor)
+}
+
+@derive(Copy)
+priv enum DescriptorProblem { Invalid, Empty, Incompatible }
+
+priv fn descriptor_reason(symbols: Symbols, target: Type, problem: DescriptorProblem) -> str {
+    let text = if target.rank != 0 { "Array" }
+        else if target.base is .Class(owner) { class_text(symbols, owner) }
+        else { type_text(symbols, target) }
+    let reason = match problem {
+        .Invalid => return "(compiler.misc.not.a.functional.intf: $text)"
+        .Empty => "no.abstracts"
+        .Incompatible => "incompatible.abstracts"
+    }
+    "(compiler.misc.not.a.functional.intf.1: $text, (compiler.misc.$reason: kindname.interface, $text))"
+}
+
+priv fn function_descriptor(mut symbols: Symbols, mut path: classpath.ClassPath, formal: Type, explicit: [Type] = [],
+    infer: bool = false) -> DescriptorLookup
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let target = if formal.rank == 0 && type_variable(symbols.types, formal) is .Some(index) {
+        declared_bound(mut symbols.types, index)
+    } else { formal }
+    if target.rank != 0 || !(target.base is .Class(_)) { return .Failed(.Descriptor(target, .Invalid)) }
+    let intersection = target.form != 0 && generic(symbols.types, target) is .Intersection(_)
+    let pending: Vec<Type> = []
+    if intersection && generic(symbols.types, target) is .Intersection(parts) {
+        for part in parts { pending.push(part) }
+    } else { pending.push(target) }
+    let roots = pending.len()
+    let seen: Set<Name> = Set.new()
+    let members: Map<Name, Vec<MethodId>> = Map.new()
+    let serializable = false
+    let object = symbols.names.intern("java/lang/Object")
+    let weaker: Option<(MethodId, MethodId)> = .None
+    // MembersClosure visits the last direct superinterface first. Keep
+    // this order to break ties between equivalent descriptor declarations.
+    while (try pending.pop()).ok() is .Some(site) {
+        let .Class(owner) = site.base else { return .Failed(.Descriptor(target, .Invalid)) }
+        if !seen.insert(owner) { continue }
+        if owner == object {
+            if !intersection && seen.len() == 1 { return .Failed(.Descriptor(target, .Invalid)) }
+            continue
+        }
+        if !complete(mut symbols, mut path, owner)? { return .Failed(.Descriptor(target, .Invalid)) }
+        let .Some(index) = symbols.classes.index_of_opt(owner) else { return .Failed(.Descriptor(target, .Invalid)) }
+        let class = symbols.classes.values_view()[index]
+        if class.flags & (INTERFACE | ANNOTATION) != INTERFACE || class.sealed && seen.len() == 1 { return .Failed(.Descriptor(target, .Invalid)) }
+        if symbols.names.text(owner) == "java/io/Serializable" { serializable = true }
+        for parent in class.interfaces { pending.push(Type { base: .Class(parent) }) }
+        for i in 0..class.methods.len() {
+            let method = class.methods[i]
+            if method.flags & (STATIC | PRIVATE | SYNTHETIC) != 0 { continue }
+            let name = method.name
+            let id = MethodId { site: owner, class: index, index: i }
+            if matching_method(symbols, object, method) is .Some(base) {
+                // JLS 9.8 excludes public Object methods. A protected
+                // implementation can still conflict with a default when
+                // the functional interface is implemented by a lambda.
+                if method_at(symbols.classes.values_view(), base).flags & PUBLIC != 0 { continue }
+                if method.flags & ABSTRACT == 0 { weaker = .Some((base, id)) }
+            }
+            if members.index_of_opt(name) is .Some(n) { let groups = members.values_view_mut(); groups[n].push(id) }
+            else { members.insert(name, [id]) }
+        }
+    }
+    let declaration = if intersection {
+        let bounds: Vec<Type> = []
+        for i in 0..roots {
+            let .Intersection(parts) = generic(symbols.types, target) else { return .Failed(.Descriptor(target, .Invalid)) }
+            let .Class(name) = parts[i].base else { return .Failed(.Descriptor(target, .Invalid)) }
+            if symbols.classes.get_view(name) is .Some(class) && class.sealed { return .Failed(.Descriptor(target, .Invalid)) }
+            bounds.push(self_type(mut symbols, name))
+        }
+        Type { base: target.base, form: intern_form(mut symbols.types, .Intersection(move bounds)) }
+    } else if target.base is .Class(owner) { self_type(mut symbols, owner) } else { return .Failed(.Descriptor(target, .Invalid)) }
+    let raw = target.form == 0 && declaration.form != 0
+    let abstracts: Vec<MethodId> = []
+    let derived: Map<(Name, Name), bool> = Map.new()
+    for group in members.values_view() {
+        for id in group {
+            if method_at(symbols.classes.values_view(), id).flags & ABSTRACT == 0 { continue }
+            // Types.findDescriptorInternal. A subinterface can override
+            // a generic declaration with a different erased descriptor.
+            // Its own bridge handles that signature at run time.
+            let overridden = for other in group {
+                if !more_derived(symbols, mut derived, other.site, id.site) { continue }
+                let site = member_bindings(mut symbols, mut path, declaration, other.site)?
+                let parent = member_bindings(mut symbols, mut path, declaration, id.site)?
+                let classes = symbols.classes.values_view()
+                let rename = Bindings {}
+                if !subsignature(mut symbols.types, method_at(classes, other), site, method_at(classes, id), parent, mut rename) { continue }
+                // Attr.setFunctionalInfo rechecks the implementation at
+                // the target. Erasing a raw interface can change which
+                // inherited methods a declaration overrides.
+                if raw && method_at(classes, other).parameter_key != method_at(classes, id).parameter_key { continue }
+                break true
+            } else { false }
+            if overridden { continue }
+            abstracts.push(id)
+        }
+    }
+    if abstracts.is_empty() { return .Failed(.Descriptor(target, .Empty)) }
+    let id = abstracts[0]
+    let contracts: Vec<MethodId> = []
+    let thrown: Vec<Type> = []
+    if abstracts.len() > 1 {
+        let site = if raw { target } else { declaration }
+        let .Some((index, merged)) = merge_abstracts(mut symbols, mut path, site, abstracts, false)? else {
+            if raw { return .Failed(.NoGround(target)) }
+            return .Failed(.Descriptor(target, .Incompatible))
+        }
+        id = abstracts[index]
+        contracts = move abstracts
+        thrown = move merged
+    }
+    if !explicit.is_empty() && explicit.len() != method_at(symbols.classes.values_view(), id).params.len() { return .Failed(.Parameters) }
+    let requested = target
+    target = ground_target(mut symbols, mut path, requested, id, explicit)?
+    if target == ERROR { return .Failed(.NoGround(requested)) }
+    if !infer && !explicit.is_empty() && !convertible(mut symbols, mut path, target, requested)? {
+        return .Failed(.Inconvertible(target, requested))
+    }
+    let ty = function_type(mut symbols, mut path, target, id)?
+    // The merged throws clause belongs to the declaration, even
+    // when the descriptor's parameters and return are specialized.
+    if !contracts.is_empty() { ty.thrown = move thrown }
+    let primary = if intersection { Type { base: .Class(id.site) } } else { target }
+    .Found(FunctionDescriptor { weaker, id, ty: move ty, contracts: move contracts, target, primary, serializable })
+}
+
+// Types.mergeAbstracts (JLS 9.8 and 15.12.2.5). Compare declarations
+// as members of the receiver, before binding method variables to the
+// invocation arguments. A descriptor can span different JVM signatures.
+// An ambiguous call requires equal erased parameter lists as well.
+priv fn merge_abstracts(mut symbols: Symbols, mut path: classpath.ClassPath, site: Type,
+    ids: [MethodId], invocation: bool) -> Option<(u64, Vec<Type>)> needs { std.sys.Fs } fails { classpath.Error } {
+    let first = method_at(symbols.classes.values_view(), ids[0])
+    let generic = false
+    for id in ids {
+        let method = method_at(symbols.classes.values_view(), id)
+        if concrete_candidate(symbols.classes.values_view(), id) || method.name != first.name ||
+            invocation && method.parameter_key != first.parameter_key { return .None }
+        if method.type_params.start != method.type_params.end { generic = true }
+    }
+    let members: Vec<AbstractMethod> = []
+    for id in ids {
+        let owner = symbols.classes.keys_view()[id.class]
+        let bindings = member_bindings(mut symbols, mut path, site, owner)?
+        let ty = instantiate(mut symbols.types, method_at(symbols.classes.values_view(), id), bindings)
+        members.push(AbstractMethod { site: move bindings, ty: move ty })
+    }
+    // Prefer a strict subtype before allowing unchecked return conversion.
+    for relaxed in [false, true] {
+        for i in 0..ids.len() {
+            let result = members[i].ty.result
+            let thrown = members[i].ty.thrown.clone()
+            let valid = for j in 0..ids.len() {
+                if i == j { continue }
+                let a = method_at(symbols.classes.values_view(), ids[i])
+                let b = method_at(symbols.classes.values_view(), ids[j])
+                let rename = Bindings {}
+                let erase = generic && a.type_params.start == a.type_params.end
+                if relaxed {
+                    let status = override_result(mut symbols, mut path, ids[i], members[i].site, ids[j], members[j].site, mut rename)?
+                    if !(status is .Compatible | .Unchecked) { break false }
+                } else {
+                    if !subsignature(mut symbols.types, a, members[i].site, b, members[j].site, mut rename) { break false }
+                    let required = substitute(mut symbols.types, rename, members[j].ty.result)
+                    if result != required && (!reference(result) || !reference(required) ||
+                        !convertible(mut symbols, mut path, result, required, false)?) { break false }
+                }
+                if thrown.is_empty() { continue }
+                let allowed: Vec<Type> = []
+                for ty in members[j].ty.thrown {
+                    allowed.push(if erase { Type { base: ty.base, rank: ty.rank } } else { substitute(mut symbols.types, rename, ty) })
+                }
+                thrown = intersect_thrown(mut symbols, mut path, thrown, allowed)?
+            } else { true }
+            if valid { return .Some((i, move thrown)) }
+        }
+    }
+    .None
+}
+
+// Attr.setFunctionalInfo checks that a class implementing the ground
+// function descriptor could override every inherited throws clause.
+priv fn check_function(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, env: Env,
+    descriptor: FunctionDescriptor, pos: Position) needs { std.sys.Fs } fails { classpath.Error } {
+    if descriptor.weaker is .Some((base, method)) {
+        log.error(pos, "override.weaker.access", "implementation has weaker access than public",
+            "${cannot_override(symbols, base, method)}, public")
+    }
+    let types: Vec<Type> = [descriptor.target]
+    for ty in descriptor.ty.thrown { types.push(ty) }
+    types.push(descriptor.ty.result)
+    for ty in descriptor.ty.params { types.push(ty) }
+    check_accessible_types(mut symbols, mut path, mut log, env.owner, move types, pos)?
+    if descriptor.contracts.is_empty() || descriptor.ty.thrown.is_empty() { return }
+    for id in descriptor.contracts {
+        let method = function_type(mut symbols, mut path, descriptor.target, id)?
+        align_method(mut symbols, id, descriptor.id, mut method)
+        for ty in descriptor.ty.thrown {
+            if unchecked(mut symbols, mut path, ty)? || covered(mut symbols, mut path, ty, method.thrown)? { continue }
+            let erased = for other in method.thrown {
+                if convertible(mut symbols, mut path, ty, Type { base: other.base })? { break true }
+            } else { false }
+            if erased {
+                note_unchecked(mut log, pos)
+                continue
+            }
+            let signature = method_text(symbols, method_at(symbols.classes.values_view(), descriptor.id))
+            let parent = method_text(symbols, method_at(symbols.classes.values_view(), id))
+            let outer = class_text(symbols, nest_host(symbols.nests, env.owner))
+            let owner = class_text(symbols, id.site)
+            let problem = type_text(symbols, ty)
+            log.error(pos, "override.meth.doesnt.throw", "overridden method does not throw $problem",
+                "(compiler.misc.cant.implement: $signature, compiler.misc.anonymous.class: $outer\u{24}, $parent, $owner), $problem")
+            return
+        }
+    }
+}
+
+// LambdaToMethod.makeMetafactoryIndyCall. The runtime needs one entry
+// point per distinct erased descriptor, in member-closure order.
+priv fn make_closure(symbols: Symbols, function: FunctionDescriptor, descriptor: Name, instantiated: Name, implementation: Implementation) -> Closure {
+    let classes = symbols.classes.values_view()
+    let method = method_at(classes, function.id)
+    let closure = Closure { name: method.name, descriptor, instantiated, sam: method.descriptor, implementation, serializable: function.serializable }
+    for id in function.contracts {
+        let bridge = method_at(classes, id).descriptor
+        if bridge != method.descriptor && !closure.bridges.contains(bridge) { closure.bridges.push(bridge) }
+    }
+    let target = function.target
+    if target.form != 0 && generic(symbols.types, target) is .Intersection(parts) {
+        for part in parts {
+            if part.base == function.primary.base { continue }
+            if part.base is .Class(owner) && !(symbols.names.text(owner) is "java/io/Serializable" | "java/lang/Object") {
+                closure.markers.push(owner)
+            }
+        }
+    }
+    closure
+}

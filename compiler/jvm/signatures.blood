@@ -1,0 +1,165 @@
+// /*
+//  * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2003, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: jvm/ClassWriter.java, code/Types.java
+
+namespace jolt_compiler
+
+// JVMS 4.7.9.1. The descriptor names the erased type used in bytecode.
+// A Signature attribute supplies type variables and arguments to clients.
+priv fn type_signature(mut text: str, names: Names, types: Types, nests: Nests, ty: Type) {
+    if ty.form == 0 { descriptor(mut text, names, ty); return }
+    for _ in 0..ty.rank { text.push("[") }
+    match generic(types, ty) {
+        .Intersection(bounds) => type_signature(mut text, names, types, nests, bounds[0])
+        .Capture(_, wildcard) => type_signature(mut text, names, types, nests, wildcard)
+        .Variable(index) => text.push("T${names.text(types.variables[index.to_u64()].name)};")
+        .Applied(_, _) => {
+            text.push("L")
+            class_type_signature(mut text, names, types, nests, ty)
+            text.push(";")
+        }
+        .Wildcard(variance, bound) => {
+            if variance == .Any { text.push("*"); return }
+            text.push(if variance == .Super { "-" } else { "+" })
+            type_signature(mut text, names, types, nests, bound)
+        }
+    }
+}
+
+// Types.assembleClassSig. Only a parameterized enclosing type
+// contributes a separate segment. A static nested type keeps its
+// binary name even when it has type arguments of its own.
+priv fn class_type_signature(mut text: str, names: Names, types: Types, nests: Nests, ty: Type) {
+    let .Class(name) = ty.base else { return }
+    let .Applied(outer, args) = generic(types, ty) else { return }
+    let binary = names.text(name)
+    // A local or anonymous class has an erased owner in the signature.
+    // Its members can still require a separate nested segment.
+    let local = nests.inner.lookup(name) is .Some(inner) && inner.local
+    if !local && parameterized(types, outer) && outer.base is .Class(parent) && binary.starts_with("${names.text(parent)}\u{24}") {
+        class_type_signature(mut text, names, types, nests, outer)
+        text.push(".")
+        text.push(binary[names.text(parent).len() + 1..binary.len()])
+    } else { text.push(binary) }
+    if args.is_empty() { return }
+    text.push("<")
+    for arg in args { type_signature(mut text, names, types, nests, arg) }
+    text.push(">")
+}
+
+priv fn formal_signature(mut text: str, symbols: Symbols, params: Parameters) {
+    if params.start == params.end { return }
+    text.push("<")
+    for i in params.start.to_u64()..params.end.to_u64() {
+        let variable = symbols.types.variables[i]
+        text.push("${symbols.names.text(variable.name)}:")
+        if variable.bounds.is_empty() { text.push("Ljava/lang/Object;") }
+        for j in 0..variable.bounds.len() {
+            let bound = variable.bounds[j]
+            if j != 0 || variable.interface_bound {
+                text.push(":")
+            }
+            type_signature(mut text, symbols.names, symbols.types, symbols.nests, bound)
+        }
+    }
+    text.push(">")
+}
+
+priv fn method_signature(symbols: Symbols, method: MethodSymbol, thrown: [Type]) -> str {
+    let generic_throws = thrown.any({ t => t.form != 0 })
+    if !generic_throws && method.type_params.start == method.type_params.end && method.result.form == 0 &&
+        !method.params.any({ t => t.form != 0 }) { return "" }
+    let text = ""
+    formal_signature(mut text, symbols, method.type_params)
+    text.push("(")
+    for ty in method.params { type_signature(mut text, symbols.names, symbols.types, symbols.nests, ty) }
+    text.push(")")
+    type_signature(mut text, symbols.names, symbols.types, symbols.nests, method.result)
+    if generic_throws {
+        for ty in thrown {
+            text.push("^")
+            type_signature(mut text, symbols.names, symbols.types, symbols.nests, ty)
+        }
+    }
+    text
+}
+
+priv fn class_signature(symbols: Symbols, class: ClassSymbol) -> str {
+    if class.type_params.start == class.type_params.end && !class.bases.any({ t => parameterized(symbols.types, t) }) { return "" }
+    let text = ""
+    formal_signature(mut text, symbols, class.type_params)
+    if class.bases.len() == class.interfaces.len() { text.push("Ljava/lang/Object;") }
+    for ty in class.bases { type_signature(mut text, symbols.names, symbols.types, symbols.nests, ty) }
+    text
+}
+
+// PoolWriter.putSignature also enters classes mentioned solely in
+// a type argument, where the erased descriptor cannot name them.
+priv fn signature_classes(mut entries: Vec<Name>, types: Types, ty: Type) {
+    if ty.form != 0 {
+        match generic(types, ty) {
+            .Applied(outer, args) => {
+                if outer != ERROR { signature_classes(mut entries, types, outer) }
+                if ty.base is .Class(name) { entries.push(name) }
+                for arg in args { signature_classes(mut entries, types, arg) }
+                return
+            }
+            .Wildcard(_, bound) => { signature_classes(mut entries, types, bound); return }
+            .Capture(_, wildcard) => { signature_classes(mut entries, types, wildcard); return }
+            .Intersection(_) | .Variable(_) => {}
+        }
+    }
+    if ty.base is .Class(name) { entries.push(name) }
+}
+
+priv fn signature_bounds(mut entries: Vec<Name>, types: Types, params: Parameters) {
+    for i in params.start..params.end {
+        for bound in types.variables[i.to_u64()].bounds { signature_classes(mut entries, types, bound) }
+    }
+}

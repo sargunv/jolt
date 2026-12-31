@@ -1,0 +1,669 @@
+// /*
+//  * Copyright (c) 2003, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2023, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/TypeEnter.java, comp/Resolve.java, comp/Check.java, code/Scope.java, comp/Attr.java, code/Symbol.java
+
+namespace jolt_compiler
+
+priv fn qualified(mut names: Names, prefix: Name, simple: Name) -> Name {
+    if names.text(prefix).is_empty() { return simple }
+    let text = "${names.text(prefix)}/${names.text(simple)}"
+    names.intern(text)
+}
+
+priv fn missing_package(mut log: Diagnostics, names: Names, pos: Position, package: Name) {
+    let text = names.text(package).to_owned().replace("/", ".")
+    log.error(pos, "doesnt.exist", "package $text does not exist", move text)
+}
+
+// Resolve.findType checks each lexical class before moving outward.
+// A method variable wins in its own class. A class variable wins over
+// inherited members, but an immediately declared member hides it.
+priv fn variable_visible(symbols: Symbols, owner: Name, index: u32) -> bool {
+    let variable = symbols.types.variables[index.to_u64()]
+    let .Some(scope) = variable.scope else { return true }
+    if !symbols.nests.member_names.contains(variable.name) { return true }
+    let current = owner
+    let shadowed = false
+    loop {
+        if current == scope {
+            if shadowed { return false }
+            let params = applied_parameters(symbols, scope)
+            return index < params.start || index >= params.end || !symbols.nests.members.contains((scope, variable.name))
+        }
+        // A class header starts outside the class it declares.
+        let .Some(inner) = symbols.nests.inner.lookup(current) else { return true }
+        if lookup_member(symbols, current, variable.name) is .Found(_) | .Ambiguous(_, _) { shadowed = true }
+        current = inner.owner
+    }
+}
+
+priv fn check_variable_access(mut log: Diagnostics, symbols: Symbols, pos: Position, index: u32) {
+    if symbols.types.uses.lookup(pos) is .Some(site) && site.static_only {
+        let text = symbols.names.text(symbols.types.variables[index.to_u64()].name)
+        log.error(site.start, "non-static.cant.be.ref", "non-static type variable $text referenced from a static context",
+            "kindname.type.variable, $text")
+    }
+}
+
+// Resolve.findIdentInPackage compares the simple name after completion.
+// A '$' can be part of a top-level identifier, but it cannot select a
+// member or local class by its binary name (JLS 13.1).
+priv fn package_class(mut symbols: Symbols, mut path: classpath.ClassPath, name: Name) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if !complete(mut symbols, mut path, name)? || symbols.nests.inner.contains(name) { return false }
+    // Resolve.findIdentInPackage recovers an invisible type only for a
+    // missing package. A class path entry can supply the package without
+    // making any of the module's hidden classes available in it.
+    if symbols.classes.get_view(name) is .Some(class) && class.hidden {
+        let text = symbols.names.text(name).to_owned()
+        let package: view str = text[0..text.rfind("/") ?? 0]
+        return !symbols.packages.contains(symbols.names.intern(package)) && !path.visible_package(package)?
+    }
+    true
+}
+
+// Attr.selectSym follows a type variable to its upper bound for
+// lookup, but private members cannot be selected through the variable.
+priv fn select_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    site: Type, name: Name, pos: Position) -> Option<Name> needs { std.sys.Fs } fails { classpath.Error } {
+    let member: Option<Name> = if site.rank == 0 && site.base is .Class(outer) {
+        member_type(symbols, mut log, outer, name, pos, site)
+    } else { .None }
+    let .Some(binary) = member else {
+        let target = if site.rank == 0 && type_variable(symbols.types, site) is .Some(index) { declared_bound(mut symbols.types, index) } else { site }
+        let container = type_text(symbols, target)
+        let kind = if site.rank == 0 && site.base is .Class(outer) { class_kind(symbols, outer) } else { "class" }
+        let part = symbols.names.text(name)
+        log.error(pos, "cant.resolve.location", "cannot find class $part in $container",
+            "kindname.class, $part, , , (compiler.misc.location: kindname.$kind, $container, null)")
+        return .None
+    }
+    if complete(mut symbols, mut path, binary)? { .Some(binary) } else { .None }
+}
+
+// The first segment of a type in a declaration can be a local name.
+// After a type prefix, each segment selects a member. Keep the
+// qualifying type as well as the declaration. A subclass can fix
+// the type arguments of an inherited member's enclosing instance.
+priv fn qualified_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    name: Name, pos: Position, owner: Name, package: Name, mut qualifiers: Vec<u64>) -> Option<(Name, Option<Type>)>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let use_site = symbols.types.uses.lookup(pos)
+    let text = symbols.names.text(name).to_owned()
+    let site = ERROR
+    let qualifier: Option<Type> = .None
+    let prefix = ""
+    let budget: u64 = 64 << 20
+    let part_index = 0u64
+    let previous = pos
+    for part in text.split("/") {
+        let at = if use_site is .Some(loc) && part_index < (loc.end - loc.first).to_u64() {
+            let offset = symbols.types.selections[loc.first.to_u64() + part_index]
+            Position { file: pos.file, offset }
+        } else { pos }
+        part_index += 1
+        let segment = symbols.names.intern(part)
+        if site.base is .Class(outer) {
+            // Accessibility applies to each written qualifier. A public
+            // inherited member need not name its declaring class.
+            if !check_class_access(mut symbols, mut path, mut log, owner, outer, previous)? { return .None }
+            site = project_member_type(mut symbols, mut path, owner, site, qualifier)?
+            qualifier = .Some(site)
+            if symbols.classes.get_view(outer) is .Some(symbol) && symbol.source_decl is .Some(index) {
+                qualifiers.push(index)
+            }
+            let .Some(binary) = select_type(mut symbols, mut path, mut log, site, segment, at)? else { return .None }
+            site = Type { base: .Class(binary) }
+        } else if prefix.is_empty() {
+            if use_site is .Some(loc) && loc.qualifier is .Some(index) &&
+                symbols.types.variables[index.to_u64()].name == segment && variable_visible(symbols, owner, index) {
+                check_variable_access(mut log, symbols, pos, index)
+                site = variable_type(mut symbols.types, index)
+            } else if find_class(mut symbols, mut path, mut log, owner, package, segment, pos, .None, true)? is .Some((binary, scope)) {
+                site = Type { base: .Class(binary) }
+                qualifier = scope
+            } else if package_class(mut symbols, mut path, name)? {
+                if symbols.classes.get_view(name) is .Some(class) && class.hidden {
+                    let end = text.rfind("/") ?? 0
+                    let package_pos = if use_site is .Some(loc) && loc.end - loc.first >= 2 {
+                        Position { file: pos.file, offset: symbols.types.selections[loc.end.to_u64() - 2] }
+                    } else { pos }
+                    let _ = package_access(symbols, mut path, mut log, text[0..end], package_pos)?
+                }
+                return .Some((name, .None))
+            }
+            prefix.push(part)
+        } else {
+            prefix.push("/")
+            prefix.push(part)
+            if prefix.len() > budget { fail classpath.Error { message: "type name expansion exceeds 64 MiB" } }
+            budget -= prefix.len()
+            let full = symbols.names.intern(prefix)
+            if package_class(mut symbols, mut path, full)? { site = Type { base: .Class(full) } }
+        }
+        previous = at
+    }
+    if site.base is .Class(binary) { .Some((binary, qualifier)) } else { .None }
+}
+
+// TypeEnter.doModuleImport. A module contributes public types from
+// exported packages, including those of transitive dependencies. Keep
+// these packages in a separate scope below ordinary star imports.
+priv fn module_imports(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, file: u64, source: Option<SourceModule>)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let seen: Set<Name> = Set.new()
+    let pending: Vec<Name> = []
+    let automatic = false
+    for i in 0..symbols.imports[file].modules.len() {
+        let (root, pos) = symbols.imports[file].modules[i]
+        pending.push(root)
+        while (try pending.pop()).ok() is .Some(name) {
+            if !seen.insert(name) { continue }
+            let text = symbols.names.text(name).to_owned()
+            let target = ""
+            if symbols.module is .Some(current) {
+                target = symbols.names.text(current.name).to_owned()
+                if name == current.name && source is .Some(decl) {
+                    for d in decl.directives {
+                        if d.kind is .Requires(flags, _) && flags & REQUIRES_TRANSITIVE != 0 { pending.push(d.name) }
+                        if d.kind != .Exports { continue }
+                        if d.targets.is_empty() || d.targets.any({ pair => pair.0 == current.name }) {
+                            let _ = symbols.imports[file].module_packages.insert(d.name)
+                        }
+                    }
+                    continue
+                }
+                if !current.readable.contains(text) {
+                    if name != root { continue }
+                    if path.module(text)?.is_some() {
+                        log.error(pos, "import.module.does.not.read", "module $target does not read $text", "$target, $text")
+                    } else { log.error(pos, "import.module.not.found", "module not found: $text", move text) }
+                    continue
+                }
+            }
+            let selected = if symbols.module.is_some() { path.module(text)? } else { path.default_module(text)? }
+            let .Some(module) = selected else {
+                if name != root { continue }
+                if path.module(text)?.is_some() {
+                    log.error(pos, "import.module.does.not.read.unnamed", "unnamed module does not read $text", move text)
+                } else { log.error(pos, "import.module.not.found", "module not found: $text", move text) }
+                continue
+            }
+            for package in module.exports.keys_view() {
+                if module.exports_to(package, target) {
+                    let prefix = symbols.names.intern(package)
+                    let _ = symbols.imports[file].module_packages.insert(prefix)
+                }
+            }
+            if module.automatic && !automatic {
+                automatic = true
+                for other in path.automatic_modules() { pending.push(symbols.names.intern(other)) }
+            }
+            for dependency in module.dependencies {
+                if dependency.transitive { pending.push(symbols.names.intern(dependency.name)) }
+            }
+        }
+    }
+}
+
+// Import scopes have package access, even if the class using the
+// import is a subclass or nestmate of the declaration.
+priv fn import_accessible(symbols: Symbols, file: u64, owner: Name, flags: u16) -> bool {
+    if flags & PUBLIC != 0 { return true }
+    if flags & PRIVATE != 0 { return false }
+    let text = symbols.names.text(owner)
+    let .Some(pkg) = symbols.imports[file].package else { return !text.contains("/") }
+    text[0..text.rfind("/") ?? 0] == symbols.names.text(pkg.name)
+}
+
+// A single static import may denote a type, fields and overloaded
+// methods. Resolve member types lazily so an inherited type is visible
+// as soon as the importing class's superclass has been entered.
+priv fn static_member_type(symbols: Symbols, owner: Name, name: Name, file: u32) -> Option<Name> {
+    let .Found(binary) = lookup_member(symbols, owner, name) else { return .None }
+    let .Some(inner) = symbols.nests.inner.lookup(binary) else { return .None }
+    if inner.flags & STATIC == 0 || !import_accessible(symbols, file.to_u64(), inner.owner, inner.flags) { return .None }
+    .Some(binary)
+}
+
+priv fn static_import_exists(symbols: Symbols, item: StaticImport, name: Name) -> bool {
+    if static_member_type(symbols, item.owner, name, item.pos.file).is_some() { return true }
+    let file = item.pos.file.to_u64()
+    // A field declaration hides inherited fields on that path, even
+    // when it is not importable. Keep searching for methods independently.
+    let pending: Vec<(Name, bool)> = [(item.owner, true)]
+    let seen: Set<(Name, bool)> = Set.new()
+    while (try pending.pop()).ok() is .Some((owner, search)) {
+        if !seen.insert((owner, search)) { continue }
+        let fields = search
+        let .Some(class) = symbols.classes.get_view(owner) else { continue }
+        if fields && class.field_indices.lookup(name) is .Some(index) {
+            let flags = class.fields[index].flags
+            if flags & STATIC != 0 && import_accessible(symbols, file, owner, flags) &&
+                (flags & ACCESS != 0 || inherits_package_member(symbols, item.owner, owner)) { return true }
+            fields = false
+        }
+        if owner == item.owner || class.flags & INTERFACE == 0 {
+            let next = class.method_indices.lookup(name)
+            while next is .Some(index) {
+                let flags = class.methods[index].flags
+                next = class.methods[index].next_overload
+                if flags & STATIC != 0 && import_accessible(symbols, file, owner, flags) &&
+                    (flags & ACCESS != 0 || inherits_package_member(symbols, item.owner, owner)) { return true }
+            }
+        }
+        if class.parent is .Some(parent) { pending.push((parent, fields)) }
+        for base in class.interfaces { pending.push((base, fields)) }
+    }
+    false
+}
+
+// TypeEnter.finishImports. Resolve the qualifiers before checking
+// uniqueness, then check static members after all fields and methods
+// are in scope. Two static imports can conflict only at a use.
+priv fn finish_imports(mut log: Diagnostics, symbols: Symbols, classes: [ClassDecl], imports: [NamedImport]) {
+    let local: Map<(u32, Name), Name> = Map.new()
+    for decl in classes {
+        if !symbols.nests.inner.contains(decl.binary) { local.insert((decl.pos.file, decl.simple), decl.binary) }
+    }
+    let ordinary: Map<(u32, Name), Name> = Map.new()
+    let statics: Map<(u32, Name), Name> = Map.new()
+    for item in imports {
+        let key = (item.pos.file, item.simple)
+        let name = if item.is_static {
+            let .Some(binary) = static_member_type(symbols, item.owner, item.simple, item.pos.file) else { continue }
+            binary
+        } else { item.owner }
+        if ordinary.lookup(key) is .Some(other) && other != name {
+            let text = class_text(symbols, other)
+            log.error(item.pos, "already.defined.single.import", "conflicting import: $text", move text)
+        } else if !item.is_static && statics.lookup(key) is .Some(other) && other != name {
+            let text = class_text(symbols, other)
+            log.error(item.pos, "already.defined.static.single.import", "conflicting static import: $text", move text)
+        } else if local.lookup(key) is .Some(other) && other != name {
+            let text = class_text(symbols, other)
+            log.error(item.pos, "already.defined.this.unit", "$text is already defined in this compilation unit", move text)
+        }
+        if item.is_static { statics.insert(key, name) }
+        else { ordinary.insert(key, name) }
+    }
+    for unit in symbols.imports {
+        for item in unit.statics {
+            let .Some(name) = item.member else { continue }
+            if static_import_exists(symbols, item, name) { continue }
+            let owner = class_text(symbols, item.owner)
+            let label = symbols.names.text(name)
+            log.error(item.pos, "cant.resolve.location", "cannot find static member $label in $owner",
+                "kindname.static, $label, null, null, (compiler.misc.location: kindname.class, $owner, null)")
+        }
+    }
+}
+
+@derive(Copy)
+priv struct NamedImport {
+    priv pos: Position
+    priv simple: Name
+    priv owner: Name
+    priv is_static: bool
+}
+
+// Attr.attribImportQualifier resolves each selection without consulting
+// other imports. Check.checkCanonical compares the owner at every step.
+// For a static import the final member lies outside the qualifier and
+// can be inherited, even when it is itself a type.
+priv fn import_target(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, clause: ImportClause)
+    -> Option<ImportScope> needs { std.sys.Fs } fails { classpath.Error } {
+    let file = clause.pos.file
+    let limit = if clause.is_static && !clause.star { clause.path.len() - 1 } else { clause.path.len() }
+    let package = symbols.names.intern("")
+    let owner: Option<Name> = .None
+    let canonical = true
+    let budget: u64 = 64 << 20
+    for i in 0..limit {
+        let (simple, offset) = clause.path[i]
+        let pos = Position { file, offset }
+        let last = i + 1 == limit
+        let binary: Option<Name> = .None
+        if owner is .Some(site) {
+            if member_type(symbols, mut log, site, simple, pos) is .Some(member) && complete(mut symbols, mut path, member)? {
+                if symbols.nests.inner.lookup(member) is .Some(inner) && inner.owner != site { canonical = false }
+                binary = .Some(member)
+            }
+        } else {
+            let full = qualified(mut symbols.names, package, simple)
+            let text = symbols.names.text(full)
+            if text.len() > budget { fail classpath.Error { message: "import name expansion exceeds 64 MiB" } }
+            budget -= text.len()
+            if package_class(mut symbols, mut path, full)? {
+                if i > 0 && !symbols.packages.contains(package) &&
+                    !package_access(symbols, mut path, mut log, symbols.names.text(package), Position { file, offset: clause.path[i - 1].1 })? {
+                    return .None
+                }
+                binary = .Some(full)
+            } else if !last {
+                package = full
+                continue
+            } else if clause.star && !clause.is_static {
+                if !symbols.packages.contains(full) {
+                    if !package_access(symbols, mut path, mut log, symbols.names.text(full), pos)? { return .None }
+                    if !path.is_package(symbols.names.text(full))? {
+                        missing_package(mut log, symbols.names, pos, full)
+                        return .None
+                    }
+                }
+                return .Some(.Package(full))
+            } else if !symbols.packages.contains(package) && !path.is_package(symbols.names.text(package))? &&
+                !symbols.packages.contains(full) && !path.is_package(symbols.names.text(full))? {
+                missing_package(mut log, symbols.names, pos, package)
+                return .None
+            }
+        }
+        let .Some(name) = binary else {
+            let kind = if owner.is_some() { "class" } else { "package" }
+            let where = if owner is .Some(site) { class_text(symbols, site) } else { symbols.names.text(package).to_owned().replace("/", ".") }
+            let label = symbols.names.text(simple)
+            log.error(pos, "cant.resolve.location", "cannot find class $label in $where",
+                "kindname.class, $label, , , (compiler.misc.location: kindname.$kind, $where, null)")
+            return .None
+        }
+        let flags = if symbols.nests.inner.lookup(name) is .Some(inner) { inner.flags }
+            else if symbols.classes.get_view(name) is .Some(symbol) { symbol.flags } else { return .None }
+        if !import_accessible(symbols, file.to_u64(), name, flags) {
+            class_access_error(mut log, symbols, name, pos, flags)
+            return .None
+        }
+        symbols.imports[file.to_u64()].uses.push((name, pos, !last || clause.star || clause.is_static))
+        if last && !canonical {
+            let text = class_text(symbols, name)
+            log.error(pos, "import.requires.canonical", "import requires canonical name for $text", move text)
+        }
+        owner = .Some(name)
+    }
+    let .Some(name) = owner else { return .None }
+    .Some(.Members(name, clause.is_static))
+}
+
+priv fn enter_imports(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    source: Option<SourceModule>, file: u64, mut named: Vec<NamedImport>) needs { std.sys.Fs } fails { classpath.Error } {
+    let core = symbols.names.intern("java/lang")
+    if !symbols.imports[file].modules.is_empty() { module_imports(mut symbols, mut path, mut log, file, source)? }
+    symbols.imports[file].on_demand.push(.Package(core))
+    let stars: Set<Name> = Set.new()
+    let clauses = std.mem.take(mut symbols.imports[file].clauses)
+    for clause in clauses {
+        let pos = clause.pos
+        let .Some(scope) = import_target(mut symbols, mut path, mut log, clause)? else {
+            if clause.is_static && !clause.star {
+                log.error(pos, "static.imp.only.classes.and.interfaces", "static import only from classes and interfaces")
+            }
+            continue
+        }
+        if scope is .Members(owner, is_static) {
+            let member: Option<Name> = .None
+            if !clause.star {
+                let simple = clause.path[clause.path.len() - 1].0
+                named.push(NamedImport { pos, simple, owner, is_static })
+                if !is_static { symbols.imports[file].named.insert(simple, owner) }
+                member = .Some(simple)
+            }
+            if is_static {
+                if clause.star && !stars.insert(owner) { continue }
+                symbols.imports[file].statics.push(StaticImport { pos, owner, member })
+            }
+        }
+        if clause.star { symbols.imports[file].on_demand.push(scope) }
+    }
+}
+
+priv fn class_container(symbols: Symbols, name: Name) -> str {
+    if symbols.nests.inner.lookup(name) is .Some(inner) { return class_text(symbols, inner.owner) }
+    let text = symbols.names.text(name)
+    let .Some(end) = (try text.rfind("/")).ok() else { return "compiler.misc.unnamed.package" }
+    let package: view str = text[0..end]
+    package.to_owned().replace("/", ".")
+}
+
+priv fn class_location(symbols: Symbols, name: Name) -> str {
+    let text = class_text(symbols, name)
+    let location = class_container(symbols, name)
+    let tag = class_kind(symbols, name)
+    "kindname.$tag, $text, $location"
+}
+
+priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, package: Name, name: Name,
+    pos: Position, binding: Option<Name> = .None, package_allowed: bool = false) -> Option<(Name, Option<Type>)>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    // Resolve.findType consults each class's lexical scope before its
+    // members. A local in an outer method competes only at that owner.
+    let local = if binding.is_some() { binding } else { symbols.nests.local_types.lookup(name) }
+    let scope = owner
+    // Resolve.findType crosses a static boundary only after looking
+    // for a member of the class on the near side of that boundary.
+    let use_site = symbols.types.uses.lookup(pos)
+    let static_only = use_site is .Some(site) && site.static_only
+    let failure = MemberLookup.Missing
+    loop {
+        if local is .Some(binary) && symbols.nests.inner.lookup(binary) is .Some(decl) && decl.owner == scope {
+            return .Some((binary, .None))
+        }
+        let member = lookup_member(symbols, scope, name)
+        if member is .Inaccessible(_) {
+            // An enclosing class or import can still supply the name.
+            if failure is .Missing { failure = member }
+        } else if selected_member(symbols, mut log, name, pos, member) is .Some(binary) && complete(mut symbols, mut path, binary)? {
+            if static_only && enclosing_type(symbols.nests, binary) is .Some(parent) &&
+                generic_declaration(symbols, scope) && generic_declaration(symbols, parent) {
+                let text = class_text(symbols, binary)
+                let at = if use_site is .Some(site) { site.start } else { pos }
+                log.error(at, "non-static.cant.be.ref", "non-static class $text cannot be referenced from a static context",
+                    "kindname.class, $text")
+            }
+            // Preserve the lexical lookup site across static boundaries.
+            // It can supply a fixed enclosing type through inheritance
+            // even when there is no enclosing instance.
+            let site: Option<Type> = if scope != owner && enclosing_type(symbols.nests, binary).is_some() {
+                .Some(self_type(mut symbols, scope))
+            } else { .None }
+            return .Some((binary, site))
+        }
+        let .Some(inner) = symbols.nests.inner.lookup(scope) else { break }
+        if inner.simple == name { return .Some((scope, .None)) }
+        static_only = static_only || inner.static_context || inner.flags & STATIC != 0
+        scope = inner.owner
+    }
+    if symbols.names.text(name).contains("/") {
+        let qualifiers: Vec<u64> = []
+        return qualified_type(mut symbols, mut path, mut log, name, pos, owner, package, mut qualifiers)?
+    }
+    let file = pos.file.to_u64()
+    if symbols.imports[file].named.lookup(name) is .Some(binary) { return .Some((binary, .None)) }
+    let imported: Option<Name> = .None
+    for item in symbols.imports[file].statics {
+        if item.member != .Some(name) { continue }
+        let .Some(binary) = static_member_type(symbols, item.owner, name, item.pos.file) else { continue }
+        if imported is .Some(other) && other != binary {
+            let text = symbols.names.text(name)
+            log.error(pos, "ref.ambiguous", "reference to $text is ambiguous",
+                "$text, ${class_location(symbols, other)}, ${class_location(symbols, binary)}")
+            break
+        }
+        imported = .Some(binary)
+    }
+    if imported is .Some(binary) && complete(mut symbols, mut path, binary)? { return .Some((binary, .None)) }
+    let local = qualified(mut symbols.names, package, name)
+    if !symbols.implicit.contains(local) && package_class(mut symbols, mut path, local)? {
+        return .Some((local, .None))
+    }
+    let found: Option<Name> = .None
+    let count = symbols.imports[file].on_demand.len()
+    let total = count + symbols.imports[file].module_packages.len()
+    for i in 0..total {
+        if i == count && found.is_some() { break }
+        let scope: ImportScope = if i < count { symbols.imports[file].on_demand[count - i - 1] }
+            else { .Package(symbols.imports[file].module_packages.items_view()[total - i - 1]) }
+        let binary = match scope {
+            .Package(prefix) => qualified(mut symbols.names, prefix, name)
+            .Members(site, static_only) => {
+                // Scope.SymbolImporter inspects supertypes for static imports only.
+                if static_only {
+                    let .Some(member) = static_member_type(symbols, site, name, pos.file) else { continue }
+                    member
+                } else {
+                    let .Some(member) = symbols.nests.members.lookup((site, name)) else { continue }
+                    let .Some(inner) = symbols.nests.inner.lookup(member) else { continue }
+                    if !import_accessible(symbols, file, inner.owner, inner.flags) { continue }
+                    member
+                }
+            }
+        }
+        if !complete(mut symbols, mut path, binary)? { continue }
+        if symbols.classes.get_view(binary) is .Some(symbol) {
+            if scope is .Package(_) && (symbol.flags & PUBLIC == 0 || symbols.nests.inner.contains(binary)) { continue }
+            if symbol.hidden { continue }
+        }
+        if found is .Some(other) && other != binary {
+            let text = symbols.names.text(name)
+            log.error(pos, "ref.ambiguous", "reference to $text is ambiguous",
+                "$text, ${class_location(symbols, other)}, ${class_location(symbols, binary)}")
+            break
+        }
+        found = .Some(binary)
+    }
+    if found is .Some(binary) { return .Some((binary, .None)) }
+    // Resolve.findIdent can still resolve a package when an inherited
+    // private member is inaccessible as the first segment of a name.
+    if !package_allowed { let _ = selected_member(symbols, mut log, name, pos, failure) }
+    .None
+}
+
+priv fn static_imports(symbols: Symbols, file: u32, name: Name, star: bool) -> Vec<Name> {
+    let candidates: Vec<Name> = []
+    // NamedImportScope appends each import. StarImportScope prepends
+    // each distinct scope, so search on-demand imports in reverse order.
+    let imports = symbols.imports[file.to_u64()].statics
+    if !star {
+        for item in imports {
+            if item.member == .Some(name) { candidates.push(item.owner) }
+        }
+    } else {
+        for i in 0..imports.len() {
+            let item = imports[imports.len() - 1 - i]
+            if item.member.is_none() { candidates.push(item.owner) }
+        }
+    }
+    candidates
+}
+
+priv fn imported_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, name: Name, pos: Position)
+    -> Option<(Name, FieldSymbol)> needs { std.sys.Fs } fails { classpath.Error } {
+    let selected: Option<(Name, FieldSymbol)> = .None
+    // A named import hides only members of the same kind.
+    for star in [false, true] {
+        for owner in static_imports(symbols, pos.file, name, star) {
+            let .Some(lookup) = find_field(mut symbols, mut path, mut log, owner, name, pos, .None)? else { continue }
+            let field = lookup.field
+            if selected is .Some((_, previous)) {
+                if previous.owner == field.owner { continue }
+                let text = symbols.names.text(name)
+                let a = class_text(symbols, previous.owner)
+                let b = class_text(symbols, field.owner)
+                log.error(pos, "ref.ambiguous", "reference to $text is ambiguous",
+                    "$text, kindname.variable, $text, $a, kindname.variable, $text, $b")
+                break
+            }
+            selected = .Some((owner, field))
+        }
+        if selected.is_some() { break }
+    }
+    selected
+}
+
+// The last name of a single-type import suppresses deprecation, but
+// qualifiers and internal API warnings are checked normally. Completing
+// a member signature can cause another source's imports to be read early.
+priv fn check_imports(mut log: Diagnostics, symbols: Symbols, classes: [ClassDecl], queue: [Nest]) {
+    let checked: Set<u32> = Set.new()
+    for nest in queue {
+        let file = classes[nest.root].pos.file
+        if checked.insert(file) { check_unit_imports(mut log, symbols, symbols.imports[file.to_u64()]) }
+    }
+    for i in 0..symbols.imports.len() {
+        if checked.insert(i.to_u32()) { check_unit_imports(mut log, symbols, symbols.imports[i]) }
+    }
+}
+
+priv fn check_unit_imports(mut log: Diagnostics, symbols: Symbols, imports: Imports) {
+    for (owner, pos, qualifier) in imports.uses {
+        check_class_use(mut log, symbols, pos, .None, owner, qualifier)
+    }
+}

@@ -7,7 +7,7 @@ priv fn expect_type_identifier(mut p: Parser, message: str) {
         p.error("restricted_type_identifier", message)
         p.bump()
     } else {
-        p.error_expected(message)
+        p.error_expected(message, .Token(.Identifier))
     }
 }
 
@@ -16,7 +16,7 @@ priv fn expect_variable_identifier(mut p: Parser, message: str) {
     if p.lookahead().at_variable_identifier() {
         p.bump()
     } else {
-        p.error_expected(message)
+        p.error_expected(message, .Token(.Identifier))
     }
 }
 

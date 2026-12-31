@@ -1,0 +1,3 @@
+class Last {
+    First previous;
+}

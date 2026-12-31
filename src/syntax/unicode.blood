@@ -11,6 +11,7 @@ priv struct Replacement {
 priv struct Translation {
     priv text: str = ""
     priv replacements: Vec<Replacement> = []
+    priv surrogates: Vec<(u64, u16)> = []
     priv diagnostics: Vec<Diagnostic> = []
 }
 
@@ -42,7 +43,7 @@ priv fn code_unit(source: str, pos: u64) -> Option<u32> {
     .Some(value)
 }
 
-priv fn translate(source: str) -> Translation {
+priv fn translate(source: str, mode: ParseMode = .Syntax) -> Translation {
     let result = Translation {}
     if !source.contains(r"\u") { return result }
     let literal = 0u64
@@ -65,12 +66,24 @@ priv fn translate(source: str) -> Translation {
         }
         let digits = escape_digits(source, pos)
         let .Some(first) = code_unit(source, digits) else {
+            let end = digits
+            if mode == .Compiler {
+                // Resume at the first invalid digit. Otherwise the lexer
+                // would diagnose the same backslash as a second error.
+                while end < source.len() && std.num.digit_value(source.byte(end)) < 16 { end += 1 }
+            }
             result.diagnostics.push(Diagnostic {
                 code: "java.lex.malformed_unicode_escape"
                 message: "malformed Unicode escape"
-                span: Span { start: pos, end: digits }
+                span: Span { start: pos, end }
             })
-            pos += 1
+            if mode == .Compiler {
+                result.text.push(source[literal..pos])
+                result.replacements.push(Replacement { end: result.text.len(), delta: end - result.text.len() })
+                literal = end
+                pos = end
+                slashes = 0
+            } else { pos += 1 }
             continue
         }
         result.text.push(source[literal..pos])
@@ -83,7 +96,11 @@ priv fn translate(source: str) -> Translation {
                 pos = second + 4
             }
         }
-        // push_scalar replaces isolated surrogates with U+FFFD.
+        // push_scalar replaces isolated surrogates with U+FFFD. Keep
+        // their original values for literal decoding.
+        if scalar >= 0xd800 && scalar <= 0xdfff {
+            result.surrogates.push((result.text.len(), scalar.to_u16()))
+        }
         std.text.push_scalar(mut result.text, scalar)
         let end = result.text.len()
         result.replacements.push(Replacement { end, delta: pos - end })
@@ -93,4 +110,25 @@ priv fn translate(source: str) -> Translation {
     }
     if literal > 0 { result.text.push(source[literal..]) }
     result
+}
+
+/// Literal spelling after Unicode translation, before Java string escapes.
+pub fn literal_units(raw: str) -> Vec<u16> {
+    let translated = translate(raw)
+    if translated.replacements.is_empty() { return std.utf16.utf8_to_utf16(raw) }
+    let units: Vec<u16> = []
+    let start = 0u64
+    for (at, unit) in translated.surrogates {
+        std.utf16.utf8_to_utf16_into(translated.text[start..at], mut units)
+        units.push(unit)
+        start = at + "�".len()
+    }
+    std.utf16.utf8_to_utf16_into(translated.text[start..], mut units)
+    units
+}
+
+/// Character.isWhitespace, as used by text blocks and doc comments.
+pub fn java_whitespace(c: u32) -> bool {
+    (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || c == 0x1680 ||
+        (c >= 0x2000 && c <= 0x200a && c != 0x2007) || c is 0x2028 | 0x2029 | 0x205f | 0x3000
 }

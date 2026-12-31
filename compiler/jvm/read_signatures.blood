@@ -1,0 +1,326 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: jvm/ClassReader.java
+
+namespace jolt_compiler
+
+// Class files put the class signature after the members whose types use
+// its parameters. Decode those member signatures only after the class.
+priv struct SignatureReader {
+    priv text: str
+    priv at: u64 = 0
+    priv owner: Parameters = Parameters {}
+    priv enclosing: [Parameters] = []
+    priv params: Parameters = Parameters {}
+}
+
+priv fn SignatureReader.take(mut r: SignatureReader, tag: u8) -> bool {
+    if r.at == r.text.len() || r.text.byte(r.at) != tag { return false }
+    r.at += 1
+    true
+}
+
+priv fn SignatureReader.expect(mut r: SignatureReader, tag: u8) fails { Malformed } {
+    if !r.take(tag) { fail Malformed { at: r.at } }
+}
+
+priv fn SignatureReader.name(mut r: SignatureReader, mut names: Names, delimiter: str) -> Name fails { Malformed } {
+    let end = r.text.find_from(delimiter, r.at) ?? r.text.len()
+    if end == r.at || end == r.text.len() { fail Malformed { at: r.at } }
+    let name = names.intern(r.text[r.at..end])
+    r.at = end + 1
+    name
+}
+
+priv fn SignatureReader.ty(mut r: SignatureReader, mut names: Names, mut types: Types, mut budget: classpath.Expansion, depth: u64 = 0) -> Type fails { Malformed } {
+    let start = r.at
+    while r.take('[') {}
+    if depth > 256 || r.at - start > 255 { fail Malformed { at: r.at } }
+    let rank = (r.at - start).to_u8()
+    if r.take('T') {
+        let name = r.name(mut names, ";")?
+        for j in 0..r.enclosing.len() + 2 {
+            let scope = if j == 0 { r.params } else if j == 1 { r.owner } else { r.enclosing[j - 2] }
+            for i in scope.start..scope.end {
+                if types.variables[i.to_u64()].name != name { continue }
+                let ty = variable_type(mut types, i)
+                ty.rank = rank
+                return ty
+            }
+        }
+        // An inner class may refer to a parameter of an enclosing
+        // declaration outside the class file being completed.
+        return Type { base: .Class(names.intern("java/lang/Object")), rank }
+    }
+    if !r.take('L') {
+        r.at = start
+        return read_type(mut names, r.text, mut r.at, true)?
+    }
+    let binary = ""
+    let outer = ERROR
+    let form = 0u32
+    let nesting = depth
+    loop {
+        let segment = r.at
+        while r.at < r.text.len() && !(r.text.byte(r.at) is ';' | '<' | '.') { r.at += 1 }
+        if segment == r.at { fail Malformed { at: r.at } }
+        binary.push(r.text[segment..r.at])
+        if r.take('<') {
+            let args: Vec<Type> = []
+            while !r.take('>') {
+                let variance: Option<Variance> = if r.take('*') { .Some(.Any) }
+                    else if r.take('+') { .Some(.Extends) }
+                    else if r.take('-') { .Some(.Super) } else { .None }
+                if variance is .Some(v) {
+                    let object = Type { base: .Class(names.intern("java/lang/Object")) }
+                    let bound = if v == .Any { object } else { r.ty(mut names, mut types, mut budget, nesting + 1)? }
+                    let wildcard = intern_form(mut types, .Wildcard(v, bound))
+                    args.push(Type { base: object.base, form: wildcard })
+                } else { args.push(r.ty(mut names, mut types, mut budget, nesting + 1)?) }
+            }
+            form = intern_form(mut types, .Applied(outer, move args))
+        } else if outer.form != 0 { form = intern_form(mut types, .Applied(outer, [])) }
+        if !r.take('.') { break }
+        nesting += 1
+        if nesting > 256 { fail Malformed { at: r.at } }
+        if form != 0 {
+            budget.charge(binary.len())?
+            outer = Type { base: .Class(names.intern(binary)), form }
+        }
+        binary.push("\u{24}")
+    }
+    r.expect(';')?
+    Type { base: .Class(names.intern(binary)), rank, form }
+}
+
+// ClassReader.sigToTypeParams enters the entire scope before resolving
+// bounds. Locate each bound without constructing types on the first pass.
+// A semicolon inside type arguments ends only the nested signature.
+priv fn SignatureReader.skip_bound(mut r: SignatureReader) fails { Malformed } {
+    let start = r.at
+    while r.take('[') {}
+    if r.at == r.text.len() { fail Malformed { at: r.at } }
+    if r.at != start && !(r.text.byte(r.at) is 'L' | 'T') {
+        r.at += 1
+        return
+    }
+    let depth = 0u64
+    while r.at < r.text.len() {
+        let tag = r.text.byte(r.at)
+        r.at += 1
+        match tag {
+            '<' => depth += 1
+            '>' if depth > 0 => depth -= 1
+            '>' => fail Malformed { at: r.at }
+            ';' if depth == 0 => return
+            _ => {}
+        }
+    }
+    fail Malformed { at: r.at }
+}
+
+priv fn SignatureReader.formals(mut r: SignatureReader, mut names: Names, mut types: Types, mut budget: classpath.Expansion) fails { Malformed } {
+    if !r.take('<') { return }
+    let object = names.intern("java/lang/Object")
+    let start = types.variables.len().to_u32()
+    let offsets: Vec<u64> = []
+    while !r.take('>') {
+        let name = r.name(mut names, ":")?
+        let pos = Position { file: 0, offset: 0 }
+        let interface_bound = r.take(':')
+        types.variables.push(TypeVariable { name, pos, erasure: object, interface_bound })
+        offsets.push(r.at)
+        loop {
+            r.skip_bound()?
+            if !r.take(':') { break }
+        }
+    }
+    let end = r.at
+    r.params = Parameters { start, end: types.variables.len().to_u32() }
+    for i in 0..offsets.len() {
+        r.at = offsets[i]
+        loop {
+            let bound = r.ty(mut names, mut types, mut budget)?
+            if !(bound.base is .Class(_)) { fail Malformed { at: r.at } }
+            types.variables[start.to_u64() + i].bounds.push(bound)
+            if !r.take(':') { break }
+        }
+    }
+    r.at = end
+    let cycles: Vec<(Position, Name)> = []
+    let _ = parameter_erasures(mut types, r.params, mut cycles)
+    if !cycles.is_empty() { fail Malformed { at: end } }
+}
+
+priv fn SignatureReader.method(mut r: SignatureReader, mut names: Names, mut types: Types, mut budget: classpath.Expansion, mut entry: MethodSymbol) fails { Malformed } {
+    r.formals(mut names, mut types, mut budget)?
+    r.expect('(')?
+    let params: Vec<Type> = []
+    while !r.take(')') { params.push(r.ty(mut names, mut types, mut budget)?) }
+    let result = r.ty(mut names, mut types, mut budget)?
+    while r.take('^') {
+        let ty = r.ty(mut names, mut types, mut budget)?
+        if type_variable(types, ty) is .Some(index) { types.variables[index.to_u64()].throws = true }
+        entry.thrown.push(ty)
+    }
+    if r.at != r.text.len() { fail Malformed { at: r.at } }
+    entry.type_params = r.params
+    // Synthetic constructor arguments can be absent from the signature.
+    if params.len() == entry.params.len() { entry.params = move params }
+    entry.result = result
+}
+
+priv fn read_signatures(mut names: Names, mut types: Types, mut file: classpath.ClassFile, mut input: classpath.Input,
+    mut symbol: ClassSymbol, mut nests: Nests, signatures: [(bool, u64, u16)], enclosing: [Parameters], internal: bool) fails { Malformed } {
+    let identity: Vec<IdentityParameter> = []
+    for _ in 0..input.u2()?.to_u64() {
+        let (attr, data) = input.attribute()?
+        let kind = file.text(attr)?
+        if kind == "Deprecated" {
+            if symbol.deprecation == .None { symbol.deprecation = .Tag }
+        }
+        if kind == "RuntimeVisibleAnnotations" || kind == "RuntimeInvisibleAnnotations" {
+            for _ in 0..data.u2()?.to_u64() {
+                let entry = file.text(data.u2()?)?
+                if entry == "Ljava/lang/Deprecated;" {
+                    symbol.deprecation = classpath.read_deprecated(mut file, mut data)?
+                    continue
+                }
+                match entry {
+                    "Ljdk/internal/ValueBased;" if internal => symbol.value_based = true
+                    "Ljdk/internal/ValueBased+Annotation;" => symbol.value_based = true
+                    "Ljava/lang/annotation/Repeatable;" => symbol.repeatability = .Invalid
+                    "Ljava/lang/annotation/Documented;" => symbol.documented = true
+                    "Ljava/lang/annotation/Inherited;" => symbol.inherited = true
+                    _ => {}
+                }
+                for _ in 0..data.u2()?.to_u64() {
+                    let key = file.text(data.u2()?)?
+                    if entry == "Ljava/lang/annotation/Retention;" && key == "value" {
+                        if data.u1()? != 'e' { fail Malformed { at: 0 } }
+                        let _ = data.u2()?
+                        symbol.retention = retention_policy(file.text(data.u2()?)?)
+                    } else if entry == "Ljava/lang/annotation/Target;" && key == "value" {
+                        if data.u1()? != '[' { fail Malformed { at: 0 } }
+                        let targets = 0u16
+                        for _ in 0..data.u2()?.to_u64() {
+                            if data.u1()? != 'e' { fail Malformed { at: 0 } }
+                            let _ = data.u2()?
+                            targets |= element_target(file.text(data.u2()?)?)
+                        }
+                        symbol.targets = .Some(targets)
+                    } else if entry == "Ljava/lang/annotation/Repeatable;" && key == "value" {
+                        if data.u1()? != 'c' { fail Malformed { at: 0 } }
+                        let at = 0u64
+                        let ty = read_type(mut names, file.text(data.u2()?)?, mut at, false)?
+                        if ty.base is .Class(name) { symbol.repeatability = .Container(name) }
+                    } else { classpath.skip_element(mut data)? }
+                }
+            }
+            data.end()?
+        }
+        if kind == "RuntimeVisibleTypeAnnotations" || kind == "RuntimeInvisibleTypeAnnotations" {
+            read_identity_types(mut file, mut data, mut identity, 0x00, internal)?
+            continue
+        }
+        if kind == "InnerClasses" {
+            read_members(mut names, mut nests, mut file, mut data, symbol.name)?
+        }
+        if kind == "Record" {
+            if symbol.components.is_some() { fail Malformed { at: 0 } }
+            let components: Vec<u64> = []
+            for _ in 0..data.u2()?.to_u64() {
+                let name = names.intern(file.text(data.u2()?)?)
+                let .Some(i) = symbol.field_indices.lookup(name) else { fail Malformed { at: 0 } }
+                if file.text(data.u2()?)? != names.text(symbol.fields[i].descriptor) { fail Malformed { at: 0 } }
+                components.push(i)
+                for _ in 0..data.u2()?.to_u64() { let _ = data.attribute()? }
+            }
+            data.end()?
+            symbol.components = .Some(move components)
+        }
+        if kind == "PermittedSubclasses" {
+            if symbol.sealed || symbol.flags & FINAL != 0 { fail Malformed { at: 0 } }
+            symbol.sealed = true
+            for _ in 0..data.u2()?.to_u64() {
+                let child = binary_name(mut names, mut file, data.u2()?)?
+                if !symbol.permitted.insert(child) { fail Malformed { at: 0 } }
+            }
+            data.end()?
+        }
+        if kind != "Signature" { continue }
+        let r = SignatureReader { text: file.text(data.u2()?)?, enclosing }
+        data.end()?
+        r.formals(mut names, mut types, mut file.expansion)?
+        symbol.type_params = r.params
+        while r.at < r.text.len() {
+            let ty = r.ty(mut names, mut types, mut file.expansion)?
+            symbol.bases.push(ty)
+        }
+    }
+    if !identity.is_empty() { types.identity.insert(.Class(symbol.name), move identity) }
+    for (method, index, signature) in signatures {
+        let text = file.text(signature)?
+        let r = SignatureReader { text: move text, owner: symbol.type_params, enclosing }
+        if method {
+            r.method(mut names, mut types, mut file.expansion, mut symbol.methods[index])?
+        } else {
+            let ty = r.ty(mut names, mut types, mut file.expansion)?
+            if r.at != r.text.len() { fail Malformed { at: r.at } }
+            symbol.fields[index].ty = ty
+        }
+    }
+}
+
+priv fn read_identity_annotation(mut file: classpath.ClassFile, mut data: classpath.Input, internal: bool) -> bool fails { Malformed } {
+    let name = file.text(data.u2()?)?
+    for _ in 0..data.u2()?.to_u64() {
+        data.skip(2)?
+        classpath.skip_element(mut data)?
+    }
+    internal && name == "Ljdk/internal/RequiresIdentity;" || name == "Ljdk/internal/RequiresIdentity+Annotation;"
+}
+
+// JVMS 4.7.20. Only declaration attributes reach this reader. Code
+// targets have a separate attribute nested inside Code.
+priv fn read_identity_types(mut file: classpath.ClassFile, mut data: classpath.Input,
+    mut parameters: Vec<IdentityParameter>, parameter_target: u8, internal: bool) fails { Malformed } {
+    for _ in 0..data.u2()?.to_u64() {
+        let target = data.u1()?
+        let index = 0u8
+        match target {
+            0x00 | 0x01 | 0x16 => index = data.u1()?
+            0x10 | 0x11 | 0x12 | 0x17 => data.skip(2)?
+            0x13 | 0x14 | 0x15 => {}
+            _ => fail Malformed { at: 0 }
+        }
+        let depth = data.u1()?.to_u64()
+        data.skip(depth * 2)?
+        if read_identity_annotation(mut file, mut data, internal)? && target == parameter_target {
+            parameters.push(.Type(index.to_u32()))
+        }
+    }
+    data.end()?
+}

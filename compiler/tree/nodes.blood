@@ -1,0 +1,532 @@
+// /*
+//  * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: tree/JCTree.java, comp/Attr.java
+
+namespace jolt_compiler
+
+@derive(Copy, Eq)
+priv enum Sealing { Open, Sealed, NonSealed }
+
+priv struct ClassDecl {
+    priv modifiers: u16 = 0
+    priv outer: Option<Name> = .None
+    priv target: u16 = ON_TYPE
+    priv creation: Option<ExprId> = .None
+    priv sealing: Sealing = .Open
+    priv permits: Vec<(Name, Position)> = []
+    // Components occupy the first fields, in header order.
+    priv components: Option<u64> = .None
+    priv component_varargs: bool = false
+    priv start: Position
+    priv annotations: u32 = 0
+    priv type_params: Parameters = Parameters {}
+    priv pos: Position
+    priv simple: Name
+    priv binary: Name
+    priv package: Name
+    priv flags: u16
+    priv source: Name
+    priv methods: Vec<MethodDecl> = []
+    priv fields: Vec<VarDecl> = []
+    priv bases: Vec<Supertype> = []
+    priv definitions: Vec<Definition> = []
+}
+
+@derive(Copy)
+priv struct Supertype {
+    priv ty: Type
+    priv pos: Position
+    priv interface: bool
+}
+
+@derive(Copy)
+priv enum Definition {
+    Member(u64)
+    Method(u64)
+    Field(u64)
+    Initializer(bool, Block)
+}
+
+@derive(Copy)
+priv struct Parameter {
+    priv annotations: u32 = 0
+    priv pos: Position
+    priv type_offset: u32
+    priv name: Name
+    priv ty: Type
+    priv flags: u16
+    priv inferred: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum InitTarget { Lambda, Reference, Array }
+
+@derive(Copy)
+priv struct VarDecl {
+    priv missing_target: Option<InitTarget> = .None
+    priv resource: bool = false
+    priv start: Position
+    priv variable: Parameter
+    priv init: Option<ExprId>
+}
+
+@derive(Copy)
+priv enum ThrowOrigin { Expression, Close(Name), Variable(Position), Try(u32), Initializers(Name), Anonymous(Name) }
+
+@derive(Copy)
+priv struct Thrown {
+    priv origin: ThrowOrigin = .Expression
+    priv pos: Position
+    priv ty: Type
+}
+
+@derive(Copy, Eq)
+priv enum MethodRole { Ordinary, Anonymous, Implicit, Compact, Canonical, ObjectMethod, Accessor, ExplicitAccessor(u64), AccessBridge, EnumValues, EnumLookup, EnumArray }
+
+// A receiver describes an existing instance. It consumes no argument
+// slot and doesn't participate in overload resolution or the descriptor.
+@derive(Copy)
+priv struct Receiver {
+    priv flags: u16
+    priv annotations: u32
+    priv ty: Type
+    priv type_pos: Position
+    priv pos: Position
+    priv qualifier: Option<(Name, Position)> = .None
+}
+
+priv struct MethodDecl {
+    priv receiver: Option<Receiver> = .None
+    priv role: MethodRole = .Ordinary
+    priv default_value: Option<u32> = .None
+    priv annotations: u32 = 0
+    priv type_params: Parameters = Parameters {}
+    priv varargs: bool = false
+    priv exceptions: Vec<Thrown> = []
+    priv pos: Position
+    priv result_offset: u32 = 0
+    priv flags: u16
+    priv name: Name
+    priv result: Type
+    priv params: Vec<Parameter> = []
+    priv body: Option<Block> = .None
+}
+
+@derive(Copy)
+priv struct Block {
+    priv start: u32
+    priv limit: u32
+    priv end: Position
+    priv open: u32
+}
+
+priv fn opening(block: Block) -> Position { Position { file: block.end.file, offset: block.open } }
+
+@derive(Copy)
+priv struct Statement {
+    priv pos: Position
+    priv kind: StatementKind
+}
+
+@derive(Copy)
+priv enum LoopKind { While, For(Block), Do(Position) }
+
+@derive(Copy)
+priv enum StatementKind {
+    LocalClass(u64)
+    Try(u32)
+    Switch(u32)
+    Yield(ExprId)
+    Assert(ExprId, Option<ExprId>)
+    Throw(ExprId)
+    Break
+    Continue
+    Label(Name, Block, bool)
+    Jump(Name, bool)
+    Block(Block)
+    Initializer(Block)
+    Declare(VarDecl, u16)
+    If(ExprId, Block, Block)
+    ForEach(u32)
+    Loop(Option<ExprId>, Block, Block, LoopKind)
+    Exec(ExprId)
+    Return(Option<ExprId>)
+    Empty
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ExprId { priv index: u32 }
+
+@derive(Copy)
+priv struct Arguments { priv start: u32, priv end: u32 }
+
+@derive(Copy)
+priv struct Member {
+    priv owner: Name
+    priv name: Name
+    priv descriptor: Name
+    priv flags: u16
+    priv interface: bool = false
+    priv synthetic_lookup: bool = false
+}
+
+@derive(Copy)
+priv enum ConstructorTarget {
+    EnumConstant
+    New(Type, Option<ExprId>, u32)
+    This
+    Super(Option<ExprId>)
+}
+
+@derive(Copy, Eq)
+priv enum ArrayKind { Dimensions, Elements }
+
+@derive(Copy)
+priv enum ExprKind {
+    ClassLiteral(Type)
+    QualifiedThis(Type)
+    QualifiedSuper(Type)
+    MethodReference(ExprId, Name)
+    Lambda(u32)
+    Closure(u32, Arguments)
+    Switch(u32)
+    Literal(Constant)
+    QualifiedConstant(ExprId, bool, Constant)
+    ErasedRead(ExprId)
+    CheckCast(ExprId, Name)
+    RequireNonNull(ExprId)
+    Cast(Type, ExprId, u32)
+    InstanceOf(ExprId, Type)
+    Match(ExprId, u32)
+    Conditional(ExprId, ExprId, ExprId, bool, Type)
+    Unary(jolt.Kind, ExprId)
+    Binary(jolt.Kind, ExprId, ExprId)
+    Concat(ExprId, ExprId)
+    Assign(jolt.Kind, ExprId, ExprId)
+    ReadTarget(ExprId)
+    Let(Arguments, Option<ExprId>, ExprId)
+    Temp(u16)
+    Update(ExprId, i32, bool)
+    NewArray(ArrayKind, Arguments, Option<u32>)
+    Array(ArrayKind, Arguments, Option<Name>)
+    Index(ExprId, ExprId)
+    Length(ExprId)
+    Convert(ExprId)
+    Null
+    This
+    Super(Option<Name>)
+    Constructor(ConstructorTarget, Arguments)
+    Construct(Member, Arguments)
+    Ident(Name)
+    Select(ExprId, Name)
+    Call(Option<ExprId>, Name, Arguments, u32)
+    Package(Name)
+    Type(Name)
+    Local(u16)
+    Pruned
+    PrunedLambda(u32)
+    Deferred(ExprId)
+    CaptureField(ExprId)
+    CaptureParam(u32)
+    CapturedTarget(Position)
+    Field(Option<ExprId>, Member)
+    Invoke(Option<ExprId>, Member, Arguments)
+    Error
+}
+
+@derive(Copy)
+priv struct Expr {
+    // FunctionalReturnContext shares the invocation's warning state
+    // through poly results only. Other subexpressions check independently.
+    priv unchecked_result: bool = false
+    // Attr.isBooleanOrNumeric classifies calls before invocation
+    // inference and nested conditionals before joining their arms.
+    priv poly_operand: bool = false
+    priv capture_argument: bool = false
+    priv kind: ExprKind
+    priv start: u32 = std.u32.MAX
+    priv pos: Position
+    priv ty: Type = ERROR
+}
+
+priv fn expression_start(expr: Expr) -> Position {
+    if expr.start == std.u32.MAX { expr.pos } else { Position { file: expr.pos.file, offset: expr.start } }
+}
+
+priv struct Case {
+    priv completes: bool = false
+    priv test_input: Option<u16> = .None
+    priv user_guard: Option<ExprId> = .None
+    priv patterns: Vec<TypePattern> = []
+    priv guard: Option<ExprId> = .None
+    priv pos: Position
+    priv labels: Vec<ExprId> = []
+    priv fallback: Option<Position> = .None
+    priv rule: bool
+    priv body: Block
+}
+
+@derive(Copy, Eq)
+priv enum Dispatch { Integral, String, Dynamic }
+
+priv struct Switch {
+    priv enumeration: bool = false
+    priv dispatch: Dispatch = .Integral
+    priv nullable: bool = false
+    priv exhaustive: bool = false
+    priv yields: Vec<ExprId> = []
+    priv spill: bool = false
+    priv end: Position
+    priv selector: ExprId
+    priv cases: Vec<Case> = []
+    priv pos: Position
+    priv result: Type = VOID
+}
+
+priv struct Catch {
+    priv slot: u16 = 0
+    priv pos: Position
+    priv parameter: Parameter
+    priv alternatives: Vec<Thrown> = []
+    priv body: Block
+}
+
+priv struct TryTree {
+    priv deconstructs: bool = false
+    priv resources: Vec<VarDecl> = []
+    priv body_only: bool = false
+    priv monitor: Option<ExprId> = .None
+    priv body: Block
+    priv catches: Vec<Catch> = []
+    priv cleanup: Option<Block>
+}
+
+@derive(Copy)
+priv enum Reference {
+    Owner(Name)
+    Operands(ExprId, ExprId)
+}
+
+priv struct Lambda {
+    priv end: u32
+    priv params: Vec<Parameter> = []
+    priv body: LambdaBody
+}
+
+@derive(Copy)
+priv enum LambdaBody { Block(Block), Expression(ExprId, Position) }
+
+// An interface lookup of an inherited Object method uses a distinct
+// bootstrap handle. Serialization exposes the underlying declaration.
+@derive(Copy)
+priv struct Implementation {
+    priv owner: Name
+    priv name: Name
+    priv descriptor: Name
+    priv kind: u8
+    priv interface: bool
+    priv lookup: Option<(Name, u32, bool)> = .None
+}
+
+priv struct Closure {
+    priv method: Option<u64> = .None
+    priv bridges: Vec<Name> = []
+    priv markers: Vec<Name> = []
+    priv serializable: bool = false
+    priv name: Name
+    priv descriptor: Name
+    priv sam: Name
+    priv instantiated: Name
+    priv implementation: Implementation
+}
+
+@derive(Copy)
+priv struct ForEach {
+    priv variable: Parameter
+    priv iterable: ExprId
+    priv body: Block
+}
+
+@derive(Copy)
+priv struct TypePattern {
+    priv record: Option<u32> = .None
+    priv allow_null: bool = false
+    priv unnamed: bool = false
+    priv variable: Parameter
+    priv slot: u16 = 0
+    priv cast: bool = false
+    priv preserved: bool = false
+    priv clash: bool = false
+}
+
+priv struct RecordPattern {
+    priv children: Vec<u32>
+    priv types: Vec<Type> = []
+}
+
+priv struct PatternScope {
+    priv indices: Vec<u32>
+    priv statement: bool
+}
+
+@derive(Copy)
+priv enum CaptureSite { Lambda, Class, Guard, Resource }
+
+@derive(Copy)
+priv enum CaptureAccess { Read(Position), Write, NonFinalField }
+
+@derive(Copy)
+priv struct CaptureUse {
+    priv pos: Position
+    priv name: Name
+    priv site: CaptureSite
+    priv access: CaptureAccess
+}
+
+priv struct Trees {
+    priv init_checks: Vec<(Position, InitError)> = []
+    priv module: Option<SourceModule> = .None
+    // The root TreeMaker is shared by null checks and initializer
+    // lowering within a top-level declaration. Its position supplies
+    // the end of a generated constructor with no closing brace.
+    priv maker_pos: Position = Position { file: 0, offset: 0 }
+    priv records: Vec<RecordPattern> = []
+    priv deconstructors: Map<ExprId, Option<u32>> = Map.new()
+    priv field_accesses: Map<ExprId, AccessSite> = Map.new()
+    priv parenthesized: Set<ExprId> = Set.new()
+    priv anonymous: Map<ExprId, u64> = Map.new()
+    priv pending_anonymous: Map<ExprId, AnonymousBody> = Map.new()
+    priv forwarded_final: Set<(Name, u64)> = Set.new()
+    priv interface_assertion: Option<(Member, Block)> = .None
+    priv enum_switches: Vec<u64> = []
+    priv class_arms: Set<(ExprId, bool)> = Set.new()
+    priv loop_labels: Map<Position, Name> = Map.new()
+    priv patterns: Vec<TypePattern> = []
+    priv recovered_bindings: Map<(ExprId, bool), Vec<u32>> = Map.new()
+    priv pattern_scopes: Map<ExprId, PatternScope> = Map.new()
+    priv for_loops: Vec<ForEach> = []
+    priv annotations: Annotations = Annotations {}
+    priv arm_locals: Map<ExprId, Vec<(Name, Local)>> = Map.new()
+    priv partial_calls: Map<ExprId, ArgumentKind> = Map.new()
+    priv deferred_calls: Map<ExprId, DeferredCall> = Map.new()
+    priv witnesses: Map<ExprId, Vec<(Type, TypePosition)>> = Map.new()
+    priv captures: Vec<CaptureUse> = []
+    // Source reads of blank fields and captured locals, keyed before
+    // lowering replaces their receivers and synthetic arguments.
+    priv captured_stores: Set<Position> = Set.new()
+    priv flow_reads: Map<Position, Position> = Map.new()
+    priv capture_slots: Vec<CaptureSlot> = []
+    priv lambda_argument_end: Map<Position, u32> = Map.new()
+    priv pending_classes: Map<Name, CaptureState> = Map.new()
+    priv pending_calls: Vec<CaptureCall> = []
+    priv pending_lambdas: Vec<Option<PendingLambda>> = []
+    priv initializer_sites: Map<Name, InitializerSites> = Map.new()
+    priv exception_regions: Vec<ExceptionRegion> = []
+    priv exceptions: Vec<ExceptionCheck> = []
+    priv liveness: Diagnostics = Diagnostics {}
+    priv lambdas: Vec<Lambda> = []
+    priv reference_captures: Map<(ExprId, u64), (Type, Type)> = Map.new()
+    priv checked_lambdas: Map<u32, CheckedLambda> = Map.new()
+    priv closures: Vec<Closure> = []
+    priv logical: Vec<ExprId> = []
+    priv constant_refs: Map<ExprId, Reference> = Map.new()
+    priv tries: Vec<TryTree> = []
+    priv switches: Vec<Switch> = []
+    priv lines: Vec<Lines> = []
+    priv statements: Vec<Statement> = []
+    priv expressions: Vec<Expr> = []
+    priv arguments: Vec<ExprId> = []
+}
+
+priv fn add_expr(mut trees: Trees, expr: Expr) -> ExprId {
+    let index = trees.expressions.len().to_u32()
+    trees.expressions.push(expr)
+    ExprId { index }
+}
+
+priv fn expression(trees: Trees, id: ExprId) -> Expr { trees.expressions[id.index.to_u64()] }
+
+priv fn null_checked(mut trees: Trees, id: ExprId) -> ExprId {
+    let operand = expression(trees, id)
+    trees.maker_pos = operand.pos
+    add_expr(mut trees, Expr { pos: operand.pos, ty: operand.ty, kind: .RequireNonNull(id) })
+}
+
+// Building an operand may itself append a nested call's arguments.
+// Publish the complete range only after all operands are ready.
+priv fn add_arguments(mut trees: Trees, move ids: Vec<ExprId>) -> Arguments {
+    let start = trees.arguments.len().to_u32()
+    trees.arguments.append_move(move ids)
+    Arguments { start, end: trees.arguments.len().to_u32() }
+}
+
+priv fn arguments(trees: Trees, args: Arguments) -> [ExprId] from { trees } {
+    trees.arguments.view_of()[args.start.to_u64()..args.end.to_u64()]
+}
+
+// A direct else-if shares the pattern region of its parent. A block
+// with braces starts a new region even when it contains a single if.
+priv fn else_if(trees: Trees, block: Block) -> Option<(ExprId, Block, Block)> {
+    if block.open == block.end.offset && block.limit == block.start + 1 &&
+        trees.statements[block.start.to_u64()].kind is .If(cond, yes, no) { return .Some((cond, yes, no)) }
+    .None
+}
+
+// Collect the left-associated prefix in reverse evaluation order.
+// All operands of && share a false edge, all operands of || a true edge.
+priv fn short_circuit_prefix(trees: Trees, left: ExprId, disjunction: bool) -> Vec<ExprId> {
+    let operands: Vec<ExprId> = []
+    let current = left
+    while expression(trees, current).kind is .Binary(op, a, b) && op == if disjunction { .OrOr } else { .AndAnd } {
+        operands.push(b)
+        current = a
+    }
+    operands.push(current)
+    move operands
+}

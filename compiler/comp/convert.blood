@@ -1,0 +1,507 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2021, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2003, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Check.java, comp/ConstFold.java, code/Types.java, code/Symbol.java, comp/Attr.java, jvm/Code.java, comp/TransTypes.java
+
+namespace jolt_compiler
+
+// JLS 5.1.2. In particular neither short nor byte widens to char.
+priv fn widens(from_ty: Type, to: Type) -> bool {
+    if from_ty == to { return true }
+    if from_ty.base == .Null { return to.rank > 0 || to.base is .Class(_) }
+    if from_ty.rank != 0 || to.rank != 0 { return false }
+    match from_ty.base {
+        .Byte => to.base is .Short | .Int | .Long | .Float | .Double
+        .Char | .Short => to.base is .Int | .Long | .Float | .Double
+        .Int => to.base is .Long | .Float | .Double
+        .Long => to.base is .Float | .Double
+        .Float => to.base == .Double
+        _ => false
+    }
+}
+
+priv fn fits(expr: Expr, to: Type) -> bool {
+    if to.rank != 0 || !(expr.ty.base is .Byte | .Char | .Short | .Int) { return false }
+    let .Literal(.Integer(bits)) = expr.kind else { return false }
+    let n = bits.cast_signed()
+    match to.base {
+        .Byte => n >= -128 && n <= 127
+        .Short => n >= -32768 && n <= 32767
+        .Char => n >= 0 && n <= 65535
+        _ => false
+    }
+}
+
+priv fn reference(ty: Type) -> bool { ty.rank > 0 || ty.base is .Class(_) | .Null }
+
+// Attr.condType (JLS 15.25 and 15.28.1). A standalone conditional
+// and a standalone switch have the same rules, for any number of arms.
+priv fn conditional_type(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, mut log: Diagnostics, arms: [ExprId])
+    -> Type needs { std.sys.Fs } fails { classpath.Error } {
+    if arms.is_empty() { return ERROR }
+    let first = expression(trees, arms[0]).ty
+    if arms.all({ id => expression(trees, id).ty == first }) { return first }
+
+    // A narrow operand can absorb int constants in its range. Only
+    // one narrow type can qualify, so this needs at most two scans.
+    let narrow = ERROR
+    let promoted = ERROR
+    for id in arms {
+        let ty = expression(trees, id).ty
+        if ty == ERROR { return ERROR }
+        let value = unboxed(symbols.names, ty)
+        if !primitive(value) || promoted != ERROR && (value == BOOLEAN) != (promoted == BOOLEAN) {
+            break
+        }
+        if value.base is .Byte | .Short | .Char { narrow = value }
+        promoted = if promoted == ERROR || promoted == value { value }
+            else if promoted.base is .Short | .Byte && value.base is .Short | .Byte { Type { base: .Short } }
+            else { promote(promoted, value) }
+    } else {
+        if narrow != ERROR && arms.all({ id =>
+            let e = expression(trees, id)
+            unboxed(symbols.names, e.ty) == narrow || e.ty == INT && fits(e, narrow)
+        }) { return narrow }
+        return promoted
+    }
+    let values: Vec<Type> = []
+    for id in arms {
+        let expr = expression(trees, id)
+        if expr.ty == ERROR { return ERROR }
+        if expr.ty == VOID {
+            log.error(expr.pos, "void.not.allowed.here", "void is not allowed here")
+            return ERROR
+        }
+        if expr.ty.base == .Null { continue }
+        values.push(if reference(expr.ty) { expr.ty } else { wrapper(mut symbols.names, expr.ty) })
+    }
+    least_upper_bound(mut symbols, mut path, values)?
+}
+
+// JLS 5.1.3 first saturates a floating-point input to int or long, then
+// truncates the int to the requested narrow type.
+priv fn truncate_float(x: f64, wide: bool) -> u64 {
+    if x.is_nan() { return 0 }
+    let low = if wide { std.i64.MIN } else { std.i32.MIN.to_i64() }
+    let high = if wide { std.i64.MAX } else { std.i32.MAX.to_i64() }
+    if x <= low.to_f64() { return low.cast_unsigned() }
+    if x >= high.to_f64() { return high.cast_unsigned() }
+    x.trunc().to_i64().cast_unsigned()
+}
+
+priv fn convert_constant(value: Constant, to: Base) -> Constant {
+    if to == .Float {
+        return match value {
+            .Integer(bits) => .Float(bits.cast_signed().to_f32().to_bits())
+            .Long(bits) => .Float(bits.cast_signed().to_f32().to_bits())
+            .Double(bits) => .Float(std.f64.from_bits(bits).to_f32().to_bits())
+            _ => value
+        }
+    }
+    if to == .Double {
+        return match value {
+            .Integer(bits) => .Double(bits.cast_signed().to_f64().to_bits())
+            .Long(bits) => .Double(bits.cast_signed().to_f64().to_bits())
+            .Float(bits) => .Double(std.f32.from_bits(bits).to_f64().to_bits())
+            _ => value
+        }
+    }
+    let bits = match value {
+        .Integer(n) => n.cast_signed().to_i64().cast_unsigned()
+        .Long(n) => n
+        .Float(n) => truncate_float(std.f32.from_bits(n).to_f64(), to == .Long)
+        .Double(n) => truncate_float(std.f64.from_bits(n), to == .Long)
+        _ => return value
+    }
+    if to == .Long { return .Long(bits) }
+    let n = (bits & 0xffffffff).to_u32()
+    match to {
+        .Byte => .Integer(if n & 128 != 0 { n | 0xffffff00 } else { n & 255 })
+        .Short => .Integer(if n & 32768 != 0 { n | 0xffff0000 } else { n & 65535 })
+        .Char => .Integer(n & 65535)
+        _ => .Integer(n)
+    }
+}
+
+// Each expression has a single use. Preserve its original type on the
+// operand so loads and calls still use their declared widths.
+priv fn convert(mut trees: Trees, id: ExprId, to: Type, target_context: bool = false) {
+    let expr = expression(trees, id)
+    if expr.ty == to || expr.ty == ERROR { return }
+    if reference(to) && expr.kind is .ErasedRead(_) {
+        trees.expressions[id.index.to_u64()].ty = to
+        return
+    }
+    if target_context && expr.kind is .Conditional(_, _, _, false, _) {
+        trees.expressions[id.index.to_u64()].ty = to
+        return
+    }
+    let kind: ExprKind = if expr.kind is .Literal(value) && !reference(to) {
+        .Literal(convert_constant(value, to.base))
+    } else { .Convert(add_expr(mut trees, expr)) }
+    trees.expressions[id.index.to_u64()] = Expr { pos: expr.pos, ty: to, kind }
+}
+
+// The verifier knows only the erasure of the first bound. A use at
+// another bound requires a checkcast.
+priv fn convert_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, id: ExprId, to: Type)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let expr = expression(trees, id)
+    if reference(to) && expr.ty.base != to.base && compound_bounds(symbols.types, expr.ty).is_some() &&
+        !convertible(mut symbols, mut path, Type { base: expr.ty.base, rank: expr.ty.rank }, Type { base: to.base, rank: to.rank })? {
+        let value = expr
+        value.ty = to
+        match expr.kind {
+            // A switch passes the target to its yields. A conditional
+            // translates both arms at its own erasure and casts the join.
+            .Switch(index) => {
+                let i = index.to_u64()
+                for j in 0..trees.switches[i].yields.len() {
+                    let result = trees.switches[i].yields[j]
+                    convert_reference(mut symbols, mut path, mut trees, result, to)?
+                }
+                trees.switches[i].result = to
+            }
+            .ErasedRead(_) => {}
+            .CheckCast(_, _) => {
+                // The use of an intersection can supply the target
+                // after attribution, e.g. a method reference receiver.
+                // Keep explicit nested casts at their own source sites.
+                let base = add_expr(mut trees, expr)
+                let current = base
+                while expression(trees, current).kind is .CheckCast(inner, name) {
+                    let part = expression(trees, inner)
+                    if part.pos != expr.pos { break }
+                    let .CheckCast(next, bound) = part.kind else { break }
+                    if to.base == .Class(bound) {
+                        trees.expressions[current.index.to_u64()].kind = .CheckCast(next, name)
+                        break
+                    }
+                    current = inner
+                }
+                value.kind = .ErasedRead(base)
+            }
+            _ => value.kind = .ErasedRead(add_expr(mut trees, expr))
+        }
+        trees.expressions[id.index.to_u64()] = value
+    } else { convert(mut trees, id, to, true) }
+}
+
+priv fn assign(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols, mut path: classpath.ClassPath, id: ExprId, to: Type)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if assignment(mut trees, mut log, mut symbols, mut path, id, to)? is .Some(problem) {
+        report_conversion(mut log, symbols, problem)
+    }
+}
+
+@derive(Copy)
+priv struct ConversionFailure {
+    priv pos: Position
+    priv source: Type
+    priv target: Type
+}
+
+priv fn conversion_reason(symbols: Symbols, from: Type, to: Type) -> str {
+    let source = type_text(symbols, from)
+    let target = type_text(symbols, to)
+    let key = if numeric(from) && numeric(to) { "possible.loss.of.precision" } else { "inconvertible.types" }
+    "(compiler.misc.$key: $source, $target)"
+}
+
+priv fn report_conversion(mut log: Diagnostics, symbols: Symbols, problem: ConversionFailure, context: ResultContext = .Return) {
+    let source = type_text(symbols, problem.source)
+    let target = type_text(symbols, problem.target)
+    log.error(problem.pos, "prob.found.req", "incompatible types: $source cannot be converted to $target", result_reason(symbols, context, problem))
+}
+
+// Types.isSubtypeUncheckedInternal. A raw projection onto a reifiable
+// target (such as List<?>) is silent. Arrays use their component types.
+priv fn unchecked_conversion(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, target: Type)
+    -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    if source.rank != target.rank || source == target || !(source.base is .Class(_)) ||
+        type_arguments(symbols.types, target).is_none() || reifiable(symbols, target) { return false }
+    let .Class(owner) = target.base else { return false }
+    let site = as_super(mut symbols, mut path, source, owner)?
+    site != ERROR && site.form == 0
+}
+
+// JLS 5.2. Checking a constant case label or a speculative lambda
+// result must not insert conversions into the expression tree.
+@derive(Copy)
+priv enum AssignmentConversion { Direct, BoxOrUnbox, NarrowAndBox(Type), Invalid }
+
+priv fn assignment_conversion(mut symbols: Symbols, mut path: classpath.ClassPath, expr: Expr, to: Type)
+    -> AssignmentConversion needs { std.sys.Fs } fails { classpath.Error } {
+    if convertible(mut symbols, mut path, expr.ty, to)? || fits(expr, to) { return .Direct }
+    if boxing_conversion(mut symbols, mut path, expr.ty, to)? { return .BoxOrUnbox }
+    if reference(to) {
+        let primitive = unboxed(symbols.names, to)
+        if fits(expr, primitive) { return .NarrowAndBox(primitive) }
+    }
+    .Invalid
+}
+
+priv fn assignment(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols, mut path: classpath.ClassPath, id: ExprId, to: Type) -> Option<ConversionFailure>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let expr = expression(trees, id)
+    if expr.ty == ERROR || to == ERROR { return .None }
+    if expr.kind is .Type(_) {
+        log.error(expr.pos, "cant.resolve.location", "expected a value")
+        return .None
+    }
+    match assignment_conversion(mut symbols, mut path, expr, to)? {
+        .Direct => {
+            convert_reference(mut symbols, mut path, mut trees, id, to)?
+            if unchecked_conversion(mut symbols, mut path, expr.ty, to)? {
+                trees.expressions[id.index.to_u64()].unchecked_result = true
+                note_unchecked(mut log, expr.pos)
+            }
+        }
+        .BoxOrUnbox => adapt(mut trees, mut symbols.names, id, to)
+        .NarrowAndBox(primitive) => {
+            convert(mut trees, id, primitive)
+            box_value(mut trees, mut symbols.names, id)
+        }
+        .Invalid => return .Some(ConversionFailure { pos: expr.pos, source: expr.ty, target: to })
+    }
+    .None
+}
+
+// The first component of an intersection may be a type variable.
+// Follow it through captures and declared bounds without equating a
+// variable to its erasure. Only interfaces can follow that component.
+priv fn variable_subtype(types: Types, source: Type, target: Type) -> bool {
+    if source.rank != target.rank { return false }
+    let current = source
+    for _ in 0..types.forms.len() {
+        if current.form == target.form { return true }
+        if current.form == 0 { return false }
+        match generic(types, current) {
+            .Variable(index) => {
+                let bounds = types.variables[index.to_u64()].bounds
+                if bounds.is_empty() { return false }
+                current = bounds[0]
+            }
+            .Capture(id, _) => current = types.capture_bounds[id.to_u64()]
+            .Intersection(parts) => current = parts[0]
+            _ => return false
+        }
+    }
+    false
+}
+
+// JLS 4.10 and 5.1.5. Array covariance applies only to reference
+// components. A primitive array itself still implements both marker interfaces.
+priv fn convertible(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, target: Type, unchecked: bool = true) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let pending: Vec<ConversionStep> = []
+    if !conversion_step(mut symbols, mut path, source, target, mut pending, unchecked)? { return false }
+    if pending.is_empty() { return true }
+    // A wildcard bound can refer back to its own type variable. A cycle
+    // alone is no proof of subtyping. Reuse completed sibling proofs.
+    let proven: Map<(Type, Type), bool> = Map.new()
+    while (try pending.pop()).ok() is .Some(step) {
+        let key = (step.source, step.target)
+        if step.finish { proven.insert(key, true); continue }
+        if proven.lookup(key) is .Some(done) {
+            if !done { return false }
+            continue
+        }
+        proven.insert(key, false)
+        pending.push(ConversionStep { source: step.source, target: step.target, finish: true })
+        if !conversion_step(mut symbols, mut path, step.source, step.target, mut pending)? { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct ConversionStep {
+    priv source: Type
+    priv target: Type
+    priv finish: bool = false
+}
+
+priv fn conversion_step(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, target: Type, mut pending: Vec<ConversionStep>, unchecked: bool = false) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if widens(source, target) { return true }
+    if target.form != 0 && generic(symbols.types, target) is .Intersection(bounds) {
+        for bound in bounds {
+            let part = bound
+            part.rank = target.rank
+            pending.push(ConversionStep { source, target: part })
+        }
+        return true
+    }
+    // Substituting a dependent bound can put a wildcard on the
+    // right of a subtype test. Only its lower bound admits a value.
+    if target.form != 0 && generic(symbols.types, target) is .Wildcard(kind, lower) {
+        if kind != .Super { return false }
+        pending.push(ConversionStep { source, target: lower })
+        return true
+    }
+    if target.form != 0 && generic(symbols.types, target) is .Capture(_, _) {
+        if variable_subtype(symbols.types, source, target) { return true }
+        // Types.isSubtype keeps the capture itself for an intersection.
+        // A component must establish the subtype relation directly.
+        if source.form != 0 && generic(symbols.types, source) is .Intersection(_) { return false }
+        let .Some(lower) = capture_lower_bound(symbols.types, target) else { return false }
+        pending.push(ConversionStep { source, target: lower })
+        return true
+    }
+    if type_variable(symbols.types, target).is_some() {
+        return variable_subtype(symbols.types, source, target)
+    }
+    if source.rank < target.rank { return false }
+    let .Class(to) = target.base else { return false }
+    if source.rank > target.rank {
+        return symbols.names.text(to) is "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable"
+    }
+    let .Class(start) = source.base else { return false }
+    if symbols.names.text(to) == "java/lang/Object" { return true }
+    if source.form != 0 && generic(symbols.types, source) is .Variable(_) | .Intersection(_) | .Capture(_, _) ||
+        target.form != 0 && generic(symbols.types, target) is .Applied(_, _) {
+        let site = as_super(mut symbols, mut path, source, to)?
+        // Unchecked conversion applies to the outer assignment or
+        // invocation. Wildcard containment uses strict subtyping.
+        if site == ERROR { return false }
+        if site.form == 0 && parameterized(symbols.types, target) { return unchecked }
+        return compatible_arguments(mut symbols, site, target, mut pending)
+    }
+    let seen: Set<Name> = Set.new()
+    let bases: Vec<Name> = [start]
+    while (try bases.pop()).ok() is .Some(current) {
+        if current == to { return true }
+        if !seen.insert(current) || !complete(mut symbols, mut path, current)? { continue }
+        let .Some(class) = symbols.classes.get_view(current) else { continue }
+        if class.parent is .Some(parent) { bases.push(parent) }
+        for item in class.interfaces { bases.push(item) }
+    }
+    false
+}
+
+// A widening reference conversion does not emit an instruction. The
+// verifier joins the operand types actually on the two stacks.
+priv fn operand_type(trees: Trees, id: ExprId) -> Type {
+    let expr = expression(trees, id)
+    while expr.kind is .Convert(inner) && reference(expression(trees, inner).ty) {
+        expr = expression(trees, inner)
+    }
+    if expr.kind is .Conditional(_, _, _, _, join) && join != ERROR { return join }
+    Type { base: expr.ty.base, rank: expr.ty.rank }
+}
+
+// Types.rank is the longest path to Object. TypeSymbol.precedes
+// breaks ties by qualified name when ordering a supertype closure.
+// The hierarchy is complete. A provisional zero also bounds cycles in
+// malformed declarations.
+priv fn class_rank(symbols: Symbols, mut ranks: Map<Name, u32>, root: Name) -> u32 {
+    if ranks.lookup(root) is .Some(rank) { return rank }
+    let pending: Vec<(Name, bool)> = [(root, false)]
+    while (try pending.pop()).ok() is .Some((name, visited)) {
+        let .Some(class) = symbols.classes.get_view(name) else { continue }
+        if !visited {
+            if ranks.lookup(name).is_some() { continue }
+            ranks.insert(name, 0)
+            if symbols.names.text(name) == "java/lang/Object" { continue }
+            pending.push((name, true))
+            if class.parent is .Some(parent) { pending.push((parent, false)) }
+            for base in class.interfaces { pending.push((base, false)) }
+        } else {
+            let depth: u32 = 1
+            if class.parent is .Some(parent) { depth += ranks.lookup(parent) ?? 0 }
+            for base in class.interfaces {
+                if ranks.lookup(base) is .Some(rank) { depth = std.num.max(depth, rank + 1) }
+            }
+            ranks.insert(name, depth)
+        }
+    }
+    if ranks.lookup(root) is .Some(rank) { rank } else { 0 }
+}
+
+priv fn closure_order(symbols: Symbols, ranks: Map<Name, u32>, a: Name, b: Name) -> Ordering {
+    let left = ranks.lookup(a) ?? 0
+    let right = ranks.lookup(b) ?? 0
+    if left != right { return right.cmp(left) }
+    std.text.cmp(symbols.names.text(a), symbols.names.text(b))
+}
+
+// Code.State.commonSuperClass merges the erased types on the JVM
+// stack. The source type can retain additional intersection bounds.
+priv fn reference_join(mut symbols: Symbols, mut path: classpath.ClassPath, a: Type, b: Type) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if a == b || b.base == .Null { return a }
+    if a.base == .Null { return b }
+    if convertible(mut symbols, mut path, a, b)? { return b }
+    if convertible(mut symbols, mut path, b, a)? { return a }
+    let join = least_upper_bound(mut symbols, mut path, [a, b])?
+    Type { base: join.base, rank: join.rank }
+}

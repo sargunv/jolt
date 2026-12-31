@@ -1,0 +1,114 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Attr.java, comp/Lower.java, jvm/Gen.java, code/Symbol.java
+
+namespace jolt_compiler
+
+// Lower.addPrunedInfo retains class references in folded conditions
+// and inlined constants for the enclosing class's constant pool.
+priv fn record_pruned(mut symbols: Symbols, env: Env, refs: Option<Reference>) {
+    let .Some(root) = refs else { return }
+    if env.discarded { return }
+    if symbols.classes.index_of_opt(env.owner) is .Some(index) {
+        let classes = symbols.classes.values_view_mut()
+        classes[index].pruned.push(root)
+    }
+}
+
+priv fn constant_condition(trees: Trees, id: ExprId) -> Option<bool> {
+    if expression(trees, id).kind is .Literal(.Integer(n)) { .Some(n != 0) } else { .None }
+}
+
+// A constant can refer to another class declared later in the same batch.
+// As in VarSymbol.getConstValue, clear the pending initializer before
+// attribution. A cyclic reference then reads a nonconstant field.
+priv fn field_constant(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    field: FieldSymbol) -> Option<Constant> needs { std.sys.Fs } fails { classpath.Error } {
+    if field.value is .Constant(value) { return .Some(value) }
+    let .Pending(init) = field.value else { return .None }
+    let .Some(index) = symbols.classes.index_of_opt(field.owner) else { return .None }
+    let classes = symbols.classes.values_view_mut()
+    classes[index].fields[init.index].value = .NonConstant
+    let env = Env {
+        owner: field.owner
+        package: init.package
+        initializing: .Some(field.offset)
+        result: field.ty
+        is_static: field.flags & STATIC != 0
+    }
+    attr_init(mut symbols, mut path, mut trees, mut log, mut env, init.expr, field.ty)?
+    let .Literal(value) = expression(trees, init.expr).kind else { return .None }
+    let completed = symbols.classes.values_view_mut()
+    completed[index].fields[init.index].value = .Constant(value)
+    .Some(value)
+}
+
+priv fn field_access(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    env: Env, id: ExprId, owner: Name, field: FieldSymbol, target: Option<ExprId>, write: bool) -> ExprKind needs { std.sys.Fs } fails { classpath.Error } {
+    if !write && field.flags & FINAL != 0 && field_constant(mut symbols, mut path, mut trees, mut log, field)? is .Some(value) {
+        if target is .Some(receiver) {
+            let kind = expression(trees, receiver).kind
+            if !(kind is .Type(_) | .Super(_)) {
+                return .QualifiedConstant(receiver, field.flags & STATIC != 0, value)
+            }
+            trees.constant_refs.insert(id, .Owner(owner))
+        } else if owner != env.owner {
+            // Lower.access replaces an unqualified constant from an
+            // enclosing class or static import before code generation.
+            record_pruned(mut symbols, env, .Some(.Owner(field.owner)))
+        } else { trees.constant_refs.insert(id, .Owner(field.owner)) }
+        return .Literal(value)
+    }
+    .Field(target, Member { owner, name: field.name, descriptor: field.descriptor, flags: field.flags })
+}
+
+// Folding discards the operator but its operands may still name classes
+// that javac enters in the pool. Keep the reference tree sparse and share
+// its branches, so a chain of constant expressions takes linear space.
+priv fn folded_references(mut trees: Trees, id: ExprId) {
+    match expression(trees, id).kind {
+        .Cast(_, operand, _) | .Unary(_, operand) => {
+            if trees.constant_refs.lookup(operand) is .Some(refs) { trees.constant_refs.insert(id, refs) }
+        }
+        .Binary(_, a, b) => merge_refs(mut trees, id, a, b)
+        .Conditional(cond, a, b, _, _) => {
+            // Lower.visitConditional records the condition separately
+            // and translates only the selected arm.
+            if constant_condition(trees, cond) is .Some(truth) &&
+                trees.constant_refs.lookup(if truth { a } else { b }) is .Some(refs) {
+                trees.constant_refs.insert(id, refs)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn merge_refs(mut trees: Trees, id: ExprId, a: ExprId, b: ExprId) {
+    match (trees.constant_refs.lookup(a), trees.constant_refs.lookup(b)) {
+        (.Some(_), .Some(_)) => trees.constant_refs.insert(id, .Operands(a, b))
+        (.Some(refs), .None) | (.None, .Some(refs)) => trees.constant_refs.insert(id, refs)
+        _ => {}
+    }
+}

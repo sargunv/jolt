@@ -1,0 +1,778 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2003, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Enter.java, comp/MemberEnter.java, comp/TypeEnter.java, comp/Check.java, comp/Attr.java
+
+namespace jolt_compiler
+
+priv fn field_descriptor(mut names: Names, ty: Type) -> Name {
+    let text = ""
+    descriptor(mut text, names, ty)
+    names.intern(text)
+}
+
+priv fn method_descriptor(mut names: Names, params: [Type], result: Type) -> Name {
+    let text = "("
+    for param in params { descriptor(mut text, names, param) }
+    text.push(")")
+    descriptor(mut text, names, result)
+    names.intern(text)
+}
+
+priv fn resolve_parameters(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    decl: ClassDecl, method: Option<Parameters> = .None) needs { std.sys.Fs } fails { classpath.Error } {
+    let params = method ?? decl.type_params
+    if params.start == params.end { return }
+    let .Some(class) = symbols.classes.index_of_opt(decl.binary) else { return }
+    let owner = if method.is_none() { header_scope(symbols.nests, decl) } else { decl.binary }
+    for i in params.start.to_u64()..params.end.to_u64() {
+        let pos = symbols.types.variables[i].pos
+        for j in 0..symbols.types.variables[i].bounds.len() {
+            let bound = symbols.types.variables[i].bounds[j]
+            let offset = symbols.types.variables[i].bound_sites[j].name
+            let ty = resolve_type(mut symbols, mut path, mut log, owner, decl.package, bound, Position { file: pos.file, offset }, .Some(decl.binary))?
+            symbols.types.variables[i].bounds[j] = ty
+            if j == 0 && type_variable(symbols.types, ty).is_none() && ty.base is .Class(name) &&
+                symbols.classes.get_view(name) is .Some(class) && class.flags & INTERFACE != 0 {
+                symbols.types.variables[i].interface_bound = true
+            }
+        }
+    }
+    let cycles: Vec<(Position, Name)> = []
+    let bindings = parameter_erasures(mut symbols.types, params, mut cycles)
+    for (pos, key) in cycles {
+        let name = symbols.names.text(key)
+        log.error(pos, "cyclic.inheritance", "cyclic inheritance involving $name", name.to_owned())
+    }
+    if bindings.values.is_empty() { return }
+    for i in params.start.to_u64()..params.end.to_u64() {
+        for j in 0..symbols.types.variables[i].bounds.len() {
+            let variable = symbols.types.variables[i]
+            let at = Position { file: variable.pos.file, offset: variable.bound_sites[j].name }
+            substitute_checks(mut symbols, bindings, at)
+        }
+    }
+    if method.is_none() {
+        for base in decl.bases { substitute_checks(mut symbols, bindings, base.pos) }
+        let classes = symbols.classes.values_view_mut()
+        for i in 0..classes[class].bases.len() {
+            let ty = classes[class].bases[i]
+            classes[class].bases[i] = substitute(mut symbols.types, bindings, ty)
+        }
+    }
+}
+
+priv fn substitute_checks(mut symbols: Symbols, bindings: Bindings, at: Position) {
+    let .Some(index) = symbols.bound_checks.index_of_opt(at) else { return }
+    let entries = symbols.bound_checks.values_view_mut()
+    for entry in mut entries[index] { entry.ty = substitute(mut symbols.types, bindings, entry.ty) }
+}
+
+// Check.checkNonCyclic1 visits every direct variable bound, but does
+// not descend into the arguments of Comparable<T>. Finish each variable
+// after its dependencies so the first bound supplies its final erasure.
+priv fn parameter_erasures(mut types: Types, params: Parameters, mut cycles: Vec<(Position, Name)>) -> Bindings {
+    let start = params.start.to_u64()
+    let end = params.end.to_u64()
+    let state = Vec.filled<HeaderState>(end - start, .Unseen)
+    let pending: Vec<(u64, bool)> = []
+    let bindings = Bindings {}
+    for root in start..end {
+        pending.push((root, false))
+        while (try pending.pop()).ok() is .Some((i, leave)) {
+            let variable = types.variables[i]
+            if leave {
+                state[i - start] = .Done
+                let .Some(bound) = variable.bounds.get_view(0) else { continue }
+                let .Class(name) = bound.base else { continue }
+                let erasure = if type_variable(types, bound) is .Some(index) {
+                    types.variables[index.to_u64()].erasure
+                } else { name }
+                if variable.erasure != erasure {
+                    types.variables[i].erasure = erasure
+                    bindings.values.insert(i.to_u32(), variable_type(mut types, i.to_u32()))
+                }
+                continue
+            }
+            if state[i - start] is .Active {
+                cycles.push((types.variables[root].pos, variable.name))
+                types.variables[i].bounds = [ERROR]
+                state[i - start] = .Cycle
+                continue
+            }
+            if !(state[i - start] is .Unseen) { continue }
+            state[i - start] = .Active
+            pending.push((i, true))
+            for j in 0..variable.bounds.len() {
+                let bound = variable.bounds[variable.bounds.len() - 1 - j]
+                if bound.rank == 0 && type_variable(types, bound) is .Some(index) &&
+                    index >= params.start && index < params.end { pending.push((index.to_u64(), false)) }
+            }
+        }
+    }
+    // Type occurrences store their erasure, including forward
+    // references nested in type arguments of earlier bounds.
+    if !bindings.values.is_empty() {
+        for i in start..end {
+            for j in 0..types.variables[i].bounds.len() {
+                let bound = types.variables[i].bounds[j]
+                types.variables[i].bounds[j] = substitute(mut types, bindings, bound)
+            }
+        }
+    }
+    move bindings
+}
+
+priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, package: Name, ty: Type, pos: Position, defer_to: Option<Name> = .None, type_offset: Option<u32> = .None, receiver: Option<Type> = .None) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let checks: Vec<TypeCheck> = []
+    let result = resolve_type_tree(mut symbols, mut path, mut log, mut checks, owner, package, ty, pos, defer_to, type_offset, receiver)?
+    if !checks.is_empty() {
+        if defer_to.is_some() { symbols.bound_checks.insert(pos, move checks) }
+        else { validate_applications(mut symbols, mut path, mut log, checks, 0, checks.len())? }
+    }
+    result
+}
+
+// JavacParser.variableDeclaratorsRest shares the base type. Resolve
+// its names and arguments once, retaining each declarator's own rank.
+priv fn resolve_variable_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    owner: Name, package: Name, variable: Parameter, defer_to: Option<Name> = .None) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let pos = Position { file: variable.pos.file, offset: variable.type_offset }
+    let shared = symbols.types.shared_declarations.lookup(pos)
+    if shared is .Some(entry) && entry is .Some(ty) {
+        if ty == ERROR { return ERROR }
+        return Type { base: ty.base, form: ty.form, rank: variable.ty.rank }
+    }
+    let ty = resolve_type(mut symbols, mut path, mut log, owner, package, variable.ty, pos, defer_to)?
+    if shared.is_some() { symbols.types.shared_declarations.insert(pos, .Some(ty)) }
+    ty
+}
+
+// Attr.checkIdInternal and visitTypeApply. The enclosing type of
+// Derived.Inner is the declaring base as inherited by Derived. Each
+// segment of a longer name becomes the site for the next selection.
+priv fn project_member_type(mut symbols: Symbols, mut path: classpath.ClassPath,
+    owner: Name, ty: Type, qualifier: Option<Type>) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if type_variable(symbols.types, ty).is_some() { return ty }
+    let .Class(binary) = ty.base else { return ty }
+    let .Some(inner) = symbols.nests.inner.lookup(binary) else { return ty }
+    if inner.flags & STATIC != 0 { return with_enclosing(mut symbols.types, ty, ERROR) }
+    let params = applied_parameters(symbols, binary)
+    if ty.form == 0 && params.start != params.end { return ty }
+    if inner.local {
+        let .Some(parent) = enclosing_type(symbols.nests, binary) else { return ty }
+        let enclosing = self_type(mut symbols, parent)
+        return with_enclosing(mut symbols.types, ty, enclosing)
+    }
+    let parent = inner.owner
+    let scope = owner
+    loop {
+        let declared = if qualifier is .Some(site) { site } else { self_type(mut symbols, scope) }
+        // A variable stays the enclosing type. Its bound's arguments
+        // do not become arguments of the member type.
+        let enclosing = if type_variable(symbols.types, declared).is_some() { declared }
+            else { as_super(mut symbols, mut path, declared, parent)? }
+        if enclosing != ERROR { return with_enclosing(mut symbols.types, ty, enclosing) }
+        if qualifier.is_some() { return ty }
+        let .Some(next) = enclosing_type(symbols.nests, scope) else { return ty }
+        scope = next
+    }
+}
+
+// Check.Validator visits a type application before its arguments.
+// Reserve its place before resolving the nested types.
+priv fn resolve_type_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    mut checks: Vec<TypeCheck>, owner: Name, package: Name, ty: Type, pos: Position,
+    defer_to: Option<Name>, type_offset: Option<u32> = .None, receiver: Option<Type> = .None) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let slot = checks.len()
+    let name = match ty.base { .Class(n) | .BoundClass(n) => n, _ => return ty }
+    let form = ty.form
+    let site: Option<ArgumentSite> = if form != 0 { symbols.types.sites.remove((pos, form)) } else { .None }
+    let written = site.is_some()
+    if form != 0 {
+        match generic(symbols.types, ty) {
+            .Capture(_, _) => return ty
+            .Intersection(_) => {
+                let .Some(loc) = site else { return ty }
+                let bounds: Vec<Type> = []
+                for i in 0..loc.positions.len() {
+                    let at = Position { file: pos.file, offset: loc.positions[i].name }
+                    let .Intersection(parts) = generic(symbols.types, ty) else { return ERROR }
+                    let part = parts[i]
+                    let bound = resolve_type(mut symbols, mut path, mut log, owner, package, part, at)?
+                    bounds.push(bound)
+                }
+                if !check_intersection(symbols, mut log, pos, bounds, loc.positions) { return ERROR }
+                let base = bounds[0].base
+                let intersection = Type { base, form: intern_form(mut symbols.types, .Intersection(move bounds)) }
+                check_intersection_members(mut symbols, mut path, mut log, pos, intersection)?
+                return intersection
+            }
+            .Variable(index) => {
+                let simple = symbols.types.variables[index.to_u64()].name
+                if !variable_visible(symbols, owner, index) {
+                    let member = Type { base: .Class(simple), rank: ty.rank }
+                    return resolve_type(mut symbols, mut path, mut log, owner, package, member, pos, defer_to, type_offset)?
+                }
+                check_variable_access(mut log, symbols, pos, index)
+                let erasure = symbols.types.variables[index.to_u64()].erasure
+                return Type { base: .Class(erasure), rank: ty.rank, form }
+            }
+            .Wildcard(variance, bound) => {
+                let resolved = resolve_type_tree(mut symbols, mut path, mut log, mut checks, owner, package, bound, pos, defer_to)?
+                return Type { base: ty.base, form: intern_form(mut symbols.types, .Wildcard(variance, resolved)) }
+            }
+            .Applied(outer, args) => {
+                let resolved: Vec<Type> = []
+                let count = args.len()
+                if move site is .Some(loc) { checks.push(TypeCheck { site: move loc }) }
+                let parent = resolve_type_tree(mut symbols, mut path, mut log, mut checks, owner, package, outer, pos, defer_to)?
+                if written { checks[slot].arguments = checks.len() }
+                for i in 0..count {
+                    let .Applied(_, items) = generic(symbols.types, ty) else { return ERROR }
+                    let arg = items[i]
+                    let at = if written && i < checks[slot].site.positions.len() {
+                        Position { file: pos.file, offset: checks[slot].site.positions[i].name }
+                    } else { pos }
+                    resolved.push(resolve_type_tree(mut symbols, mut path, mut log, mut checks, owner, package, arg, at, defer_to)?)
+                }
+                if written { checks[slot].end = checks.len() }
+                form = intern_form(mut symbols.types, .Applied(parent, move resolved))
+            }
+        }
+    }
+    // Attr.visitAnnotatedType attributes its operand as a type even
+    // when it qualifies another name. A package cannot fill that role.
+    if ty.base is .Class(_) && symbols.types.uses.lookup(pos) is .Some(use_site) &&
+        use_site.annotated_owner is .Some((prefix, at)) && prefix != name &&
+        find_class(mut symbols, mut path, mut log, owner, package, prefix, at)?.is_none() {
+        return missing_class(mut symbols, mut path, mut log, owner, prefix, at)?
+    }
+    let before = log.errors
+    // A qualified constructor carries the receiver that selected its
+    // member type. Its arguments still use the lexical scope.
+    let resolved: Option<(Name, Option<Type>)> = if ty.base is .BoundClass(_) && symbols.nests.inner.lookup(name) is .Some(inner) && inner.local {
+        find_class(mut symbols, mut path, mut log, owner, package, inner.simple, pos, .Some(name))?
+    } else if ty.base is .BoundClass(_) {
+        if complete(mut symbols, mut path, name)? { .Some((name, receiver)) } else { .None }
+    } else if written && checks[slot].site.member is .Some(simple) {
+        let selected = enclosing_argument(symbols.types, Type { base: ty.base, form })
+        let .Some(binary) = select_type(mut symbols, mut path, mut log, selected, simple, pos)? else { return ERROR }
+        .Some((binary, .Some(selected)))
+    } else { find_class(mut symbols, mut path, mut log, owner, package, name, pos)? }
+    if resolved is .Some((binary, qualifier)) {
+        let result = Type { base: .Class(binary), rank: ty.rank, form }
+        if log.errors != before { return result }
+        let at = Position { file: pos.file, offset: type_offset ?? pos.offset }
+        if !check_class_access(mut symbols, mut path, mut log, owner, binary, at)? { return ERROR }
+        result = project_member_type(mut symbols, mut path, owner, result, qualifier)?
+        if defer_to is .Some(declaration) && binary != declaration &&
+            symbols.classes.get_view(binary) is .Some(class) && class.source_decl.is_some() {
+            if !symbols.references.contains(declaration) { symbols.references.insert(declaration, Set.new()) }
+            if symbols.references.index_of_opt(declaration) is .Some(i) {
+                let refs = symbols.references.values_view_mut()
+                let _ = refs[i].insert(nest_host(symbols.nests, binary))
+            }
+        }
+        if defer_to.is_none() {
+            let at = Position { file: pos.file, offset: type_offset ?? pos.offset }
+            check_type_use(mut log, symbols, at, owner, result)
+        }
+        if written {
+            let loc = checks[slot].site
+            let params = applied_parameters(symbols, binary)
+            let count = params.end - params.start
+            if !loc.positions.is_empty() && count == 0 {
+                let text = class_text(symbols, binary)
+                log.error(loc.open, "type.doesnt.take.params", "type $text does not take parameters", text)
+            } else if !loc.positions.is_empty() && count.to_u64() != loc.positions.len() {
+                log.error(loc.open, "wrong.number.type.args", "wrong number of type arguments, required $count", "$count")
+            } else { checks[slot].ty = result }
+        }
+        return result
+    }
+    if log.errors != before { return ERROR }
+    missing_class(mut symbols, mut path, mut log, owner, name, pos)?
+}
+
+priv fn missing_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, name: Name, pos: Position) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let full = symbols.names.text(name).to_owned()
+    if (try full.rfind("/")).ok() is .Some(end) {
+        let prefix: view str = full[0..end]
+        let package = symbols.names.intern(prefix)
+        let exists = symbols.packages.contains(package) || path.is_package(prefix)? ||
+            symbols.packages.contains(name) || path.is_package(full)?
+        if !exists {
+            missing_package(mut log, symbols.names, pos, package)
+            return ERROR
+        }
+        let simple = full[end + 1..full.len()]
+        let container = prefix.to_owned().replace("/", ".")
+        let at = if symbols.types.uses.lookup(pos) is .Some(site) && site.end != site.first {
+            Position { file: pos.file, offset: symbols.types.selections[site.end.to_u64() - 1] }
+        } else { pos }
+        log.error(at, "cant.resolve.location", "cannot find class $simple in $container",
+            "kindname.class, $simple, , , (compiler.misc.location: kindname.package, $container, null)")
+        return ERROR
+    }
+    if symbols.classes.contains(owner) {
+        let site = self_type(mut symbols, owner)
+        let text = type_text(symbols, site)
+        let simple = symbols.names.text(name)
+        log.error(pos, "cant.resolve.location", "cannot find class $simple", "kindname.class, $simple, , , (compiler.misc.location: kindname.class, $text, null)")
+    } else {
+        let simple = symbols.names.text(name)
+        log.error(pos, "cant.resolve", "cannot find class $simple", "kindname.class, $simple, , ")
+    }
+    ERROR
+}
+
+// MemberEnter.checkReceiver. An inner constructor names its enclosing
+// instance. A method names the instance of the declaring class.
+priv fn check_receiver(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, decl: ClassDecl,
+    method: MethodDecl, receiver: Receiver) needs { std.sys.Fs } fails { classpath.Error } {
+    defer check_flags(mut log, receiver.pos, receiver.flags, 0)
+    let pos = receiver.type_pos
+    let at = if symbols.types.sites.get_view((pos, receiver.ty.form)) is .Some(site) { site.open } else { pos }
+    let actual = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, receiver.ty, pos, .Some(decl.binary))?
+    let target: Option<Name> = if receiver.qualifier is .Some((name, where)) {
+        let found = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, Type { base: .Class(name) }, where)?
+        if found.base is .Class(owner) { .Some(owner) } else { .None }
+    } else { .Some(decl.binary) }
+    if target is .Some(name) && !resolve_self(mut log, symbols, receiver.pos, decl.binary, name, method.flags & STATIC != 0, "this") {
+        target = .None
+    }
+    let ctor = symbols.names.text(method.name) == "<init>"
+    let owner = decl.binary
+    if ctor {
+        let .Some(inner) = symbols.nests.inner.lookup(owner) else {
+            log.error(receiver.pos, "receiver.parameter.not.applicable.constructor.toplevel.class", "a top-level constructor cannot have a receiver parameter")
+            return
+        }
+        owner = inner.owner
+    }
+    let expected = self_type(mut symbols, owner)
+    if actual != ERROR && actual != expected {
+        let key = if ctor { "incorrect.constructor.receiver.type" } else { "incorrect.receiver.type" }
+        log.error(at, key, "incorrect receiver type", "${type_text(symbols, expected)}, ${type_text(symbols, actual)}")
+    }
+    if target is .Some(name) && name != owner {
+        let key = if ctor { "incorrect.constructor.receiver.name" } else { "incorrect.receiver.name" }
+        let named = self_type(mut symbols, name)
+        log.error(receiver.pos, key, "incorrect receiver name", "${type_text(symbols, expected)}, ${type_text(symbols, named)}")
+    }
+}
+
+// MemberEnter.InitTreeVisitor. Only potential constant expressions can
+// be evaluated before their declaring class is attributed. Walk binary
+// and selection chains iteratively, just as the shared parser does.
+priv fn needs_lazy_constant(trees: Trees, root: ExprId) -> bool {
+    let pending: Vec<ExprId> = []
+    let id = root
+    loop {
+        id = match expression(trees, id).kind {
+            .Literal(_) | .Null | .Ident(_) | .This | .Super(_) => {
+                let .Some(next) = (try pending.pop()).ok() else { return true }
+                next
+            }
+            .Select(value, _) | .Cast(_, value, _) | .Unary(_, value) => value
+            .Binary(_, left, right) => { pending.push(left); right }
+            .Conditional(cond, yes, no, _, _) => { pending.push(cond); pending.push(yes); no }
+            _ => return false
+        }
+    }
+}
+
+priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut decl: ClassDecl)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if decl.target & ON_TYPE == 0 { return }
+    let fields: Vec<FieldSymbol> = []
+    let methods: Vec<MethodSymbol> = []
+    let interface = decl.flags & INTERFACE != 0
+    let field_mask = if interface { PUBLIC | STATIC | FINAL } else { ACCESS | STATIC | FINAL | TRANSIENT | VOLATILE | ENUM }
+    let variables: Map<Name, Position> = Map.new()
+    let signatures: Map<(Name, Name), u64> = Map.new()
+    let generic_methods: Map<Name, Vec<u64>> = Map.new()
+    for def in decl.definitions {
+        match def {
+            .Field(i) => {
+                let var = decl.fields[i].variable
+                let ty = resolve_variable_type(mut symbols, mut path, mut log, decl.binary, decl.package, var, .Some(decl.binary))?
+                check_flags(mut log, var.pos, var.flags, field_mask)
+                let flags = if interface { field_mask } else { var.flags & field_mask }
+                if variables.lookup(var.name) is .Some(first) {
+                    let name = symbols.names.text(var.name).to_owned()
+                    if i < (decl.components ?? 0) {
+                        duplicate_member(mut log, symbols, decl, var.pos, "record.component", name)
+                        duplicate_member(mut log, symbols, decl, first, "method", "$name()")
+                    } else { duplicate_member(mut log, symbols, decl, var.pos, "variable", name) }
+                } else { variables.insert(var.name, decl.fields[i].start) }
+                let value: FieldValue = if flags & FINAL != 0 && constant_type(symbols.names, ty) &&
+                    decl.fields[i].init is .Some(expr) && needs_lazy_constant(trees, expr) {
+                    .Pending(Initializer { package: decl.package, index: i, expr })
+                } else { .Ordinary }
+                fields.push(FieldSymbol {
+                    value
+                    owner: decl.binary
+                    name: var.name
+                    flags
+                    ty
+                    descriptor: field_descriptor(mut symbols.names, ty)
+                    offset: var.pos.offset
+                    initialized: decl.fields[i].init.is_some()
+                })
+            }
+            .Method(i) => {
+                let method = decl.methods[i]
+                let flags = method_flags(mut log, symbols.names, method, decl)
+                check_parameter_names(mut log, symbols, decl, method.type_params, .Some(method.name))
+                resolve_parameters(mut symbols, mut path, mut log, decl, .Some(method.type_params))?
+                let params: Vec<Type> = []
+                let names: Set<Name> = Set.new()
+                for param in method.params {
+                    let ty = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, param.ty, Position { file: decl.pos.file, offset: param.type_offset }, .Some(decl.binary))?
+                    if ty != ERROR && !names.insert(param.name) {
+                        duplicate_parameter(mut log, symbols, decl, method.name, param.pos, param.name, "variable")
+                    }
+                    params.push(ty)
+                }
+                let result = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, method.result, Position { file: decl.pos.file, offset: method.result_offset }, .Some(decl.binary))?
+                if method.receiver is .Some(receiver) && !(symbols.nests.inner.lookup(decl.binary) is .Some(inner) && inner.local) {
+                    check_receiver(mut symbols, mut path, mut log, decl, method, receiver)?
+                }
+                let signature = method_descriptor(mut symbols.names, params, result)
+                let key = method_descriptor(mut symbols.names, params, VOID)
+                let symbol = MethodSymbol { has_default: method.default_value.is_some(), type_params: method.type_params, parameter_key: key, name: method.name, flags, descriptor: signature, params: move params, result }
+                let thrown: Vec<Type> = []
+                for j in 0..method.exceptions.len() {
+                    let exception = decl.methods[i].exceptions[j]
+                    let ty = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, exception.ty, exception.pos, .Some(decl.binary))?
+                    decl.methods[i].exceptions[j].ty = ty
+                    if ty.base is .Class(name) {
+                        if type_variable(symbols.types, ty) is .Some(index) && index >= symbol.type_params.start && index < symbol.type_params.end {
+                            symbols.types.variables[index.to_u64()].throws = true
+                        }
+                        symbol.exceptions.push(name)
+                        thrown.push(ty)
+                    }
+                }
+                let method = decl.methods[i]
+                let prior = signatures.lookup((method.name, key))
+                if method.type_params.start != method.type_params.end {
+                    if generic_methods.get_view(method.name) is .Some(indices) {
+                        for index in indices {
+                            if same_signature(symbols.types, methods[index], symbol) { prior = .Some(index); break }
+                        }
+                    }
+                    if generic_methods.index_of_opt(method.name) is .Some(index) {
+                        let lists = generic_methods.values_view_mut()
+                        lists[index].push(methods.len())
+                    } else { generic_methods.insert(method.name, [methods.len()]) }
+                }
+                if prior is .Some(index) {
+                    method_clash(mut log, symbols, decl, method.pos, methods[index], symbol)
+                } else { signatures.insert((method.name, key), methods.len()) }
+                let sig = method_signature(symbols, symbol, thrown)
+                if thrown.any({ ty => ty.form != 0 }) { symbol.thrown = move thrown }
+                if !sig.is_empty() { symbol.signature = .Some(symbols.names.intern(sig)) }
+                methods.push(move symbol)
+            }
+            .Member(_) | .Initializer(_, _) => {}
+        }
+    }
+    if decl.components is .Some(n) {
+        enter_record(mut symbols, mut trees, mut log, mut decl, fields[0..n], mut methods, signatures)
+    }
+    let index = symbols.classes.index_of(decl.binary) catch {
+        NotFound {} => fail classpath.Error { message: "missing source class at member entry" }
+    }
+    let entries = symbols.classes.values_view_mut()
+    entries[index].fields = move fields
+    entries[index].methods = move methods
+    index_members(mut entries[index])
+}
+
+priv fn duplicate_member(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl, pos: Position, kind: str, name: str) {
+    let owner = class_text(symbols, decl.binary)
+    let tag = if decl.flags & ENUM != 0 { "enum" } else if decl.components.is_some() { "record" } else if decl.flags & INTERFACE == 0 { "class" } else { "interface" }
+    log.error(pos, "already.defined", "$kind $name is already defined in $tag $owner", "kindname.$kind, $name, kindname.$tag, $owner")
+}
+
+// A class's members are in scope in its body and record components,
+// but not in its annotations, bounds or supertype clauses (JLS 6.3).
+priv fn header_scope(nests: Nests, decl: ClassDecl) -> Name {
+    if nests.inner.lookup(decl.binary) is .Some(inner) { inner.owner } else { decl.package }
+}
+
+@derive(Copy)
+priv enum Completion { Imports(u64), Hierarchy(u64, u64) }
+
+// TypeEnter.HierarchyPhase strips type arguments. Check.CycleChecker
+// visits every qualifier of a selected type, including inherited types.
+priv fn hierarchy_target(mut symbols: Symbols, mut path: classpath.ClassPath, mut pending: Diagnostics, decl: ClassDecl, base: Supertype, mut qualifiers: Vec<u64>)
+    -> Option<Name> needs { std.sys.Fs } fails { classpath.Error } {
+    let name = match base.ty.base { .Class(n) | .BoundClass(n) => n, _ => return .None }
+    if type_variable(symbols.types, base.ty).is_some() { return .None }
+    let scope = header_scope(symbols.nests, decl)
+    let target = if base.ty.base is .BoundClass(_) {
+        let .Some(inner) = symbols.nests.inner.lookup(name) else { return .Some(name) }
+        if !inner.local { return .Some(name) }
+        find_class(mut symbols, mut path, mut pending, scope, decl.package, inner.simple, base.pos, .Some(name))?
+    } else if symbols.names.text(name).contains("/") {
+        qualified_type(mut symbols, mut path, mut pending, name, base.pos, scope, decl.package, mut qualifiers)?
+    } else { find_class(mut symbols, mut path, mut pending, scope, decl.package, name, base.pos)? }
+    if target is .Some((binary, _)) { .Some(binary) } else { .None }
+}
+
+// ImportsPhase completes the origins of static imports, whose inherited
+// types can occur in a base clause. Import cycles are legal. Only actual
+// inheritance and enclosing-class dependencies enter the cycle checker.
+priv fn enter_hierarchy(mut ctx: Context, mut path: classpath.ClassPath) -> Vec<NamedImport> needs { std.sys.Fs } fails { classpath.Error } {
+    let named: Vec<NamedImport> = []
+    let dependencies: Vec<Vec<u64>> = []
+    for _ in ctx.classes { dependencies.push([]) }
+    let order: Vec<u64> = []
+    let pending: Vec<Completion> = []
+    let visited = Vec.filled<bool>(ctx.classes.len(), false)
+    let failures: Map<u64, Vec<Diagnostic>> = Map.new()
+    for root in ctx.order {
+        pending.push(.Imports(root))
+        while (try pending.pop()).ok() is .Some(step) {
+            match step {
+                .Imports(i) => {
+                    if visited[i] { continue }
+                    visited[i] = true
+                    pending.push(.Hierarchy(i, 0))
+                    let file = ctx.classes[i].pos.file.to_u64()
+                    if !ctx.symbols.imports[file].on_demand.is_empty() { continue }
+                    enter_imports(mut ctx.symbols, mut path, mut ctx.log, ctx.trees.module, file, mut named)?
+                    let imports = ctx.symbols.imports[file].statics
+                    for j in 0..imports.len() {
+                        let owner = imports[imports.len() - 1 - j].owner
+                        if ctx.symbols.classes.get_view(owner) is .Some(origin) && origin.source_decl is .Some(index) {
+                            pending.push(.Imports(index))
+                        }
+                    }
+                }
+                .Hierarchy(i, n) => {
+                    let decl = ctx.classes[i]
+                    if n == decl.bases.len() { order.push(i); continue }
+                    let base = decl.bases[n]
+                    let qualifiers: Vec<u64> = []
+                    let probe = Diagnostics {}
+                    let target = hierarchy_target(mut ctx.symbols, mut path, mut probe, decl, base, mut qualifiers)?
+                    // Resolve each clause against the hierarchy completed so
+                    // far. A missing inherited member may need its qualifier
+                    // completed first. Each suspension visits a new class.
+                    if target.is_none() && !qualifiers.is_empty() {
+                        let owner = qualifiers[qualifiers.len() - 1]
+                        if !visited[owner] {
+                            pending.push(.Hierarchy(i, n))
+                            pending.push(.Imports(owner))
+                            continue
+                        }
+                        // A cyclic header will never reach full attribution.
+                        // Retain failed selections until we know which
+                        // headers must be discarded.
+                        let messages: Vec<Diagnostic> = failures.remove(i) ?? []
+                        messages.append_move(move probe.messages)
+                        failures.insert(i, move messages)
+                    }
+                    dependencies[i].append_move(move qualifiers)
+                    pending.push(.Hierarchy(i, n + 1))
+                    let .Some(name) = target else { continue }
+                    if ctx.symbols.classes.get_view(name) is .Some(symbol) && symbol.source_decl is .Some(parent) {
+                        dependencies[i].push(parent)
+                        pending.push(.Imports(parent))
+                    }
+                    let .Some(index) = ctx.symbols.classes.index_of_opt(decl.binary) else { continue }
+                    let classes = ctx.symbols.classes.values_view_mut()
+                    if base.interface { classes[index].interfaces.push(name) }
+                    else { classes[index].parent = .Some(name) }
+                }
+            }
+        }
+    }
+    // TypeEnter.ensureImportsChecked also visits units without a class.
+    for file in 0..ctx.symbols.imports.len() {
+        if ctx.symbols.imports[file].on_demand.is_empty() {
+            enter_imports(mut ctx.symbols, mut path, mut ctx.log, ctx.trees.module, file, mut named)?
+        }
+    }
+    // CycleChecker scans enclosing classes too. These edges participate
+    // in cycle detection without forcing completion of the owner.
+    for i in ctx.order {
+        let name = ctx.classes[i].binary
+        if ctx.symbols.nests.inner.lookup(name) is .Some(inner) && !inner.local &&
+            ctx.symbols.classes.get_view(inner.owner) is .Some(owner) && owner.source_decl is .Some(parent) {
+            dependencies[i].push(parent)
+        }
+    }
+    let headers = check_cycles(mut ctx.log, ctx.symbols, ctx.classes, order, dependencies, mut failures)
+    // Break cycles before following any links. Keep the remaining raw
+    // supertypes visible to other headers until each is attributed.
+    let object = ctx.symbols.names.intern("java/lang/Object")
+    for i in order {
+        if !(headers[i] is .Done) { reset_bases(mut ctx.symbols, ctx.classes[i].binary, object) }
+    }
+    for i in order {
+        if headers[i] is .Done {
+            let decl = ctx.classes[i]
+            reset_bases(mut ctx.symbols, decl.binary, object)
+            if decl.creation is .Some(id) {
+                enter_anonymous_base(mut ctx.symbols, mut path, decl, expression(ctx.trees, id))?
+            }
+            enter_bases(mut ctx.symbols, mut path, mut ctx.log, mut ctx.trees.annotations, decl)?
+            // A nested header can select a member through an enclosing
+            // type parameter, as in Scope<X extends Parent>.Child
+            // with Child extends X.Inner. Its lexical scope needs bounds.
+            if ctx.symbols.nests.children.contains(decl.binary) {
+                complete_header(mut ctx.symbols, mut path, mut ctx.log, decl)?
+            }
+        }
+    }
+    // A member signature can project an inherited type through any
+    // source class. Install all parameterized bases before completing
+    // each class's type parameters and member scope.
+    for i in order {
+        if headers[i] is .Done && !ctx.symbols.nests.children.contains(ctx.classes[i].binary) {
+            complete_header(mut ctx.symbols, mut path, mut ctx.log, ctx.classes[i])?
+        }
+        member_enter(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut ctx.classes[i])?
+    }
+    move named
+}
+
+// Attr.visitAnonymousClassDefinition gives an anonymous class its base
+// before entering the body. Member signatures need the inherited names
+// here, even when the actual type arguments await diamond inference.
+// A qualified creation needs its receiver's type from attribution.
+priv fn enter_anonymous_base(mut symbols: Symbols, mut path: classpath.ClassPath, decl: ClassDecl, creation: Expr)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let .Constructor(.New(ty, .None, offset), _) = creation.kind else { return }
+    let pos = Position { file: creation.pos.file, offset }
+    let qualifiers: Vec<u64> = []
+    let base = Supertype { pos, ty, interface: false }
+    let pending = Diagnostics {}
+    let .Some(name) = hierarchy_target(mut symbols, mut path, mut pending, decl, base, mut qualifiers)? else { return }
+    let .Some(parent) = symbols.classes.get_view(name) else { return }
+    let interface = parent.flags & INTERFACE != 0
+    let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
+    let classes = symbols.classes.values_view_mut()
+    if interface { classes[index].interfaces.push(name) }
+    else { classes[index].parent = .Some(name) }
+}
+
+priv fn reset_bases(mut symbols: Symbols, name: Name, object: Name) {
+    let .Some(index) = symbols.classes.index_of_opt(name) else { return }
+    let classes = symbols.classes.values_view_mut()
+    classes[index].parent = .Some(object)
+    classes[index].interfaces.clear()
+}
+
+priv fn enter_bases(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, mut annotations: Annotations, decl: ClassDecl)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let scope = header_scope(symbols.nests, decl)
+    let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
+    let seen: Set<Name> = Set.new()
+    for base in decl.bases {
+        let ty = resolve_type(mut symbols, mut path, mut log, scope, decl.package, base.ty, base.pos, .Some(decl.binary))?
+        if !check_class_type(mut log, symbols, base.pos, ty, true) { continue }
+        let .Class(name) = ty.base else { continue }
+        let .Some(symbol) = symbols.classes.get_view(name) else { continue }
+        if base.interface != (symbol.flags & INTERFACE != 0) {
+            if base.interface { log.error(base.pos, "intf.expected.here", "interface expected here") }
+            else { log.error(base.pos, "no.intf.expected.here", "no interface expected here") }
+            continue
+        }
+        if decl.components.is_none() && symbols.names.text(name) == "java/lang/Record" {
+            log.error(decl.pos, "invalid.supertype.record", "classes cannot directly extend java.lang.Record", "java.lang.Record")
+        }
+        // TypeEnter resolves written bases for diagnostics. An annotation
+        // interface has only java.lang.annotation.Annotation as its base.
+        if decl.flags & ANNOTATION != 0 { continue }
+        let _ = extensible(mut log, symbols, base.pos, name)
+        if !seen.insert(name) {
+            log.error(base.pos, "repeated.interface", "repeated interface")
+            continue
+        }
+        let entries = symbols.classes.values_view_mut()
+        entries[index].bases.push(ty)
+        if base.interface { entries[index].interfaces.push(name) }
+        else { entries[index].parent = .Some(name) }
+    }
+    if decl.flags & ANNOTATION != 0 {
+        let base = symbols.names.intern("java/lang/annotation/Annotation")
+        let _ = complete(mut symbols, mut path, base)?
+        let classes = symbols.classes.values_view_mut()
+        classes[index].interfaces.push(base)
+        classes[index].bases.push(Type { base: .Class(base) })
+    }
+    if decl.annotations != 0 {
+        for id in annotations.lists[decl.annotations.to_u64() - 1] {
+            resolve_annotation(mut symbols, mut path, mut log, scope, decl.package, mut annotations.entries[id.to_u64()])?
+        }
+    }
+}
+
+priv fn complete_header(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, decl: ClassDecl)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
+    resolve_parameters(mut symbols, mut path, mut log, decl)?
+    let sig = class_signature(symbols, symbols.classes.values_view()[index])
+    if !sig.is_empty() {
+        let name = symbols.names.intern(sig)
+        let entries = symbols.classes.values_view_mut()
+        entries[index].signature = .Some(name)
+    }
+}

@@ -18,6 +18,8 @@ priv struct Completed {
 }
 
 pub struct Parser {
+    priv mode: ParseMode = .Syntax
+    priv no_lambda: bool = false
     priv source: view str
     priv input: Lexed
     priv table: Vec<Ends>
@@ -36,8 +38,9 @@ priv fn parser(source: str) -> Parser from { source } {
     Parser { source, input: move input, table: move table, reductions: move reductions }
 }
 
-priv fn parse_tokens(source: str) -> (Lexed, Vec<Reduction>) {
+priv fn parse_tokens(source: str, mode: ParseMode) -> (Lexed, Vec<Reduction>) {
     let p = parser(source)
+    p.mode = mode
     parse_compilation_unit(mut p)
     assert p.pos == p.input.tokens.len()
     assert p.generic_depth == 0
@@ -101,7 +104,7 @@ pub fn Parser.eat(mut p: Parser, kind: Kind) -> bool {
 }
 
 pub fn Parser.expect(mut p: Parser, kind: Kind, message: str) {
-    if !p.eat(kind) { p.error_expected(message) }
+    if !p.eat(kind) { p.error_expected(message, .Token(kind)) }
 }
 
 pub fn Parser.at_contextual(p: Parser, text: str) -> bool {
@@ -118,25 +121,25 @@ pub fn Parser.expect_contextual(mut p: Parser, text: str, message: str) {
     if !p.eat_contextual(text) { p.error_expected(message) }
 }
 
-priv fn Parser.error_at(mut p: Parser, n: u64, code: str, message: str) {
+priv fn Parser.error_at(mut p: Parser, n: u64, code: str, message: str, expected: ExpectedSyntax = .None) {
     let span = p.range_at(p.pos + n)
-    p.input.diagnostics.push(Diagnostic { span, code: "java.parse.$code", message: message.clone() })
+    p.input.diagnostics.push(Diagnostic { span, code: "java.parse.$code", message: message.clone(), expected })
 }
 
 pub fn Parser.error(mut p: Parser, code: str, message: str) {
     p.error_at(0, code, message)
 }
 
-pub fn Parser.error_expected(mut p: Parser, message: str) {
-    p.error("expected_syntax", message)
+pub fn Parser.error_expected(mut p: Parser, message: str, expected: ExpectedSyntax = .None) {
+    p.error_at(0, "expected_syntax", message, expected)
 }
 
 pub fn Parser.error_expected_at(mut p: Parser, n: u64, message: str) {
     p.error_at(n, "expected_syntax", message)
 }
 
-pub fn Parser.error_unexpected(mut p: Parser, message: str) {
-    p.error("unexpected_syntax", message)
+pub fn Parser.error_unexpected(mut p: Parser, message: str, expected: ExpectedSyntax = .None) {
+    p.error_at(0, "unexpected_syntax", message, expected)
 }
 
 pub fn Parser.reduce(mut p: Parser, first: u64, kind: Kind) {

@@ -24,6 +24,7 @@ function save(path, content) {
 const commands = [
   [],
   ["format"],
+  ["compile"],
   ["config"],
   ["config", "init"],
   ["config", "list"],

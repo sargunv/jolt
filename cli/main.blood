@@ -8,6 +8,7 @@ priv fn execute(cwd: str, args: [std.bytes.Bytes]) -> u8
     try {
         match command {
             .Format(options) => return files(cwd, options)?
+            .Compile(options) => return compile_sources(cwd, move options)?
             .Config(cmd) => config(cwd, cmd)?
             .Completions(options) => std.sys.Stdio.write_out(completions(options.shell))?
         }

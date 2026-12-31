@@ -2,9 +2,9 @@
 
 Install [mise](https://mise.jdx.dev) and run `mise install` from the repository
 root. The workspace uses [Blood](https://github.com/anomalyco/blood).
-`mise.toml` pins the compiler, Clang, LLD, LLVM tools, Java 25 for the Javadoc
-oracle, Node, pnpm, Python, hk, dprint, Binaryen, cargo-dist, hyperfine, and
-google-java-format. Installing also sets up the hk Git hooks. The first
+`mise.toml` pins Blood, Clang, LLD, LLVM tools, Java 25 for compilation and the
+Javadoc oracle, Node, pnpm, Python, hk, dprint, Binaryen, cargo-dist, hyperfine,
+and google-java-format. Installing also sets up the hk Git hooks. The first
 `mise run` fetches the packages in `package.lock`, the site dependencies and the
 test corpora. Run `mise deps` to fetch them ahead of time.
 
@@ -23,15 +23,19 @@ mise exec -- pnpm exec playwright-core install chromium --no-shell
 
 ## Repository layout
 
-The three packages in `workspace.blood` share one toolchain.
+The five packages in `workspace.blood` share one toolchain.
 
 - `src/` contains the `jolt` package. The Java lexer, grammar, recovery, and
   tree schema live in `syntax/`. The `format/` rules use the `layout/` printer
   and the `markup/` doc-comment reader. Both front ends use `config.blood`.
+- `classpath/` reads platform classes, archives, directories and module
+  descriptors for the compiler.
+- `compiler/` implements `jolt_compiler`. It uses the shared Java parser and
+  emits Java 25 class files. The comparison tools live in `tools/compiler/`.
 - `cli/` builds the `jolt` executable from `jolt_cli.main`. It handles flags,
-  configuration discovery, file selection, and concurrent formatting. The hunt,
-  reference comparison, and benchmark commands have separate entry points backed
-  by `src/verify/`.
+  configuration discovery, file selection, compilation and concurrent
+  formatting. The hunt, reference comparison, and benchmark commands have
+  separate entry points backed by `src/verify/`.
 - `plugin/` builds the `jolt_plugin` WebAssembly module for dprint and the
   browser playground. The build links `state.wat` into the module to retain a
   Blood handle between host calls and expose the shared buffer address.

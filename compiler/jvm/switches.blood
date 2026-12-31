@@ -1,0 +1,303 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2017, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: jvm/Gen.java, comp/TransPatterns.java
+
+namespace jolt_compiler
+
+// JVMS 6.5. Both formats align their default offset on a four-byte
+// boundary and use signed offsets relative to the dispatch opcode.
+priv struct SwitchTable {
+    priv pc: u64
+    priv fallback: u64
+    priv patches: Vec<(u64, u64)>
+}
+
+priv fn switch_table(mut code: Code, move keys: Vec<(i32, u64)>, count: u64) -> SwitchTable fails { Limit } {
+    keys.sort_by_key { key => key.0 }
+    let n = keys.len()
+    let span = if n == 0 { 0u64 } else { (keys[n - 1].0.to_i64() - keys[0].0.to_i64() + 1).to_u64() }
+    // javac weighs time three times as heavily as space (in words).
+    let dense = n > 0 && 3 + span + 3 * 3 <= 2 + 2 * n + 3 * n
+    let pc = code.instructions.len()
+    emit(mut code, if dense { 0xaa } else { 0xab }, 1, VOID)?
+    while code.instructions.len() % 4 != 0 { code.instructions.push_byte(0) }
+    let at = code.instructions.len()
+    code.instructions.push_u32_be(0)
+    let patches: Vec<(u64, u64)> = []
+    if dense {
+        code.instructions.push_u32_be(keys[0].0.cast_unsigned())
+        code.instructions.push_u32_be(keys[n - 1].0.cast_unsigned())
+        let j = 0u64
+        for k in 0..span {
+            let target = count
+            if keys[j].0.to_i64() == keys[0].0.to_i64() + k.to_i64() {
+                target = keys[j].1
+                j += 1
+            }
+            patches.push((code.instructions.len(), target))
+            code.instructions.push_u32_be(0)
+        }
+    } else {
+        code.instructions.push_u32_be(n.to_u32())
+        for (key, target) in keys {
+            code.instructions.push_u32_be(key.cast_unsigned())
+            patches.push((code.instructions.len(), target))
+            code.instructions.push_u32_be(0)
+        }
+    }
+    SwitchTable { pc, fallback: at, patches: move patches }
+}
+
+priv fn patch_table(mut code: Code, table: SwitchTable, offsets: [u32], fallback: u32) {
+    code.instructions.put_u32_be(table.fallback, fallback)
+    for (address, target) in table.patches {
+        code.instructions.put_u32_be(address, if target < offsets.len() { offsets[target] } else { fallback })
+    }
+}
+
+// The enclosing operands are live on any path that bypasses the switch,
+// even when the selector or every yield completes abruptly.
+priv fn restore_spill(mut code: Code, spill: Spill) fails { Limit } {
+    for i in 0..spill.stack.len() {
+        push_type(mut code, spill.stack[spill.stack.len() - 1 - i].0)?
+    }
+}
+
+priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, index: u32, result: Type, on_true: Option<bool> = .None) -> (bool, Branches) fails { Limit, Abrupt } {
+    let tree = trees.switches[index.to_u64()]
+    let value = tree.result != VOID
+    let base = code.locals.len()
+    let spill = Spill {}
+    // String and pattern dispatch evaluate the selector once before
+    // saving the stack for any protected switch arms.
+    mark_line(mut code, line_number(trees, tree.pos))
+    let ty = expression(trees, tree.selector).ty
+    if ty.base == .Null { ty = Type { base: .Class(names.intern("java/lang/Object")) } }
+    let keys: Vec<(i32, u64)> = []
+    let labels: Vec<Constant> = []
+    let shared = if tree.dispatch == .Dynamic { shared_cases(trees, tree) } else { SharedCases {} }
+    for i in 0..tree.cases.len() {
+        if shared.skipped.contains(i) { continue }
+        for p in tree.cases[i].patterns {
+            let target = p.variable.ty
+            let name = if target.rank > 0 { field_descriptor(mut names, target) }
+                else if target.base is .Class(binary) { binary } else { fail .Code }
+            if tree.cases[i].fallback.is_none() { keys.push((labels.len().to_i32(), i)) }
+            labels.push(.Class(name))
+        }
+        for label in tree.cases[i].labels {
+            let expr = expression(trees, label)
+            if expr.kind is .Null { keys.push((-1, i)); continue }
+            let key = match expr.kind {
+                .Literal(value) => value
+                .Field(_, field) if field.flags & ENUM != 0 => {
+                    if tree.enumeration { Constant.String(field.name) }
+                    else { enum_descriptor_constant(mut pool, mut names, field.owner, field.name)? }
+                }
+                _ => fail .Code
+            }
+            if tree.dispatch == .Integral {
+                let .Integer(n) = key else { fail .Code }
+                keys.push((n.cast_signed(), i))
+            } else {
+                keys.push((labels.len().to_i32(), i))
+                labels.push(key)
+            }
+        }
+    }
+    if tree.dispatch != .Integral {
+        emit_expr(mut code, mut pool, mut names, trees, tree.selector)?
+        if tree.cases.is_empty() || tree.dispatch == .Dynamic && !tree.nullable {
+            emit(mut code, 0x59, 0, ty)?
+            require_non_null(mut code, mut pool, mut names, ty)?
+            drop_value(mut code, ty)?
+        }
+        if tree.cases.is_empty() {
+            drop_value(mut code, ty)?
+            return (false, Branches {})
+        }
+        let input = store_temp(mut code, ty)?
+        let seed = if tree.dispatch == .String { std.u32.MAX } else { 0u32 }
+        load_constant(mut code, mut pool, names, .Integer(seed), INT)?
+        let state = store_temp(mut code, INT)?
+        if tree.dispatch == .String { string_index(mut code, mut pool, mut names, ty, input, state, labels)? }
+    }
+    // Exception handlers start with just the exception on the operand
+    // stack. Save enclosing operands once and reload them at every yield.
+    if tree.spill {
+        while !code.stack.is_empty() {
+            let ty = code.stack[code.stack.len() - 1]
+            let slot = store_temp(mut code, ty)?
+            spill.stack.push((ty, slot))
+        }
+        if code.locals.len() + slots(tree.result).to_u64() > 65535 { fail .Code }
+        spill.result = .Some(code.locals.len().to_u16())
+        reserve_local(mut code, tree.result, false)
+        code.max_locals = std.num.max(code.max_locals, code.locals.len().to_u16())
+    }
+    let restart = code.instructions.len()
+    match tree.dispatch {
+        .Integral => {
+            if !emit_arm(mut code, mut pool, mut names, trees, tree.selector, ty)? {
+                restore_spill(mut code, spill)?
+                code.locals.truncate(base)
+                fail Abrupt {}
+            }
+            if tree.cases.is_empty() { drop_value(mut code, INT)?; return (false, Branches {}) }
+        }
+        .String => local_access(mut code, INT, base.to_u16() + 1, false)?
+        .Dynamic => type_switch(mut code, mut pool, mut names, ty, base.to_u16(), move labels, tree.enumeration)?
+    }
+    // Only the arms own the new yield target and its spilled operands.
+    let previous = if value { std.mem.replace(mut code.spill, move spill) } else { Spill {} }
+    let table = switch_table(mut code, move keys, tree.cases.len())?
+    let level = if value { code.yield_level } else { code.break_level }
+    if value { code.yield_level = code.regions.len() } else { code.break_level = code.regions.len() }
+    let outer = if value { std.mem.replace(mut code.yields, YieldTargets { on_true }) }
+        else { YieldTargets { fall: std.mem.replace(mut code.breaks, Branches {}) } }
+    let offsets: Vec<u32> = []
+    let fallback = tree.cases.len()
+    let entry = save_locals(code)
+    let scope = code.locals.len()
+    let mapping = code.mapping.changes.len()
+    let abrupt = true
+    let first_arm = code.instructions.len()
+    let synthetic = tree.exhaustive && !tree.cases.any({ arm => arm.fallback.is_some() })
+    let retried = false
+    let ordinal = 0u32
+    if synthetic { match_error(mut code, mut pool, mut names)? }
+    for i in 0..tree.cases.len() {
+        let arm = tree.cases[i]
+        if arm.fallback.is_some() { fallback = i }
+        // TransPatterns.patchCompletingNormallyCases. Fallthrough enters
+        // the statements directly, bypassing both record deconstruction
+        // and user guards. Share the body so long chains stay linear.
+        let bypass: Vec<u64> = if !abrupt && !arm.rule && arm.guard.is_some() { forward(mut code)? } else { [] }
+        offsets.push((code.instructions.len() - table.pc).to_u32())
+        if shared.skipped.contains(i) { continue }
+        for j in 0..entry.len() { code.locals[j] = entry[j] }
+        // A colon group can keep declarations in scope across labels,
+        // but a jump from the selector bypasses their initializers.
+        // Track subsequent stores just as for a blank local.
+        if scope < code.locals.len() { code.has_blank = true }
+        for j in scope..code.locals.len() { code.locals[j] = ERROR }
+        code.pending_frame = true
+        if tree.dispatch == .Dynamic {
+            for label in arm.labels {
+                if !(expression(trees, label).kind is .Null) { ordinal += 1 }
+            }
+            ordinal += arm.patterns.len().to_u32()
+            if !arm.patterns.is_empty() {
+                mark_line(mut code, line_number(trees, arm.pos))
+                if shared.starts.get_view(i) is .Some(group) {
+                    let p = group.binding
+                    load_pattern(mut code, mut pool, mut names, p, ty, base.to_u16())?
+                    let slot = store_temp(mut code, p.variable.ty)?
+                    map_slot(mut code, p.slot, slot)
+                    reserve_shared(mut code, trees, tree, shared, i)?
+                    let retry = Retry { state: base.to_u16() + 1, restart, ordinal, line: shared.line }
+                    component_switch(mut code, mut pool, mut names, trees, tree, group, retry, result)?
+                    retried = true
+                    abrupt = true
+                    continue
+                }
+                if emit_case_test(mut code, mut pool, mut names, trees, arm, ty, base.to_u16(), restart, ordinal)? { retried = true }
+            }
+        }
+        if !bypass.is_empty() {
+            // Only the dispatch path initialized the pattern temporaries.
+            merge_locals(mut code, entry)
+            for j in scope..code.locals.len() { code.locals[j] = ERROR }
+            bind(mut code, bypass)
+        }
+        let locals: LocalScope = if arm.rule { .Block } else { .SwitchGroup }
+        abrupt = emit_block(mut code, mut pool, mut names, trees, result, arm.body, locals)?
+        // A restart pins the last break when Gen resolves continues
+        // before it joins the switch exits.
+        let needs_break = if i + 1 == tree.cases.len() { retried } else { arm.rule }
+        if !abrupt && needs_break {
+            mark_line(mut code, line_number(trees, arm.body.end))
+            let exits = forward(mut code)?
+            add_branches(mut code.breaks, code.locals, move exits)
+        }
+    }
+    let targets = if value { std.mem.replace(mut code.yields, move outer) }
+        else { YieldTargets { fall: std.mem.replace(mut code.breaks, move outer.fall) } }
+    let exits = move targets.fall
+    if value { code.yield_level = level } else { code.break_level = level }
+    let unmatched = !synthetic && fallback == tree.cases.len()
+    let live = !abrupt || unmatched || !exits.jumps.is_empty() || !targets.taken.jumps.is_empty()
+    if retried { code.fixed = code.instructions.len() }
+    join_here(mut code, exits.jumps)
+    join_branches(mut code, exits, !abrupt)
+    if unmatched { merge_locals(mut code, entry) }
+    restore_slots(mut code, mapping)
+    code.locals.truncate(scope)
+    if value {
+        let saved = std.mem.replace(mut code.spill, move previous)
+        restore_spill(mut code, saved)?
+        if live {
+            mark_line(mut code, line_number(trees, if tree.dispatch == .String || tree.enumeration { tree.pos } else { tree.end }))
+            if on_true.is_none() {
+                code.stack.push(tree.result)
+                code.depth += slots(tree.result)
+            }
+        }
+    }
+    code.locals.truncate(base)
+    let default_offset = if synthetic { (first_arm - table.pc).to_u32() }
+        else if fallback < offsets.len() { offsets[fallback] } else { (code.instructions.len() - table.pc).to_u32() }
+    if unmatched {
+        resolve_pending(mut code, code.instructions.len())?
+        code.pending_frame = true
+    }
+    patch_table(mut code, table, offsets, default_offset)
+    targets.taken.locals.truncate(base)
+    (!live, move targets.taken)
+}

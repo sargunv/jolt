@@ -1,0 +1,210 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2011, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: parser/JavacParser.java, parser/JavaTokenizer.java, parser/UnicodeReader.java, parser/Tokens.java
+
+namespace jolt_compiler
+
+// Tokens.TokenKind.toString quotes delimiters, but leaves operators
+// and keywords unquoted in diagnostic arguments.
+priv fn expected_token(kind: jolt.Kind) -> str {
+    match kind {
+        .Identifier => "token.identifier"
+        .LParen => "'('"
+        .RParen => "')'"
+        .LBrace => "'{'"
+        .RBrace => "'}'"
+        .LBracket => "'['"
+        .RBracket => "']'"
+        .Semicolon => "';'"
+        .Comma => "','"
+        .Dot => "'.'"
+        .Gt => ">"
+        .At => "@"
+        .Colon => ":"
+        .DoubleColon => "::"
+        .Arrow => "->"
+        .WhileKw => "while"
+        .ClassKw => "class"
+        .SuperKw => "super"
+        _ => ""
+    }
+}
+
+priv fn syntax_error(tree: jolt.Tree, file: u32, mut log: Diagnostics, d: jolt.Diagnostic) {
+    let pos = Position { file, offset: d.span.start.to_u32() }
+    let message = d.message
+    if d.expected is .TryHandler(start) {
+        log.error(Position { file, offset: start.to_u32() }, "try.without.catch.finally.or.resource.decls",
+            "'try' without 'catch', 'finally' or resource declarations")
+        return
+    }
+    if d.expected is .SwitchLabel {
+        log.error(pos, "expected3", "case, default, or '}' expected", "case, default, '}'")
+        return
+    }
+    if message == "array initializer cannot follow dimension expressions" {
+        log.error(pos, "illegal.array.creation.both.dimension.and.initialization", message.clone())
+        return
+    }
+    if message == "sized array dimension cannot follow unsized dimensions" {
+        let end = Position { file, offset: d.span.end.to_u32() }
+        log.error(end, "expected", "']' expected", "']'")
+        return
+    }
+    if d.code == "java.parse.expected_syntax" || message == "unexpected token in expression" {
+        let prev = tree.tokens.view_of().partition_point { t => t.span.start < d.span.start }
+        let end = if prev == 0 { pos } else { Position { file, offset: tree.tokens[prev - 1].span.end.to_u32() } }
+        if d.span.start == tree.source.len() {
+            let at = if message == "expected expression" || message == "expected statement" ||
+                d.expected is .TypeArgumentSeparator | .MethodParameters { pos } else { end }
+            log.error(at, "premature.eof", "reached end of file while parsing")
+            return
+        }
+        // accept reports at the preceding token's end. typeArguments
+        // instead reports at the token that cannot continue the list.
+        match d.expected {
+            .ArgumentSeparator => { log.error(end, "expected2", "')' or ',' expected", "')', ','"); return }
+            .ParameterSeparator => { log.error(end, "expected3", "',', ')', or '[' expected", "',', ')', '['"); return }
+            .TypeArgumentSeparator => { log.error(pos, "expected2", "> or ',' expected", ">, ','"); return }
+            .SwitchSeparator => { log.error(end, "expected2", ": or -> expected", ":, ->"); return }
+            .MethodParameters => { log.error(pos, "expected", "'(' expected", "'('"); return }
+            .MethodBody => { log.error(end, "expected2", "'{' or ';' expected", "'{', ';'"); return }
+            .Token(kind) => {
+                let token = expected_token(kind)
+                if !token.is_empty() {
+                    let shown = if kind == .Identifier { "<identifier>" } else { token }
+                    log.error(end, "expected", "$shown expected", move token)
+                    return
+                }
+            }
+            _ => {}
+        }
+        match message {
+            "expected `with` in provides directive" => log.error(pos, "expected.str", "'with' expected", "'with'")
+            "expected `this` or `super` in constructor invocation" => log.error(pos, "expected2", "this or super expected", "this, super")
+            "unexpected token in expression" => log.error(end, "expected", "';' expected", "';'")
+            "expected expression" | "expected argument" | "expected switch label item" |
+            "expected assignment left-hand side" => log.error(pos, "illegal.start.of.expr", "illegal start of expression")
+            "expected array initializer or dimension expression" => log.error(pos, "array.dimension.missing", "array dimension missing")
+            "expected statement" => log.error(pos, "illegal.start.of.stmt", "illegal start of statement")
+            "expected type" | "expected reference type" | "expected class or interface type" |
+            "expected array element type" | "expected class type in object creation" =>
+                log.error(pos, "illegal.start.of.type", "illegal start of type")
+            "expected identifier" | "expected variable name" | "expected name" |
+            "expected type parameter name" | "expected lambda parameter name" =>
+                log.error(end, "expected", "<identifier> expected", "token.identifier")
+            "expected top-level type declaration" =>
+                log.error(pos, "expected4", "class, interface, enum, or record expected", "class, interface, enum, record")
+            _ => log.error(pos, "expected", message.clone())
+        }
+        return
+    }
+    if d.code.starts_with("java.lex.") {
+        lexical_error(tree.source, mut log, d, pos)
+        return
+    }
+    let key = match d.code {
+        "java.parse.unqualified_yield_method_invocation" => "invalid.yield"
+        "java.parse.invalid_statement_expression" => "not.stmt"
+        "java.parse.invalid_switch_guard" => "guard.not.allowed"
+        "java.parse.invalid_switch_default" => "default.label.not.allowed"
+        _ => "illegal.start.of.expr"
+    }
+    log.error(pos, key, message.clone())
+}
+
+priv fn lexical_error(source: str, mut log: Diagnostics, d: jolt.Diagnostic, pos: Position) {
+    let file = pos.file
+    let end = Position { file, offset: d.span.end.to_u32() }
+    match d.code {
+        "java.lex.invalid_numeric_literal" => match d.number_error {
+            .Underscore(at) => log.error(Position { file, offset: at.to_u32() }, "illegal.underscore", "illegal underscore")
+            .MissingBinaryDigits => log.error(pos, "invalid.binary.number", "binary numbers must contain at least one binary digit")
+            .MissingHexDigits => log.error(pos, "invalid.hex.number", "hexadecimal numbers must contain at least one hexadecimal digit")
+            .MissingExponent => log.error(pos, "malformed.fp.lit", "malformed floating-point literal")
+            // JavacParser counts digits in the token value, without the
+            // binary prefix, separators or long suffix.
+            .BinaryDigit(i) => log.error(Position { file, offset: pos.offset + i.to_u32() },
+                "illegal.digit.in.binary.literal", "illegal digit in a binary literal")
+            .OctalDigit(i) => log.error(Position { file, offset: pos.offset + i.to_u32() },
+                "illegal.digit.in.octal.literal", "illegal digit in an octal literal")
+            .None => log.error(pos, "illegal.start.of.expr", d.message.clone())
+        }
+        "java.lex.invalid_character_literal" | "java.lex.unterminated_character_literal" => {
+            let units = jolt.literal_units(d.span.text(source))
+            if units.len() == 2 && units[1] == 39 {
+                log.error(pos, "empty.char.lit", "empty character literal")
+            } else if units.len() == 1 && d.span.end < source.len() && source.byte(d.span.end) is '\r' | '\n' {
+                log.error(pos, "illegal.line.end.in.char.lit", "illegal line end in character literal")
+            } else if units.len() >= 3 && units[1] >= 0xd800 && units[1] <= 0xdbff && units[2] >= 0xdc00 && units[2] <= 0xdfff {
+                log.error(pos, "illegal.char.literal.multiple.surrogates", "character literal requires two UTF-16 code units")
+            } else {
+                log.error(pos, "unclosed.char.lit", "unclosed character literal")
+            }
+        }
+        "java.lex.unknown_character" => {
+            let arg = ""
+            for unit in jolt.literal_units(d.span.text(source)) {
+                if unit > 32 && unit < 127 { arg.push_char(std.text.Char(unit.to_u32())) }
+                else {
+                    arg.push("\\u")
+                    print_hex(mut arg, unit.to_u32(), 4)
+                }
+            }
+            log.error(pos, "illegal.char", "illegal character: '$arg'", move arg)
+        }
+        "java.lex.malformed_unicode_escape" => log.error(end, "illegal.unicode.esc", "illegal unicode escape")
+        "java.lex.unterminated_block_comment" => log.error(pos, "unclosed.comment", "unclosed comment")
+        "java.lex.unterminated_string_literal" => log.error(pos, "unclosed.str.lit", "unclosed string literal")
+        "java.lex.unterminated_text_block" => log.error(pos, "unclosed.text.block", "unclosed text block")
+        "java.lex.missing_text_block_line_terminator" => log.error(end, "illegal.text.block.open", "missing line terminator after text block opening delimiter")
+        "java.lex.invalid_escape_sequence" => log.error(pos, "illegal.esc.char", "illegal escape character")
+        _ => log.error(pos, "illegal.start.of.expr", d.message.clone())
+    }
+}

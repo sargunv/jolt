@@ -1,0 +1,466 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Flow.java, comp/Attr.java, comp/Check.java
+
+namespace jolt_compiler
+
+priv fn subclass_of(mut symbols: Symbols, mut path: classpath.ClassPath, ty: Type, binary: str) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let name = symbols.names.intern(binary)
+    convertible(mut symbols, mut path, ty, Type { base: .Class(name) })?
+}
+
+priv fn unchecked(mut symbols: Symbols, mut path: classpath.ClassPath, ty: Type) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    subclass_of(mut symbols, mut path, ty, "java/lang/RuntimeException")? ||
+        subclass_of(mut symbols, mut path, ty, "java/lang/Error")?
+}
+
+// Record each invocation separately, in evaluation order. The same exception
+// raised twice can require two diagnostics at different source positions.
+priv fn record_throws(mut env: Env, thrown: [Type], pos: Position) {
+    for ty in thrown { env.thrown.push(Thrown { pos, ty }) }
+}
+
+priv fn report_uncaught(mut log: Diagnostics, symbols: Symbols, thrown: [Thrown], implicit: Option<Position> = .None) {
+    for site in thrown {
+        let text = type_text(symbols, site.ty)
+        if site.origin is .Close(resource) {
+            let name = symbols.names.text(resource)
+            log.error(site.pos, "unreported.exception.implicit.close", "unreported exception $text from closing $name", "$text, $name")
+            continue
+        }
+        let key = if implicit == .Some(site.pos) { "unreported.exception.default.constructor" } else { "unreported.exception.need.to.catch.or.throw" }
+        log.error(site.pos, key, "unreported exception $text must be caught or declared to be thrown", move text)
+    }
+}
+
+priv fn covered(mut symbols: Symbols, mut path: classpath.ClassPath, ty: Type, types: [Type]) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    for other in types {
+        if convertible(mut symbols, mut path, ty, other)? { return true }
+    }
+    false
+}
+
+// Check.incl keeps the broadest types. Append during a scan and
+// reverse at the boundary to get javac's most-recent-first order.
+priv fn include_thrown(mut symbols: Symbols, mut path: classpath.ClassPath, mut types: Vec<Type>, ty: Type)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if covered(mut symbols, mut path, ty, types)? { return }
+    let keep = 0u64
+    for j in 0..types.len() {
+        if !convertible(mut symbols, mut path, types[j], ty)? {
+            types[keep] = types[j]
+            keep += 1
+        }
+    }
+    types.truncate(keep)
+    types.push(ty)
+}
+
+// Check.intersect is shared by functional descriptors and precise
+// rethrow. A subtype on either side is covered by a broader type.
+priv fn intersect_thrown(mut symbols: Symbols, mut path: classpath.ClassPath, left: [Type], right: [Type]) -> Vec<Type>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let result: Vec<Type> = []
+    for i in 0..left.len() + right.len() {
+        let ty = if i < left.len() { left[i] } else { right[i - left.len()] }
+        let other = if i < left.len() { right } else { left }
+        if covered(mut symbols, mut path, ty, other)? { include_thrown(mut symbols, mut path, mut result, ty)? }
+    }
+    result.reverse()
+    result
+}
+
+priv fn check_catch(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    caught: Thrown, previous: [Type], raised: [Type]) needs { std.sys.Fs } fails { classpath.Error } {
+    let ty = caught.ty
+    if covered(mut symbols, mut path, ty, previous)? {
+        let name = type_text(symbols, ty)
+        log.error(caught.pos, "except.already.caught", "exception $name has already been caught", move name)
+        return
+    }
+    // RuntimeException and Error are implicit in every try, including
+    // one with no explicit throws. Neither needs a checked rethrow.
+    if unchecked(mut symbols, mut path, ty)? { return }
+    let runtime = Type { base: .Class(symbols.names.intern("java/lang/RuntimeException")) }
+    let error = Type { base: .Class(symbols.names.intern("java/lang/Error")) }
+    if convertible(mut symbols, mut path, runtime, ty)? || convertible(mut symbols, mut path, error, ty)? { return }
+    let matches = intersect_thrown(mut symbols, mut path, [ty], raised)?
+    for actual in matches {
+        if !covered(mut symbols, mut path, actual, previous)? { return }
+    }
+    if matches.is_empty() {
+        let name = type_text(symbols, ty)
+        log.error(caught.pos, "except.never.thrown.in.try", "exception $name is never thrown in the try body", move name)
+    } else {
+        let key = if matches.len() == 1 { "compiler.warn.unreachable.catch" } else { "compiler.warn.unreachable.catch.1" }
+        log.report(Diagnostic {
+            severity: .Warning
+            position: .Some(caught.pos)
+            key
+            arguments: type_list(symbols, matches)
+            message: "unreachable catch clause"
+        })
+    }
+}
+
+priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, index: u32, pos: Position) -> Liveness needs { std.sys.Fs } fails { classpath.Error } {
+    let i = index.to_u64()
+    let body = trees.tries[i].body
+    if trees.tries[i].monitor is .Some(monitor) {
+        let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, monitor)?
+        if ty == VOID { log.error(pos, "illegal.start.of.type", "illegal start of type") }
+        else if ty != ERROR && (!reference(ty) || ty.base == .Null) {
+            let text = type_text(symbols, ty)
+            log.error(pos, "type.found.req", "synchronized expression must have reference type", "$text, (compiler.misc.type.req.ref)")
+        } else if ty.rank == 0 && ty.base is .Class(name) && type_variable(symbols.types, ty).is_none() &&
+            log.suppressed & LINT_IDENTITY == 0 && complete(mut symbols, mut path, name)? &&
+            value_based(symbols, ty) {
+            log.report(Diagnostic { severity: .Warning, position: .Some(pos),
+                key: "compiler.warn.attempt.to.synchronize.on.instance.of.value.based.class",
+                message: "attempt to synchronize on an instance of a value-based class" })
+        }
+        if env.slot == std.u16.MAX { log.error(body.end, "limit.locals", "too many local variables"); return .Alive }
+        env.slot += 1
+        let live = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
+        env.slot -= 1
+        return live
+    }
+    let jumps = env.jumps.len()
+    let section = trees.exception_regions.len()
+    trees.exception_regions.push(ExceptionRegion { tree: i })
+    env.thrown.push(Thrown { origin: .Try(section.to_u32()), pos, ty: ERROR })
+    let scope = env.locals.len()
+    let slot = env.slot
+    let resources = attr_resources(mut symbols, mut path, mut trees, mut log, mut env, i)?
+    let enclosing = env.pattern_region
+    env.pattern_region = .Some(index)
+    let live = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
+    env.pattern_region = enclosing
+    end_scope(mut env, slot, scope)
+    if !resources.is_empty() {
+        trees.tries[i].body = lower_resources(mut symbols.names, mut trees, resources, body)
+    }
+    trees.exception_regions[section].body = env.thrown.len()
+    for j in 0..trees.tries[i].catches.len() {
+        let catch_pos = trees.tries[i].catches[j].pos
+        let param = trees.tries[i].catches[j].parameter
+        attribute_annotations(mut symbols, mut path, mut trees, mut log, mut env, param.annotations, ON_PARAMETER | ON_TYPE_USE, .Variable(param.name))?
+        let multi = trees.tries[i].catches[j].alternatives.len() > 1
+        let alternatives: Vec<Type> = []
+        for k in 0..trees.tries[i].catches[j].alternatives.len() {
+            let item = trees.tries[i].catches[j].alternatives[k]
+            check_locations(mut symbols, mut path, mut trees, mut log, mut env, item.pos)?
+            let at = if k == 0 { Position { file: param.pos.file, offset: param.type_offset } } else { item.pos }
+            let ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, item.ty, at)?
+            if ty == ERROR { continue }
+            // A union's least upper bound includes only well-formed
+            // throwable types. Keep the original alternatives for Flow.
+            let valid = check_class_type(mut log, symbols, at, ty, false)
+            if valid && !subclass_of(mut symbols, mut path, ty, "java/lang/Throwable")? {
+                let text = type_text(symbols, ty)
+                log.error(at, "prob.found.req", "$text cannot be converted to java.lang.Throwable",
+                    "(compiler.misc.inconvertible.types: $text, java.lang.Throwable)")
+                valid = false
+            }
+            place_locations(symbols, mut trees.annotations, item.pos, ty)
+            finish_validation(mut log, mut trees.annotations)
+            if k == 0 {
+                place_modifiers(mut log, symbols, mut trees.annotations, param.annotations, ON_PARAMETER | ON_TYPE_USE, at, param.ty, ty)
+            }
+            trees.tries[i].catches[j].alternatives[k].ty = ty
+            if multi && !valid { continue }
+            for previous in alternatives {
+                let below = convertible(mut symbols, mut path, ty, previous)?
+                if below || convertible(mut symbols, mut path, previous, ty)? {
+                    let a = type_text(symbols, if below { ty } else { previous })
+                    let b = type_text(symbols, if below { previous } else { ty })
+                    log.error(item.pos, "multicatch.types.must.be.disjoint", "multi-catch alternatives must be disjoint", "$a, $b")
+                }
+            }
+            alternatives.push(ty)
+        }
+        // JLS 14.20. A multi-catch parameter has the least upper
+        // bound of all alternatives, including shared interfaces.
+        let common = least_upper_bound(mut symbols, mut path, alternatives)?
+        trees.tries[i].catches[j].parameter.ty = common
+        if env.slot == std.u16.MAX { log.error(catch_pos, "limit.locals", "too many local variables"); break }
+        trees.tries[i].catches[j].slot = env.slot
+        let duplicate = duplicate_local(symbols.nests, env, param.name)
+        if duplicate { duplicate_variable(mut log, symbols, env, param) }
+        else {
+            let kind: Finality = if multi { .MultiCatch } else { .Parameter }
+            enter_local(mut env, symbols.names, param.name,
+                Local { pos: param.pos, ty: common, index: env.slot, finality: finality(param, kind) })
+        }
+        env.slot += 1
+        let handler = trees.tries[i].catches[j].body
+        let previous = std.mem.take(mut trees.exceptions)
+        let caught = attr_block(mut symbols, mut path, mut trees, mut log, mut env, handler)?
+        let nested = std.mem.replace(mut trees.exceptions, move previous)
+        live = join_liveness(live, caught)
+        env.slot -= 1
+        if !duplicate { let _ = env.locals.remove(param.name) }
+        trees.exception_regions[section].handlers.push((env.thrown.len(), move nested))
+    }
+    if trees.tries[i].cleanup is .Some(cleanup) {
+        let pending = env.jumps.len()
+        if attr_block(mut symbols, mut path, mut trees, mut log, mut env, cleanup)? == .Dead {
+            // An abrupt finally replaces transfers from the protected code.
+            for j in pending..env.jumps.len() { env.jumps[jumps + j - pending] = env.jumps[j] }
+            env.jumps.truncate(jumps + env.jumps.len() - pending)
+            trees.exception_regions[section].overrides = true
+            live = .Dead
+        }
+    }
+    trees.exception_regions[section].end = env.thrown.len()
+    live
+}
+
+// JLS 11.2.2. A later assignment in a handler can change the type of an
+// earlier rethrow. Attribute the entire try first, retaining only ranges
+// in the list of exception sites. Scan each range once in source order.
+priv struct ExceptionCheck {
+    priv sites: Vec<Thrown>
+    priv method: Option<MethodId> = .None
+    priv allowed: Vec<Type> = []
+    priv implicit: Option<Position> = .None
+}
+
+priv fn check_exceptions(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    trees: Trees, reassigned: Set<Position>, mut precise: Map<Position, Vec<Type>>,
+    checks: [ExceptionCheck]) needs { std.sys.Fs } fails { classpath.Error } {
+    for check in checks {
+        let flow = ExceptionFlow { trees, reassigned, sites: check.sites.view_of(), precise: std.mem.replace(mut precise, Map.new()) }
+        if check.method is .Some(id) {
+            let method = method_at(symbols.classes.values_view(), id)
+            for i in 0..method.exceptions.len() {
+                flow.caught.push(if i < method.thrown.len() { method.thrown[i] } else { Type { base: .Class(method.exceptions[i]) } })
+            }
+        }
+        for ty in check.allowed { flow.caught.push(ty) }
+        let pending = flow.scan(mut symbols, mut path, mut log, 0, check.sites.len())?
+        precise = move flow.precise
+        report_uncaught(mut log, symbols, pending, check.implicit)
+    }
+}
+
+// LambdaFlowAnalyzer collects escaping types before the method
+// target and final assignment facts are available.
+priv fn collect_thrown(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, sites: [Thrown], mut raised: Vec<Type>)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if sites.is_empty() { return }
+    let speculative = Diagnostics {}
+    let reassigned: Set<Position> = Set.new()
+    let flow = ExceptionFlow { trees, reassigned, sites, speculative: true }
+    let pending = flow.scan(mut symbols, mut path, mut speculative, 0, sites.len())?
+    for site in pending { raised.push(site.ty) }
+}
+
+priv struct ExceptionRegion {
+    priv tree: u64
+    priv body: u64 = 0
+    priv handlers: Vec<(u64, Vec<ExceptionCheck>)> = []
+    priv overrides: bool = false
+    priv end: u64 = 0
+}
+
+priv struct InitializerSites {
+    priv shared: Vec<Vec<Thrown>> = []
+    priv instance: Vec<Vec<Thrown>> = []
+}
+
+priv struct ExceptionFlow {
+    priv trees: view Trees
+    priv speculative: bool = false
+    priv caught: Vec<Type> = []
+    priv sites: [Thrown]
+    priv reassigned: view Set<Position>
+    priv precise: Map<Position, Vec<Type>> = Map.new()
+    // Pending diagnostics retain every site. Catch reachability uses
+    // a separate set of checked types, as in FlowAnalyzer.markThrown.
+    priv types: Vec<Type> = []
+}
+
+priv fn ExceptionFlow.scan(mut f: ExceptionFlow, mut symbols: Symbols, mut path: classpath.ClassPath,
+    mut log: Diagnostics, start: u64, end: u64) -> Vec<Thrown> needs { std.sys.Fs } fails { classpath.Error } {
+    let result: Vec<Thrown> = []
+    let cursor = start
+    while cursor < end {
+        let site = f.sites[cursor]
+        cursor += 1
+        if site.origin is .Try(index) {
+            cursor = f.scan_try(mut symbols, mut path, mut log, index.to_u64(), cursor, mut result)?
+        } else if site.origin is .Initializers(owner) {
+            result.append_move(f.initializers(mut symbols, mut path, mut log, owner, false)?)
+        } else if site.origin is .Anonymous(owner) {
+            // LambdaFlowAnalyzer skips class bodies. The constructor's
+            // invocation exceptions have their own sites in both passes.
+            if !f.speculative { let _ = f.initializers(mut symbols, mut path, mut log, owner, true)? }
+        } else if site.origin is .Variable(pos) && f.precise.index_of_opt(pos) is .Some(index) {
+            for j in 0..f.precise.values_view()[index].len() {
+                let ty = f.precise.values_view()[index][j]
+                if unchecked(mut symbols, mut path, ty)? { continue }
+                include_thrown(mut symbols, mut path, mut f.types, ty)?
+                if !covered(mut symbols, mut path, ty, f.caught)? { result.push(Thrown { pos: site.pos, ty }) }
+            }
+        } else if !unchecked(mut symbols, mut path, site.ty)? {
+            include_thrown(mut symbols, mut path, mut f.types, site.ty)?
+            if !covered(mut symbols, mut path, site.ty, f.caught)? { result.push(site) }
+        }
+    }
+    result
+}
+
+priv fn ExceptionFlow.scan_try(mut f: ExceptionFlow, mut symbols: Symbols, mut path: classpath.ClassPath,
+    mut log: Diagnostics, section: u64, start: u64, mut result: Vec<Thrown>) -> u64 needs { std.sys.Fs } fails { classpath.Error } {
+    let limit = f.trees.exception_regions[section].end
+    let body = f.trees.exception_regions[section].body
+    let previous = std.mem.take(mut f.types)
+    let i = f.trees.exception_regions[section].tree
+    let scope = f.caught.len()
+    for j in 0..f.trees.tries[i].catches.len() {
+        for k in 0..f.trees.tries[i].catches[j].alternatives.len() {
+            let ty = f.trees.tries[i].catches[j].alternatives[k].ty
+            if ty != ERROR { f.caught.push(ty) }
+        }
+    }
+    let sites = f.scan(mut symbols, mut path, mut log, start, body)?
+    f.caught.truncate(scope)
+    let raised = std.mem.replace(mut f.types, move previous)
+    // Catch analysis includes unchecked types. They may appear
+    // in the Exceptions attribute of an anonymous constructor.
+    for binary in ["java/lang/RuntimeException", "java/lang/Error"] {
+        let ty = Type { base: .Class(symbols.names.intern(binary)) }
+        include_thrown(mut symbols, mut path, mut raised, ty)?
+    }
+    raised.reverse()
+    let overrides = f.trees.exception_regions[section].overrides
+    let saved = if overrides { std.mem.take(mut f.types) } else { [] }
+    let caught: Vec<Type> = []
+    let pending: Vec<Thrown> = []
+    let cursor = body
+    for j in 0..f.trees.exception_regions[section].handlers.len() {
+        let next = f.trees.exception_regions[section].handlers[j].0
+        let arm = f.trees.tries[i].catches[j]
+        let param = arm.parameter.pos
+        let assigned = f.reassigned.contains(param)
+        let first = caught.len()
+        for item in arm.alternatives {
+            if item.ty == ERROR { continue }
+            check_catch(mut symbols, mut path, mut log, item, caught, raised)?
+            caught.push(item.ty)
+        }
+        if !assigned {
+            let remaining: Vec<Type> = []
+            for ty in raised {
+                if !covered(mut symbols, mut path, ty, caught[0..first])? { remaining.push(ty) }
+            }
+            let precise = intersect_thrown(mut symbols, mut path, caught[first..caught.len()], remaining)?
+            f.precise.insert(param, move precise)
+        }
+        // Captured catch parameters retain their precise types
+        // inside methods and lambdas declared in this handler.
+        if !f.speculative && !f.trees.exception_regions[section].handlers[j].1.is_empty() {
+            let precise = std.mem.replace(mut f.precise, Map.new())
+            check_exceptions(mut symbols, mut path, mut log, f.trees, f.reassigned, mut precise, f.trees.exception_regions[section].handlers[j].1)?
+            f.precise = move precise
+        }
+        pending.append_move(f.scan(mut symbols, mut path, mut log, cursor, next)?)
+        if !assigned { let _ = f.precise.remove(param) }
+        cursor = next
+    }
+    let cleanup = f.trees.tries[i].cleanup.is_some()
+    if cleanup {
+        if !overrides { saved = std.mem.take(mut f.types) } else { f.types.clear() }
+        result.append_move(f.scan(mut symbols, mut path, mut log, cursor, limit)?)
+    }
+    if !overrides {
+        for ty in raised {
+            if !covered(mut symbols, mut path, ty, caught)? { include_thrown(mut symbols, mut path, mut f.types, ty)? }
+        }
+        result.append_move(move sites)
+        result.append_move(move pending)
+    }
+    saved.reverse()
+    for ty in saved { include_thrown(mut symbols, mut path, mut f.types, ty)? }
+    limit
+}
+
+// A new class has its own pending diagnostics, but inherits the
+// surrounding catches. Its constructor can be visited through several
+// enclosing constructors. Always start from the selected super throws,
+// never from a previous visit's inferred Exceptions attribute.
+priv fn ExceptionFlow.initializers(mut f: ExceptionFlow, mut symbols: Symbols, mut path: classpath.ClassPath,
+    mut log: Diagnostics, owner: Name, anonymous: bool) -> Vec<Thrown> needs { std.sys.Fs } fails { classpath.Error } {
+    let result: Vec<Thrown> = []
+    let .Some(class) = symbols.classes.index_of_opt(owner) else { return move result }
+    let scope = f.caught.len()
+    if anonymous {
+        for ty in symbols.classes.values_view()[class].methods[0].thrown { f.caught.push(ty) }
+    }
+    let types: Vec<Type> = []
+    let precise = std.mem.replace(mut f.precise, Map.new())
+    let caught = std.mem.take(mut f.caught)
+    // FlowAnalyzer.visitClassDef scans static initializers, the
+    // synthetic super call, then the instance initializers.
+    for shared in [true, false] {
+        if shared && !anonymous { continue }
+        if anonymous && !shared {
+            for i in scope..caught.len() {
+                include_thrown(mut symbols, mut path, mut types, caught[i])?
+            }
+        }
+        let .Some(bodies) = f.trees.initializer_sites.get_view(owner) else { continue }
+        let groups = if shared { bodies.shared.view_of() } else { bodies.instance.view_of() }
+        for sites in groups {
+            let nested = ExceptionFlow { trees: f.trees, sites: sites.view_of(), reassigned: f.reassigned,
+                precise: move precise, caught: move caught, types: move types }
+            let pending = nested.scan(mut symbols, mut path, mut log, 0, sites.len())?
+            if anonymous { report_uncaught(mut log, symbols, pending) }
+            else { result.append_move(move pending) }
+            precise = move nested.precise
+            caught = move nested.caught
+            types = move nested.types
+        }
+    }
+    caught.truncate(scope)
+    f.caught = move caught
+    f.precise = move precise
+    if anonymous {
+        let names: Vec<Name> = []
+        types.reverse()
+        for ty in types {
+            if ty.base is .Class(name) { names.push(name) }
+        }
+        let classes = symbols.classes.values_view_mut()
+        classes[class].methods[0].exceptions = move names
+    }
+    for ty in types { include_thrown(mut symbols, mut path, mut f.types, ty)? }
+    result
+}

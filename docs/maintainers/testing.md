@@ -25,6 +25,23 @@ Run `mise run test` for the Blood workspace tests and plugin integration suite.
 Run `mise run test --update` when an output change is intentional. Review the
 snapshot diffs and the list of inputs in `tests/fixtures.txt`.
 
+## Java compiler
+
+Run the compiler and class path tests with the pinned JDK. The integration tests
+compile Java fixtures, compare the complete set of class files with javac and
+run programs with JVM verification and assertions enabled.
+
+```sh
+mise exec -- blood test classpath --timeout 120
+mise exec -- blood test compiler --timeout 120
+```
+
+The [compiler tools](https://github.com/sargunv/jolt/tree/main/tools/compiler)
+also compare generated programs, library builds and selected OpenJDK tests.
+Exact parity checks diagnostics and class bytes. The semantic oracle checks
+acceptance, class structure and program behavior. A match on one measure does
+not imply a match on the other.
+
 ## The invariant oracle
 
 For an input `S` and output `F = format(S)`, the oracle in

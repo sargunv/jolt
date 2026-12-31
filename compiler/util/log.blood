@@ -1,0 +1,182 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2008, 2021, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2018, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: util/Log.java, util/RawDiagnosticFormatter.java, code/Preview.java
+
+namespace jolt_compiler
+
+@derive(Copy, Eq)
+pub enum Severity { Error, Warning, Note, Unsupported }
+
+pub struct Diagnostic {
+    pub severity: Severity
+    pub position: Option<Position> = .None
+    pub key: str
+    pub arguments: str = ""
+    pub message: str
+}
+
+priv const MAX_DIAGNOSTICS: u64 = 100
+
+pub struct Diagnostics {
+    priv suppressed: u16 = 0
+    priv unchecked_files: Set<u32> = Set.new()
+    priv deprecated_files: Set<u32> = Set.new()
+    pub messages: Vec<Diagnostic> = []
+    pub notes: Vec<Diagnostic> = []
+    pub errors: u64 = 0
+    pub warnings: u64 = 0
+    priv reported: Set<Position> = Set.new()
+    priv primitive_patterns: Set<u32> = Set.new()
+}
+
+pub fn Diagnostics.report(mut log: Diagnostics, move d: Diagnostic) {
+    match d.severity {
+        .Error | .Unsupported => {
+            if d.position is .Some(pos) && !log.reported.insert(pos) { return }
+            log.errors += 1
+            if log.errors > MAX_DIAGNOSTICS { return }
+        }
+        .Warning => {
+            log.warnings += 1
+            if log.warnings > MAX_DIAGNOSTICS { return }
+        }
+        .Note => {
+            log.notes.push(move d)
+            return
+        }
+    }
+    log.messages.push(move d)
+}
+
+pub fn Diagnostics.error(mut log: Diagnostics, pos: Position, key: str, move message: str, move arguments: str = "") {
+    log.report(Diagnostic { severity: .Error, position: .Some(pos), key: "compiler.err.$key", message: move message, arguments: move arguments })
+}
+
+// Preview.checkSourceLevel and Log.shouldReport diagnose each
+// disabled language feature once per source file.
+priv fn primitive_pattern(mut log: Diagnostics, pos: Position) {
+    if log.reported.contains(pos) { return }
+    if !log.primitive_patterns.insert(pos.file) {
+        let _ = log.reported.insert(pos)
+        return
+    }
+    log.error(pos, "preview.feature.disabled.plural", "primitive patterns are a disabled preview feature",
+        "(compiler.misc.feature.primitive.patterns)")
+}
+
+// Log.printRawLines uses PrintWriter.println on the host platform.
+priv fn end_line(mut out: str) {
+    if std.path.host_flavor() == .Windows { out.push("\r") }
+    out.push("\n")
+}
+
+priv fn draw_message(mut out: str, d: Diagnostic, sources: [Source], lines: [Lines]) {
+    if d.position is .Some(pos) {
+        let file = pos.file.to_u64()
+        let source = sources[file]
+        let name = std.path.file_name_in(std.path.host_flavor(), source.path) ?? source.path.clone()
+        let at = lines[file].location(source.text, pos.offset)
+        out.push("$name:${at.line}:${at.column}: ")
+    } else {
+        out.push("- ")
+    }
+    out.push(d.key)
+    if !d.arguments.is_empty() { out.push(": ${d.arguments}") }
+    end_line(mut out)
+}
+
+priv fn draw_count(mut out: str, kind: str, total: u64) {
+    if total == 0 { return }
+    let shown = std.num.min(total, MAX_DIAGNOSTICS)
+    let suffix = if shown == 1 { "" } else { "s" }
+    out.push("$shown $kind$suffix")
+    end_line(mut out)
+}
+
+priv fn draw_limit(mut out: str, kind: str, total: u64, option: str) {
+    if total > MAX_DIAGNOSTICS {
+        out.push("only showing the first $MAX_DIAGNOSTICS ${kind}s, of $total total; use $option if you would like to see more")
+        end_line(mut out)
+    }
+}
+
+pub fn Diagnostics.draw(log: Diagnostics, sources: [Source], lines: [Lines]) -> str {
+    let out = ""
+    for d in log.messages { draw_message(mut out, d, sources, lines) }
+    for d in log.notes { draw_message(mut out, d, sources, lines) }
+    draw_count(mut out, "error", log.errors)
+    draw_count(mut out, "warning", log.warnings)
+    draw_limit(mut out, "error", log.errors, "-Xmaxerrs")
+    draw_limit(mut out, "warning", log.warnings, "-Xmaxwarns")
+    out
+}

@@ -1,0 +1,116 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Lower.java
+
+namespace jolt_compiler
+
+// For an enum declared in the same nest, javac knows every ordinal.
+// For a separately compiled enum, use one mapping array per enum per
+// nest. Its initializer looks up each referenced constant by name, so
+// adding or reordering constants cannot change which case is selected.
+priv struct EnumMap {
+    priv pos: Position
+    priv field: Member
+    priv values: Map<Name, u32> = Map.new()
+}
+
+priv fn EnumMap.index(mut table: EnumMap, name: Name) -> u32 {
+    if table.values.lookup(name) is .Some(number) { return number }
+    let number = table.values.len().to_u32() + 1
+    table.values.insert(name, number)
+    number
+}
+
+priv struct EnumMaps {
+    priv assertion: Option<(Member, Block)> = .None
+    priv helper: Option<Name> = .None
+    priv tables: Map<Name, EnumMap> = Map.new()
+}
+
+priv fn nest_helper(mut symbols: Symbols, host: Name) -> Name {
+    let empty = symbols.names.intern("")
+    let name = numbered_class(mut symbols, host, empty)
+    register_inner(mut symbols.nests, name, Inner { owner: host, host, flags: STATIC | SYNTHETIC, local: true, simple: empty })
+    name
+}
+
+priv fn lower_enum_switches(mut symbols: Symbols, mut trees: Trees, host: Name) -> EnumMaps {
+    let maps = EnumMaps { assertion: trees.interface_assertion }
+    if maps.assertion is .Some((field, _)) { maps.helper = .Some(field.owner) }
+    let direct: Map<(Name, Name), u32> = Map.new()
+    let known: Set<Name> = Set.new()
+    let pending = std.mem.take(mut trees.enum_switches)
+    for i in pending {
+        let pos = trees.switches[i].pos
+        let selector = trees.switches[i].selector
+        let .Class(owner) = expression(trees, selector).ty.base else { continue }
+        let same = nest_host(symbols.nests, owner) == host
+        if same && known.insert(owner) && symbols.classes.get_view(owner) is .Some(class) {
+            let ordinal = 0u32
+            for field in class.fields {
+                if field.flags & ENUM != 0 {
+                    direct.insert((owner, field.name), ordinal)
+                    ordinal += 1
+                }
+            }
+        }
+        let member = Member { owner, name: symbols.names.intern("ordinal"), descriptor: symbols.names.intern("()I"), flags: PUBLIC | FINAL }
+        let args = Arguments { start: 0, end: 0 }
+        let ordinal = add_expr(mut trees, Expr { pos, ty: INT, kind: .Invoke(.Some(selector), member, args) })
+        if !same && !maps.tables.contains(owner) {
+            let helper = if maps.helper is .Some(name) { name } else { nest_helper(mut symbols, host) }
+            maps.helper = .Some(helper)
+            let text = symbols.names.text(owner).to_owned().replace("/", "\u{24}")
+            let name = symbols.names.intern("\u{24}SwitchMap\u{24}$text")
+            let field = Member { owner: helper, name, descriptor: symbols.names.intern("[I"), flags: STATIC | FINAL | SYNTHETIC }
+            maps.tables.insert(owner, EnumMap { pos, field })
+        }
+        let table = maps.tables.index_of_opt(owner)
+        let input = ordinal
+        if table is .Some(index) {
+            let field = maps.tables.values_view()[index].field
+            let ty = Type { base: .Int, rank: 1 }
+            let array = add_expr(mut trees, Expr { pos, ty, kind: .Field(.None, field) })
+            input = add_expr(mut trees, Expr { pos, ty: INT, kind: .Index(array, ordinal) })
+        }
+        trees.switches[i].selector = input
+        trees.switches[i].dispatch = .Integral
+        for arm in trees.switches[i].cases {
+            for id in arm.labels {
+                let expr = trees.expressions[id.index.to_u64()]
+                let .Field(_, constant) = expr.kind else { continue }
+                let value = if table is .Some(index) {
+                    let entries = maps.tables.values_view_mut()
+                    entries[index].index(constant.name)
+                } else {
+                    let .Some(n) = direct.lookup((owner, constant.name)) else { continue }
+                    n
+                }
+                trees.expressions[id.index.to_u64()] = Expr { pos: expr.pos, ty: INT, kind: .Literal(.Integer(value)) }
+            }
+        }
+    }
+    maps
+}

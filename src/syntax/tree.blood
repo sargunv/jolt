@@ -54,14 +54,19 @@ pub fn Tree.field(tree: Tree, id: u32, field: Field) -> Element {
     .Empty
 }
 
+/// Compiler symbol entry checks modifiers against the owner and the
+/// declaration's implicit flags. Keep them in the tree until that pass.
+@derive(Copy, Eq)
+pub enum ParseMode { Syntax, Compiler }
+
 /// Parse against the translated spelling, then map all coordinates to the
 /// original source. Files without Unicode escapes need no second text buffer.
-pub fn parse(source: str) -> Tree from { source } {
-    let translation = translate(source)
+pub fn parse(source: str, mode: ParseMode = .Syntax) -> Tree from { source } {
+    let translation = translate(source, mode)
     let b = if translation.replacements.is_empty() {
-        build_tree(source)
+        build_tree(source, mode)
     } else {
-        build_tree(translation.text)
+        build_tree(translation.text, mode)
     }
     if !translation.replacements.is_empty() {
         for token in mut b.input.tokens {
@@ -72,6 +77,12 @@ pub fn parse(source: str) -> Tree from { source } {
         }
         for diagnostic in mut b.input.diagnostics {
             diagnostic.span = raw_span(translation.replacements, diagnostic.span)
+            if diagnostic.expected is .TryHandler(start) {
+                diagnostic.expected = .TryHandler(raw_offset(translation.replacements, start))
+            }
+            if diagnostic.number_error is .Underscore(at) {
+                diagnostic.number_error = .Underscore(raw_offset(translation.replacements, at))
+            }
         }
         for mismatch in mut b.unexpected {
             mismatch.span = raw_span(translation.replacements, mismatch.span)
@@ -80,6 +91,9 @@ pub fn parse(source: str) -> Tree from { source } {
     if !b.unexpected.is_empty() { report_mismatches(mut b.input.diagnostics, move b.unexpected) }
     let diagnostics = move translation.diagnostics
     diagnostics.append_move(move b.input.diagnostics)
+    // Translation, lexing and parsing fill separate error streams.
+    // The compiler reports the first source error across all three.
+    if mode == .Compiler && diagnostics.len() > 1 { diagnostics.sort_by_key { d => d.span.start } }
     Tree {
         source
         nodes: move b.nodes

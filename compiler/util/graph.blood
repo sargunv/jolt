@@ -1,0 +1,74 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: util/GraphUtils.java
+
+namespace jolt_compiler
+
+// GraphUtils.tarjan. Return the strongly connected components reachable
+// from the requested roots, dependencies first. Explicit DFS frames keep
+// long chains of type parameters off the native call stack.
+priv fn components(edges: [Vec<u64>], roots: [u64]) -> Vec<Vec<u64>> {
+    let result: Vec<Vec<u64>> = []
+    let index = Vec.filled<u64>(edges.len(), 0)
+    let low = Vec.filled<u64>(edges.len(), 0)
+    let active = Vec.filled<bool>(edges.len(), false)
+    let stack: Vec<u64> = []
+    let frames: Vec<(u64, u64)> = []
+    let count = 0u64
+    for root in roots {
+        if index[root] != 0 { continue }
+        frames.push((root, 0))
+        while (try frames.pop()).ok() is .Some((v, start)) {
+            if start == 0 {
+                count += 1
+                index[v] = count
+                low[v] = count
+                stack.push(v)
+                active[v] = true
+            } else {
+                let child = edges[v][start - 1]
+                low[v] = std.num.min(low[v], low[child])
+            }
+            let descend = for i in start..edges[v].len() {
+                let w = edges[v][i]
+                if index[w] == 0 {
+                    frames.push((v, i + 1))
+                    frames.push((w, 0))
+                    break true
+                }
+                if active[w] { low[v] = std.num.min(low[v], index[w]) }
+            } else { false }
+            if descend || low[v] != index[v] { continue }
+            let group: Vec<u64> = []
+            while (try stack.pop()).ok() is .Some(w) {
+                active[w] = false
+                group.push(w)
+                if w == v { break }
+            }
+            result.push(move group)
+        }
+    }
+    move result
+}

@@ -1,7 +1,20 @@
 namespace jolt
 
+/// The diagnostic spans the whole literal. An underscore has a source
+/// offset, while a bad digit has an index in the value without separators.
+@derive(Copy)
+pub enum NumberError {
+    None
+    Underscore(u64)
+    MissingBinaryDigits
+    MissingHexDigits
+    MissingExponent
+    BinaryDigit(u64)
+    OctalDigit(u64)
+}
+
 // Underscores may repeat within a digit run, but never at either edge.
-priv fn digits(mut s: Scanner, radix: u8, mut valid: bool) -> bool {
+priv fn digits(mut s: Scanner, radix: u8, mut error: NumberError) -> bool {
     let start = s.pos
     while s.pos < s.source.len() {
         let c = s.source.byte(s.pos)
@@ -9,7 +22,10 @@ priv fn digits(mut s: Scanner, radix: u8, mut valid: bool) -> bool {
         s.pos += 1
     }
     if s.pos == start { return false }
-    if s.source.byte(start) == '_' || s.source.byte(s.pos - 1) == '_' { valid = false }
+    if error is .None {
+        if s.source.byte(start) == '_' { error = .Underscore(start) }
+        else if s.source.byte(s.pos - 1) == '_' { error = .Underscore(s.pos - 1) }
+    }
     true
 }
 
@@ -18,22 +34,26 @@ priv fn number(mut s: Scanner) -> Kind {
     let zero = peek(s, 0) == '0'
     let hex = zero && peek(s, 1) is 'x' | 'X'
     let binary = zero && peek(s, 1) is 'b' | 'B'
-    if hex || binary { s.pos += 2 }
-    let radix: u8 = if hex { 16 } else if binary { 2 } else { 10 }
-    let valid = true
-    let whole = digits(mut s, radix, mut valid)
+    let error = NumberError.None
+    if hex || binary {
+        s.pos += 2
+    } else if zero && peek(s, 1) == '_' {
+        // In the octal prefix, separators require a following digit.
+        s.pos += 1
+        while peek(s, 0) == '_' { s.pos += 1 }
+        if !std.text.is_ascii_digit(peek(s, 0)) { error = .Underscore(start + 1) }
+    }
+    let radix: u8 = if hex { 16 } else { 10 }
+    let whole = digits(mut s, radix, mut error)
     let floating = false
     if binary {
-        if !whole || std.text.is_ascii_digit(peek(s, 0)) {
-            valid = false
-            let _ = digits(mut s, 10, mut valid)
-        }
+        if !whole { error = .MissingBinaryDigits }
     } else {
         let fraction = false
         if peek(s, 0) == '.' {
             floating = true
             s.pos += 1
-            fraction = digits(mut s, radix, mut valid)
+            fraction = digits(mut s, radix, mut error)
         }
         let next = peek(s, 0)
         let exponent = if hex { next is 'p' | 'P' } else { next is 'e' | 'E' }
@@ -41,22 +61,41 @@ priv fn number(mut s: Scanner) -> Kind {
             floating = true
             s.pos += 1
             if peek(s, 0) is '+' | '-' { s.pos += 1 }
-            if !digits(mut s, 10, mut valid) { valid = false }
+            if !digits(mut s, 10, mut error) && error is .None { error = .MissingExponent }
         }
-        if hex && ((!whole && !fraction) || (floating && !exponent)) { valid = false }
+        if hex && error is .None {
+            if !whole && !fraction { error = .MissingHexDigits }
+            else if floating && !exponent { error = .MissingExponent }
+        }
         if peek(s, 0) is 'f' | 'F' | 'd' | 'D' {
             floating = true
             s.pos += 1
         }
     }
     if !floating {
-        if zero && !hex && !binary {
-            for i in start..s.pos {
-                if s.source.byte(i) is '8' | '9' { valid = false }
+        if zero && !hex && error is .None {
+            let first = if binary { start + 2 } else { start }
+            let limit: u8 = if binary { '1' } else { '7' }
+            let index = 0u64
+            for i in first..s.pos {
+                let c = s.source.byte(i)
+                if c == '_' { continue }
+                if c > limit {
+                    error = if binary { .BinaryDigit(index) } else { .OctalDigit(index) }
+                    break
+                }
+                index += 1
             }
         }
         if peek(s, 0) is 'l' | 'L' { s.pos += 1 }
     }
-    if !valid { lex_error(mut s, start, "invalid_numeric_literal", "invalid numeric literal") }
+    if !(error is .None) {
+        s.output.diagnostics.push(Diagnostic {
+            code: "java.lex.invalid_numeric_literal"
+            message: "invalid numeric literal"
+            span: Span { start, end: s.pos }
+            number_error: error
+        })
+    }
     if floating { .FloatingPointLiteral } else { .IntegerLiteral }
 }

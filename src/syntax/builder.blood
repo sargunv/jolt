@@ -29,8 +29,8 @@ pub struct Builder {
     priv unexpected: Vec<Diagnostic> = []
 }
 
-priv fn build_tree(source: str) -> Builder from { source } {
-    let (input, reductions) = parse_tokens(source)
+priv fn build_tree(source: str, mode: ParseMode) -> Builder from { source } {
+    let (input, reductions) = parse_tokens(source, mode)
     let b = Builder {
         source
         nodes: Vec.with_capacity(reductions.len())

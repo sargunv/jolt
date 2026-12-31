@@ -1,0 +1,253 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2003, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Attr.java, comp/TypeEnter.java, comp/Lower.java, comp/Check.java, comp/Flow.java, comp/Enter.java
+
+namespace jolt_compiler
+
+priv fn attr_local_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, child: u64) needs { std.sys.Fs } fails { classpath.Error } {
+    let decl = env.declarations[child]
+    let .Some(mut_info) = symbols.nests.inner.lookup(decl.binary) else { return }
+    let inner = mut_info
+    inner.static_context = env.is_static
+    inner.early = env.early
+    if env.initializing.is_none() && symbols.classes.get_view(env.owner) is .Some(class) {
+        let method = class.methods[env.method]
+        inner.method = .Some((method.name, method.descriptor))
+    }
+    symbols.nests.inner.insert(decl.binary, inner)
+    if !symbols.names.text(decl.simple).is_empty() {
+        if symbols.nests.local_types.lookup(decl.simple) is .Some(previous) &&
+            symbols.nests.inner.lookup(previous) is .Some(prior) && prior.owner == env.owner {
+            duplicate_in_body(mut log, symbols, env, decl.pos, decl.simple, class_kind(symbols, previous))
+            return
+        }
+        bind_local_type(mut symbols.nests, decl.simple, decl.binary)
+    }
+    check_enclosing_name(mut log, symbols, env.declarations, decl)
+    check_class_flags(mut log, symbols.nests, decl)
+    let binary = decl.binary
+    enter_capture_scope(mut symbols.nests, mut env, .Class)
+    let outermost = trees.pending_classes.is_empty()
+    let start = trees.pending_calls.len()
+    // Implicitly static local types have no enclosing free variables.
+    // Enum constants receive their name and ordinal in lower_enum.
+    let captures = inner.flags & STATIC == 0
+    if captures { trees.pending_classes.insert(binary, .Open) }
+    attribute(mut symbols, mut path, mut trees, mut log, env.declarations, child)?
+    if captures && symbols.classes.index_of_opt(binary) is .Some(index) {
+        let classes = symbols.classes.values_view_mut()
+        order_captures(mut classes[index].captures, trees.capture_slots)
+    }
+    if outermost {
+        if log.errors == 0 { complete_creations(mut symbols, mut trees) }
+        trees.pending_classes.clear()
+        trees.pending_calls.clear()
+        trees.pending_lambdas.clear()
+    } else if captures {
+        if trees.pending_calls.len() == start { let _ = trees.pending_classes.remove(binary) }
+        else { trees.pending_classes.insert(binary, .Pending) }
+    }
+    leave_capture_scope(mut symbols.nests, mut env)
+}
+
+@derive(Copy)
+priv struct AnonymousBody {
+    priv child: u64
+    priv selected: MethodId
+    priv implements: bool
+    priv diamond: Option<u32>
+    priv implicit: Option<Name>
+    priv qualified: bool
+}
+
+// The superclass constructor is selected at the creation expression.
+// Give the anonymous class a constructor forwarding the selected arguments,
+// then attribute its members with the original lexical scope available.
+priv fn attr_anonymous(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, mut expr: Expr, definition: AnonymousBody) needs { std.sys.Fs } fails { classpath.Error } {
+    let child = definition.child
+    let selected = definition.selected
+    let qualified = definition.qualified
+    if child >= env.declarations.len() { log.error(expr.pos, "illegal.start.of.expr", "anonymous class outside declaration"); return }
+    let decl = env.declarations[child]
+    let binary = decl.binary
+    let pos = decl.pos
+    let .Some(index) = symbols.classes.index_of_opt(binary) else { return }
+    let .Construct(parent, actual) = expr.kind else { return }
+    let .Class(base) = expr.ty.base else { return }
+    if definition.diamond is .Some(offset) {
+        if type_arguments(symbols.types, expr.ty) is .Some(args) {
+            let invalid: Vec<Type> = []
+            for ty in args {
+                if non_denotable(symbols.types, ty) { invalid.push(ty) }
+            }
+            if !invalid.is_empty() {
+                let text = class_text(symbols, base)
+                let arg = type_list(symbols, invalid)
+                let key = if invalid.len() == 1 { "arg" } else { "args" }
+                let target = "(compiler.misc.diamond: $text)"
+                log.error(Position { file: expr.pos.file, offset }, "cant.apply.diamond.1", "inferred type argument is not denotable",
+                    "$target, (compiler.misc.diamond.invalid.$key: $arg, $target)")
+                return
+            }
+            let at = Position { file: expr.pos.file, offset: env.scope_offset }
+            let inferred = args.to_vec()
+            check_accessible_types(mut symbols, mut path, mut log, env.owner, move inferred, at)?
+        }
+        let _ = symbols.nests.diamonds.insert(binary)
+    }
+    let constant = decl.flags & ENUM != 0
+    let entries = symbols.classes.values_view_mut()
+    if !constant { entries[index].bases.push(expr.ty) }
+    if definition.implements { entries[index].interfaces.push(base) }
+    else { entries[index].parent = .Some(base) }
+    let sig = class_signature(symbols, symbols.classes.values_view()[index])
+    if !sig.is_empty() {
+        let classes = symbols.classes.values_view_mut()
+        classes[index].signature = .Some(symbols.names.intern(sig))
+    }
+    // A local superclass can have captures of its own. Forward them
+    // through this class, sharing a single slot for each captured local.
+    let inherited: Vec<Capture> = []
+    let count = known_captures(trees, symbols.classes.values_view()[selected.class])
+    for i in 0..count {
+        let capture = symbols.classes.values_view()[selected.class].captures[i]
+        inherited.push(capture)
+    }
+    // Lower.freevars caches a superclass's captures in reverse order.
+    // The super call still consumes arguments in its descriptor order.
+    for i in 0..inherited.len() {
+        let j = inherited.len() - i - 1
+        let capture = inherited[j]
+        inherited[j] = capture_field(mut symbols, mut trees, index, binary, capture.name, capture.declaration, capture.ty, expr.pos)
+    }
+    let pending_parent = trees.pending_classes.contains(parent.owner)
+    attr_local_class(mut symbols, mut path, mut trees, mut log, mut env, child)?
+    let .Some(body) = env.declarations[child].methods[0].body else { return }
+    let .Exec(call) = trees.statements[body.start.to_u64()].kind else { return }
+    let outer = enclosing_type(symbols.nests, binary)
+    let bindings = member_bindings(mut symbols, mut path, expr.ty, parent.owner)?
+    // The invocation uses its inferred throws. The forwarding constructor
+    // uses the superclass member type, including its own type variables.
+    let inherited_throws: Vec<Type> = []
+    let count = method_at(symbols.classes.values_view(), selected).exceptions.len()
+    for i in 0..count {
+        let method = method_at(symbols.classes.values_view(), selected)
+        let thrown = if method.thrown.get_view(i) is .Some(ty) { substitute(mut symbols.types, bindings, ty) }
+            else { Type { base: .Class(method.exceptions[i]) } }
+        if unchecked(mut symbols, mut path, thrown)? { continue }
+        inherited_throws.push(thrown)
+    }
+    if !inherited_throws.is_empty() || trees.initializer_sites.contains(binary) {
+        env.thrown.push(Thrown { pos: expr.pos, ty: ERROR, origin: .Anonymous(binary) })
+    }
+    let method = method_at(symbols.classes.values_view(), selected)
+    let params: Vec<Type> = []
+    if qualified && actual.start < actual.end { params.push(expression(trees, trees.arguments[actual.start.to_u64()]).ty) }
+    // AnonClassConstructorHelper copies the selected formals' modifiers.
+    // An explicit enclosing instance precedes those formals.
+    if symbols.classes.values_view()[selected.class].source_decl is .Some(origin) {
+        let formals = env.declarations[origin].methods[selected.index].params
+        for i in 0..formals.len() {
+            if formals[i].flags & FINAL != 0 { let _ = trees.forwarded_final.insert((binary, params.len() + i)) }
+        }
+    }
+    for ty in method.params { params.push(substitute(mut symbols.types, bindings, ty)) }
+    let descriptor = method_descriptor(mut symbols.names, params, VOID)
+    let start = trees.arguments.len().to_u32()
+    let slot: u16 = if constant { 3 } else if outer.is_some() { 2 } else { 1 }
+    // Use the receiver chosen at the creation site. A local superclass
+    // needs its lexical enclosing instance even inside a subtype.
+    if definition.implicit is .Some(scope) {
+        let ctor = Env { owner: binary, package: env.package, constructor: true, is_static: false, result: VOID }
+        let arg = enclosing_instance(mut symbols, mut trees, mut log, mut ctor, scope, pos)
+        trees.arguments.push(arg)
+    }
+    for ty in params {
+        let arg = add_expr(mut trees, Expr { pos, kind: .Local(slot), ty })
+        if qualified && trees.arguments.len() == start.to_u64() {
+            arg = null_checked(mut trees, arg)
+        }
+        trees.arguments.push(arg)
+        slot += slots(ty)
+    }
+    let args = Arguments { start, end: trees.arguments.len().to_u32() }
+    args = forward_captures(mut trees, pos, inherited, args)
+    trees.expressions[call.index.to_u64()] = Expr { pos, kind: .Construct(parent, args), ty: VOID }
+    if pending_parent {
+        let scope = Env { owner: binary, package: env.package, constructor: true, is_static: false, result: VOID }
+        defer_constructor(mut trees, symbols, scope, parent.owner, call)
+    }
+    if constant { enum_call(mut trees, mut symbols.names, call, .None) }
+    let flags = (parent.flags & VARARGS) | (if constant { PRIVATE } else { 0 })
+    let ctor = MethodSymbol { name: parent.name, flags, descriptor, parameter_key: descriptor,
+        params: move params, result: VOID, thrown: move inherited_throws }
+    let classes = symbols.classes.values_view_mut()
+    classes[index].methods[0] = move ctor
+    if outer is .Some(owner) {
+        let receiver = enclosing_instance(mut symbols, mut trees, mut log, mut env, owner, expr.pos)
+        actual = prepend_argument(mut trees, receiver, actual)
+    }
+    actual = capture_arguments(mut symbols, mut trees, mut log, mut env, binary, expr.pos, actual)
+    let desc = creation_descriptor(mut symbols, trees, binary, index, descriptor)
+    expr.kind = .Construct(Member { owner: binary, name: parent.name, flags: 0, descriptor: desc }, actual)
+    expr.ty = Type { base: .Class(binary) }
+    defer_creation(mut trees, symbols, mut env, mut expr)
+}
+
+priv fn non_denotable(types: Types, ty: Type) -> bool {
+    if ty.form == 0 { return false }
+    match generic(types, ty) {
+        .Capture(_, _) | .Intersection(_) => true
+        .Applied(outer, args) => non_denotable(types, outer) || args.any({ arg => non_denotable(types, arg) })
+        .Wildcard(_, bound) => non_denotable(types, bound)
+        .Variable(index) => types.variables[index.to_u64()].synthetic
+    }
+}

@@ -214,7 +214,7 @@ priv fn is_expression(kind: Kind) -> bool {
 }
 
 priv fn is_assignment_target_syntax(kind: Kind) -> bool {
-    kind is .NameExpression | .FieldAccessExpression | .ArrayAccessExpression | .Bogus
+    kind is .NameExpression | .FieldAccessExpression | .ArrayAccessExpression | .ParenthesizedExpression | .Bogus
 }
 
 priv fn is_method_invocation_form_syntax(kind: Kind) -> bool {
@@ -245,7 +245,7 @@ priv fn is_object_creation_type_syntax(kind: Kind) -> bool {
 }
 
 priv fn is_instanceof_target_syntax(kind: Kind) -> bool {
-    kind is .ClassType | .ArrayType | .TypePattern | .RecordPattern | .Bogus
+    kind is .PrimitiveType | .ClassType | .ArrayType | .TypePattern | .RecordPattern | .Bogus
 }
 
 priv fn is_type(kind: Kind) -> bool {
@@ -454,6 +454,9 @@ pub fn Builder.fixed(mut b: Builder, kind: Kind) {
             b.require(.At, b.current() == .At)
             b.require(.InterfaceKeyword, b.current() == .InterfaceKw)
             b.require(.Name, b.current() == .Identifier)
+            // Compiler mode keeps illegal headers for attribution.
+            if b.current() == .TypeParameterList { b.require(.TypeParameters, true) }
+            if b.current() == .ExtendsClause { b.require(.Extends, true) }
             b.require(.Body, b.current() == .AnnotationInterfaceBody)
             b.optional(.MissingBodySemicolon, b.current() == .Semicolon)
         }
@@ -543,6 +546,7 @@ pub fn Builder.fixed(mut b: Builder, kind: Kind) {
             b.require(.CloseParen, b.current() == .RParen)
             b.optional(.Dimensions, b.current() == .ArrayDimensions)
             b.optional(.Throws, b.current() == .ThrowsClause)
+            if b.current() == .DefaultValue { b.require(.Default, true) }
             b.require(.Body, b.current() == .Block || b.current() == .Semicolon)
         }
         .ConstructorDeclaration => {
@@ -574,10 +578,12 @@ pub fn Builder.fixed(mut b: Builder, kind: Kind) {
             b.require(.Body, b.current() == .ConstructorBody)
         }
         .StaticInitializer => {
-            b.require(.StaticKeyword, b.current() == .StaticKw)
+            if b.current() == .ModifierList { b.require(.Modifiers, true) }
+            else { b.require(.StaticKeyword, b.current() == .StaticKw) }
             b.require(.Body, b.current() == .Block)
         }
         .InstanceInitializer => {
+            if b.current() == .ModifierList { b.require(.Modifiers, true) }
             b.require(.Body, b.current() == .Block)
         }
         .FormalParameter => {
@@ -590,6 +596,7 @@ pub fn Builder.fixed(mut b: Builder, kind: Kind) {
         }
         .ReceiverParameter => {
             b.require(.Annotations, b.current() == .AnnotationList)
+            if b.current() == .ParameterModifierList { b.require(.Modifiers, true) }
             b.require(.Type, is_type(b.current()))
             b.optional(.Qualifier, b.current() == .Identifier)
             b.optional(.Dot, b.current() == .Dot)
@@ -957,7 +964,7 @@ pub fn Builder.fixed(mut b: Builder, kind: Kind) {
             b.require(.CloseBrace, b.current() == .RBrace)
         }
         .AssignmentExpression => {
-            b.require(.Left, is_assignment_target_syntax(b.current()))
+            b.require(.Left, is_expression(b.current()))
             b.require(.Operator, is_assignment_operator(b.current()))
             b.require(.Right, is_expression(b.current()))
         }
@@ -1056,12 +1063,12 @@ pub fn Builder.fixed(mut b: Builder, kind: Kind) {
             b.require(.Receiver, is_expression(b.current()))
             b.require(.Dot, b.current() == .Dot)
             b.optional(.TypeArguments, b.current() == .TypeArgumentList)
-            b.require(.Name, b.current() == .NameExpression || b.current() == .Identifier)
+            b.require(.Name, b.current() is .NameExpression | .Identifier | .SuperKw)
             b.require(.Arguments, b.current() == .ArgumentList)
         }
         .UnqualifiedMethodInvocation => {
             b.optional(.TypeArguments, b.current() == .TypeArgumentList)
-            b.require(.Name, b.current() == .NameExpression || b.current() == .Identifier)
+            b.require(.Name, b.current() is .NameExpression | .Identifier | .ThisKw | .SuperKw)
             b.require(.Arguments, b.current() == .ArgumentList)
         }
         _ => {}
@@ -1124,7 +1131,7 @@ pub fn Builder.accepts_item(b: Builder, list: Kind) -> bool {
         .TypeList | .TypeAmpList | .TypeBarList => is_type(kind)
         .ClassBodyMemberList | .RecordBodyMemberList => is_class_body_member(kind)
         .InterfaceBodyMemberList => is_interface_body_member(kind)
-        .ParameterModifierList => (kind is .Annotation | .FinalKw)
+        .ParameterModifierList => kind == .Annotation || is_modifier_keyword(kind)
         .ConstructorBodyEntryList => is_constructor_body_entry(kind)
         .BlockStatementList => kind == .BlockStatement
         .SwitchEntryList => is_switch_entry_syntax(kind)

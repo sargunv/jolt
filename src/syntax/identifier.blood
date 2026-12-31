@@ -202,3 +202,34 @@ priv fn identifier_class(c: u32) -> u32 {
     let end = std.slice.partition_point(IDENTIFIER_RANGES) { item => item >> 2 <= c }
     IDENTIFIER_RANGES[end - 1] & 3
 }
+
+// Half-open ranges of Character.isIdentifierIgnorable in JDK 25.
+// JLS 3.8 ignores these controls and format characters for name equality.
+priv const IGNORABLE: [u32; 48] = [
+    0, 9, 14, 28, 127, 160, 173, 174, 1536, 1542, 1564, 1565, 1757, 1758, 1807, 1808,
+    2192, 2194, 2274, 2275, 6158, 6159, 8203, 8208, 8234, 8239, 8288, 8293, 8294, 8304,
+    65279, 65280, 65529, 65532, 69821, 69822, 69837, 69838, 78896, 78912, 113824, 113828,
+    119155, 119163, 917505, 917506, 917536, 917632,
+]
+
+priv fn ignorable(c: u32) -> bool {
+    if c >= 32 && c < 127 { return false }
+    std.slice.partition_point(IGNORABLE) { start => start <= c } % 2 == 1
+}
+
+/// Return a replacement spelling only when translation or an ignorable
+/// character changes a name. The compiler can intern ordinary names in place.
+pub fn canonical_identifier(raw: str) -> Option<str> {
+    let translated = translate(raw)
+    let text: view str = if translated.replacements.is_empty() { raw } else { translated.text }
+    for ch in text.chars() {
+        if ignorable(ch) {
+            let name = ""
+            for c in text.chars() {
+                if !ignorable(c) { std.text.push_scalar(mut name, c) }
+            }
+            return .Some(move name)
+        }
+    }
+    if translated.replacements.is_empty() { .None } else { .Some(move translated.text) }
+}

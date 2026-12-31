@@ -13,6 +13,7 @@ const sections = [
     links: [
       ["Installation", "guides/installation"],
       ["Usage", "guides/usage"],
+      ["Compiling Java", "guides/compiling"],
       ["Configuration", "guides/configuration"],
       ["Integrations", "guides/integrations"],
       ["Java style", "guides/style"],

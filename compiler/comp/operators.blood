@@ -1,0 +1,470 @@
+// /*
+//  * Copyright (c) 2015, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2021, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Operators.java, comp/ConstFold.java, comp/Attr.java, comp/Check.java
+
+namespace jolt_compiler
+
+priv const BOOLEAN: Type = Type { base: .Boolean }
+priv const LONG: Type = Type { base: .Long }
+priv const FLOAT: Type = Type { base: .Float }
+priv const DOUBLE: Type = Type { base: .Double }
+
+priv fn integral(t: Type) -> bool {
+    t.rank == 0 && t.base is .Byte | .Char | .Short | .Int | .Long
+}
+
+priv fn numeric(t: Type) -> bool { integral(t) || t == FLOAT || t == DOUBLE }
+
+priv fn primitive(ty: Type) -> bool { ty == BOOLEAN || numeric(ty) }
+
+priv fn promote(a: Type, b: Type) -> Type {
+    if a == DOUBLE || b == DOUBLE { return DOUBLE }
+    if a == FLOAT || b == FLOAT { return FLOAT }
+    if a == LONG || b == LONG { return LONG }
+    INT
+}
+
+priv fn comparison(op: jolt.Kind) -> bool { op is .EqEq | .BangEq | .Lt | .Gt | .LtEq | .GtEq }
+
+priv fn bool_constant(b: bool) -> Constant { .Integer(if b { 1 } else { 0 }) }
+
+priv fn integer_operand(value: Constant) -> i64 {
+    match value {
+        .Integer(n) => n.cast_signed().to_i64()
+        .Long(n) => n.cast_signed()
+        _ => 0
+    }
+}
+
+// JLS 15.17-15.22. Both integer widths wrap. The low bits of a 64-bit
+// operation give the int result except for logical right shift.
+priv fn fold_integer(op: jolt.Kind, left: Constant, right: Constant) -> Option<Constant> {
+    let wide = left is .Long(_)
+    let a = integer_operand(left)
+    let b = integer_operand(right)
+    let shift = b & if wide { 63 } else { 31 }
+    let result = match op {
+        .Plus => a.wrapping_add(b)
+        .Minus => a.wrapping_sub(b)
+        .Star => a.wrapping_mul(b)
+        .Slash | .Percent if b == 0 => return .None
+        .Slash => a.checked_div(b) ?? a
+        .Percent => a.checked_rem(b) ?? 0
+        .Amp | .AndAnd => a & b
+        .Bar | .OrOr => a | b
+        .Caret => a ^ b
+        .LShift => a << shift
+        .RShift => a >> shift
+        .UnsignedRShift => {
+            let bits = if wide { a.cast_unsigned() } else { a.cast_unsigned() & 0xffffffff }
+            (bits >> shift.to_u64()).cast_signed()
+        }
+        .EqEq => return .Some(bool_constant(a == b))
+        .BangEq => return .Some(bool_constant(a != b))
+        .Lt => return .Some(bool_constant(a < b))
+        .Gt => return .Some(bool_constant(a > b))
+        .LtEq => return .Some(bool_constant(a <= b))
+        .GtEq => return .Some(bool_constant(a >= b))
+        _ => return .None
+    }
+    if wide { .Some(.Long(result.cast_unsigned())) }
+    else { .Some(.Integer((result.cast_unsigned() & 0xffffffff).to_u32())) }
+}
+
+priv fn operator_name(op: jolt.Kind) -> str {
+    match op {
+        .Plus => "+", .Minus => "-", .Star => "*", .Slash => "/", .Percent => "%"
+        .Tilde => "~", .Bang => "!", .Amp => "&", .Bar => "|", .Caret => "^"
+        .LShift => "<<", .RShift => ">>", .UnsignedRShift => ">>>"
+        .EqEq => "==", .BangEq => "!=", .AndAnd => "&&", .OrOr => "||"
+        .Lt => "<", .Gt => ">", .LtEq => "<=", .GtEq => ">="
+        _ => "?"
+    }
+}
+
+priv fn unary(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols, mut expr: Expr, op: jolt.Kind, operand: ExprId) {
+    let original = expression(trees, operand).ty
+    if original == ERROR { return }
+    let ty = unbox(mut trees, mut symbols.names, operand)
+    expr.ty = match op {
+        .Bang if ty == BOOLEAN => BOOLEAN
+        .Tilde if integral(ty) => promote(ty, INT)
+        .Plus | .Minus if numeric(ty) => promote(ty, INT)
+        _ => {
+            let name = operator_name(op)
+            let arg = type_text(symbols, original)
+            log.error(expr.pos, "operator.cant.be.applied", "bad operand type $arg for unary operator '$name'", "$name, $arg")
+            return
+        }
+    }
+    convert(mut trees, operand, expr.ty)
+    let .Literal(value) = expression(trees, operand).kind else { return }
+    let folded: Constant = match value {
+        .Integer(bits) => match op {
+            .Bang => bool_constant(bits == 0)
+            .Tilde => .Integer(~bits)
+            .Minus => .Integer(bits.wrapping_neg())
+            _ => value
+        }
+        .Long(bits) if op == .Tilde => .Long(~bits)
+        .Long(bits) if op == .Minus => .Long(bits.wrapping_neg())
+        .Float(bits) if op == .Minus => .Float(bits ^ 0x80000000)
+        .Double(bits) if op == .Minus => .Double(bits ^ 0x8000000000000000)
+        _ => value
+    }
+    expr.kind = .Literal(folded)
+}
+
+// Attr checks unary and binary operands for void before resolution.
+// Compound assignments instead resolve both types directly.
+priv fn attr_operand(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees,
+    mut log: Diagnostics, mut env: Env, id: ExprId) needs { std.sys.Fs } fails { classpath.Error } {
+    if attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)? == VOID {
+        log.error(diagnostic_position(trees, id), "void.not.allowed.here", "void type not allowed here")
+        trees.expressions[id.index.to_u64()].ty = ERROR
+    }
+}
+
+// Evaluate a left-associative chain in source order without a recursive
+// attribution frame for each operator. Accumulate a constant string prefix
+// in one buffer instead of interning every intermediate concatenation.
+priv fn attr_binary(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, id: ExprId) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let spine: Vec<ExprId> = []
+    let first = id
+    while expression(trees, first).kind is .Binary(_, left, _) {
+        spine.push(first)
+        first = left
+    }
+    attr_operand(mut symbols, mut path, mut trees, mut log, mut env, first)?
+    let units: Vec<u16> = []
+    let scope = env.locals.len()
+    let outer = env.binding_base
+    env.binding_base = scope
+    let previous: Option<jolt.Kind> = .None
+    let prefix = false
+    while (try spine.pop()).ok() is .Some(current) {
+        let expr = expression(trees, current)
+        let .Binary(op, left, right) = expr.kind else { return ERROR }
+        if previous != .Some(op) { leave_locals(mut env, scope) }
+        if op is .AndAnd | .OrOr {
+            // The previous links of a flat chain are already in scope.
+            let part = if previous == .Some(op) && expression(trees, left).kind is .Binary(_, _, tail) { tail } else { left }
+            expose_patterns(mut env, trees, part, op == .AndAnd)
+        }
+        previous = .Some(op)
+        let discarded = env.discarded
+        if op is .AndAnd | .OrOr && constant_condition(trees, left) == .Some(op == .OrOr) { env.discarded = true }
+        attr_operand(mut symbols, mut path, mut trees, mut log, mut env, right)?
+        env.discarded = discarded
+        if op is .AndAnd | .OrOr && !env.patterns.is_empty() {
+            check_binary_bindings(mut trees, mut log, env, current, expr.pos, left, right, op == .AndAnd)
+        }
+        let a = expression(trees, left)
+        let b = expression(trees, right)
+        if op == .Plus && is_string(symbols.names, a.ty) && (prefix || a.kind is .Literal(_)) && b.kind is .Literal(_) {
+            if !prefix { prefix = append_constant(mut units, symbols.names, a) }
+            if prefix && append_constant(mut units, symbols.names, b) {
+                expr.ty = a.ty
+                if !trees.constant_refs.is_empty() { folded_references(mut trees, current) }
+                trees.expressions[current.index.to_u64()] = expr
+                continue
+            }
+        }
+        if prefix {
+            let value = string_constant(mut symbols.names, std.mem.take(mut units))
+            trees.expressions[left.index.to_u64()].kind = .Literal(value)
+            prefix = false
+        }
+        if op is .EqEq | .BangEq && reference(a.ty) && reference(b.ty) &&
+            !possible_cast(mut symbols, mut path, a.ty, b.ty)? {
+            let captures: Map<u32, u64> = Map.new()
+            let x = display_type(symbols, a.ty, mut captures)
+            let y = display_type(symbols, b.ty, mut captures)
+            log.error(expr.pos, "incomparable.types", "incomparable types: $x and $y", "$x, $y")
+        }
+        binary(mut trees, mut log, mut symbols, mut expr, op, left, right)
+        if expr.kind is .Binary(.AndAnd, _, _) | .Binary(.OrOr, _, _) { trees.logical.push(current) }
+        if expr.kind is .Literal(_) && !trees.constant_refs.is_empty() { folded_references(mut trees, current) }
+        trees.expressions[current.index.to_u64()] = expr
+    }
+    leave_locals(mut env, scope)
+    env.binding_base = outer
+    if prefix {
+        let value = string_constant(mut symbols.names, move units)
+        trees.expressions[id.index.to_u64()].kind = .Literal(value)
+    }
+    expression(trees, id).ty
+}
+
+priv fn binary(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols, mut expr: Expr, op: jolt.Kind, left: ExprId, right: ExprId) {
+    let a = expression(trees, left).ty
+    let b = expression(trees, right).ty
+    if a == ERROR || b == ERROR { return }
+    if op == .Plus && (is_string(symbols.names, a) || is_string(symbols.names, b)) && a != VOID && b != VOID {
+        expr.ty = if is_string(symbols.names, a) { a } else { b }
+        expr.kind = .Concat(left, right)
+        for id in [left, right] {
+            let arg = expression(trees, id)
+            if arg.kind is .ErasedRead(inner) && !is_string(symbols.names, arg.ty) {
+                trees.expressions[id.index.to_u64()] = expression(trees, inner)
+            }
+        }
+        if expression(trees, left).kind is .Literal(_) && expression(trees, right).kind is .Literal(_) {
+            let units: Vec<u16> = []
+            if append_constant(mut units, symbols.names, expression(trees, left)) && append_constant(mut units, symbols.names, expression(trees, right)) {
+                expr.kind = .Literal(string_constant(mut symbols.names, move units))
+            }
+        }
+        return
+    }
+    if reference(a) && reference(b) && op is .EqEq | .BangEq {
+        expr.ty = BOOLEAN
+        expr.kind = .Binary(op, erased_operand(trees, left), erased_operand(trees, right))
+        if is_string(symbols.names, a) && is_string(symbols.names, b) &&
+            expression(trees, left).kind is .Literal(x) && expression(trees, right).kind is .Literal(y) {
+            expr.kind = .Literal(bool_constant((x == y) == (op == .EqEq)))
+        }
+        return
+    }
+    let lhs = a
+    let rhs = b
+    a = unbox(mut trees, mut symbols.names, left)
+    b = unbox(mut trees, mut symbols.names, right)
+    if a == BOOLEAN && b == BOOLEAN && op is .Amp | .Bar | .Caret | .AndAnd | .OrOr | .EqEq | .BangEq {
+        expr.ty = BOOLEAN
+    } else if integral(a) && integral(b) && op is .LShift | .RShift | .UnsignedRShift {
+        expr.ty = promote(a, INT)
+        convert(mut trees, left, expr.ty)
+        // Javac 25 omits the long-count variant of lushr from ConstFold.
+        if op == .UnsignedRShift && a == LONG && b == LONG {
+            convert(mut trees, right, INT)
+            return
+        }
+        convert(mut trees, right, INT)
+    } else if numeric(a) && numeric(b) &&
+        (comparison(op) || op is .Plus | .Minus | .Star | .Slash | .Percent ||
+            (integral(a) && integral(b) && op is .Amp | .Bar | .Caret)) {
+        let ty = promote(a, b)
+        convert(mut trees, left, ty)
+        convert(mut trees, right, ty)
+        expr.ty = if comparison(op) { BOOLEAN } else { ty }
+    } else {
+        let name = operator_name(op)
+        let captures: Map<u32, u64> = Map.new()
+        let x = display_type(symbols, lhs, mut captures)
+        let y = display_type(symbols, rhs, mut captures)
+        log.error(expr.pos, "operator.cant.be.applied.1", "bad operand types for binary operator '$name': $x, $y", "$name, $x, $y")
+        return
+    }
+    let .Literal(x) = expression(trees, left).kind else { return }
+    let .Literal(y) = expression(trees, right).kind else { return }
+    let folded = match (x, y) {
+        (.Float(m), .Float(n)) => fold_float(op, std.f32.from_bits(m).to_f64(), std.f32.from_bits(n).to_f64(), true)
+        (.Double(m), .Double(n)) => fold_float(op, std.f64.from_bits(m), std.f64.from_bits(n), false)
+        _ => fold_integer(op, x, y)
+    }
+    if folded is .Some(value) { expr.kind = .Literal(value) }
+}
+
+priv fn is_string(names: Names, ty: Type) -> bool {
+    ty.rank == 0 && ty.base is .Class(name) && names.text(name) == "java/lang/String"
+}
+
+priv fn java_float(bits: u32) -> str {
+    let value = std.f32.from_bits(bits)
+    java_decimal("$value", value.to_f64(), bits & 0x7f800000 == 0)
+}
+
+priv fn java_double(bits: u64) -> str {
+    let value = std.f64.from_bits(bits)
+    java_decimal("$value", value, bits & 0x7ff0000000000000 == 0)
+}
+
+// JLS 5.1.11. Blood supplies the shortest round-tripping decimal at
+// the operand's own precision. Java uses a different exponent window,
+// always prints a fraction and chooses at least two significant digits
+// when more than one short decimal represents a tiny subnormal.
+priv fn java_decimal(text: str, value: f64, subnormal: bool) -> str {
+    if value.is_nan() { return "NaN" }
+    let negative = text.starts_with("-")
+    let out = if negative { "-" } else { "" }
+    if value == 0.0 { return "${out}0.0" }
+    if text.ends_with("inf") { return "${out}Infinity" }
+
+    let digits = ""
+    let exponent = -1i64
+    let fraction = false
+    for i in (if negative { 1u64 } else { 0u64 })..text.len() {
+        let c = text.byte(i)
+        if c is 'e' | 'E' {
+            exponent += std.num.parse_i64(text[i + 1..]) ?? 0
+            break
+        }
+        if c == '.' { fraction = true; continue }
+        if !fraction { exponent += 1 }
+        if c == '0' && digits.is_empty() { exponent -= 1 }
+        else if c >= '0' && c <= '9' { digits.push_byte(c) }
+    }
+    let size = digits.len()
+    while size > 1 && digits.byte(size - 1) == '0' { size -= 1 }
+    if exponent < -3 || exponent >= 7 {
+        if size == 1 && subnormal {
+            // A one-digit subnormal can round across a power of ten.
+            // Rescale from the exact binary value before rounding to
+            // two digits. At most 325 steps for the smallest double.
+            let scaled = if negative { -value } else { value }
+            exponent = 1
+            while scaled < 10.0 {
+                scaled *= 10.0
+                exponent -= 1
+            }
+            let rounded = (scaled + 0.5).to_u64()
+            if rounded == 100 { exponent += 1 }
+            else { digits = "$rounded"; size = 2 }
+        }
+        out.push(digits[0..1])
+        out.push(".")
+        if size > 1 { out.push(digits[1..size]) } else { out.push("0") }
+        out.push("E$exponent")
+    } else if exponent < 0 {
+        out.push("0.")
+        for _ in 0..(-exponent - 1).to_u64() { out.push("0") }
+        out.push(digits[0..size])
+    } else {
+        let split = exponent.to_u64() + 1
+        out.push(digits[0..std.num.min(size, split)])
+        if size > split {
+            out.push(".")
+            out.push(digits[split..size])
+        } else {
+            for _ in size..split { out.push("0") }
+            out.push(".0")
+        }
+    }
+    move out
+}
+
+priv fn append_constant(mut units: Vec<u16>, names: Names, expr: Expr) -> bool {
+    match expr.kind {
+        .Null => std.utf16.utf8_to_utf16_into("null", mut units)
+        .Literal(.String(name)) => std.utf16.utf8_to_utf16_into(names.text(name), mut units)
+        .Literal(.StringUnits(i)) => {
+            for unit in names.isolated.keys_view()[i.to_u64()] { units.push(unit) }
+        }
+        .Literal(.Float(bits)) => std.utf16.utf8_to_utf16_into(java_float(bits), mut units)
+        .Literal(.Double(bits)) => std.utf16.utf8_to_utf16_into(java_double(bits), mut units)
+        .Literal(.Integer(n)) if expr.ty.base == .Char => units.push(n.to_u16())
+        .Literal(.Integer(n)) if expr.ty == BOOLEAN => std.utf16.utf8_to_utf16_into(if n == 0 { "false" } else { "true" }, mut units)
+        .Literal(.Integer(n)) => std.utf16.utf8_to_utf16_into("${n.cast_signed()}", mut units)
+        .Literal(.Long(n)) => std.utf16.utf8_to_utf16_into("${n.cast_signed()}", mut units)
+        _ => return false
+    }
+    true
+}
+
+priv fn fold_float(op: jolt.Kind, x: f64, y: f64, single: bool) -> Option<Constant> {
+    if comparison(op) {
+        let result = match op {
+            .EqEq => x == y
+            .BangEq => x != y
+            .Lt => x < y
+            .Gt => x > y
+            .LtEq => x <= y
+            _ => x >= y
+        }
+        return .Some(bool_constant(result))
+    }
+    if single {
+        let a = x.to_f32()
+        let b = y.to_f32()
+        let result = match op {
+            .Plus => a + b
+            .Minus => a - b
+            .Star => a * b
+            .Slash => a / b
+            .Percent => a % b
+            _ => return .None
+        }
+        return .Some(.Float(if result.is_nan() { 0x7fc00000 } else { result.to_bits() }))
+    }
+    let result = match op {
+        .Plus => x + y
+        .Minus => x - y
+        .Star => x * y
+        .Slash => x / y
+        .Percent => x % y
+        _ => return .None
+    }
+    .Some(.Double(if result.is_nan() { 0x7ff8000000000000 } else { result.to_bits() }))
+}

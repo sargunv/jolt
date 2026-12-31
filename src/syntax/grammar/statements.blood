@@ -47,7 +47,7 @@ priv fn parse_block_statement(mut p: Parser) {
 
     if starts_type_declaration(p) {
         parse_local_class_or_interface_declaration(mut p)
-    } else if starts_local_variable_declaration(p) {
+    } else if p.mode == .Compiler && p.current() is .At | .FinalKw || starts_local_variable_declaration(p) {
         parse_local_variable_declaration_statement(mut p)
     } else {
         parse_statement(mut p)
@@ -79,7 +79,7 @@ priv fn parse_local_variable_declaration_until(mut p: Parser, stops: TokenSet) {
 }
 
 priv fn parse_local_variable_type(mut p: Parser) {
-    if p.at_contextual("var") && p.nth(1) != .Dot {
+    if inferred_variable_type(p.lookahead()) {
         p.bump()
     } else {
         let _ = parse_type(mut p)
@@ -217,7 +217,7 @@ priv fn parse_for_statement(mut p: Parser) {
     let statement = p.pending
     p.bump() // for
     let opened = p.eat(.LParen)
-    if !opened { p.error_expected("expected `(` after `for`") }
+    if !opened { p.error_expected("expected `(` after `for`", .Token(.LParen)) }
     // Never search for a missing opener in a later statement.
     let ends = token_set([.Semicolon, .RParen, .RBracket])
     if opened && first_top_level_colon_or(p, p.pos, ends) == .Colon {
@@ -368,6 +368,7 @@ priv fn parse_try_statement(mut p: Parser) {
     }
 
     let statement = p.pending
+    let start = p.range_at(p.pos).start
     p.expect(.TryKw, "expected `try`")
     parse_required_block(mut p, "expected try body")
     let saw_handler = false
@@ -385,7 +386,7 @@ priv fn parse_try_statement(mut p: Parser) {
     if saw_handler {
         p.reduce(statement, .TryStatement)
     } else {
-        p.error_expected("expected `catch` or `finally` after try block")
+        p.error_expected("expected `catch` or `finally` after try block", .TryHandler(start))
         p.reduce(statement, .Bogus)
     }
 }
@@ -564,8 +565,9 @@ priv fn parse_switch_block(mut p: Parser) {
             }
         } else {
             let entry = p.pending
-            p.error_unexpected("expected switch label")
-            parse_block_statement(mut p)
+            p.error_unexpected("expected switch label", .SwitchLabel)
+            if p.mode == .Compiler { p.bump() }
+            else { parse_block_statement(mut p) }
             p.reduce(entry, .Bogus)
         }
     }
@@ -595,7 +597,7 @@ priv fn parse_switch_block_statement_group_or_label(mut p: Parser) {
     let guard = std.u64.MAX
     while p.advance_loop(mut guard) {
         parse_switch_label(mut p)
-        p.expect(.Colon, "expected `:` after switch label")
+        if !p.eat(.Colon) { p.error_expected("expected `:` after switch label", .SwitchSeparator) }
         if !starts_switch_label(p) || switch_label_is_rule(p) {
             break
         }
@@ -633,9 +635,11 @@ priv fn parse_switch_label(mut p: Parser) {
     let saw_any_item = false
     let saw_case_item = false
     let previous_was_pattern = false
+    let allow_default = false
     let guard = std.u64.MAX
     while !(p.current() is .Colon | .Arrow) && p.advance_loop(mut guard)
     {
+        if p.mode == .Compiler && saw_case_item && !p.at(.Comma) { break }
         if p.at(.Comma) {
             if !saw_case_item {
                 p.error_expected("expected switch label item")
@@ -647,16 +651,22 @@ priv fn parse_switch_label(mut p: Parser) {
         } else if p.at_contextual("when") && saw_case_item {
             break
         } else if pattern_start(p) is .Some(pattern_start) {
+            allow_default = false
             let case_pattern = p.pending
             parse_pattern_until(mut p, pattern_start, token_set([.Comma, .Colon, .Arrow]))
             p.reduce(case_pattern, .CasePattern)
             saw_case_item = true
             previous_was_pattern = true
         } else if p.at(.DefaultKw) {
+            if p.mode == .Compiler && !allow_default {
+                p.error("invalid_switch_default", "default may only follow a null label")
+            }
+            allow_default = false
             p.bump()
             saw_case_item = true
             previous_was_pattern = false
         } else {
+            allow_default = p.at(.NullLiteral) && p.nth(1) == .Comma
             parse_case_constant(mut p)
             saw_case_item = true
             previous_was_pattern = false
@@ -686,7 +696,17 @@ priv fn parse_switch_label(mut p: Parser) {
 
 priv fn parse_case_constant(mut p: Parser) {
     let case_constant = p.pending
+    // The arrow belongs to the enclosing switch rule.
+    let previous = p.no_lambda
+    p.no_lambda = true
+    defer p.no_lambda = previous
     let _ = parse_conditional_expression(mut p)
+    // Let the compiler diagnose a missing separator before the first
+    // statement. Formatting retains the whole malformed label.
+    if p.mode == .Compiler {
+        p.reduce(case_constant, .CaseConstant)
+        return
+    }
     let valid = true
     while !p.at_eof()
         && !(p.current() is .Comma | .Colon | .Arrow)
@@ -707,6 +727,9 @@ priv fn parse_case_constant(mut p: Parser) {
 
 priv fn parse_guard(mut p: Parser) {
     let guard = p.pending
+    let previous = p.no_lambda
+    p.no_lambda = true
+    defer p.no_lambda = previous
     p.expect_contextual("when", "expected `when`")
     if starts_parenthesized_lambda_expression(p) {
         parse_parenthesized_expression(mut p,
@@ -724,6 +747,7 @@ priv fn parse_guard(mut p: Parser) {
 
 priv fn parse_parenthesized_expression(mut p: Parser, open_message: str, close_message: str) {
     p.expect(.LParen, open_message)
-    parse_expression_until(mut p, token_set([.RParen]))
+    if p.mode == .Compiler && !p.at(.RParen) { let _ = parse_expression(mut p) }
+    else { parse_expression_until(mut p, token_set([.RParen])) }
     p.expect(.RParen, close_message)
 }

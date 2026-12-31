@@ -29,11 +29,6 @@ priv fn keep_spelling(text: str) -> bool {
     false
 }
 
-priv fn java_whitespace(c: u32) -> bool {
-    (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || c == 0x1680 ||
-        (c >= 0x2000 && c <= 0x200a && c != 0x2007) || c is 0x2028 | 0x2029 | 0x205f | 0x3000
-}
-
 priv fn blank_doc_line(s: str) -> bool {
     for c in s.chars() { if !java_whitespace(c) { return false } }
     true

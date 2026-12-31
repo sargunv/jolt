@@ -1,0 +1,514 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2001, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Lower.java, comp/CaptureScanner.java, comp/Flow.java, comp/Resolve.java, comp/Attr.java, tree/TreeScanner.java
+
+namespace jolt_compiler
+
+@derive(Copy, Eq, Hash)
+priv enum FreeVariable { Local(Name, Position), Enclosing(Name), Receiver(ExprId) }
+
+@derive(Copy)
+priv struct FreeSlot {
+    priv index: u32
+    priv pos: Position
+}
+
+// CaptureScanner visits the receiver before the arguments, whereas Attr
+// checks arguments first and can defer an entire lambda. Order by first
+// source use within the class or lambda. Several synthetic reads at one
+// creation site use the captured declaration's parameter order.
+@derive(Copy)
+priv struct CaptureSlot {
+    priv first: (u32, u64)
+    priv width: u16
+    priv offset: u16 = 0
+}
+
+priv fn capture_slot(mut trees: Trees, ty: Type, pos: Position) -> u32 {
+    let next = trees.capture_slots.len()
+    trees.capture_slots.push(CaptureSlot { first: (pos.offset, std.u64.MAX), width: slots(ty) })
+    next.to_u32()
+}
+
+priv fn lambda_capture(mut trees: Trees, mut env: Env, source: FreeVariable, pos: Position, ty: Type) -> Expr {
+    let index = if env.free.lookup(source) is .Some(slot) {
+        if pos.offset < slot.pos.offset {
+            earlier_capture(mut trees, slot.index, pos, std.u64.MAX)
+            env.free.insert(source, FreeSlot { index: slot.index, pos })
+        }
+        slot.index
+    } else {
+        let index = capture_slot(mut trees, ty, pos)
+        env.free.insert(source, FreeSlot { index, pos })
+        index
+    }
+    Expr { pos, ty, kind: .CaptureParam(index) }
+}
+
+@derive(Copy)
+priv enum CaptureContext { Lambda, Class }
+
+priv struct CaptureScope {
+    priv owner: Name
+    priv context: CaptureContext
+    priv locals: Map<Name, Local>
+}
+
+priv fn enter_capture_scope(mut nests: Nests, mut env: Env, context: CaptureContext = .Lambda) {
+    let locals = std.mem.replace(mut env.locals, Map.new())
+    nests.scopes.push(CaptureScope { owner: env.owner, context, locals: move locals })
+}
+
+priv fn leave_capture_scope(mut nests: Nests, mut env: Env) {
+    if (try nests.scopes.pop()).ok() is .Some(scope) { env.locals = move scope.locals }
+}
+
+// A lambda shares the local namespace of the enclosing method. A class
+// starts a fresh one even if it can capture the same variables.
+priv fn duplicate_local(nests: Nests, env: Env, name: Name) -> bool {
+    if env.locals.contains(name) { return true }
+    for i in 0..nests.scopes.len() {
+        let scope = nests.scopes[nests.scopes.len() - 1 - i]
+        if !(scope.context is .Lambda) { break }
+        if scope.locals.contains(name) { return true }
+    }
+    false
+}
+
+// Resolve.findLocalClassOwner. A local and a local class have the
+// same static boundaries. The declaring method can itself be static.
+priv fn local_accessible(nests: Nests, env: Env, owner: Name) -> bool {
+    let scope = env.owner
+    if scope == owner { return true }
+    if env.is_static { return false }
+    while nests.inner.lookup(scope) is .Some(inner) {
+        if inner.flags & STATIC != 0 { return false }
+        if inner.owner == owner { return true }
+        if inner.static_context { return false }
+        scope = inner.owner
+    }
+    false
+}
+
+// CaptureAnalyzer.visitAssign, visitAssignop and visitUnary check the
+// store after evaluating the operands. A guard can only assign variables
+// declared within the guard itself, including its pattern bindings.
+priv fn record_capture_store(mut trees: Trees, env: Env, original: Expr, dest: ExprKind) {
+    let name = match original.kind { .Ident(name) | .Select(_, name) => name, _ => return }
+    let site: CaptureSite = if env.guard_slot is .Some(first) {
+        if original.kind is .Ident(_) && env.locals.get_view(name) is .Some(local) && local.index >= first { return }
+        .Guard
+    } else if dest is .CapturedTarget(_) {
+        if env.lambda { .Lambda } else { .Class }
+    } else { return }
+    trees.captures.push(CaptureUse { pos: original.pos, name, site, access: .Write })
+}
+
+// Free variables are recorded in first-use order. A nested class that
+// allocates another local class may itself need to carry its captures.
+priv fn captured_local(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env, name: Name, pos: Position, direct: Option<Use> = .None,
+    declaration: Option<Position> = .None) -> Option<Expr> {
+    let scopes = symbols.nests.scopes
+    for i in 0..scopes.len() {
+        let scope = scopes[scopes.len() - 1 - i]
+        let .Some(local) = scope.locals.lookup(name) else { continue }
+        if declaration is .Some(origin) && local.pos != origin { continue }
+        let owner = scope.owner
+        if !local_accessible(symbols.nests, env, owner) {
+            let text = symbols.names.text(name)
+            log.error(pos, "non-static.cant.be.ref", "non-static variable $text referenced from a static context", "kindname.variable, $text")
+            return .Some(Expr { pos, kind: .Error })
+        }
+        if local.inferring {
+            inference_error(mut log, symbols.names, local.pos, name, "self.ref")
+            return .Some(Expr { pos, kind: .Error })
+        }
+        let ty = local.ty
+        if direct is .Some(usage) {
+            let write = usage is .Store | .Update
+            let site: CaptureSite = if usage == .Resource { .Resource } else if env.guard_slot.is_some() { .Guard }
+                else if env.lambda { .Lambda } else { .Class }
+            if usage != .Store {
+                trees.flow_reads.insert(pos, local.pos)
+                trees.captures.push(CaptureUse { pos, name, site, access: .Read(local.pos) })
+            }
+            if write {
+                check_local_store(mut log, pos, symbols.names.text(name), local.finality)
+                let _ = trees.captured_stores.insert(local.pos)
+                return .Some(Expr { pos, ty, kind: .CapturedTarget(local.pos) })
+            }
+        }
+        if local.value is .Some(value) {
+            check_constant_read(mut trees.liveness, symbols.names, local, name, pos, env.discarded)
+            return .Some(Expr { pos, ty, kind: .Literal(value) })
+        }
+        if env.lambda {
+            // Lower prunes constant branches before LambdaToMethod
+            // scans its body. The source use still participates in the
+            // effectively-final check, but needs no factory parameter.
+            if env.discarded && owner == env.owner { return .Some(Expr { pos, ty, kind: .Pruned }) }
+            return .Some(lambda_capture(mut trees, mut env, .Local(name, local.pos), pos, ty))
+        }
+        let .Some(index) = symbols.classes.index_of_opt(env.owner) else { return .None }
+        let entry = capture_field(mut symbols, mut trees, index, env.owner, name, local.pos, ty, pos)
+        earlier_capture(mut trees, entry.slot, pos, std.u64.MAX)
+        // CaptureScanner also visits declarations of nested classes,
+        // even if the enclosing class never constructs them.
+        let parent = env.owner
+        while symbols.nests.inner.lookup(parent) is .Some(inner) && inner.owner != owner {
+            parent = inner.owner
+            let .Some(outer) = symbols.classes.index_of_opt(parent) else { break }
+            let proxy = capture_field(mut symbols, mut trees, outer, parent, name, local.pos, ty, pos)
+            earlier_capture(mut trees, proxy.slot, pos, std.u64.MAX)
+        }
+        let kind: ExprKind = if env.constructor { .CaptureParam(entry.slot) } else { .CaptureField(entry.read) }
+        return .Some(Expr { pos, ty, kind })
+    }
+    .None
+}
+
+priv fn capture_field(mut symbols: Symbols, mut trees: Trees, index: u64, owner: Name, name: Name, declaration: Position, ty: Type, pos: Position) -> Capture {
+    let captures = symbols.classes.values_view()[index].captures
+    for entry in captures {
+        if declaration == entry.declaration { return entry }
+    }
+    let base = "val\u{24}${symbols.names.text(name)}"
+    let field = Member { owner, name: symbols.names.intern(base), descriptor: field_descriptor(mut symbols.names, ty), flags: FINAL | SYNTHETIC }
+    let read = add_expr(mut trees, Expr { pos, ty, kind: .Field(.None, field) })
+    let entry = Capture { declaration, pos, name, ty, field, slot: capture_slot(mut trees, ty, pos), read }
+    let classes = symbols.classes.values_view_mut()
+    classes[index].captures.push(entry)
+    entry
+}
+
+// A completed class supplies constructor operands to its enclosing
+// scope. Recursive creations can add more reads before field emission.
+priv fn order_captures(mut captures: Vec<Capture>, slots: [CaptureSlot]) {
+    if captures.len() > 1 { captures.sort_by_key { item => (slots[item.slot.to_u64()].first, item.slot) } }
+}
+
+// Lower.freevarDefs names proxies in reverse order of first use, then
+// prepends the parameters. Reads share a handle so that wrapping a use
+// in a conversion never detaches it from the completed declaration.
+priv fn finish_capture_fields(mut symbols: Symbols, mut trees: Trees, index: u64) {
+    let classes = symbols.classes.values_view_mut()
+    if classes[index].captures.len() < 2 { return }
+    order_captures(mut classes[index].captures, trees.capture_slots)
+    let captures = classes[index].captures.view_of_mut()
+    let offset = 0u16
+    for capture in captures {
+        let i = capture.slot.to_u64()
+        trees.capture_slots[i].offset = offset
+        offset += trees.capture_slots[i].width
+    }
+    let used: Set<Name> = Set.new()
+    let suffixes: Map<Name, u64> = Map.new()
+    for i in 0..captures.len() {
+        let j = captures.len() - 1 - i
+        let base = captures[j].field.name
+        if used.insert(base) { continue }
+        let suffix = suffixes.lookup(base) ?? 0u64
+        loop {
+            suffix += 1
+            let stem = symbols.names.text(base)
+            let spelling = "$stem\u{24}$suffix"
+            let name = symbols.names.intern(spelling)
+            if !used.insert(name) { continue }
+            suffixes.insert(base, suffix)
+            captures[j].field.name = name
+            trees.expressions[captures[j].read.index.to_u64()].kind = .Field(.None, captures[j].field)
+            break
+        }
+    }
+}
+
+// A new expression can occur under a parameter that shadows a free
+// variable of the class it constructs. Forward the original declaration.
+priv fn load_capture(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env,
+    name: Name, declaration: Position, pos: Position) -> Option<Expr> {
+    let value = if env.locals.lookup(name) is .Some(local) && local.pos == declaration {
+        Expr { pos, kind: .Local(local.index), ty: local.ty }
+    } else {
+        let .Some(value) = captured_local(mut symbols, mut trees, mut log, mut env, name, pos, .None, .Some(declaration)) else { return .None }
+        value
+    }
+    // Flow checks the source read inside the captured body. Forwarding
+    // it to a class or another lambda is not a second source read.
+    value.capture_argument = true
+    .Some(value)
+}
+
+// LambdaToMethod scans after Lower has appended the constructor's
+// synthetic arguments, so explicit arguments contribute captures first.
+priv fn lambda_argument_position(trees: Trees, pos: Position) -> Position {
+    Position { file: pos.file, offset: trees.lambda_argument_end.lookup(pos) ?? pos.offset }
+}
+
+priv fn capture_arguments(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env, owner: Name, pos: Position, args: Arguments) -> Arguments {
+    let .Some(index) = symbols.classes.index_of_opt(owner) else { return args }
+    let n = known_captures(trees, symbols.classes.values_view()[index])
+    if n == 0 { return args }
+    let start = trees.arguments.len().to_u32()
+    for i in args.start..args.end { trees.arguments.push(trees.arguments[i.to_u64()]) }
+    // A previously declared local class contributes its cached free
+    // variables in reverse order. A nested declaration contributes them
+    // in source order. Constructor operands always follow the descriptor.
+    let forwarded = !env.lambda && symbols.nests.inner.lookup(owner) is .Some(inner) && inner.owner != env.owner
+    let loads: Vec<ExprId> = []
+    for i in 0..n {
+        let entry = symbols.classes.values_view()[index].captures[if forwarded { n - 1 - i } else { i }]
+        let at = if env.lambda { lambda_argument_position(trees, pos) }
+        else if symbols.nests.inner.lookup(owner) is .Some(inner) && symbols.names.text(inner.simple).is_empty() {
+            entry.pos
+        } else { pos }
+        let .Some(arg) = load_capture(mut symbols, mut trees, mut log, mut env, entry.name, entry.declaration, at) else { continue }
+        let id = add_expr(mut trees, arg)
+        if forwarded { loads.push(id) } else { trees.arguments.push(id) }
+    }
+    while (try loads.pop()).ok() is .Some(load) { trees.arguments.push(load) }
+    Arguments { start, end: trees.arguments.len().to_u32() }
+}
+
+// An open class is still collecting its own free variables. A nested
+// declaration may have finished attribution but still depend on that
+// open class. Only its own captures are available at the creation site.
+@derive(Copy, Eq)
+priv enum CaptureState { Open, Pending }
+
+priv fn known_captures(trees: Trees, class: ClassSymbol) -> u64 {
+    if trees.pending_classes.lookup(class.name) == .Some(.Open) { 0 } else { class.captures.len() }
+}
+
+priv fn creation_descriptor(mut symbols: Symbols, trees: Trees, owner: Name, index: u64, desc: Name) -> Name {
+    if trees.pending_classes.contains(owner) { return desc }
+    let captures = symbols.classes.values_view()[index].captures
+    constructor_descriptor(mut symbols.names, enclosing_type(symbols.nests, owner), captures, desc)
+}
+
+// Lower.visitNewClass sees a complete free-variable list, even for
+// creation inside the class being declared. Hold the actual invocation
+// behind a stable expression while conversions wrap the source node.
+@derive(Copy)
+priv enum CaptureTarget { Enclosing, Nested(u64), Lambda(u64) }
+
+@derive(Copy)
+priv struct CaptureCall {
+    priv id: ExprId
+    priv caller: Name
+    priv constructor: bool
+    priv target: CaptureTarget
+    priv scope: Option<u64> = .None
+}
+
+priv fn defer_constructor(mut trees: Trees, symbols: Symbols, env: Env, owner: Name, id: ExprId) {
+    let .Some(state) = trees.pending_classes.lookup(owner) else { return }
+    let .Some(class) = symbols.classes.get_view(owner) else { return }
+    let target: CaptureTarget = if state == .Open { .Enclosing } else { .Nested(class.captures.len()) }
+    let caller = env.owner
+    while !trees.pending_classes.contains(caller) {
+        trees.pending_classes.insert(caller, .Pending)
+        let .Some(inner) = symbols.nests.inner.lookup(caller) else { break }
+        caller = inner.owner
+    }
+    trees.pending_calls.push(CaptureCall { id, caller: env.owner, constructor: env.constructor, target })
+}
+
+priv fn defer_creation(mut trees: Trees, symbols: Symbols, mut env: Env, mut expr: Expr) {
+    let .Construct(ctor, _) = expr.kind else { return }
+    if !trees.pending_classes.contains(ctor.owner) { return }
+    if env.lambda { env.pending_calls.push(trees.pending_calls.len()) }
+    let id = add_expr(mut trees, expr)
+    defer_constructor(mut trees, symbols, env, ctor.owner, id)
+    expr.kind = .Deferred(id)
+}
+
+priv fn complete_creations(mut symbols: Symbols, mut trees: Trees) {
+    let calls = std.mem.take(mut trees.pending_calls)
+    // Calls are recorded in postorder. A lambda sees the variables
+    // added by its body before it forwards them to its own caller.
+    for call in calls {
+        let expr = expression(trees, call.id)
+        let .Some(caller) = symbols.classes.index_of_opt(call.caller) else { continue }
+        if call.target is .Lambda(i) {
+            let .Some(plan) = trees.pending_lambdas[i].take() else { continue }
+            let args = append_captures(mut symbols, mut trees, call, caller, expr.pos, plan.args, plan.extra)
+            order_lambda_captures(mut trees, mut plan.checked, args)
+            let value = emit_lambda(mut symbols, mut trees, plan.site, move plan.checked, plan.sam, expr.pos, args)
+            trees.expressions[call.id.index.to_u64()] = value
+            continue
+        }
+        let .Construct(ctor, args) = expr.kind else { continue }
+        let .Some(class) = symbols.classes.get_view(ctor.owner) else { continue }
+        let captures = class.captures.view_of().to_vec()
+        // CaptureScanner visits nested declarations even when they are
+        // never instantiated. Each intervening class needs a proxy.
+        if call.target is .Enclosing {
+            let current = call.caller
+            while current != ctor.owner && symbols.nests.inner.lookup(current) is .Some(inner) {
+                let parent = inner.owner
+                let .Some(index) = symbols.classes.index_of_opt(current) else { break }
+                for i in 0..captures.len() {
+                    let c = captures[captures.len() - 1 - i]
+                    let entry = capture_field(mut symbols, mut trees, index, current, c.name, c.declaration, c.ty, expr.pos)
+                    earlier_capture(mut trees, entry.slot, expr.pos, i)
+                }
+                current = parent
+            }
+        }
+        let known = if call.target is .Nested(n) { n } else { 0u64 }
+        let actual = append_captures(mut symbols, mut trees, call, caller, expr.pos, args, captures[known..captures.len()])
+        let method = ctor
+        let order: Vec<u32> = []
+        for capture in captures { order.push(capture.slot) }
+        if order_arguments(mut trees, actual, order) is .Some(indices) {
+            let original = std.mem.take(mut captures)
+            for i in indices { captures.push(original[i]) }
+        }
+        method.descriptor = constructor_descriptor(mut symbols.names, enclosing_type(symbols.nests, ctor.owner), captures, ctor.descriptor)
+        trees.expressions[call.id.index.to_u64()].kind = .Construct(method, actual)
+    }
+}
+
+priv fn append_captures(mut symbols: Symbols, mut trees: Trees, call: CaptureCall, caller: u64, pos: Position,
+    args: Arguments, extra: [Capture]) -> Arguments {
+    if extra.is_empty() { return args }
+    let start = trees.arguments.len().to_u32()
+    for i in args.start..args.end { trees.arguments.push(trees.arguments[i.to_u64()]) }
+
+    for i in 0..extra.len() {
+        let source = extra[i]
+        let kind: ExprKind = if call.scope is .Some(index) {
+            let at = lambda_argument_position(trees, pos)
+            let .Some(plan) = trees.pending_lambdas[index].take() else { continue }
+            let key = FreeVariable.Local(source.name, source.declaration)
+            let slot = if plan.checked.free.lookup(key) is .Some(old) { old.index } else {
+                let slot = capture_slot(mut trees, source.ty, at)
+                plan.checked.free.insert(key, FreeSlot { index: slot, pos: at })
+                plan.extra.push(source)
+                slot
+            }
+            trees.pending_lambdas[index] = .Some(move plan)
+            earlier_capture(mut trees, slot, at, i)
+            .CaptureParam(slot)
+        } else {
+            let entry = capture_field(mut symbols, mut trees, caller, call.caller, source.name, source.declaration, source.ty, pos)
+            if call.constructor { .CaptureParam(entry.slot) } else { .CaptureField(entry.read) }
+        }
+        let arg = add_expr(mut trees, Expr { pos, ty: source.ty, kind })
+        trees.arguments.push(arg)
+    }
+    Arguments { start, end: trees.arguments.len().to_u32() }
+}
+
+priv fn earlier_capture(mut trees: Trees, slot: u32, pos: Position, rank: u64) {
+    let i = slot.to_u64()
+    if (pos.offset, rank) < trees.capture_slots[i].first { trees.capture_slots[i].first = (pos.offset, rank) }
+}
+
+// A call's explicit arguments are followed by the free variables.
+// Apply the same permutation to the operands and the signature.
+priv fn order_arguments(mut trees: Trees, args: Arguments, slots: [u32]) -> Option<Vec<u64>> {
+    if slots.len() < 2 { return .None }
+    let moved = false
+    let entries = trees.capture_slots.view_of()
+    for i in 0..slots.len() {
+        if i != 0 && entries[slots[i].to_u64()].first < entries[slots[i - 1].to_u64()].first { moved = true; break }
+    }
+    if !moved { return .None }
+    let order: Vec<u64> = []
+    for i in 0..slots.len() { order.push(i) }
+    order.sort_by_key { i => (entries[slots[i].to_u64()].first, slots[i]) }
+    let start = args.end.to_u64() - slots.len()
+    let operands = trees.arguments[start..args.end.to_u64()].to_vec()
+    for i in 0..order.len() { trees.arguments[start + i] = operands[order[i]] }
+    .Some(move order)
+}
+
+priv fn order_lambda_captures(mut trees: Trees, mut checked: CheckedLambda, args: Arguments) {
+    let slots: Vec<u32> = []
+    for slot in checked.free.values_view() { slots.push(slot.index) }
+    let .Some(order) = order_arguments(mut trees, args, slots) else { return }
+    let free = std.mem.replace(mut checked.free, Map.new())
+    for i in order { checked.free.insert(free.keys_view()[i], free.values_view()[i]) }
+}
+
+priv fn forward_captures(mut trees: Trees, pos: Position, captures: [Capture], args: Arguments) -> Arguments {
+    if captures.is_empty() { return args }
+    let start = trees.arguments.len().to_u32()
+    for i in args.start..args.end { trees.arguments.push(trees.arguments[i.to_u64()]) }
+    for capture in captures {
+        let arg = add_expr(mut trees, Expr { pos, kind: .CaptureParam(capture.slot), ty: capture.ty })
+        trees.arguments.push(arg)
+    }
+    Arguments { start, end: trees.arguments.len().to_u32() }
+}

@@ -1,0 +1,7 @@
+namespace jolt_cli.warm
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        jolt_cli.benchmark_compiler(std.os.args())?
+    }
+}

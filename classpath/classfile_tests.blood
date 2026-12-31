@@ -1,0 +1,9 @@
+namespace classpath
+
+test "a two-slot constant cannot end the pool or supply a name through its second slot" {
+    let data: Vec<u8> = [0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 69, 0, 3, 5, 0, 0, 0, 0, 0, 0, 0, 0]
+    let file = ClassFile.read(data)?
+    assert (try file.text(2)).is_err()
+    data[9] = 2
+    assert (try ClassFile.read(data)).is_err()
+}

@@ -18,14 +18,6 @@ priv fn enclosing_mark(c: u32) -> bool {
         (c >= 0xa670 && c <= 0xa672)
 }
 
-priv fn ignorable(c: u32) -> bool {
-    c < 9 || (c >= 14 && c <= 27) || (c >= 127 && c <= 159) ||
-        c is 0xad | 0x61c | 0x6dd | 0x70f | 0x890 | 0x891 | 0x8e2 | 0x180e | 0xfeff ||
-        (c >= 0x600 && c <= 0x605) || (c >= 0x200b && c <= 0x200f) ||
-        (c >= 0x202a && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f && c != 0x2065) ||
-        (c >= 0xfff9 && c <= 0xfffb)
-}
-
 priv fn java_start(c: u32) -> bool {
     if c < 128 { return ascii_start(c.to_u8()) }
     c <= 0xffff && identifier_class(c) == 2

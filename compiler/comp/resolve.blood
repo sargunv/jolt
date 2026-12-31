@@ -1,0 +1,1027 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2012, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2003, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2003, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Resolve.java, code/Symbol.java, comp/DeferredAttr.java, comp/TransTypes.java, comp/Attr.java, comp/TypeEnter.java, comp/Check.java, code/Types.java, comp/Flow.java
+
+namespace jolt_compiler
+
+priv fn class_text(symbols: Symbols, owner: Name) -> str {
+    if symbols.nests.inner.lookup(owner) is .Some(inner) {
+        if inner.local {
+            if symbols.names.text(inner.simple).is_empty() {
+                return "compiler.misc.anonymous.class: ${symbols.names.text(owner).to_owned().replace("/", ".")}"
+            }
+            return symbols.names.text(inner.simple).to_owned()
+        }
+        if symbols.nests.inner.lookup(inner.owner) is .Some(parent) && symbols.names.text(parent.simple).is_empty() &&
+            symbols.classes.get_view(inner.owner) is .Some(class) && !class.bases.is_empty() {
+            return "compiler.misc.anonymous.class: ${type_text(symbols, class.bases[0])}.${symbols.names.text(inner.simple)}"
+        }
+        return "${class_text(symbols, inner.owner)}.${symbols.names.text(inner.simple)}"
+    }
+    symbols.names.text(owner).to_owned().replace("/", ".")
+}
+
+priv fn site_access_error(mut log: Diagnostics, symbols: Symbols, owner: Name, pos: Position, member: view str) {
+    let where = class_text(symbols, owner)
+    log.error(pos, "not.def.access.class.intf.cant.access", "$member is defined in an inaccessible class or interface", "$member, $where")
+}
+
+// Symbol.isAccessibleIn (JLS 8.2). Once a superclass outside the
+// declaring package loses a member, no subclass can inherit it back.
+priv fn inherits_package_member(symbols: Symbols, site: Name, owner: Name) -> bool {
+    let current = site
+    for _ in 0..symbols.classes.len() {
+        if current == owner { return true }
+        if !accessible(symbols, current, owner, 0) { return false }
+        let .Some(class) = symbols.classes.get_view(current) else { return false }
+        let .Some(parent) = class.parent else { return false }
+        current = parent
+    }
+    false
+}
+
+// Resolve.findField checks access before combining paths. Keep an
+// inaccessible declaration for diagnostics only. A protected access
+// may require a synthetic accessor on an enclosing subclass.
+priv struct FieldLookup {
+    priv field: FieldSymbol
+    priv scope: Option<Name> = .None
+}
+
+priv fn field_scope(mut symbols: Symbols, mut path: classpath.ClassPath, caller: Option<Name>, owner: Name,
+    field: FieldSymbol, pos: Position, site: Type, direct: bool) -> Option<Name> needs { std.sys.Fs } fails { classpath.Error } {
+    if field.flags & ACCESS == 0 && !inherits_package_member(symbols, owner, field.owner) { return .None }
+    let .Some(from) = caller else {
+        if field.flags & STATIC != 0 && import_accessible(symbols, pos.file.to_u64(), field.owner, field.flags) { return .Some(owner) }
+        return .None
+    }
+    if field.flags & PRIVATE != 0 && owner != field.owner { return .None }
+    if member_accessible(symbols, from, site, field.owner, field.flags) { return .Some(from) }
+    if field.flags & PROTECTED == 0 { return .None }
+    if direct { return .Some(from) }
+    protected_scope(mut symbols, mut path, from, field.owner, owner, field.flags)?
+}
+
+// A declaration hides all fields above it on its own inheritance path.
+// Visit superclass first, then interfaces in source order, once per type.
+priv fn find_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, name: Name, pos: Position,
+    caller: Option<Name>, site: Type = ERROR, direct: bool = false) -> Option<FieldLookup>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let pending: Vec<Name> = []
+    let root = owner
+    if member_bounds(symbols.types, site) is .Some(bounds) {
+        if !bounds.is_empty() { root = bounds[0] }
+        for i in 0..bounds.len() { pending.push(bounds[bounds.len() - 1 - i]) }
+    } else { pending.push(owner) }
+    let seen: Set<Name> = Set.new()
+    let hidden: Option<FieldSymbol> = .None
+    let found: Option<FieldLookup> = .None
+    while (try pending.pop()).ok() is .Some(current) {
+        if !seen.insert(current) || !complete(mut symbols, mut path, current)? { continue }
+        let .Some(symbol) = symbols.classes.get_view(current) else { continue }
+        if symbol.field_indices.lookup(name) is .Some(index) {
+            let value = symbol.fields[index]
+            let scope = field_scope(mut symbols, mut path, caller, root, value, pos, site, direct)?
+            if scope.is_none() {
+                if caller.is_some() && hidden.is_none() { hidden = .Some(value) }
+                continue
+            }
+            if found is .Some(other) {
+                let a = class_text(symbols, other.field.owner)
+                let b = class_text(symbols, current)
+                let text = symbols.names.text(name)
+                log.error(pos, "ref.ambiguous", "reference to $text is ambiguous",
+                    "$text, kindname.variable, $text, $a, kindname.variable, $text, $b")
+                return found
+            }
+            found = .Some(FieldLookup { field: value, scope })
+            continue
+        }
+        for i in 0..symbol.interfaces.len() { pending.push(symbol.interfaces[symbol.interfaces.len() - i - 1]) }
+        if symbol.parent is .Some(parent) { pending.push(parent) }
+    }
+    if found.is_none() && hidden is .Some(field) { return .Some(FieldLookup { field }) }
+    move found
+}
+
+priv struct Selected {
+    priv polymorphic: bool
+    priv partial: Option<ArgumentKind>
+    priv thrown: Vec<Type>
+    priv args: Arguments
+    priv id: MethodId
+    priv owner: Name
+    priv interface: bool
+    priv descriptor: Name
+    priv flags: u16
+    priv result: Type
+}
+
+// Occupied indices are stable during attribution. A reference to a method
+// must survive completion of other classes mentioned in its signature.
+@derive(Copy, Eq)
+priv struct MethodId {
+    priv synthetic_lookup: bool = false
+    priv site: Name
+    priv class: u64
+    priv index: u64
+}
+
+priv fn method_at(classes: [ClassSymbol], id: MethodId) -> view MethodSymbol from { classes } {
+    let class: view ClassSymbol = classes[id.class]
+    let method: view MethodSymbol = class.methods[id.index]
+    method
+}
+
+priv fn accessible(symbols: Symbols, caller: Name, owner: Name, flags: u16) -> bool {
+    if caller == owner || flags & PUBLIC != 0 { return true }
+    if flags & PRIVATE != 0 { return nest_host(symbols.nests, caller) == nest_host(symbols.nests, owner) }
+    let names = symbols.names
+    let a = names.text(caller)
+    let b = names.text(owner)
+    a[0..a.rfind("/") ?? 0] == b[0..b.rfind("/") ?? 0]
+}
+
+// Resolve.isAccessible applies the same type check to a named class
+// and the receiver of a member selection. For nested types the access
+// flags and declaring class come from InnerClasses (JLS 6.6.1).
+priv fn inaccessible_class(mut symbols: Symbols, mut path: classpath.ClassPath,
+    caller: Name, binary: Name, pos: Position) -> Option<u16> needs { std.sys.Fs } fails { classpath.Error } {
+    if symbols.nests.inner.lookup(binary) is .Some(member) {
+        if member.local || import_accessible(symbols, pos.file.to_u64(), member.owner, member.flags) { return .None }
+        let parent = member.owner
+        let flags = member.flags
+        if flags & PRIVATE != 0 && nest_host(symbols.nests, caller) == nest_host(symbols.nests, parent) { return .None }
+        if flags & PROTECTED != 0 && protected_scope(mut symbols, mut path, caller, parent, parent, flags | STATIC)?.is_some() { return .None }
+        return .Some(flags)
+    }
+    // A top-level header has a compilation unit but no enclosing class.
+    let .Some(class) = symbols.classes.get_view(binary) else { return .None }
+    if import_accessible(symbols, pos.file.to_u64(), binary, class.flags) { .None } else { .Some(class.flags) }
+}
+
+priv fn check_class_access(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    caller: Name, binary: Name, pos: Position) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    let .Some(flags) = inaccessible_class(mut symbols, mut path, caller, binary, pos)? else { return true }
+    class_access_error(mut log, symbols, binary, pos, flags)
+    false
+}
+
+priv fn class_access_error(mut log: Diagnostics, symbols: Symbols, binary: Name, pos: Position, flags: u16) {
+    let what = class_text(symbols, binary)
+    let where = class_container(symbols, binary)
+    if flags & ACCESS == 0 {
+        log.error(pos, "not.def.public.cant.access", "$what is not public in $where", "$what, $where")
+    } else {
+        let access = modifiers_text(flags & ACCESS)
+        log.error(pos, "report.access", "$what has $access access in $where", "$what, $access, $where")
+    }
+}
+
+// Resolve.accessibilityChecker visits inferred types, including nested
+// arguments. Do not follow type variables back into recursive bounds.
+priv fn check_accessible_types(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    caller: Name, move pending: Vec<Type>, pos: Position) needs { std.sys.Fs } fails { classpath.Error } {
+    let seen: Set<Type> = Set.new()
+    while (try pending.pop()).ok() is .Some(ty) {
+        let .Class(name) = ty.base else { continue }
+        if !seen.insert(ty) { continue }
+        if ty.form != 0 {
+            match generic(symbols.types, ty) {
+                .Variable(_) | .Capture(_, _) => continue
+                .Wildcard(_, bound) => { pending.push(bound); continue }
+                .Intersection(parts) => { for part in parts { pending.push(part) }; continue }
+                .Applied(outer, args) => {
+                    if outer != ERROR { pending.push(outer) }
+                    for arg in args { pending.push(arg) }
+                }
+            }
+        }
+        if complete(mut symbols, mut path, name)? && !check_class_access(mut symbols, mut path, mut log, caller, name, pos)? { return }
+    }
+}
+
+// JLS 4.4. A variable inherits the accessible members of its
+// bounds. A private member is never inherited, even inside its nest.
+priv fn member_accessible(symbols: Symbols, caller: Name, site: Type, owner: Name, flags: u16) -> bool {
+    if flags & PRIVATE != 0 && type_variable(symbols.types, site).is_some() { return false }
+    accessible(symbols, caller, owner, flags)
+}
+
+priv fn methods_named(mut symbols: Symbols, mut path: classpath.ClassPath, owner: Name, name: Name, receiver: Type = ERROR) -> Vec<MethodId>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let result: Vec<MethodId> = []
+    let constructor = symbols.names.text(name) == "<init>"
+    let inherited: Vec<MethodId> = []
+    // Intersection bounds are one lookup site. Object is the implicit
+    // superclass when all bounds are interfaces. The erased receiver
+    // may need a cast to the interface that supplies the method.
+    let pending: Vec<Name> = []
+    let root = owner
+    let compound = false
+    if member_bounds(symbols.types, receiver) is .Some(bounds) {
+        compound = true
+        if !bounds.is_empty() { root = bounds[0] }
+        for base in bounds { if base != root { pending.push(base) } }
+        if complete(mut symbols, mut path, root)? && symbols.classes.get_view(root) is .Some(class) && class.flags & INTERFACE != 0 {
+            pending.push(root)
+            root = symbols.names.intern("java/lang/Object")
+        }
+    }
+    pending.push(root)
+    let seen: Set<Name> = Set.new()
+    let interface_site = false
+    while (try pending.pop()).ok() is .Some(current) {
+        if !seen.insert(current) || !complete(mut symbols, mut path, current)? { continue }
+        let .Some(class) = symbols.classes.index_of_opt(current) else { continue }
+        let symbol = symbols.classes.values_view()[class]
+        let interface = symbol.flags & INTERFACE != 0
+        if current == root { interface_site = interface }
+        let next = symbol.method_indices.lookup(name)
+        while next is .Some(index) {
+            let method = symbol.methods[index]
+            next = method.next_overload
+            if current != root {
+                if method.flags & PRIVATE != 0 || interface && method.flags & STATIC != 0 { continue }
+                if method.flags & ACCESS == 0 && !inherits_package_member(symbols, root, current) { continue }
+                if interface_site && !interface && method.flags & PUBLIC == 0 { continue }
+            }
+            let site = if compound && interface { current } else { root }
+            let id = MethodId { site, class, index }
+            if interface && current != root { inherited.push(id) }
+            else {
+                if interface_site && !interface && inherited.any({ item =>
+                    method_at(symbols.classes.values_view(), item).parameter_key == method.parameter_key
+                }) { continue }
+                result.push(id)
+            }
+        }
+        if constructor { break }
+        if interface && current == root && symbol.parent is .Some(parent) { pending.push(parent) }
+        for base in symbol.interfaces { pending.push(base) }
+        if !interface && symbol.parent is .Some(parent) { pending.push(parent) }
+    }
+    // Resolve.findMethod visits the union of interface closures in
+    // TypeSymbol.precedes order. The order selects the declaring owner
+    // for a method handle when abstract contracts are equivalent.
+    if inherited.len() > 1 {
+        let ranks: Map<Name, u32> = Map.new()
+        let classes = symbols.classes.values_view()
+        for id in inherited { let _ = class_rank(symbols, mut ranks, classes[id.class].name) }
+        inherited.sort_by { a, b =>
+            let x = classes[a.class].name
+            let y = classes[b.class].name
+            if x == y { a.index.cmp(b.index) } else { closure_order(symbols, ranks, x, y) }
+        }
+    }
+    let declared = result.len()
+    for id in inherited { result.push(id) }
+    if !constructor && declared > 0 && result.len() > 1 && result[0].class != result[result.len() - 1].class {
+        // A raw receiver erases each declaration independently. A
+        // superclass m(Object) can remain callable alongside m(Number)
+        // even when the parameterized declarations override.
+        let origin = if receiver.form == 0 && receiver.base == .Class(root) { receiver } else { self_type(mut symbols, root) }
+        remove_overridden(mut symbols, mut path, origin, mut result, declared)?
+    }
+    result
+}
+
+// Resolve.notOverriddenIn. A superclass method m(T) can be overridden
+// by m(List) even though their declaration descriptors differ. Index
+// the class chain by erasure at the lookup class.
+// Grouped method ids let us project each declaring class only once.
+priv fn remove_overridden(mut symbols: Symbols, mut path: classpath.ClassPath, origin: Type, mut methods: Vec<MethodId>, declared: u64)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let .Class(root) = origin.base else { return }
+    let seen: Map<Name, MethodId> = Map.new()
+    let owner = root
+    let site = Bindings {}
+    let keep = 0u64
+    for i in 0..methods.len() {
+        let id = methods[i]
+        let current = symbols.classes.keys_view()[id.class]
+        if current != owner {
+            owner = current
+            site = Bindings {}
+            if generic_declaration(symbols, current) {
+                site = member_bindings(mut symbols, mut path, origin, current)?
+            }
+        }
+        let method = method_at(symbols.classes.values_view(), id)
+        let key = override_key(symbols.types, mut symbols.names, method, site)
+        if seen.lookup(key) is .Some(first) && first.class != id.class {
+            // An abstract superclass can inherit a more specific
+            // interface contract. Keep both declarations in that case.
+            let prior = method_at(symbols.classes.values_view(), first)
+            if i < declared || symbols.classes.keys_view()[first.class] == root || prior.flags & ABSTRACT == 0 {
+                if prior.parameter_key == method.parameter_key ||
+                    overrides_at_owner(mut symbols, mut path, first, id)? { continue }
+            }
+        }
+        if i < declared { seen.insert(key, id) }
+        methods[keep] = id
+        keep += 1
+    }
+    methods.truncate(keep)
+}
+
+@derive(Copy)
+priv enum Applicability {
+    Applicable
+    Bound(Type, Type)
+    Inference
+    TypeArity
+    Function(FunctionFailureKind, bool)
+    ReferenceArguments(MethodId, Type, bool)
+    Arity
+    Mismatch(u64, Type, Type, bool)
+    Hidden
+}
+
+priv fn deferred(kind: ExprKind) -> bool {
+    kind is .Lambda(_) | .MethodReference(_, _)
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Any, Strict, Loose, Variable }
+
+// A lambda or method reference inside a poly expression gets the
+// invocation parameter type just as it would as a direct argument.
+priv fn functional_argument(trees: Trees, id: ExprId) -> bool {
+    match expression(trees, id).kind {
+        .Conditional(_, yes, no, _, _) => functional_argument(trees, yes) || functional_argument(trees, no)
+        .Switch(index) => trees.switches[index.to_u64()].yields.any({ id => functional_argument(trees, id) })
+        kind => deferred(kind)
+    }
+}
+
+priv fn variable_arity(method: MethodSymbol) -> bool {
+    method.flags & VARARGS != 0 && !method.params.is_empty() && method.params[method.params.len() - 1].rank != 0
+}
+
+priv fn invocation_parameter(params: [Type], i: u64, expanded: bool) -> Type {
+    let n = params.len()
+    if expanded && i + 1 >= n { component_type(params[n - 1]) } else { params[i] }
+}
+
+priv enum ArgumentKind { Standalone, Captured(Type), Branches(Vec<ArgumentArm>), Lambda(u64), Poly(PartialCall) }
+
+// ArgumentAttr.ConditionalType and SwitchExpressionType. Keep the
+// alternatives, including nested calls, until the winner supplies the
+// target. A conditional with numeric or boolean operands is standalone.
+priv struct ArgumentArm {
+    priv id: ExprId
+    priv ty: Type
+    priv kind: ArgumentKind
+}
+
+priv fn argument_arm(mut trees: Trees, id: ExprId) -> ArgumentArm {
+    let kind = trees.partial_calls.remove(id) ?? ArgumentKind.Standalone
+    ArgumentArm { id, ty: expression(trees, id).ty, kind: move kind }
+}
+
+// Resolve.MethodResultInfo.check uses the same captured upper bound
+// for inference and applicability. Identity conversions keep the
+// original capture, including the lower bound of a capture target.
+priv fn invocation_value(types: Types, kind: ArgumentKind, actual: Type, formal: Type) -> Type {
+    if actual == formal { return actual }
+    let .Captured(value) = kind else { return actual }
+    if captured_argument(types, formal) && generic(types, formal) is .Capture(_, wildcard) &&
+        generic(types, wildcard) is .Wildcard(.Super, lower) && lower == actual { return actual }
+    value
+}
+
+priv fn argument_matches(mut symbols: Symbols, mut path: classpath.ClassPath, kind: ArgumentKind,
+    actual: Type, formal: Type, phase: Phase) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    let value = match kind {
+        .Branches(arms) => {
+            for arm in arms {
+                if arm.ty == ERROR && !(arm.kind is .Branches(_)) { continue }
+                if !argument_matches(mut symbols, mut path, arm.kind, arm.ty, formal, phase)? { return false }
+            }
+            return true
+        }
+        .Poly(inner) => {
+            let (result, problem) = complete_result(mut symbols, mut path, inner, actual, formal)?
+            if problem.is_some() { return false }
+            result
+        }
+        _ => invocation_value(symbols.types, kind, actual, formal)
+    }
+    value != ERROR && (convertible(mut symbols, mut path, value, formal)? ||
+        phase != .Strict && boxing_conversion(mut symbols, mut path, value, formal)?)
+}
+
+priv fn inference_target(types: Types, target: Type, variables: Parameters) -> bool {
+    target.rank == 0 && type_variable(types, target) is .Some(index) &&
+        index >= variables.start && index < variables.end
+}
+
+priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, functions: [FunctionArgument], caller: Name, mut entry: Candidate, actual: [Type], phase: Phase, kinds: [ArgumentKind], call: CallSite) -> Applicability
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let id = entry.id
+    let expanded = phase == .Variable
+    // Resolve.rawInstantiate. Strict and loose invocation share the
+    // same formals. Variable arity infers a fresh solution against the
+    // element type, even when the last argument is itself an array.
+    if expanded && !entry.raw {
+        let params = method_at(symbols.classes.values_view(), id).type_params
+        if entry.diamond || params.start != params.end && call.explicit.is_empty() {
+            entry = candidate(mut symbols, mut path, id, call, actual, kinds, true)?
+        }
+    }
+    if !(entry.failure is .Applicable) { return entry.failure }
+    let n = entry.ty.params.len()
+    if !expanded && n != actual.len() { return .Arity }
+    let unchecked = entry.unchecked
+    for i in 0..actual.len() {
+        let formal = invocation_parameter(entry.ty.params, i, expanded)
+        if actual[i] == ERROR {
+            let explicit: [Type] = if !functions.is_empty() && !exact_method(functions[i]) { functions[i].inputs.view_of() } else { [] }
+            // Provisional solutions (notably the RuntimeException default
+            // for a throws variable) must not constrain a deferred result.
+            let target = if call.explicit.is_empty() { signature_parameter(entry, i, expanded) } else { formal }
+            // DeferredAttr.StructuralStuckChecker. An inference variable
+            // can acquire a functional target from the enclosing call.
+            // An array of that variable still requires an array argument.
+            if inference_target(symbols.types, target, entry.variables) { continue }
+            let variable = expanded && i + 1 >= n
+            // constrain_function already propagated the ground target's
+            // compatibility constraints. Keep its result open here. A
+            // provisional solution for a recursive bound such as
+            // U extends Comparable<? super U> cannot accept body results.
+            let infer = !explicit.is_empty() && target != formal && wildcard_target(symbols.types, target)
+            let sam = match function_descriptor(mut symbols, mut path, target, explicit, infer)? {
+                .Found(value) => move value
+                .Failed(kind) => return .Function(kind, variable)
+            }
+            if !kinds.is_empty() && kinds[i] is .Lambda(count) &&
+                sam.ty.params.len() != count { return .Function(.Parameters, variable) }
+            if !call.functions.is_empty() &&
+                function_rejection(mut symbols, mut path, trees, call.functions[i], sam, entry.variables, !functions.is_empty())? is .Some(kind) {
+                if kind is .Parameters && call.functions[i].reference is .Exact(method, _) {
+                    return .ReferenceArguments(method, sam.target, variable)
+                }
+                return .Function(kind, variable)
+            }
+            if kinds.is_empty() || !(kinds[i] is .Branches(_)) || !call.functions.is_empty() && call.functions[i].stuck { continue }
+        }
+        if !unchecked && unchecked_conversion(mut symbols, mut path, actual[i], formal)? { unchecked = true }
+        if !kinds.is_empty() {
+            if argument_matches(mut symbols, mut path, kinds[i], actual[i], formal, phase)? { continue }
+        } else if convertible(mut symbols, mut path, actual[i], formal)? ||
+            phase != .Strict && boxing_conversion(mut symbols, mut path, actual[i], formal)? { continue }
+        return .Mismatch(i, actual[i], formal, expanded && i + 1 >= n)
+    }
+    if expanded && actual.len() + 1 < n { return .Arity }
+    if !method_accessible(mut symbols, mut path, caller, call.receiver, id, call.super_call)? { return .Hidden }
+    entry.unchecked = unchecked
+    .Applicable
+}
+
+priv fn method_accessible(mut symbols: Symbols, mut path: classpath.ClassPath, caller: Name, site: Type,
+    id: MethodId, super_call: bool) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    let owner = symbols.classes.keys_view()[id.class]
+    let method = method_at(symbols.classes.values_view(), id)
+    let flags = method.flags
+    if member_accessible(symbols, caller, site, owner, flags) { return true }
+    if flags & PROTECTED == 0 { return false }
+    // JLS 6.6.2.2 permits super(...) even across package boundaries.
+    super_call || symbols.names.text(method.name) != "<init>" &&
+        protected_scope(mut symbols, mut path, caller, owner, id.site, flags)?.is_some()
+}
+
+priv fn signature_parameters(entry: Candidate) -> [Type] from { entry } {
+    if entry.original.params.is_empty() { entry.ty.params.view_of() } else { entry.original.params.view_of() }
+}
+
+priv fn signature_parameter(entry: Candidate, i: u64, expanded: bool) -> Type {
+    invocation_parameter(signature_parameters(entry), i, expanded)
+}
+
+// Resolve.signatureMoreSpecific. Instantiate the second signature
+// against the first one's member parameters. The original arguments
+// only determine arity and functional expression specificity.
+priv fn more_specific(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, functions: [FunctionArgument], a: Candidate, b: Candidate, expanded: bool = false) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if a.id == b.id { return true }
+    let n = a.ty.params.len()
+    let m = b.ty.params.len()
+    if !expanded && n != m { return false }
+    let count = std.num.max(std.num.max(n, m), functions.len())
+    let check = Specificity { context: inference_context(mut symbols.types, b.variables) }
+    for i in 0..count {
+        let left = signature_parameter(a, i, expanded)
+        let right = signature_parameter(b, i, expanded)
+        if left == right { continue }
+        if i < functions.len() && (functions[i].exact || !functions[i].branches.is_empty()) &&
+            unrelated_interfaces(mut symbols, mut path, left, right)? {
+            if !function_more_specific(mut symbols, mut path, trees, functions[i], left, right, mut check)? { return false }
+        } else if !compare_signature(mut symbols, mut path, mut check, left, right, .Lower)? { return false }
+    }
+    if b.variables.start == b.variables.end { return true }
+    let solution = Bindings {}
+    solve_bounds(mut check.context, mut symbols, mut path, mut solution, .All)?
+    if check.context.unchecked || check_inferred(mut symbols, mut path, check.context, mut solution)?.is_some() { return false }
+    for (left, right, kind) in check.pending {
+        let resolved = substitute(mut symbols.types, solution, right)
+        if !signature_matches(mut symbols, mut path, left, resolved, kind)? { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum Preference { Left, Right, Neither }
+
+// Types.overrideEquivalent compares whole member signatures at the
+// receiver, before inference. Either one can be the erasure of the other.
+priv fn override_equivalent(types: Types, a: Candidate, b: Candidate) -> bool {
+    let x = signature_parameters(a)
+    let y = signature_parameters(b)
+    if x.len() != y.len() { return false }
+    if same_parameters(types, x, a.variables, y, b.variables) { return true }
+    let site = Bindings {}
+    let left = a.variables.start == a.variables.end
+    let right = b.variables.start == b.variables.end
+    for i in 0..x.len() {
+        left = left && x[i] == member_erasure(types, b.variables, site, y[i])
+        right = right && y[i] == member_erasure(types, a.variables, site, x[i])
+    }
+    left || right
+}
+
+// MethodSymbol.overrides compares at the declaring class. Two overloads
+// that coincide only at a particular use of a generic class still tie.
+priv fn overrides_at_owner(mut symbols: Symbols, mut path: classpath.ClassPath, a: MethodId, b: MethodId) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let classes = symbols.classes.values_view()
+    if classes[a.class].flags & INTERFACE != 0 && classes[b.class].flags & INTERFACE == 0 { return false }
+    let owner = classes[a.class].name
+    let other = classes[b.class].name
+    let site = self_type(mut symbols, owner)
+    let base = as_super(mut symbols, mut path, site, other)?
+    if base == ERROR { return false }
+    let parent = Bindings {}
+    bind_site(symbols, mut parent, base)
+    let rename = Bindings {}
+    let methods = symbols.classes.values_view()
+    subsignature(mut symbols.types, method_at(methods, a), Bindings {}, method_at(methods, b), parent, mut rename)
+}
+
+// JLS 15.12.2.5. javac sets ABSTRACT on defaults internally. In
+// class files and our symbol table a default is an interface instance method.
+priv fn concrete_candidate(classes: [ClassSymbol], id: MethodId) -> bool {
+    let flags = method_at(classes, id).flags
+    flags & ABSTRACT == 0 && (classes[id.class].flags & INTERFACE == 0 || flags & (STATIC | PRIVATE) != 0)
+}
+
+// Resolve.mostSpecific. Mutual specificity is a tie only an overriding
+// declaration or a concrete implementation can break. Inherited abstract
+// contracts are merged only if the ambiguity survives selection.
+priv fn preferred(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, functions: [FunctionArgument],
+    a: Candidate, b: Candidate, phase: Phase) -> Preference needs { std.sys.Fs } fails { classpath.Error } {
+    if a.id.class == b.id.class && a.id.index == b.id.index { return .Left }
+    let expanded = phase == .Variable
+    let left = phase == .Any || more_specific(mut symbols, mut path, trees, functions, a, b, expanded)?
+    let right = phase == .Any || more_specific(mut symbols, mut path, trees, functions, b, a, expanded)?
+    if left != right { return if left { .Left } else { .Right } }
+    if !left { return .Neither }
+    if !override_equivalent(symbols.types, a, b) { return .Neither }
+    if a.id.class != b.id.class {
+        if overrides_at_owner(mut symbols, mut path, a.id, b.id)? { return .Left }
+        if overrides_at_owner(mut symbols, mut path, b.id, a.id)? { return .Right }
+    }
+    let classes = symbols.classes.values_view()
+    let concrete_x = concrete_candidate(classes, a.id)
+    let concrete_y = concrete_candidate(classes, b.id)
+    if concrete_x != concrete_y { return if concrete_x { .Left } else { .Right } }
+    .Neither
+}
+
+// Resolve.selectBest visits declarations in reverse order within each
+// scope. Once two overloads tie, a later method must beat every member
+// of the ambiguity. Preserve the original pair for diagnostics.
+priv fn select_best(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, functions: [FunctionArgument],
+    mut candidates: Vec<Candidate>, results: [Applicability], phase: Phase, receiver: Type) -> Option<(u64, Option<u64>)>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let best: Option<u64> = .None
+    let ties: Vec<u64> = []
+    let start = 0u64
+    while start < candidates.len() {
+        let end = start + 1
+        while end < candidates.len() && candidates[end].id.class == candidates[start].id.class { end += 1 }
+        for j in 0..end - start {
+            let i = end - 1 - j
+            if phase != .Any && !(results[i] is .Applicable) { continue }
+            let .Some(previous) = best else { best = .Some(i); continue }
+            let choice = preferred(mut symbols, mut path, trees, functions, candidates[i], candidates[previous], phase)?
+            if ties.is_empty() {
+                if choice == .Neither { ties.push(previous) }
+                if choice != .Right { best = .Some(i) }
+                continue
+            }
+            let wins = choice == .Left
+            let loses = choice == .Right
+            for other in ties {
+                if !wins && !loses { break }
+                let result = preferred(mut symbols, mut path, trees, functions, candidates[i], candidates[other], phase)?
+                wins = wins && result == .Left
+                loses = loses && result == .Right
+            }
+            if wins { best = .Some(i); ties.clear() }
+            else if !loses { ties.push(i) }
+        }
+        start = end
+    }
+    let .Some(index) = best else { return .None }
+    if ties.is_empty() { return .Some((index, .None)) }
+    let ids: Vec<MethodId> = [candidates[index].id]
+    for tie in ties { ids.push(candidates[tie].id) }
+    let .Some((at, thrown)) = merge_abstracts(mut symbols, mut path, receiver, ids, true)? else {
+        return .Some((index, .Some(ties[0])))
+    }
+    let winner = if at == 0 { index } else { ties[at - 1] }
+    // Types.mergeAbstracts synthesizes a new method symbol when
+    // intersection replaces a nonempty throws list, even if equal.
+    let fresh = !candidates[winner].ty.thrown.is_empty()
+    candidates[winner].id.synthetic_lookup = fresh
+    let variables = candidates[winner].variables
+    if variables.start == variables.end { candidates[winner].ty.thrown = move thrown }
+    else { candidates[winner].merged = .Some(move thrown) }
+    .Some((winner, .None))
+}
+
+priv struct MethodLookup {
+    priv candidates: Vec<Candidate>
+    priv results: Vec<Applicability>
+    priv best: Option<(u64, Option<u64>)>
+    priv expanded: bool
+}
+
+// Resolve.lookupMethod. Stop at the first phase with any applicable
+// method. Keep every outcome in that phase for diagnostics and for
+// deciding the static kind of a method reference.
+priv fn lookup_methods(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, caller: Name,
+    ids: [MethodId], call: CallSite, actual: [Type], kinds: [ArgumentKind]) -> MethodLookup
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let functions: [FunctionArgument] = if ids.len() > 1 { call.functions.view_of() } else { [] }
+    let candidates: Vec<Candidate> = []
+    for id in ids { candidates.push(candidate(mut symbols, mut path, id, call, actual, kinds)?) }
+    let failures: Vec<Applicability> = []
+    let best: Option<(u64, Option<u64>)> = .None
+    let expanded = false
+    for phase in [Phase.Strict, .Loose, .Variable] {
+        expanded = phase == .Variable
+        for i in 0..candidates.len() {
+            let id = candidates[i].id
+            if expanded && !variable_arity(method_at(symbols.classes.values_view(), id)) { continue }
+            let result = applicable(mut symbols, mut path, trees, functions, caller, mut candidates[i], actual, phase, kinds, call)?
+            if phase == .Strict { failures.push(result) } else { failures[i] = result }
+        }
+        best = select_best(mut symbols, mut path, trees, functions, mut candidates, failures, phase, call.receiver)?
+        if best.is_some() { break }
+    }
+    MethodLookup { candidates: move candidates, results: move failures, best, expanded }
+}
+
+priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, owner: Name, name: Name, args: Arguments, pos: Position, actual: [Type], mut call: CallSite, unqualified: bool = false, open: Option<u32> = .None) -> Option<Selected>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let caller = env.owner
+    let kinds: Vec<ArgumentKind> = []
+    let functional = actual.any({ ty => ty == ERROR })
+    if functional || !trees.partial_calls.is_empty() || actual.any({ ty => captured_argument(symbols.types, ty) }) {
+        for i in 0..actual.len() {
+            let id = trees.arguments[args.start.to_u64() + i]
+            let arg = expression(trees, id)
+            if actual[i] == ERROR && !functional_argument(trees, id) { return .None }
+            kinds.push(if arg.kind is .Lambda(index) { .Lambda(trees.lambdas[index.to_u64()].params.len()) }
+                else if trees.partial_calls.remove(id) is .Some(kind) { move kind }
+                else if captured_argument(symbols.types, actual[i]) {
+                    let upper = upper_bound(symbols.types, actual[i])
+                    .Captured(capture_type(mut symbols, mut path, upper)?)
+                } else { .Standalone })
+        }
+    }
+    let ids = methods_named(mut symbols, mut path, owner, name, if unqualified { ERROR } else { call.receiver })?
+    let scope = owner
+    while unqualified && ids.is_empty() && symbols.nests.inner.lookup(scope) is .Some(inner) {
+        scope = inner.owner
+        ids = methods_named(mut symbols, mut path, scope, name)?
+    }
+    if scope != owner && !ids.is_empty() { call.receiver = self_type(mut symbols, scope) }
+    if ids.is_empty() && unqualified {
+        let seen: Set<(u64, u64)> = Set.new()
+        for star in [false, true] {
+            for site in static_imports(symbols, pos.file, name, star) {
+                let imported = methods_named(mut symbols, mut path, site, name)?
+                for id in imported {
+                    let class = symbols.classes.values_view()[id.class]
+                    let flags = class.methods[id.index].flags
+                    if flags & STATIC != 0 && import_accessible(symbols, pos.file.to_u64(), class.name, flags) &&
+                        seen.insert((id.class, id.index)) { ids.push(id) }
+                }
+            }
+            if !ids.is_empty() { break }
+        }
+    }
+    if functional {
+        for i in 0..actual.len() {
+            let arg = trees.arguments[args.start.to_u64() + i]
+            let implicit = expression(trees, arg).kind is .Lambda(index) &&
+                trees.lambdas[index.to_u64()].params.get_view(0) is .Some(param) && param.inferred
+            if actual[i] == ERROR && (ids.len() > 1 || implicit || !(expression(trees, arg).kind is .Lambda(_))) {
+                call.functions.push(function_argument(mut symbols, mut path, mut trees, mut log, mut env, arg)?)
+            } else {
+                let info = FunctionArgument {}
+                if actual[i] == ERROR && expression(trees, arg).kind is .Lambda(index) {
+                    info.inputs = explicit_inputs(mut symbols, mut path, mut log, env, trees.lambdas[index.to_u64()])?
+                }
+                call.functions.push(move info)
+            }
+        }
+    }
+    let lookup = lookup_methods(mut symbols, mut path, trees, caller, ids, call, actual, kinds)?
+    let expanded = lookup.expanded
+    let candidates = std.mem.take(mut lookup.candidates)
+    let .Some((winner, other)) = lookup.best else {
+        let (key, message, detail) = lookup_diagnostic(mut symbols, mut path, pos, owner, name, call, actual, candidates, lookup.results, trees, .Some(args), env, kinds)?
+        log.error(pos, key, move message, move detail)
+        // ResolveDeferredRecoveryMap also checks an implicit expression
+        // body against the only available descriptor after shape failure.
+        if candidates.len() == 1 && lookup.results[0] is .Function(.Missing(ty), _) && ty == VOID {
+            let varargs = variable_arity(method_at(symbols.classes.values_view(), candidates[0].id))
+            check_arguments(mut symbols, mut path, mut trees, mut log, mut env, args, actual, kinds, mut candidates[0],
+                pos, open, varargs, call, true, false)?
+        }
+        return .None
+    }
+    // A missing member is independent of the target. When overload
+    // selection or inference has left the target open, recover it with
+    // Attr.fallbackDescriptorType rather than a speculative signature.
+    for i in 0..call.functions.len() {
+        if !(call.functions[i].reference is .Missing) { continue }
+        let formal = signature_parameter(candidates[winner], i, expanded)
+        let variables = candidates[winner].variables
+        if inference_target(symbols.types, formal, variables) { continue }
+        let free: Vec<u32> = []
+        free_variables(symbols.types, variables, formal, mut free)
+        if other.is_none() && free.is_empty() { continue }
+        let arg = trees.arguments[args.start.to_u64() + i]
+        let reference = expression(trees, arg)
+        let .MethodReference(receiver, member) = reference.kind else { continue }
+        let site = expression(trees, receiver).ty
+        let .Class(receiver_class) = site.base else { continue }
+        let lookup = call_site(mut symbols, mut path, mut log, trees, env, arg, reference.pos, site, ERROR)?
+        let (key, _, detail) = lookup_diagnostic(mut symbols, mut path, reference.pos, receiver_class, member, lookup, [], [], [], trees, .None, env)?
+        log.error(reference.pos, "invalid.mref", "missing method in reference", "kindname.method, (compiler.misc.$key: $detail)")
+        return .None
+    }
+    // Finalize the first reported candidate so diagnostics in deferred
+    // arguments and the enclosing expression remain visible.
+    let recovery = other.is_some()
+    if other is .Some(i) {
+        let (what, details) = ambiguity(symbols, name, candidates[winner].id, candidates[i].id)
+        log.error(pos, "ref.ambiguous", "reference to $what is ambiguous", move details)
+    }
+    let chosen = candidates[winner].id
+    let nested = (!trees.deferred_calls.is_empty() || !trees.pending_anonymous.is_empty()) && for i in 0..kinds.len() {
+        let arg = trees.arguments[args.start.to_u64() + i]
+        if nested_call(trees, arg, kinds[i]) { break true }
+    } else { false }
+    let suspend = call.argument && !recovery && call.explicit.is_empty() &&
+        !candidates[winner].unchecked && candidates[winner].partial.is_some() &&
+        (expanded || nested || functional && stuck_invocation(symbols.types, candidates[winner], actual, call.functions, expanded))
+    if (call.explicit.is_empty() || candidates[winner].merged.is_some()) && !candidates[winner].raw {
+        let params = method_at(symbols.classes.values_view(), chosen).type_params
+        // Resolve.selectBest tests applicability with no result target.
+        // Only Resolve.checkMethod brings in the assignment context,
+        // after the overload and the invocation phase are known.
+        if (functional || nested) && call.explicit.is_empty() && !suspend {
+            suspend = infer_deferred(mut symbols, mut path, mut trees, mut log, mut env, open ?? pos.offset, args,
+                call, actual, kinds, mut candidates[winner], expanded)?
+        } else if candidates[winner].merged.is_some() || !candidates[winner].unchecked && call.expected != ERROR && call.expected != VOID && (candidates[winner].diamond || params.start != params.end) {
+            let target = if candidates[winner].unchecked { ERROR } else { call.expected }
+            candidates[winner] = candidate(mut symbols, mut path, chosen, call, actual, kinds, expanded, target, candidates[winner].merged)?
+        }
+        let failure = candidates[winner].failure
+        let entry = candidates[winner]
+        if entry.problem.is_some() || entry.diamond && failure is .Applicable && !entry.unchecked &&
+            call.expected != ERROR && call.expected != VOID && !convertible(mut symbols, mut path, entry.ty.result, call.expected)? {
+            let reason = result_failure(symbols, entry.original.result, call.expected, entry.variables, entry.problem, entry.diamond)
+            log.error(Position { file: pos.file, offset: open ?? pos.offset }, "prob.found.req", "incompatible inference bounds", move reason)
+            return .None
+        }
+        if !(failure is .Applicable) {
+            report_call_failure(mut log, mut symbols, mut path, trees, pos, call, candidates[winner], args, actual, failure)?
+            return .None
+        }
+    }
+    // Substitution on a generic receiver can expand a result even
+    // when the selected method declares no type parameters of its own.
+    if oversized_invocation(symbols.types, candidates[winner].ty) {
+        log.report(Diagnostic { severity: .Unsupported, position: .Some(pos), key: "jolt.unsupported",
+            message: "nested invocation type expansion exceeds supported limit" })
+        return .None
+    }
+    // Resolve checks accessibility of the varargs element after selecting
+    // the most specific overload and solving inference variables.
+    if expanded {
+        let entry = candidates[winner]
+        let element = invocation_parameter(entry.ty.params, entry.ty.params.len() - 1, true)
+        if element.base is .Class(binary) && complete(mut symbols, mut path, binary)? &&
+            symbols.classes.get_view(binary) is .Some(class) && !accessible(symbols, caller, binary, class.flags) {
+            let reason = "(compiler.misc.inaccessible.varargs.type: ${type_text(symbols, element)}, kindname.class, ${class_text(symbols, caller)})"
+            let at = Position { file: pos.file, offset: open ?? pos.offset }
+            let params = method_at(symbols.classes.values_view(), chosen).type_params
+            if params.start != params.end && call.explicit.is_empty() && !entry.raw {
+                log.error(at, "prob.found.req", "inaccessible varargs element type", move reason)
+            } else {
+                report_call_failure(mut log, mut symbols, mut path, trees, at, call, entry, args, actual, .Applicable, move reason)?
+            }
+        }
+    }
+    // A signature-polymorphic declaration participates in normal
+    // overload resolution, but the call uses its own argument types
+    // without boxing or packing them into the declared Object[].
+    let polymorphic = !functional && signature_polymorphic(symbols, chosen)
+    if !suspend {
+        check_arguments(mut symbols, mut path, mut trees, mut log, mut env, args, actual, kinds, mut candidates[winner],
+            pos, open, expanded, call, recovery, polymorphic)?
+        // A raw invocation is unchecked only when erasure changed a
+        // parameter type. An erased result alone does not trigger a warning.
+        if !polymorphic && candidates[winner].raw &&
+            method_at(symbols.classes.values_view(), chosen).params.any({ ty => ty.form != 0 }) { note_unchecked(mut log, pos) }
+    }
+    check_method_use(mut log, symbols, pos, caller, chosen)
+    if inaccessible_class(mut symbols, mut path, caller, chosen.site, pos)?.is_some() {
+        let method = method_at(symbols.classes.values_view(), chosen)
+        site_access_error(mut log, symbols, symbols.classes.keys_view()[chosen.class], pos, method_text(symbols, method))
+    }
+    let method = method_at(symbols.classes.values_view(), chosen)
+    let .Some(site) = symbols.classes.get_view(chosen.site) else { return .None }
+    let packed = if expanded && !polymorphic { pack_arguments(mut symbols.names, mut trees, pos, candidates[winner].ty, args) } else { args }
+    let thrown: Vec<Type> = if suspend { [] } else { std.mem.take(mut candidates[winner].ty.thrown) }
+    let partial = std.mem.replace(mut candidates[winner].partial, .None)
+    let result = candidates[winner].ty.result
+    if suspend && call.tree is .Some(id) && partial is .Some(.Poly(inner)) {
+        let .Some(entry) = (try candidates.swap_remove(winner)).ok() else { return .None }
+        let array: Option<ExprId> = if expanded { .Some(trees.arguments[packed.end.to_u64() - 1]) } else { .None }
+        entry.original.result = inner.result
+        let saved = DeferredCall { pos, open, args, array, equivalent: inner.equivalent.clone(), actual: actual.to_vec(), kinds: move kinds,
+            call: CallSite { receiver: call.receiver, functions: std.mem.take(mut call.functions) }, chosen: move entry }
+        // LambdaFlowAnalyzer needs the throws variables before the
+        // enclosing invocation has solved the lambda's result type.
+        if env.lambda && env.result == ERROR && !saved.chosen.original.thrown.is_empty() {
+            saved.throws_start = .Some(env.thrown.len())
+            record_throws(mut env, saved.chosen.original.thrown, Position { file: pos.file, offset: open ?? pos.offset })
+        }
+        for i in env.argument_base..env.locals.len() {
+            saved.locals.push((env.locals.keys_view()[i], env.locals.values_view()[i]))
+        }
+        trees.deferred_calls.insert(id, move saved)
+    }
+    .Some(Selected { polymorphic, partial: move partial, thrown: move thrown, args: packed, id: chosen, owner: chosen.site, descriptor: method.descriptor, flags: method.flags, result, interface: site.flags & INTERFACE != 0 })
+}
+
+priv fn type_list(symbols: Symbols, types: [Type]) -> str {
+    let captures: Map<u32, u64> = Map.new()
+    display_types(symbols, types, mut captures)
+}
+
+priv fn display_types(symbols: Symbols, types: [Type], mut captures: Map<u32, u64>) -> str {
+    if types.is_empty() { return "compiler.misc.no.args" }
+    let text = ""
+    for ty in types {
+        if !text.is_empty() { text.push(",") }
+        text.push(display_type(symbols, ty, mut captures))
+    }
+    text
+}
+
+priv fn ambiguity(symbols: Symbols, name: Name, a: MethodId, b: MethodId) -> (str, str) {
+    let left = class_text(symbols, symbols.classes.keys_view()[a.class])
+    let right = class_text(symbols, symbols.classes.keys_view()[b.class])
+    let first = method_text(symbols, method_at(symbols.classes.values_view(), a)).replace("<init>", left)
+    let second = method_text(symbols, method_at(symbols.classes.values_view(), b)).replace("<init>", right)
+    let ctor = symbols.names.text(name) == "<init>"
+    let kind = if ctor { "kindname.constructor" } else { "kindname.method" }
+    let what: view str = if ctor { left[(if (try left.rfind(".")).ok() is .Some(at) { at + 1 } else { 0 })..left.len()] }
+        else { symbols.names.text(name) }
+    (what.to_owned(), "$what, $kind, $first, $left, $kind, $second, $right")
+}
+
+// The synthetic array reuses the contiguous tail of the original
+// argument list. TransTypes erases the instantiated element type.
+priv fn varargs_array(mut names: Names, pos: Position, method: MethodType, args: Arguments) -> Expr {
+    let fixed = method.params.len() - 1
+    let ty = method.params[fixed]
+    let element = component_type(ty)
+    let name: Option<Name> = if element.rank != 0 { .Some(field_descriptor(mut names, element)) }
+        else if element.base is .Class(binary) { .Some(binary) } else { .None }
+    let values = Arguments { start: args.start + fixed.to_u32(), end: args.end }
+    Expr { pos, ty, kind: .Array(.Elements, values, name) }
+}
+
+priv fn pack_arguments(mut names: Names, mut trees: Trees, pos: Position, method: MethodType, args: Arguments) -> Arguments {
+    let array = add_expr(mut trees, varargs_array(mut names, pos, method, args))
+    let start = trees.arguments.len().to_u32()
+    let end = args.start + method.params.len().to_u32() - 1
+    for i in args.start..end { trees.arguments.push(trees.arguments[i.to_u64()]) }
+    trees.arguments.push(array)
+    Arguments { start, end: trees.arguments.len().to_u32() }
+}

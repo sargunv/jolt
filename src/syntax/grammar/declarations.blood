@@ -82,8 +82,7 @@ priv fn parse_compact_member_declaration(mut p: Parser) {
     }
 }
 
-/// The modifiers of a declaration; a modifier `context` does not allow is
-/// a `Bogus`.
+/// In syntax mode a disallowed modifier is a `Bogus`.
 priv fn parse_modifier_list(mut p: Parser, context: ModifierContext) {
     let modifiers = p.pending
     let start = p.pos
@@ -93,7 +92,7 @@ priv fn parse_modifier_list(mut p: Parser, context: ModifierContext) {
         if starts_annotation(p.current(), p.nth(1)) {
             parse_annotation(mut p)
         } else if p.table[p.pos].modifier_width > 0 {
-            if context.allows(p.current()) {
+            if p.mode == .Compiler || context.allows(p.current()) {
                 bump_type_modifier(mut p)
             } else {
                 let error = p.pending
@@ -127,7 +126,7 @@ priv fn parse_parameter_annotations(mut p: Parser) {
         if starts_annotation(p.current(), p.nth(1)) {
             parse_annotation(mut p)
         } else if p.table[p.pos].modifier_width > 0 {
-            parse_bogus_parameter_modifier(mut p)
+            parse_disallowed_parameter_modifier(mut p)
         } else {
             break
         }
@@ -135,7 +134,11 @@ priv fn parse_parameter_annotations(mut p: Parser) {
     p.reduce(modifiers, .ParameterModifierList)
 }
 
-priv fn parse_bogus_parameter_modifier(mut p: Parser) {
+priv fn parse_disallowed_parameter_modifier(mut p: Parser) {
+    if p.mode == .Compiler && is_modifier_keyword(p.current()) {
+        p.bump()
+        return
+    }
     let bogus = p.pending
     p.error_unexpected("invalid parameter modifier")
     bump_type_modifier(mut p)
@@ -169,6 +172,12 @@ priv fn parse_type_declaration_header(mut p: Parser, kind: Kind) {
             parse_optional_extends_clause(mut p)
             parse_optional_permits_clause(mut p)
         }
+        .AnnotationInterfaceDeclaration => {
+            if p.mode == .Compiler {
+                parse_optional_type_parameter_list(mut p)
+                parse_optional_extends_clause(mut p)
+            }
+        }
         .EnumDeclaration => {
             parse_optional_implements_clause(mut p)
         }
@@ -196,7 +205,7 @@ priv fn parse_optional_type_parameter_list(mut p: Parser) {
     )
     p.reduce(parameters, .TypeParameterSeparatedList)
     if !eat_type_argument_close(mut p) {
-        p.error_expected("expected `>` after type parameters")
+        p.error_expected("expected `>` after type parameters", .Token(.Gt))
     }
     p.reduce(list, .TypeParameterList)
 }
@@ -353,11 +362,41 @@ priv fn parse_class_body_declaration_contents(mut p: Parser, body_kind: Kind, ty
         return
     }
 
-    if body_kind == .RecordBody && starts_compact_constructor(p, type_name) {
+    if p.mode == .Compiler && modified_initializer(p) is .Some(kind) {
+        let initializer = p.pending
+        parse_modifier_list(mut p, .Field)
+        parse_block(mut p)
+        p.reduce(initializer, kind)
+    } else if body_kind == .RecordBody && starts_compact_constructor(p, type_name) {
         parse_compact_constructor_declaration(mut p)
     } else {
         parse_member_declaration(mut p, type_name, false)
     }
+}
+
+// javac tests standard modifier bits on blocks. Keep contextual modifiers
+// and default in the syntax so that symbol entry can diagnose duplicates.
+priv fn modified_initializer(p: Parser) -> Option<Kind> {
+    let end = p.table[p.pos].modifiers.to_u64()
+    if end == p.pos || p.kind_at(end) != .LBrace { return .None }
+    let kind = Kind.InstanceInitializer
+    let i = p.pos
+    while i < end {
+        match p.kind_at(i) {
+            .StaticKw => kind = .StaticInitializer
+            .DefaultKw => {}
+            .Identifier => {
+                if p.text_at(i) == "non" {
+                    if !tokens_touch(p, i) || !tokens_touch(p, i + 1) { return .None }
+                    i += 2
+                }
+                if !(p.kind_at(i + 1) is .Identifier | .StaticKw) { return .None }
+            }
+            _ => return .None
+        }
+        i += 1
+    }
+    .Some(kind)
 }
 
 priv fn parse_member_declaration(mut p: Parser, type_name: Option<u64>, annotation_body: bool) {
@@ -471,10 +510,18 @@ priv fn parse_method_declaration(mut p: Parser) {
     parse_annotations(mut p, true)
     parse_result_type(mut p)
     p.expect(.Identifier, "expected method name")
+    if p.mode == .Compiler && !p.at(.LParen) {
+        p.error_expected("expected method parameter list", .MethodParameters)
+        p.reduce(method, .Bogus)
+        return
+    }
     parse_formal_parameter_section(mut p)
     parse_array_dimensions(mut p)
     parse_optional_throws_clause(mut p)
-    parse_method_body(mut p)
+    if p.mode == .Compiler && p.at(.DefaultKw) {
+        parse_default_value(mut p)
+        p.expect(.Semicolon, "expected `;` after default value")
+    } else { parse_method_body(mut p) }
     p.reduce(method, .MethodDeclaration)
 }
 
@@ -569,7 +616,7 @@ priv fn parse_formal_parameter_section(mut p: Parser) {
         )
         p.reduce(list, .FormalParameterList)
     }
-    p.expect(.RParen, "expected `)` after parameters")
+    if !p.eat(.RParen) { p.error_expected("expected `)` after parameters", .ParameterSeparator) }
 }
 
 priv fn parse_receiver_parameter_entry(mut p: Parser, misplaced: bool) {
@@ -580,6 +627,7 @@ priv fn parse_receiver_parameter_entry(mut p: Parser, misplaced: bool) {
         valid = false
     }
     parse_annotations(mut p)
+    if p.mode == .Compiler && p.table[p.pos].modifier_width > 0 { parse_variable_modifiers(mut p) }
     while p.table[p.pos].modifier_width > 0 {
         p.error_unexpected("invalid receiver parameter modifier")
         valid = false
@@ -635,7 +683,7 @@ priv fn parse_variable_modifiers(mut p: Parser) {
         } else if p.at(.FinalKw) {
             p.bump()
         } else if p.table[p.pos].modifier_width > 0 {
-            parse_bogus_parameter_modifier(mut p)
+            parse_disallowed_parameter_modifier(mut p)
         } else {
             break
         }
@@ -678,7 +726,7 @@ priv fn parse_method_body(mut p: Parser) {
     } else if p.at(.Semicolon) {
         p.bump()
     } else {
-        p.error_expected("expected method body")
+        p.error_expected("expected method body", .MethodBody)
     }
 }
 
@@ -689,7 +737,11 @@ priv fn parse_constructor_block(mut p: Parser) {
     let saw_constructor_invocation = false
     let guard = std.u64.MAX
     while !p.at(.RBrace) && p.advance_loop(mut guard) {
-        if starts_constructor_invocation_statement(p) && !saw_constructor_invocation {
+        // The compiler checks constructor invocation placement after
+        // attributing the class, including calls inside nested statements.
+        if p.mode == .Compiler {
+            parse_block_statement(mut p)
+        } else if starts_constructor_invocation_statement(p) && !saw_constructor_invocation {
             parse_constructor_invocation(mut p)
             saw_constructor_invocation = true
         } else if starts_constructor_invocation_statement(p) {
@@ -714,7 +766,7 @@ priv fn parse_constructor_invocation(mut p: Parser) {
     let kind = Kind.ConstructorInvocation
 
     if p.at(.Lt)
-        || (p.current() is .ThisKw | .SuperKw)
+        || ((p.current() is .ThisKw | .SuperKw) && p.nth(1) != .Dot)
     {
         parse_optional_type_argument_list(mut p)
         if p.at(.ThisKw) || p.at(.SuperKw) {
@@ -736,14 +788,14 @@ priv fn parse_constructor_invocation(mut p: Parser) {
             p.bump()
         } else {
             kind = Kind.Bogus
-            p.error_expected("expected `.` before `super`")
+            p.error_expected("expected `.` before `super`", .Token(.Dot))
         }
         parse_optional_type_argument_list(mut p)
         if p.at(.SuperKw) {
             p.bump()
         } else {
             kind = Kind.Bogus
-            p.error_expected("expected `super` in constructor invocation")
+            p.error_expected("expected `super` in constructor invocation", .Token(.SuperKw))
         }
         parse_argument_list(mut p)
     }
@@ -789,14 +841,13 @@ priv fn parse_constructor_invocation_primary_qualifier(mut p: Parser) {
 priv fn parse_enum_body_contents(mut p: Parser, type_name: Option<u64>) {
     if !p.at(.Semicolon) && !p.at(.RBrace) {
         let list = p.pending
-        // Unguarded: every further iteration first eats a `,`.
-        loop {
-            parse_enum_constant(mut p)
-            if !p.eat(.Comma)
-                || p.at(.Semicolon)
-                || p.at(.RBrace)
-            {
-                break
+        // JLS 8.9 permits a comma even when there are no constants.
+        if p.mode == .Compiler && p.at(.Comma) && p.nth(1) is .RBrace | .Semicolon {
+            p.bump()
+        } else {
+            loop {
+                parse_enum_constant(mut p)
+                if !p.eat(.Comma) || p.at(.Semicolon) || p.at(.RBrace) { break }
             }
         }
         p.reduce(list, .EnumConstantList)

@@ -1,0 +1,191 @@
+// /*
+//  * Copyright (c) 2017, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/TransPatterns.java, jvm/Gen.java
+
+namespace jolt_compiler
+
+@derive(Copy)
+priv struct PatternEnd {
+    priv locals: u64
+    priv mapping: u64
+}
+
+priv fn reserve_patterns(mut code: Code, trees: Trees, scope: PatternScope) -> PatternEnd fails { Limit } {
+    let end = PatternEnd { locals: code.locals.len(), mapping: code.mapping.changes.len() }
+    if code.locals.len() + scope.indices.len() > 65535 { fail .Code }
+    // TransPatterns wraps an expression in one let per binding. The last
+    // wrapper is outermost. A statement instead has a single ordered block.
+    for i in 0..scope.indices.len() {
+        let index = scope.indices[if scope.statement { i } else { scope.indices.len() - 1 - i }]
+        let pattern = trees.patterns[index.to_u64()]
+        if code.locals.len() + slots(pattern.variable.ty).to_u64() > 65535 { fail .Code }
+        let slot = code.locals.len().to_u16()
+        if !pattern.unnamed { map_slot(mut code, pattern.slot, slot) }
+        reserve_local(mut code, pattern.variable.ty, false)
+        if pattern.preserved {
+            end.locals += slots(pattern.variable.ty).to_u64()
+            end.mapping = code.mapping.changes.len()
+        }
+    }
+    code.max_locals = std.num.max(code.max_locals, code.locals.len().to_u16())
+    end
+}
+
+priv fn release_patterns(mut code: Code, end: PatternEnd) {
+    code.locals.truncate(end.locals)
+    restore_slots(mut code, end.mapping)
+}
+
+priv fn emit_test(mut code: Code, mut pool: Pool, mut names: Names, target: Type) -> u16 fails { Limit } {
+    let name = if target.rank > 0 { field_descriptor(mut names, target) }
+        else if target.base is .Class(binary) { binary } else { fail .Code }
+    let index = pool.put(names, .Class(name))?
+    emit(mut code, 0xc1, 1, BOOLEAN)?
+    code.instructions.push_u16_be(index)
+    index
+}
+
+// TransPatterns reuses a local even if Lower later turns it into a
+// captured constructor parameter or a final field on this. Evaluate
+// every other operand once, into a temporary of its erased type.
+priv fn branch_match(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, operand: ExprId, pattern: TypePattern, on_true: bool, mut exits: Vec<u64>)
+    -> Vec<Type> fails { Limit, Abrupt } {
+    let value = expression(trees, operand)
+    let base = code.locals.len()
+    let target = pattern.variable.ty
+    let line = line_number(trees, pattern.variable.pos)
+    let slot = physical_slot(code, pattern.slot)
+    let local = value.kind is .Local(_) | .CaptureParam(_) | .CaptureField(_)
+    if !local { mark_line(mut code, line) }
+    if !local || !pattern.allow_null { emit_expr(mut code, mut pool, mut names, trees, operand)? }
+    let temp: Option<u16> = if local { .None } else { .Some(store_temp(mut code, value.ty)?) }
+    let class = 0u16
+    let miss: Option<u64> = .None
+    if !pattern.allow_null {
+        if temp is .Some(source) { local_access(mut code, value.ty, source, false)? }
+        if reference(value.ty) {
+            class = emit_test(mut code, mut pool, mut names, target)?
+        } else {
+            // Lower evaluates an identity primitive test into a temporary
+            // and yields true. The original value supplies the binding.
+            let _ = store_temp(mut code, value.ty)?
+            emit(mut code, 0x04, 0, BOOLEAN)?
+        }
+        miss = .Some(jump(mut code, 0x99, 1)?)
+    }
+    if !pattern.unnamed {
+        mark_line(mut code, line)
+        if temp is .Some(source) { local_access(mut code, value.ty, source, false)? }
+        else { emit_expr(mut code, mut pool, mut names, trees, operand)? }
+        if pattern.cast {
+            if class == 0 {
+                let key = pattern_constant(mut pool, mut names, target)?
+                class = pool.put(names, key)?
+            }
+            emit(mut code, 0xc0, 1, target)?
+            code.instructions.push_u16_be(class)
+        }
+        local_access(mut code, target, slot, true)?
+    }
+    code.locals.truncate(base)
+    let alternative = code.locals.clone()
+    if !pattern.unnamed {
+        let at = slot.to_u64()
+        if on_true {
+            alternative[at] = target
+            if slots(target) == 2 { alternative[at + 1] = VOID }
+        } else {
+            code.locals[at] = target
+            if slots(target) == 2 { code.locals[at + 1] = VOID }
+        }
+    }
+    if on_true { exits.push(jump(mut code, 0xa7, 0)?) }
+    if miss is .Some(branch) {
+        if on_true { code.pending.push(branch) } else { exits.push(branch) }
+    }
+    if !on_true && miss.is_none() { return [] }
+    move alternative
+}
+
+// A constructor's explicit this/super call changes uninitializedThis
+// to the declaring type. The verifier requires separate entry frames.
+priv fn method_pattern_handler(mut code: Code, mut pool: Pool, mut names: Names, abrupt: bool) fails { Limit } {
+    if code.accessors.ranges.is_empty() { return }
+    let calls = std.mem.replace(mut code.accessors, AccessorCalls {})
+    let entry = std.mem.take(mut code.pattern_entry)
+    pattern_handler(mut code, mut pool, mut names, entry, calls, abrupt)?
+    code.pattern_entry = move entry
+}
+
+priv fn pattern_handler(mut code: Code, mut pool: Pool, mut names: Names, entry: [Type], calls: AccessorCalls, abrupt: bool) fails { Limit } {
+    if calls.ranges.is_empty() { return }
+    let skip: Vec<u64> = []
+    if !abrupt { skip.push(jump(mut code, 0xa7, 0)?) }
+    let target = code.instructions.len()
+    if target >= 65535 { fail .Code }
+    let name = names.intern("java/lang/Throwable")
+    let ty = Type { base: .Class(name) }
+    let exception = pool.put(names, .Class(name))?
+    for (start, end) in calls.ranges {
+        register_catch(mut code.handlers, start.to_u64(), end.to_u64(), target, [exception])?
+    }
+    let stack = std.mem.take(mut code.stack)
+    let depth = code.depth
+    code.depth = 0
+    let locals = std.mem.take(mut code.locals)
+    handler_entry(mut code, entry, ty)?
+    while code.locals.len() < locals.len() { code.locals.push(ERROR) }
+    mark_line(mut code, calls.line)
+    let slot = store_temp(mut code, ty)?
+    match_error(mut code, mut pool, mut names, .Some((ty, slot)))?
+    code.locals = move locals
+    code.stack = move stack
+    code.depth = depth
+    bind(mut code, skip)
+}

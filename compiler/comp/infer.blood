@@ -1,0 +1,560 @@
+// /*
+//  * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2015, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2003, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Infer.java, comp/InferenceContext.java, code/Types.java, comp/Attr.java, comp/Check.java
+
+namespace jolt_compiler
+
+priv fn least_upper_bound(mut symbols: Symbols, mut path: classpath.ClassPath, values: [Type]) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let active: Set<(Type, Type)> = Set.new()
+    lub(mut symbols, mut path, values, mut active)?
+}
+
+// Types.erasedSupertypes erases classes, but retains the identity
+// of each variable and capture. Visit every bound of an intersection
+// before computing the common declarations.
+priv fn erased_supertypes(mut symbols: Symbols, mut path: classpath.ClassPath, root: Type)
+    -> Set<Type> needs { std.sys.Fs } fails { classpath.Error } {
+    let closure: Set<Type> = Set.new()
+    let pending: Vec<Type> = [root]
+    while (try pending.pop()).ok() is .Some(ty) {
+        if ty.form != 0 {
+            match generic(symbols.types, ty) {
+                .Intersection(parts) => { for part in parts { pending.push(part) }; continue }
+                .Capture(id, _) => {
+                    if closure.insert(ty) { pending.push(symbols.types.capture_bounds[id.to_u64()]) }
+                    continue
+                }
+                .Variable(index) => {
+                    if !closure.insert(ty) { continue }
+                    let bounds = symbols.types.variables[index.to_u64()].bounds
+                    if !bounds.is_empty() {
+                        for bound in bounds { pending.push(bound) }
+                        continue
+                    }
+                }
+                _ => {}
+            }
+        }
+        let .Class(name) = ty.base else { continue }
+        if !closure.insert(Type { base: ty.base }) || !complete(mut symbols, mut path, name)? { continue }
+        let .Some(class) = symbols.classes.get_view(name) else { continue }
+        for iface in class.interfaces { pending.push(Type { base: .Class(iface) }) }
+        if class.parent is .Some(parent) { pending.push(Type { base: .Class(parent) }) }
+    }
+    move closure
+}
+
+// JLS 10.8. Distinct primitive arrays share both marker interfaces.
+// Reference arrays use the least upper bound of their components.
+priv fn array_lub(mut symbols: Symbols, mut path: classpath.ClassPath, values: [Type], mut active: Set<(Type, Type)>)
+    -> Type needs { std.sys.Fs } fails { classpath.Error } {
+    let arrays = values.all({ ty => ty.rank != 0 })
+    let parts: Vec<Type> = []
+    if arrays {
+        for ty in values {
+            let element = component_type(upper_bound(symbols.types, ty))
+            if !reference(element) { break }
+            parts.push(element)
+        }
+        if parts.len() == values.len() {
+            let result = lub(mut symbols, mut path, parts, mut active)?
+            if result == ERROR || result.rank == 255 { return ERROR }
+            result.rank += 1
+            return result
+        }
+        parts.clear()
+    }
+    let serial = Type { base: .Class(symbols.names.intern("java/io/Serializable")) }
+    let cloneable = Type { base: .Class(symbols.names.intern("java/lang/Cloneable")) }
+    let markers = Type { base: serial.base, form: intern_form(mut symbols.types, .Intersection([serial, cloneable])) }
+    if arrays { return markers }
+    parts.push(markers)
+    for ty in values { if ty.rank == 0 { parts.push(ty) } }
+    lub(mut symbols, mut path, parts, mut active)?
+}
+
+// Types.lub, JLS 4.10.4. Intersect the erased supertype closures, then
+// remove every strict supertype from the result. Each nonminimal type
+// is a direct parent of some other common type. Keep the class first,
+// then interfaces by rank and binary name, for deterministic erasure.
+priv fn lub(mut symbols: Symbols, mut path: classpath.ClassPath, values: [Type], mut active: Set<(Type, Type)>) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if values.is_empty() { return ERROR }
+    if values.all({ ty => ty == values[0] }) { return values[0] }
+    if values.any({ ty => ty.rank != 0 }) { return array_lub(mut symbols, mut path, values, mut active)? }
+    let counts: Map<Type, u64> = Map.new()
+    for ty in values {
+        let closure = erased_supertypes(mut symbols, mut path, ty)?
+        for candidate in closure.items_view() {
+            let count = counts.lookup(candidate) ?? 0
+            counts.insert(candidate, count + 1)
+        }
+    }
+    let skip: Set<Name> = Set.new()
+    for i in 0..counts.len() {
+        if counts.values_view()[i] != values.len() { continue }
+        let candidate = counts.keys_view()[i]
+        if candidate.form != 0 { return candidate }
+        let .Class(name) = candidate.base else { continue }
+        let .Some(class) = symbols.classes.get_view(name) else { continue }
+        if class.parent is .Some(parent) { let _ = skip.insert(parent) }
+        for parent in class.interfaces { let _ = skip.insert(parent) }
+    }
+    let minimal: Vec<Name> = []
+    let ranks: Map<Name, u32> = Map.new()
+    for i in 0..counts.len() {
+        if counts.values_view()[i] != values.len() { continue }
+        let .Class(name) = counts.keys_view()[i].base else { continue }
+        if skip.contains(name) { continue }
+        let .Some(class) = symbols.classes.get_view(name) else { continue }
+        if class.flags & INTERFACE == 0 { ranks.insert(name, std.u32.MAX) }
+        else { let _ = class_rank(symbols, mut ranks, name) }
+        minimal.push(name)
+    }
+    if minimal.is_empty() { return Type { base: .Class(symbols.names.intern("java/lang/Object")) } }
+    minimal.sort_by { a, b => closure_order(symbols, ranks, a, b) }
+    let bounds: Vec<Type> = []
+    for name in minimal {
+        let ty = as_super(mut symbols, mut path, values[0], name)?
+        for j in 1..values.len() {
+            if ty.form == 0 { break }
+            let other = as_super(mut symbols, mut path, values[j], name)?
+            if ty != other { ty = merge_parameterized(mut symbols, mut path, ty, other, mut active)? }
+        }
+        bounds.push(ty)
+    }
+    if bounds.len() == 1 { return bounds[0] }
+    Type { base: bounds[0].base, form: intern_form(mut symbols.types, .Intersection(move bounds)) }
+}
+
+priv fn contains_type(mut symbols: Symbols, mut path: classpath.ClassPath, target: Type, source: Type) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let pending: Vec<ConversionStep> = []
+    if !contains_argument(symbols, target, source, mut pending) { return false }
+    for step in pending {
+        if !convertible(mut symbols, mut path, step.source, step.target, false)? { return false }
+    }
+    true
+}
+
+priv fn wild_upper(types: Types, arg: Type, object: Type) -> Type {
+    let ty = arg
+    while ty.form != 0 && generic(types, ty) is .Wildcard(variance, bound) {
+        if variance != .Extends { return object }
+        ty = bound
+    }
+    ty
+}
+
+// Types.merge. For A implements I<A> and B implements I<B>, merging
+// I<A> and I<B> needs lub(A, B) again. Stop at ? on the recursive
+// edge. Expanding bounds can also generate fresh pairs indefinitely,
+// so limit the nesting of merges as in the Rust port.
+priv fn merge_parameterized(mut symbols: Symbols, mut path: classpath.ClassPath, left: Type, right: Type,
+    mut active: Set<(Type, Type)>) -> Type needs { std.sys.Fs } fails { classpath.Error } {
+    let raw = Type { base: left.base }
+    let .Some(first) = type_arguments(symbols.types, left) else { return raw }
+    let .Some(second) = type_arguments(symbols.types, right) else { return raw }
+    if first.len() != second.len() { return raw }
+    let n = first.len()
+    let parent = enclosing_argument(symbols.types, left)
+    let object = Type { base: .Class(symbols.names.intern("java/lang/Object")) }
+    let args: Vec<Type> = []
+    let pair = (left, right)
+    let expand = active.len() < 64 && active.insert(pair)
+    for i in 0..n {
+        let .Some(xs) = type_arguments(symbols.types, left) else { return raw }
+        let .Some(ys) = type_arguments(symbols.types, right) else { return raw }
+        let x = xs[i]
+        let y = ys[i]
+        if contains_type(mut symbols, mut path, x, y)? { args.push(x) }
+        else if contains_type(mut symbols, mut path, y, x)? { args.push(y) }
+        else {
+            let wildcard: Generic = if expand {
+                let upper = [wild_upper(symbols.types, x, object), wild_upper(symbols.types, y, object)]
+                .Wildcard(.Extends, lub(mut symbols, mut path, upper, mut active)?)
+            } else { .Wildcard(.Any, object) }
+            args.push(Type { base: object.base, form: intern_form(mut symbols.types, move wildcard) })
+        }
+    }
+    if expand { let _ = active.remove(pair) }
+    Type { base: left.base, form: intern_form(mut symbols.types, .Applied(parent, move args)) }
+}
+
+priv fn oversized_invocation(types: Types, method: MethodType) -> bool {
+    let size = type_size(types, method.result)
+    for param in method.params {
+        if size > TYPE_LIMIT { return true }
+        size += type_size(types, param)
+    }
+    size > TYPE_LIMIT
+}
+
+// Infer.PartiallyInferredMethodType. A nested call carries the bounds
+// inferred from its arguments until an enclosing overload supplies a
+// target. A candidate's return constraints never enter this snapshot.
+priv struct PartialCall {
+    priv stuck: Vec<u32>
+    priv equivalent: Vec<(u32, u32)>
+    priv variables: Vec<u32>
+    priv result: Type
+    priv bounds: Vec<Bound>
+    priv capture: bool
+}
+
+// JLS 18.5.1. In variable arity calls each trailing argument
+// constrains the element, including arguments beyond the formal list.
+priv fn infer_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, mut entry: Candidate, actual: [Type],
+    kinds: [ArgumentKind], target: Type, call: CallSite, expanded: bool) needs { std.sys.Fs } fails { classpath.Error } {
+    let params = entry.variables
+    let context = inference_context(mut symbols.types, params)
+    let result = entry.ty.result
+    entry.failure = constrain_inputs(mut context, mut symbols, mut path, entry.ty.params, actual, kinds, expanded, call.functions)?
+    if !(entry.failure is .Applicable) { return }
+    let bindings = Bindings {}
+    return_constraints(mut context, mut symbols, mut path, result, target)?
+    let argument = call.argument && !context.unchecked
+    let open = result
+    if argument {
+        bind_equalities(symbols.types, context, mut bindings)
+        open = substitute(mut symbols.types, bindings, result)
+    }
+    let required: Vec<u32> = []
+    if argument {
+        for index in params.start..params.end {
+            if symbols.types.variables[index.to_u64()].throws { required.push(index) }
+        }
+    }
+    solve_bounds(mut context, mut symbols, mut path, mut bindings, if argument { .Constrained } else { .All }, required)?
+    entry.problem = check_inferred(mut symbols, mut path, context, mut bindings)?
+    if entry.problem.is_some() { entry.failure = .Inference; return }
+    if argument && open.form != 0 {
+        retain_roots(symbols.types, params, entry.ty, actual, expanded, mut context.stuck)
+        entry.partial = partial_call(mut symbols, mut path, context, open, bindings)?
+    }
+    entry.unchecked = context.unchecked
+    apply_solution(mut symbols.types, mut entry.ty, bindings)
+}
+
+// Infer.roots. Keep the variables used by deferred arguments and
+// exception flow even when the return type alone cannot reach them.
+priv fn retain_roots(types: Types, params: Parameters, method: MethodType, actual: [Type], expanded: bool, mut roots: Vec<u32>) {
+    for i in 0..actual.len() {
+        if actual[i] != ERROR { continue }
+        let formal = invocation_parameter(method.params, i, expanded)
+        free_variables(types, params, formal, mut roots)
+    }
+    for ty in method.thrown { free_variables(types, params, ty, mut roots) }
+    // Check.checkMethod needs the array type even with no trailing arguments.
+    if expanded { free_variables(types, params, method.params[method.params.len() - 1], mut roots) }
+}
+
+// InferenceContext.ReachabilityVisitor.isEquiv. When two variables
+// have the same bounds apart from the edge between them, the nested
+// one contributes no further constraints. This keeps a chain of
+// identity calls from accumulating a variable at every level.
+priv fn equivalent_variable(types: Types, context: InferenceContext, edge: Bound, other: u32) -> bool {
+    let .Some(left) = context.variables.get_view(edge.index) else { return false }
+    let .Some(right) = context.variables.get_view(other) else { return false }
+    if left.len() != right.len() { return false }
+    let x = types.variables[edge.index.to_u64()]
+    let y = types.variables[other.to_u64()]
+    if x.throws != y.throws || x.erasure != y.erasure || x.bounds != y.bounds { return false }
+    for offset in left {
+        let bound = context.bounds.items_view()[offset]
+        if bound == edge { continue }
+        if !context.bounds.contains(Bound { index: other, kind: bound.kind, value: bound.value }) { return false }
+    }
+    true
+}
+
+priv fn partial_call(mut symbols: Symbols, mut path: classpath.ClassPath, context: InferenceContext, open: Type, bindings: Bindings)
+    -> Option<ArgumentKind> needs { std.sys.Fs } fails { classpath.Error } {
+    // InferenceContext.min. Follow declared and inferred bounds from
+    // the open result and the variables needed by deferred arguments.
+    let variables: Vec<u32> = []
+    dependencies(symbols.types, context, open, mut variables)
+    if variables.is_empty() { return .None }
+    for index in context.stuck { if !variables.contains(index) { variables.push(index) } }
+    let equivalent: Vec<(u32, u32)> = []
+    let bounds: Vec<Bound> = []
+    let i = 0u64
+    while i < variables.len() {
+        let index = variables[i]
+        i += 1
+        for ty in symbols.types.variables[index.to_u64()].bounds {
+            dependencies(symbols.types, context, ty, mut variables)
+        }
+        let .Some(offsets) = context.variables.get_view(index) else { continue }
+        for offset in offsets {
+            let bound = context.bounds.items_view()[offset]
+            if bound.value.rank == 0 && type_variable(symbols.types, bound.value) is .Some(other) &&
+                !variables.contains(other) && equivalent_variable(symbols.types, context, bound, other) {
+                // The inner signature still uses the removed variable.
+                // Restore its solution when committing the invocation.
+                if !context.stuck.is_empty() { equivalent.push((index, other)) }
+                continue
+            }
+            dependencies(symbols.types, context, bound.value, mut variables)
+            bounds.push(bound)
+        }
+    }
+    let site = result_wildcards(mut symbols.types, open, bindings)
+    let result = capture_type(mut symbols, mut path, site)?
+    let capture = needs_result_capture(mut symbols, mut path, context, open)?
+    .Some(.Poly(PartialCall { variables: move variables, stuck: context.stuck.clone(), equivalent: move equivalent, result, bounds: move bounds, capture }))
+}
+
+// Infer.generateReturnConstraints and InferenceStep.CAPTURED.
+// Capture the result once for the enclosing call. Apply the argument
+// solution to the wildcard bounds first, since substitution treats
+// each capture as a rigid variable. Other arguments remain open.
+priv fn result_wildcards(mut types: Types, ty: Type, bindings: Bindings) -> Type {
+    if bindings.values.is_empty() { return ty }
+    let .Some(args) = type_arguments(types, ty) else { return ty }
+    if !args.any({ arg => arg.form != 0 && generic(types, arg) is .Wildcard(_, _) }) { return ty }
+    let values = args.to_vec()
+    for arg in mut values {
+        if arg.form != 0 && generic(types, arg) is .Wildcard(_, _) { arg = substitute(mut types, bindings, arg) }
+    }
+    let outer = enclosing_argument(types, ty)
+    Type { base: ty.base, form: intern_form(mut types, .Applied(outer, move values)) }
+}
+
+// Infer.needsEagerInstantiation, JLS 18.5.2.1. The lower bounds of a
+// single result variable may induce a wildcard. In that case the outer
+// constraint must see the capture of their least upper bound instead
+// of equating its type arguments with those of every lower bound.
+priv fn needs_result_capture(mut symbols: Symbols, mut path: classpath.ClassPath, context: InferenceContext,
+    result: Type) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    if result.rank != 0 { return false }
+    let .Some(index) = type_variable(symbols.types, result) else { return false }
+    let .Some(offsets) = context.variables.get_view(index) else { return false }
+    let lower: Vec<Type> = []
+    for offset in offsets {
+        let bound = context.bounds.items_view()[offset]
+        if bound.kind == .Upper { continue }
+        if wildcard_target(symbols.types, bound.value) { return true }
+        if bound.kind != .Lower || !proper(symbols.types, context, bound.value) { continue }
+        for other in lower {
+            for (a, b) in common_parameterizations(mut symbols, mut path, other, bound.value)? {
+                if !same_parameter(symbols.types, a, Parameters {}, b, Parameters {}) { return true }
+            }
+        }
+        lower.push(bound.value)
+    }
+    false
+}
+
+// Infer.shouldPropagate. The tree already carries the captured result
+// of solving the argument constraints. Use that same capture throughout
+// overload resolution when the target requires eager instantiation.
+priv fn propagate_result(mut symbols: Symbols, mut path: classpath.ClassPath, inner: PartialCall, target: Type)
+    -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    if inner.result.rank != 0 { return true }
+    let .Some(index) = type_variable(symbols.types, inner.result) else { return true }
+    if reference(target) && inner.capture && !wildcard_target(symbols.types, target) { return false }
+    if target.rank == 0 && target.base is .Class(owner) && type_arguments(symbols.types, target).is_some() {
+        for bound in inner.bounds {
+            if bound.index != index || bound.kind == .Upper { continue }
+            let base = as_super(mut symbols, mut path, bound.value, owner)?
+            if base != ERROR && base.form == 0 { return false }
+        }
+    }
+    true
+}
+
+// Infer.generateReturnConstraints (JLS 18.5.2.1). Record the
+// result conversion after incorporating the argument bounds, before
+// solving the variables. An existing wrapper can unbox and widen.
+priv fn return_constraints(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath,
+    result: Type, target: Type) needs { std.sys.Fs } fails { classpath.Error } {
+    incorporate(mut context, mut symbols, mut path)?
+    // Infer.instantiateMethod. An unchecked invocation is solved
+    // without a target and its erased result checked at the use site.
+    if context.unchecked || result.form == 0 || target == ERROR || target == VOID { return }
+    if !reference(target) && type_variable(symbols.types, result) is .Some(index) {
+        for bound in context.bounds.items_view() {
+            if bound.index == index && unboxed(symbols.names, bound.value) != bound.value { return }
+        }
+    }
+    constrain_argument(mut context, mut symbols, mut path, result, target, .Upper)?
+}
+
+priv fn constrain_inputs(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath,
+    params: [Type], actual: [Type], kinds: [ArgumentKind], expanded: bool, functions: [FunctionArgument]) -> Applicability needs { std.sys.Fs } fails { classpath.Error } {
+    let count = params.len()
+    if !expanded && actual.len() != count || expanded && actual.len() + 1 < count { return .Arity }
+    for i in 0..actual.len() {
+        let formal = invocation_parameter(params, i, expanded)
+        if formal.form == 0 { continue }
+        if actual[i] == ERROR && !functions.is_empty() {
+            if functions[i].stuck && !functions[i].branches.is_empty() { continue }
+            constrain_function(mut context, mut symbols, mut path, formal, functions[i])?
+        }
+        if kinds.is_empty() { constrain_argument(mut context, mut symbols, mut path, formal, actual[i])? }
+        else { constrain_value(mut context, mut symbols, mut path, formal, actual[i], kinds[i])? }
+        // MethodResultInfo checks structural compatibility against the
+        // open formal. Do not recheck earlier arguments with unsolved types.
+        if context.incompatible {
+            return .Mismatch(i, actual[i], formal, expanded && i + 1 >= count)
+        }
+    }
+    .Applicable
+}
+
+// Infer.instantiateFunctionalInterface. First infer the ground target
+// from explicit parameter types. Its compatibility with the wildcard
+// target then constrains the enclosing invocation (JLS 18.5.3).
+priv fn constrain_function(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath,
+    formal: Type, info: FunctionArgument) needs { std.sys.Fs } fails { classpath.Error } {
+    for branch in info.branches { constrain_function(mut context, mut symbols, mut path, formal, branch)? }
+    if info.reference is .None && !info.inputs.is_empty() && wildcard_target(symbols.types, formal) {
+        if function_descriptor(mut symbols, mut path, formal, info.inputs, true)? is .Found(sam) {
+            constrain_argument(mut context, mut symbols, mut path, formal, sam.target)?
+        }
+        return
+    }
+    if !exact_method(info) { return }
+    if info.reference is .Exact(id, false) && method_at(symbols.classes.values_view(), id).flags & STATIC != 0 { return }
+    let .Found(sam) = function_descriptor(mut symbols, mut path, formal)? else { return }
+    if sam.ty.params.len() != info.inputs.len() { return }
+    for j in 0..info.inputs.len() {
+        constrain_argument(mut context, mut symbols, mut path, sam.ty.params[j], info.inputs[j], .Upper)?
+    }
+    if sam.ty.result != VOID && info.referent != VOID {
+        constrain_argument(mut context, mut symbols, mut path, sam.ty.result, info.referent)?
+    }
+}
+
+priv fn constrain_value(mut context: InferenceContext, mut symbols: Symbols, mut path: classpath.ClassPath,
+    formal: Type, actual: Type, kind: ArgumentKind) needs { std.sys.Fs } fails { classpath.Error } {
+    match kind {
+        .Branches(arms) => {
+            for arm in arms { constrain_value(mut context, mut symbols, mut path, formal, arm.ty, arm.kind)? }
+        }
+        .Poly(inner) => {
+            if !propagate_result(mut symbols, mut path, inner, formal)? {
+                constrain_argument(mut context, mut symbols, mut path, formal, actual)?
+                return
+            }
+            adopt(mut context, inner)
+            reduce_constraint(mut context, mut symbols, mut path, formal, inner.result, .Lower)?
+        }
+        _ => {
+            let value = invocation_value(symbols.types, kind, actual, formal)
+            constrain_argument(mut context, mut symbols, mut path, formal, value)?
+        }
+    }
+}
+
+// ArgumentAttr.ResolvedMemberType.overloadCheck. Solve the same B2
+// snapshot independently for each target. The invocation expression
+// itself receives only the type selected by its enclosing call.
+priv fn complete_result(mut symbols: Symbols, mut path: classpath.ClassPath, inner: PartialCall, actual: Type, expected: Type) -> (Type, Option<InferenceError>)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if !propagate_result(mut symbols, mut path, inner, expected)? { return (actual, .None) }
+    let context = InferenceContext {}
+    adopt(mut context, inner)
+    context.processed = context.bounds.len()
+    return_constraints(mut context, mut symbols, mut path, inner.result, expected)?
+    let bindings = Bindings {}
+    solve_bounds(mut context, mut symbols, mut path, mut bindings, .All)?
+    let problem = check_inferred(mut symbols, mut path, context, mut bindings)?
+    (substitute(mut symbols.types, bindings, inner.result), move problem)
+}

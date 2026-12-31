@@ -15,6 +15,24 @@ pub struct Diagnostic {
     pub code: str
     pub message: str
     pub span: Span
+    pub number_error: NumberError = .None
+    pub expected: ExpectedSyntax = .None
+}
+
+/// The recovery point can admit several tokens. Keep that information
+/// separate from the message describing the missing piece of syntax.
+@derive(Copy)
+pub enum ExpectedSyntax {
+    None
+    Token(Kind)
+    ArgumentSeparator
+    ParameterSeparator
+    TypeArgumentSeparator
+    SwitchLabel
+    SwitchSeparator
+    MethodBody
+    MethodParameters
+    TryHandler(u64)
 }
 
 @derive(Copy, Eq, Show)

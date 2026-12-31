@@ -1,0 +1,1904 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2015, 2022, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Attr.java, comp/Check.java, comp/Flow.java, comp/Lower.java, comp/TransTypes.java, comp/Resolve.java, comp/ArgumentAttr.java, jvm/Gen.java
+
+namespace jolt_compiler
+
+@derive(Copy)
+priv enum Finality { Mutable, Initialized, Blank, Parameter, MultiCatch, Resource }
+
+priv fn finality(v: Parameter, kind: Finality = .Initialized) -> Finality {
+    if v.flags & FINAL == 0 { .Mutable } else { kind }
+}
+
+@derive(Copy)
+priv struct Local {
+    priv pos: Position
+    priv ty: Type
+    priv index: u16
+    priv finality: Finality = .Mutable
+    priv value: Option<Constant> = .None
+    priv bypassed: bool = false
+    priv inferring: bool = false
+    priv binding: bool = false
+}
+
+// Constant locals have no JVM slot and are folded before Flow. Only
+// a later switch label can bypass their initializer while keeping the
+// name in scope. Impossible edges satisfy DA vacuously (JLS 16.2.9).
+priv fn check_constant_read(mut log: Diagnostics, names: Names, local: Local, name: Name, pos: Position, discarded: bool) {
+    if local.bypassed && !discarded {
+        let text = names.text(name)
+        log.error(pos, "var.might.not.have.been.initialized", "variable $text might not have been initialized", text.to_owned())
+    }
+}
+
+priv struct Env {
+    // Source position of the enclosing attribution tree (Env.tree.pos).
+    priv scope_offset: u32 = 0
+    priv binding_base: u64 = 0
+    priv pattern_region: Option<u32> = .None
+    // Dead arms still participate in type checking and definite assignment.
+    // Only the code that survives lowering can require synthetic fields.
+    priv discarded: bool = false
+    priv targets: Vec<JumpTarget> = []
+    priv label_boundary: u64 = 0
+    priv jumps: Vec<(u64, bool)> = []
+    priv guard_slot: Option<u16> = .None
+    priv collecting: bool = false
+    priv patterns: Vec<u32> = []
+    priv compact: Option<Position> = .None
+    priv lambda: bool = false
+    priv unchecked_result: bool = false
+    priv returns: Vec<ExprId> = []
+    priv pending_returns: Vec<DeferredReturn> = []
+    priv rejected: Vec<FunctionFailure> = []
+    priv uses_this: bool = false
+    priv free: Map<FreeVariable, FreeSlot> = Map.new()
+    priv pending_calls: Vec<u64> = []
+    priv declarations: [ClassDecl] = []
+    priv thrown: Vec<Thrown> = []
+    priv yielding: bool = false
+    priv yield_target: Type = ERROR
+    priv argument_base: u64 = 0
+    priv yield_use: Use = .Value
+    priv owner: Name
+    priv package: Name
+    priv locals: Map<Name, Local> = Map.new()
+    priv pending_var: Option<Name> = .None
+    priv invalid_initializer: bool = false
+    priv initializing: Option<u32> = .None
+    priv early: bool = false
+    priv early_return: Option<Position> = .None
+    priv outer_parameter: bool = false
+    priv constructor: bool = false
+    priv method: u64 = 0
+    priv slot: u16 = 0
+    priv result: Type
+    priv is_static: bool
+}
+
+// Unnamed variables have initializers and slots, but introduce no
+// name in the enclosing scope (JLS 6.3).
+priv fn enter_local(mut env: Env, names: Names, name: Name, local: Local) {
+    if names.text(name) != "_" { env.locals.insert(name, local) }
+}
+
+@derive(Copy, Eq)
+priv enum Use { Value, LambdaResult, Init, Cast(Type), Resource, Argument, Store, Update, Receiver, Qualifier, Discard }
+
+// Attr.visitSelect allows a package only when the selection itself
+// can denote a type. The qualifier of a field or call must eventually
+// resolve to a value or type.
+priv fn receiver_use(kind: ExprKind, usage: Use) -> Use {
+    if kind is .Index(_, _) { return .Value }
+    if kind is .Select(_, _) && usage is .Receiver | .Qualifier { return .Qualifier }
+    .Receiver
+}
+
+// Attr.visitSelect / visitIndexed / visitApply. Visit call arguments
+// on the way down, then finish the receiver operations inside out.
+// Each intermediate result has its own capture and use context.
+priv fn receiver_step(kind: ExprKind) -> Option<ExprId> {
+    match kind {
+        .Select(id, _) | .Call(.Some(id), _, _, _) | .Index(id, _) => .Some(id)
+        _ => .None
+    }
+}
+
+priv fn attr_chain(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, root: ExprId, usage: Use, expected: Type) -> Type needs { std.sys.Fs } fails { classpath.Error } {
+    let steps: Vec<(ExprId, Use, Vec<Type>)> = []
+    let id = root
+    let use_at = usage
+    while receiver_step(expression(trees, id).kind) is .Some(receiver) {
+        let child = expression(trees, receiver).kind
+        if receiver_step(child).is_none() || trees.parenthesized.contains(receiver) { break }
+        let kind = expression(trees, id).kind
+        let values: Vec<Type> = if kind is .Call(_, _, args, _) { attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)? } else { [] }
+        steps.push((id, use_at, move values))
+        use_at = receiver_use(kind, use_at)
+        id = receiver
+    }
+    let ty = attr_tree(mut symbols, mut path, mut trees, mut log, mut env, id, use_at, if id == root { expected } else { ERROR })?
+    while (try steps.pop()).ok() is .Some((step, role, params)) {
+        ty = attr_tree(mut symbols, mut path, mut trees, mut log, mut env, step, role, if step == root { expected } else { ERROR }, .Some(ty), move params)?
+    }
+    ty
+}
+
+// A method invocation points at its opening parenthesis. Before
+// attribution the call also retains the method name for resolution.
+priv fn expression_position(expr: Expr) -> Position {
+    if expr.kind is .Call(_, _, _, open) { Position { file: expr.pos.file, offset: open } } else { expr.pos }
+}
+
+priv fn diagnostic_position(trees: Trees, id: ExprId) -> Position {
+    let expr = expression(trees, id)
+    if trees.parenthesized.contains(id) { expression_start(expr) } else { expression_position(expr) }
+}
+
+priv fn save_arm(mut trees: Trees, env: Env, id: ExprId) {
+    if env.locals.len() <= env.argument_base { return }
+    let locals: Vec<(Name, Local)> = []
+    for i in env.argument_base..env.locals.len() {
+        locals.push((env.locals.keys_view()[i], env.locals.values_view()[i]))
+    }
+    trees.arm_locals.insert(id, move locals)
+}
+
+priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, id: ExprId, usage: Use = .Value, expected: Type = ERROR, site_type: Option<Type> = .None, move prepared: Vec<Type> = []) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let write = usage == .Store
+    let expr = expression(trees, id)
+    if usage == .Argument && deferred(expr.kind) {
+        // A method reference's qualifier is standalone. Resolve it in
+        // the lexical scope of the arm before deferring the descriptor.
+        if expr.kind is .MethodReference(receiver, _) {
+            let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
+        }
+        save_arm(mut trees, env, id)
+        return ERROR
+    }
+    if env.invalid_initializer && expected == ERROR && expr.kind is .Lambda(_) | .MethodReference(_, _) { return ERROR }
+    if !trees.annotations.code.is_empty() && expr.kind is .Cast(_, _, _) | .InstanceOf(_, _) | .NewArray(_, _, _) | .Constructor(_, _) | .Call(_, _, _, _) {
+        let at = expression_position(expr)
+        check_code_annotations(mut symbols, mut path, mut trees, mut log, mut env, at)?
+    }
+    match expr.kind {
+        .ClassLiteral(ty) => {
+            let target = resolve_select_type(mut symbols, mut path, mut log, env, expr, ty)?
+            if target == ERROR { return ERROR }
+            let (ty, arg) = class_literal_type(mut symbols, target)
+            expr.ty = ty
+            if target.rank != 0 { expr.kind = .Literal(.Class(field_descriptor(mut symbols.names, target))) }
+            else if target.base is .Class(owner) { expr.kind = .Literal(.Class(owner)) }
+            else {
+                let .Class(owner) = arg.base else { return ERROR }
+                let name = symbols.names.intern("TYPE")
+                let descriptor = field_descriptor(mut symbols.names, expr.ty)
+                expr.kind = .Field(.None, Member { owner, name, descriptor, flags: PUBLIC | STATIC | FINAL })
+            }
+        }
+        .MethodReference(receiver, name) => {
+            let problem: Option<ArgumentFailure> = .None
+            expr = attr_reference(mut symbols, mut path, mut trees, mut log, mut env, id, receiver, name, expr.pos, expected, mut problem)?
+            if problem is .Some(failure) {
+                log.error(expr.pos, "prob.found.req", "incompatible method reference", move failure.reason)
+            }
+        }
+        .Lambda(index) => {
+            let problems: Vec<FunctionFailure> = []
+            expr = attr_lambda(mut symbols, mut path, mut trees, mut log, mut env, index, expr.pos, expected, mut problems)?
+            for failure in problems {
+                if usage == .LambdaResult {
+                    env.rejected.push(FunctionFailure { pos: failure.pos, kind: failure.kind, enclosing: failure.enclosing + 1 })
+                } else {
+                    log.error(failure.pos, "prob.found.req", "incompatible lambda expression", lambda_reason(symbols, failure))
+                }
+            }
+        }
+        .Array(_, _, _) | .Closure(_, _) | .ReadTarget(_) | .Let(_, _, _) | .Temp(_) => return expr.ty
+        .Switch(index) => {
+            let argument = usage == .Argument
+            let _ = attr_switch(mut symbols, mut path, mut trees, mut log, mut env, index, true, expected, argument)?
+            expr.ty = trees.switches[index.to_u64()].result
+            if expected != ERROR {
+                expr.unchecked_result = trees.switches[index.to_u64()].yields.any({ arm => expression(trees, arm).unchecked_result })
+            }
+            if argument {
+                let arms: Vec<ArgumentArm> = []
+                for j in 0..trees.switches[index.to_u64()].yields.len() {
+                    let value = trees.switches[index.to_u64()].yields[j]
+                    arms.push(argument_arm(mut trees, value))
+                }
+                trees.partial_calls.insert(id, .Branches(move arms))
+            }
+        }
+        .NewArray(form, args, offset) =>
+            return attr_array(mut symbols, mut path, mut trees, mut log, mut env, id, usage, form, args, offset, expected)?
+        .Index(array, index) => {
+            let ty = site_type ?? attr_expr(mut symbols, mut path, mut trees, mut log, mut env, array)?
+            attr_init(mut symbols, mut path, mut trees, mut log, mut env, index, INT)?
+            if ty == ERROR { return ERROR }
+            if ty.rank == 0 {
+                let text = type_text(symbols, ty)
+                log.error(expr.pos, "array.req.but.found", "array required, but $text found", move text)
+                return ERROR
+            }
+            expr.ty = component_type(ty)
+        }
+        .Length(_) => return INT
+        .Concat(_, _) => return expr.ty
+        .Literal(_) | .QualifiedConstant(_, _, _) | .CheckCast(_, _) | .ErasedRead(_) | .RequireNonNull(_) | .Convert(_) | .Null | .Error | .Package(_) | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) | .Pruned | .PrunedLambda(_) | .Deferred(_) | .CaptureField(_) | .CaptureParam(_) | .CapturedTarget(_) => return expr.ty
+        .Match(operand, index) => {
+            let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
+            let guard = attr_pattern(mut symbols, mut path, mut trees, mut log, mut env, operand, source, index)?
+            expr.ty = BOOLEAN
+            expr.kind = .Match(erased_operand(trees, operand), index)
+            if guard is .Some(guard_expr) {
+                let primary = add_expr(mut trees, expr)
+                expr.kind = .Binary(.AndAnd, primary, guard_expr)
+            }
+        }
+        .InstanceOf(operand, target) => {
+            let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
+            let ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, target, expr.pos)?
+            place_code_type(mut log, symbols, mut trees.annotations, expr.pos, ty)
+            check_instanceof(mut symbols, mut path, mut log, diagnostic_position(trees, operand), expr.pos, source, ty)?
+            expr.ty = BOOLEAN
+            expr.kind = .InstanceOf(erased_operand(trees, operand), ty)
+        }
+        .Cast(target, operand, offset) =>
+            return attr_cast(mut symbols, mut path, mut trees, mut log, mut env, id, usage, target, operand, offset, expected)?
+        .Conditional(cond, yes, no, parens, _) =>
+            return attr_conditional(mut symbols, mut path, mut trees, mut log, mut env, id, usage, cond, yes, no, parens, expected)?
+        .Unary(op, operand) => {
+            attr_operand(mut symbols, mut path, mut trees, mut log, mut env, operand)?
+            unary(mut trees, mut log, mut symbols, mut expr, op, operand)
+        }
+        .Binary(_, _, _) => return attr_binary(mut symbols, mut path, mut trees, mut log, mut env, id)?
+        .Assign(op, left, right) =>
+            return attr_assign(mut symbols, mut path, mut trees, mut log, mut env, id, usage, op, left, right)?
+        .Update(operand, delta, prefix) =>
+            return attr_update(mut symbols, mut path, mut trees, mut log, mut env, id, usage, operand, delta, prefix)?
+        .Ident(name) =>
+            return attr_ident(mut symbols, mut path, mut trees, mut log, mut env, id, usage, name)?
+        .Select(receiver, name) =>
+            return attr_select(mut symbols, mut path, mut trees, mut log, mut env, id, usage, receiver, name, site_type)?
+        .QualifiedThis(ty) | .QualifiedSuper(ty) => {
+            let target = resolve_select_type(mut symbols, mut path, mut log, env, expr, ty)?
+            let .Class(owner) = target.base else { return ERROR }
+            if expr.kind is .QualifiedSuper(_) {
+                expr = super_site(mut symbols, mut path, mut log, mut env, expr.pos, .Some(owner), write)?
+            } else {
+                if !resolve_self(mut log, symbols, expr.pos, env.owner, owner, env.is_static, "this") { return ERROR }
+                if write && owner == env.owner {
+                    expr.kind = .Local(0)
+                    use_this(mut env)
+                } else {
+                    let outer = enclosing_instance(mut symbols, mut trees, mut log, mut env, owner, expr.pos)
+                    expr.kind = expression(trees, outer).kind
+                }
+                expr.ty = self_type(mut symbols, owner)
+            }
+        }
+        .Super(qualifier) => {
+            if expr.ty != ERROR { return expr.ty }
+            expr = super_site(mut symbols, mut path, mut log, mut env, expr.pos, qualifier, write)?
+        }
+        .This => {
+            if env.early && !write { early_reference(mut log, expr.pos, "this") }
+            if env.is_static {
+                log.error(expr.pos, "non-static.cant.be.ref", "this cannot be referenced from a static context", "kindname.variable, this")
+            }
+            use_this(mut env)
+            expr.kind = .Local(0)
+            expr.ty = self_type(mut symbols, env.owner)
+        }
+        .Constructor(target, args) =>
+            return attr_new_class(mut symbols, mut path, mut trees, mut log, mut env, id, usage, target, args, expected)?
+        .Call(target, name, args, open) =>
+            return attr_apply(mut symbols, mut path, mut trees, mut log, mut env, id, usage, target, name, args, open, expected, site_type, move prepared)?
+    }
+    finish_expr(mut symbols, mut path, mut trees, id, expr, usage)?
+}
+
+priv fn finish_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, id: ExprId, value: Expr, usage: Use) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let expr = value
+    if usage != .Store && expr.ty.form != 0 && !(expr.kind is .Type(_)) {
+        expr.ty = capture_type(mut symbols, mut path, expr.ty)?
+    }
+    if expr.kind is .Literal(_) && !trees.constant_refs.is_empty() {
+        folded_references(mut trees, id)
+    }
+    trees.expressions[id.index.to_u64()] = expr
+    expr.ty
+}
+
+priv fn attr_array(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, id: ExprId, usage: Use, form: ArrayKind, args: Arguments, offset: Option<u32>, expected: Type) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let expr = expression(trees, id)
+    if offset is .Some(start) {
+        let at = Position { file: expr.pos.file, offset: start }
+        expr.ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, expr.ty, at)?
+        place_code_type(mut log, symbols, mut trees.annotations, expr.pos, expr.ty)
+    } else if expected.rank != 0 { expr.ty = expected }
+    else if expected != ERROR && !env.invalid_initializer {
+        let text = type_text(symbols, expected)
+        log.error(expr.pos, "illegal.initializer.for.type", "illegal initializer for $text", move text)
+    }
+    // Attr.visitNewArray checks dimensions and elements even if the
+    // element type is erroneous. Reifiability is checked afterwards.
+    let component = if expr.ty.rank == 0 { ERROR } else { component_type(expr.ty) }
+    let target = if form == .Dimensions { INT } else { component }
+    for i in args.start..args.end {
+        let arg = trees.arguments[i.to_u64()]
+        attr_init(mut symbols, mut path, mut trees, mut log, mut env, arg, target)?
+    }
+    if component == ERROR { return ERROR }
+    if !reifiable(symbols, component) { log.error(expr.pos, "generic.array.creation", "generic array creation") }
+    let class_name: Option<Name> = if form == .Dimensions && args.end - args.start > 1 {
+        .Some(field_descriptor(mut symbols.names, expr.ty))
+    } else if component.rank > 0 {
+        .Some(field_descriptor(mut symbols.names, component))
+    } else if component.base is .Class(name) { .Some(name) } else { .None }
+    expr.kind = .Array(form, args, class_name)
+    finish_expr(mut symbols, mut path, mut trees, id, expr, usage)?
+}
+
+priv fn attr_cast(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, id: ExprId, usage: Use, target: Type, operand: ExprId, offset: u32, expected: Type) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let expr = expression(trees, id)
+    let to = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, target, expr.pos, .None, .Some(offset))?
+    place_code_type(mut log, symbols, mut trees.annotations, expr.pos, to)
+    let target_type = if deferred(expression(trees, operand).kind) { to } else { ERROR }
+    let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand, .Cast(to), target_type)?
+    check_identity(mut log, symbols, Position { file: expr.pos.file, offset }, to)
+    if source == ERROR || to == ERROR { return ERROR }
+    let conversion = cast_conversion(mut symbols, mut path, source, to)?
+    expr.ty = to
+    match conversion {
+        .Invalid => {
+            report_conversion(mut log, symbols, ConversionFailure { pos: diagnostic_position(trees, operand), source, target: to })
+            return ERROR
+        }
+        _ if to.form != 0 && generic(symbols.types, to) is .Intersection(_) => {
+            expr = intersection_cast(mut symbols, mut path, mut trees, mut log, operand, to, expected, expr.pos)?
+        }
+        .Reference => {
+            if to.form != 0 && !checked_test(mut symbols, mut path, source, to)? {
+                note_unchecked(mut log, expr.pos)
+            }
+            expr.kind = erased_cast(mut symbols, mut path, trees, erased_operand(trees, operand), to)?
+        }
+        .BoxOrUnbox => {
+            adapt(mut trees, mut symbols.names, operand, to)
+            expr.kind = .Convert(operand)
+        }
+        .NarrowAndUnbox(ty) => {
+            let .Class(name) = ty.base else { return ERROR }
+            let at = expression_start(expression(trees, operand))
+            let cast = add_expr(mut trees, Expr { pos: at, ty, kind: .CheckCast(operand, name) })
+            let _ = unbox(mut trees, mut symbols.names, cast)
+            expr.kind = .Convert(cast)
+        }
+        .Direct => {
+            convert(mut trees, operand, to)
+            let value = expression(trees, operand)
+            // Keep the operand's invocation at its own position.
+            expr.kind = if value.kind is .Literal(_) | .ErasedRead(_) | .Convert(_) { value.kind }
+                else { .Convert(operand) }
+        }
+    }
+    finish_expr(mut symbols, mut path, mut trees, id, expr, usage)?
+}
+
+// Attr.isBooleanOrNumeric treats a literal null as standalone. A
+// method type variable is classified before target type inference.
+priv fn boolean_or_numeric(symbols: Symbols, expr: Expr) -> bool {
+    if expr.poly_operand || type_variable(symbols.types, expr.ty).is_some() { return false }
+    expr.kind is .Conditional(_, _, _, _, _) | .Null || primitive(unboxed(symbols.names, expr.ty))
+}
+
+// Lower.noClassDefIn keeps both arms when the discarded one contains
+// a class. The parser records this while building each arm, so even a
+// long else-if chain needs no repeated subtree walks.
+priv fn prunable_condition(trees: Trees, cond: ExprId) -> Option<bool> {
+    let .Some(truth) = constant_condition(trees, cond) else { return .None }
+    if trees.class_arms.contains((cond, !truth)) { .None } else { .Some(truth) }
+}
+
+priv fn attr_conditional(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, id: ExprId, usage: Use, cond: ExprId, yes: ExprId, no: ExprId, parens: bool, expected: Type) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let expr = expression(trees, id)
+    attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
+    let base = env.locals.len()
+    let discarded = env.discarded
+    let truth = prunable_condition(trees, cond)
+    let arm_use: Use = if usage == .Argument { .Argument } else { .Value }
+    env.discarded = discarded || truth == .Some(false)
+    let outer = env.binding_base
+    env.binding_base = base
+    expose_patterns(mut env, trees, cond, true)
+    let a = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, yes, arm_use, expected)?
+    leave_locals(mut env, base)
+    env.discarded = discarded || truth == .Some(true)
+    expose_patterns(mut env, trees, cond, false)
+    let b = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, no, arm_use, expected)?
+    leave_locals(mut env, base)
+    env.discarded = discarded
+    if truth.is_some() { record_pruned(mut symbols, env, trees.constant_refs.lookup(cond)) }
+    env.binding_base = outer
+    if !env.patterns.is_empty() { check_conditional_bindings(mut trees, mut log, id, cond, yes, no) }
+    let pending = a == ERROR || b == ERROR
+    if pending && usage != .Argument { return ERROR }
+    // JLS 15.25. A reference conditional takes its target
+    // from the assignment or the selected overload. Preserve
+    // both arms until that overload is known.
+    let left = expression(trees, yes)
+    let right = expression(trees, no)
+    let basic = boolean_or_numeric(symbols, left) && boolean_or_numeric(symbols, right)
+    expr.poly_operand = !basic
+    if pending || usage == .Argument && !basic && (a != b || trees.partial_calls.contains(yes) || trees.partial_calls.contains(no)) {
+        let arms: Vec<ArgumentArm> = [argument_arm(mut trees, yes), argument_arm(mut trees, no)]
+        trees.partial_calls.insert(id, .Branches(move arms))
+        if pending { return ERROR }
+        expr.ty = conditional_type(mut symbols, mut path, trees, mut log, [yes, no])?
+        trees.expressions[id.index.to_u64()] = expr
+        return expr.ty
+    }
+    if !basic && expected != ERROR {
+        assign_result(mut trees, mut log, mut symbols, mut path, mut env, yes, expected, .Conditional)?
+        assign_result(mut trees, mut log, mut symbols, mut path, mut env, no, expected, .Conditional)?
+        expr.unchecked_result = expression(trees, yes).unchecked_result || expression(trees, no).unchecked_result
+        expr.ty = expected
+    } else {
+        expr.ty = conditional_type(mut symbols, mut path, trees, mut log, [yes, no])?
+        if expr.ty == ERROR { return ERROR }
+        for arm in [yes, no] {
+            let ty = expression(trees, arm).ty
+            if reference(ty) && primitive(expr.ty) { let _ = unbox(mut trees, mut symbols.names, arm) }
+            else if primitive(ty) && reference(expr.ty) { box_value(mut trees, mut symbols.names, arm) }
+        }
+    }
+    if reference(expr.ty) {
+        let left = operand_type(trees, yes)
+        let right = operand_type(trees, no)
+        let join = reference_join(mut symbols, mut path, left, right)?
+        expr.kind = .Conditional(cond, yes, no, parens, join)
+        let target = Type { base: expr.ty.base, rank: expr.ty.rank }
+        if target.base is .Class(name) && target.rank == 0 && !convertible(mut symbols, mut path, join, target)? {
+            expr.kind = .CheckCast(add_expr(mut trees, expr), name)
+        }
+    }
+    if expression(trees, cond).kind is .Literal(.Integer(flag)) && expression(trees, yes).kind is .Literal(x) &&
+        expression(trees, no).kind is .Literal(y) {
+        expr.kind = .Literal(convert_constant(if flag != 0 { x } else { y }, expr.ty.base))
+    }
+    finish_expr(mut symbols, mut path, mut trees, id, expr, usage)?
+}
+
+priv fn attr_assign(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, id: ExprId, usage: Use, op: jolt.Kind, left: ExprId, right: ExprId) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let expr = expression(trees, id)
+    let original = expression(trees, left)
+    let stable = if op == .Assign { StableAddress {} } else { stable_address(trees, env, left) }
+    let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, left, if op == .Assign { .Store } else { .Update })?
+    let destination = expression(trees, left).kind
+    let valid = ty != ERROR && variable_target(mut log, original, expression(trees, left))
+    // Only simple assignment provides a target type. A compound
+    // assignment resolves the binary operator before converting back.
+    let expected = if valid && op == .Assign { ty } else { ERROR }
+    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, right, .Value, expected)?
+    if !valid { return ERROR }
+    record_capture_store(mut trees, env, original, destination)
+    let operand = expression(trees, right)
+    if destination is .Local(_) && op is .PlusEq | .MinusEq && ty == INT && operand.ty == INT && operand.kind is .Literal(.Integer(bits)) {
+        let delta = if op == .PlusEq { bits } else { bits.wrapping_neg() }
+        trees.expressions[id.index.to_u64()] = Expr { pos: expr.pos, kind: .Update(left, delta.cast_signed(), true), ty }
+        return ty
+    }
+    let access = trees.field_accesses.remove(left)
+    if op == .Assign {
+        assign(mut trees, mut log, mut symbols, mut path, right, ty)?
+        if access is .Some(plan) {
+            let field = expression(trees, left)
+            expr = field_accessor(mut symbols, mut trees, mut log, mut env, expr.pos, field, plan, .Write, .Some(right))
+        }
+    } else {
+        let operator: jolt.Kind = match op {
+            .PlusEq => .Plus
+            .MinusEq => .Minus
+            .StarEq => .Star
+            .SlashEq => .Slash
+            .PercentEq => .Percent
+            .AmpEq => .Amp
+            .BarEq => .Bar
+            .CaretEq => .Caret
+            .LShiftEq => .LShift
+            .RShiftEq => .RShift
+            .UnsignedRShiftEq => .UnsignedRShift
+            _ => .Unknown
+        }
+        if unboxed(symbols.names, ty) != ty {
+            expr.ty = ty
+            expr = boxed_update(mut symbols, mut trees, mut log, mut env, expr, left, stable, access, operator, right)
+            trees.expressions[id.index.to_u64()] = expr
+            return expr.ty
+        }
+        let load = add_expr(mut trees, Expr { pos: expr.pos, ty, kind: .ReadTarget(left) })
+        let operation = Expr { pos: expr.pos, kind: .Binary(operator, load, right) }
+        binary(mut trees, mut log, mut symbols, mut operation, operator, load, right)
+        if operation.ty == ERROR { return ERROR }
+        if operation.kind is .Concat(_, _) {
+            if !reference(ty) || !possible_cast(mut symbols, mut path, operation.ty, ty)? {
+                let at = diagnostic_position(trees, right)
+                report_conversion(mut log, symbols, ConversionFailure { pos: at, source: operation.ty, target: ty })
+                return ERROR
+            }
+            // TransTypes.visitAssignop erases the storage type separately
+            // from the result. StringConcat consumes the raw field load.
+            let storage = expression(trees, left).ty
+            trees.expressions[load.index.to_u64()].ty = storage
+            operation.ty = ty
+        }
+        if access is .Some(plan) {
+            let promoted = if operation.ty == BOOLEAN { INT } else { operation.ty }
+            let rhs = if operator is .LShift | .RShift | .UnsignedRShift && operand.ty == LONG {
+                trees.expressions[right.index.to_u64()] = operand
+                LONG
+            } else if reference(promoted) { Type { base: .Class(symbols.names.intern("java/lang/Object")) } }
+            else if operation.ty == BOOLEAN { INT } else { expression(trees, right).ty }
+            let field = expression(trees, left)
+            let call = field_accessor(mut symbols, mut trees, mut log, mut env, expr.pos, field, plan, .Compound(operator, promoted, rhs), .Some(right))
+            trees.expressions[id.index.to_u64()] = call
+            return call.ty
+        }
+        let value = add_expr(mut trees, operation)
+        convert(mut trees, value, ty)
+        expr.kind = .Assign(.Assign, left, value)
+    }
+    expr.ty = ty
+    if op == .Assign && destination is .Field(_, _) {
+        let raw = expression(trees, left).ty
+        if raw.base != ty.base || raw.rank != ty.rank {
+            convert(mut trees, right, raw)
+            expr.ty = raw
+            if usage != .Discard { expr = specialized_read(mut trees, expr, ty) }
+        }
+    }
+    finish_expr(mut symbols, mut path, mut trees, id, expr, usage)?
+}
+
+priv fn attr_update(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, id: ExprId, usage: Use, operand: ExprId, delta: i32, prefix: bool) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let expr = expression(trees, id)
+    let original = expression(trees, operand)
+    let stable = stable_address(trees, env, operand)
+    expr.ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand, .Update)?
+    let access = trees.field_accesses.remove(operand)
+    if expr.ty == ERROR || !variable_target(mut log, original, expression(trees, operand)) { return ERROR }
+    let destination = expression(trees, operand).kind
+    record_capture_store(mut trees, env, original, destination)
+    if reference(expr.ty) && numeric(unboxed(symbols.names, expr.ty)) {
+        let one = add_expr(mut trees, Expr { pos: expr.pos, ty: INT, kind: .Literal(.Integer(1)) })
+        let op: jolt.Kind = if delta > 0 { .Plus } else { .Minus }
+        expr = boxed_update(mut symbols, mut trees, mut log, mut env, expr, operand, stable, access, op, one)
+        trees.expressions[id.index.to_u64()] = expr
+        return expr.ty
+    }
+    if access is .Some(plan) && numeric(expr.ty) {
+        let field = expression(trees, operand)
+        let call = field_accessor(mut symbols, mut trees, mut log, mut env, expr.pos, field, plan, .Update(delta, prefix), .None)
+        trees.expressions[id.index.to_u64()] = call
+        return call.ty
+    }
+    if !numeric(expr.ty) {
+        let op = if delta > 0 { "++" } else { "--" }
+        let arg = type_text(symbols, expr.ty)
+        log.error(expr.pos, "operator.cant.be.applied", "bad operand type $arg for unary operator '$op'", "$op, $arg")
+        return ERROR
+    }
+    finish_expr(mut symbols, mut path, mut trees, id, expr, usage)?
+}
+
+priv fn attr_ident(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, id: ExprId, usage: Use, name: Name) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let expr = expression(trees, id)
+    let write = usage == .Store
+    // An inaccessible inherited field cannot hide a local,
+    // an enclosing instance field or a static import.
+    let member: Option<(Name, FieldLookup)> = if expr.ty == ERROR && env.owner != env.package && !env.locals.contains(name) {
+        lexical_field(mut symbols, mut path, mut log, env.owner, name, expr.pos)?
+    } else { .None }
+    if expr.ty != ERROR {
+        expr.ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, expr.ty, expr.pos)?
+        if expr.ty.rank != 0 { expr.kind = .Type(field_descriptor(mut symbols.names, expr.ty)) }
+        else if expr.ty.base is .Class(binary) { expr.kind = .Type(binary) }
+    } else if env.locals.get_view(name) is .Some(local) {
+        if local.inferring {
+            inference_error(mut log, symbols.names, local.pos, name, "self.ref")
+            return ERROR
+        }
+        if usage is .Store | .Update { check_local_store(mut log, expr.pos, symbols.names.text(name), local.finality) }
+        if usage == .Resource || !write && env.guard_slot is .Some(slot) && local.index < slot {
+            let site: CaptureSite = if usage == .Resource { .Resource } else { .Guard }
+            trees.captures.push(CaptureUse { access: .Read(local.pos), pos: expr.pos, site, name })
+        }
+        expr.kind = if !write && local.value is .Some(value) {
+            check_constant_read(mut trees.liveness, symbols.names, local, name, expr.pos, env.discarded)
+            .Literal(value)
+        } else { .Local(local.index) }
+        expr.ty = local.ty
+    } else if member is .Some((owner, lookup)) && lookup.scope.is_some() {
+        let field = lookup.field
+        let receiver: Option<ExprId> = .None
+        if owner == env.owner {
+            if field.flags & STATIC == 0 { use_this(mut env) }
+            check_field_access(mut log, symbols.names, env, field, expr.pos, write)
+        } else if field.flags & STATIC == 0 {
+            receiver = .Some(enclosing_instance(mut symbols, mut trees, mut log, mut env, owner, expr.pos, .Some(name)))
+        }
+        let site = if field.ty.form == 0 { Type { base: .Class(owner) } } else { self_type(mut symbols, owner) }
+        return attr_field(mut symbols, mut path, mut trees, mut log, mut env, id, usage, lookup, site, receiver)?
+    } else if captured_local(mut symbols, mut trees, mut log, mut env, name, expr.pos, .Some(usage)) is .Some(value) {
+        expr = value
+    } else if imported_field(mut symbols, mut path, mut log, name, expr.pos)? is .Some((owner, field)) {
+        check_deprecated(mut log, symbols, expr.pos, .Some(env.owner), field.owner, field.deprecation, .Field(field.name))
+        expr.kind = field_access(mut symbols, mut path, mut trees, mut log, env, id, owner, field, .None, write)?
+        expr.ty = field.ty
+    } else if usage is .Receiver | .Qualifier && symbols.types.uses.lookup(expr.pos) is .Some(use_site) &&
+        use_site.qualifier is .Some(index) && symbols.types.variables[index.to_u64()].name == name {
+        let variable = variable_type(mut symbols.types, index)
+        expr.ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, variable, expr.pos)?
+        if expr.ty.base is .Class(binary) { expr.kind = .Type(binary) }
+    } else if usage is .Receiver | .Qualifier &&
+        find_class(mut symbols, mut path, mut log, env.owner, env.package, name, expr.pos)? is .Some((binary, _)) {
+        expr.kind = .Type(binary)
+        expr.ty = Type { base: .Class(binary) }
+        check_type_use(mut log, symbols, expr.pos, env.owner, expr.ty)
+    } else if usage == .Qualifier {
+        expr.kind = .Package(name)
+    } else if member is .Some((_, hidden)) {
+        field_access_error(mut log, symbols, hidden.field, expr.pos)
+        return ERROR
+    } else if env.owner == env.package {
+        let text = symbols.names.text(name)
+        log.error(expr.pos, "cant.resolve", "cannot find variable $text", "kindname.variable, $text, , ")
+    } else {
+        let site = self_type(mut symbols, env.owner)
+        missing_member(mut log, symbols, trees, env, expr.pos, "variable", name, site)
+    }
+    finish_expr(mut symbols, mut path, mut trees, id, expr, usage)?
+}
+
+priv fn cannot_dereference(mut log: Diagnostics, symbols: Symbols, pos: Position, site: Type) {
+    let text = type_text(symbols, site)
+    log.error(pos, "cant.deref", "$text cannot be dereferenced", move text)
+}
+
+priv fn attr_select(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, id: ExprId, usage: Use, receiver: ExprId, name: Name, site_type: Option<Type>) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let expr = expression(trees, id)
+    let write = usage == .Store
+    let qualifier = expression(trees, receiver).kind
+    let qualified_this = qualifier is .QualifiedThis(_)
+    let self_write = write && !env.lambda && (qualifier is .This | .Super(_) | .QualifiedSuper(_) || qualified_this)
+    let site = site_type ?? attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, if self_write { .Store } else { receiver_use(expr.kind, usage) })?
+    if expression(trees, receiver).kind is .Package(prefix) {
+        let full = qualified(mut symbols.names, prefix, name)
+        if package_class(mut symbols, mut path, full)? {
+            let at = expression(trees, receiver).pos
+            if !symbols.packages.contains(prefix) && !package_access(symbols, mut path, mut log, symbols.names.text(prefix), at)? { return ERROR }
+            if !check_class_access(mut symbols, mut path, mut log, env.owner, full, expr.pos)? { return ERROR }
+            expr.kind = .Type(full)
+            expr.ty = Type { base: .Class(full) }
+            check_type_use(mut log, symbols, expr.pos, env.owner, expr.ty)
+        } else if usage == .Qualifier { expr.kind = .Package(full) }
+        else { return missing_class(mut symbols, mut path, mut log, env.owner, full, expr.pos)? }
+        trees.expressions[id.index.to_u64()] = expr
+        return expr.ty
+    }
+    if site == ERROR { return ERROR }
+    if site.rank != 0 {
+        if symbols.names.text(name) != "length" {
+            missing_member(mut log, symbols, trees, env, expr.pos, "variable", name, site, .Some(receiver))
+            return ERROR
+        }
+        trees.expressions[id.index.to_u64()] = Expr { pos: expr.pos, ty: INT, kind: .Length(receiver) }
+        return INT
+    }
+    let .Class(owner) = site.base else {
+        cannot_dereference(mut log, symbols, expr.pos, site)
+        return ERROR
+    }
+    if expression(trees, receiver).kind is .Super(_) && symbols.classes.get_view(owner) is .Some(class) && class.flags & INTERFACE != 0 {
+        let text = class_text(symbols, owner)
+        log.error(expression(trees, receiver).pos, "not.encl.class", "$text is not an enclosing class", move text)
+        return ERROR
+    }
+    // Resolve.findIdentInType searches the value namespace first. A
+    // member type is a fallback only when qualifying another selection.
+    let found = find_field(mut symbols, mut path, mut log, owner, name, expr.pos, .Some(env.owner), site, expression(trees, receiver).kind is .Super(_))?
+    if usage is .Receiver | .Qualifier && expression(trees, receiver).kind is .Type(_) &&
+        !(found is .Some(candidate) && candidate.scope.is_some()) {
+        if member_type(symbols, mut log, owner, name, expr.pos, site) is .Some(binary) {
+            let ty = Type { base: .Class(binary) }
+            check_type_use(mut log, symbols, expr.pos, env.owner, ty)
+            trees.expressions[id.index.to_u64()] = Expr { pos: expr.pos, ty, kind: .Type(binary) }
+            return ty
+        }
+    }
+    if found is .Some(lookup) {
+        let field = lookup.field
+        if inaccessible_class(mut symbols, mut path, env.owner, owner, expr.pos)?.is_some() {
+            site_access_error(mut log, symbols, field.owner, expr.pos, symbols.names.text(name))
+        }
+        if self_write && env.early && (!qualified_this || owner == env.owner) {
+            check_field_access(mut log, symbols.names, env, field, expr.pos, true, qualified_this)
+        }
+        if field.flags & STATIC == 0 && expression(trees, receiver).kind is .Type(_) {
+            let text = symbols.names.text(name)
+            log.error(expr.pos, "non-static.cant.be.ref", "non-static field $text referenced from a static context", "kindname.variable, $text")
+        }
+        return attr_field(mut symbols, mut path, mut trees, mut log, mut env, id, usage, lookup, site, .Some(receiver), qualifier is .This)?
+    } else {
+        missing_member(mut log, symbols, trees, env, expr.pos, "variable", name, site, .Some(receiver))
+    }
+    finish_expr(mut symbols, mut path, mut trees, id, expr, usage)?
+}
+
+priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, id: ExprId, usage: Use, target: ConstructorTarget, source_args: Arguments, expected: Type) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let expr = expression(trees, id)
+    if target is .Super(_) | .This {
+        if !env.constructor { trees.init_checks.push((expr.pos, .Outside)) }
+        else if usage != .Init { trees.init_checks.push((expr.pos, .Nested)) }
+        else if !env.early { trees.init_checks.push((expr.pos, .Duplicate)) }
+    }
+    let nonnull = target is .New(_, .Some(qualifier), _) | .Super(.Some(qualifier)) && direct_receiver(expression(trees, qualifier))
+    let site = ERROR
+    let type_pos = expr.pos
+    let applied = expr.pos
+    let diamond_open: Option<u32> = .None
+    if target is .New(ty, _, offset) {
+        type_pos.offset = offset
+        applied = type_pos
+        if symbols.types.sites.get_view((expr.pos, ty.form)) is .Some(info) {
+            applied = info.open
+            if info.diamond { diamond_open = .Some(applied.offset) }
+        }
+    }
+    let owner = match target {
+        .New(ty, .Some(receiver), offset) => {
+            let qualifier = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver)?
+            if qualifier == ERROR { return ERROR }
+            if !reference(qualifier) || qualifier.base == .Null {
+                let text = type_text(symbols, qualifier)
+                log.error(expression(trees, receiver).pos, "type.found.req", "enclosing expression must have reference type",
+                    "$text, (compiler.misc.type.req.ref)")
+                return ERROR
+            }
+            let .Class(simple) = ty.base else { return ERROR }
+            let .Some(binary) = select_type(mut symbols, mut path, mut log, qualifier, simple, type_pos)? else { return ERROR }
+            if trees.anonymous.contains(id) && symbols.classes.get_view(binary) is .Some(base) && base.flags & INTERFACE != 0 {
+                log.error(expression(trees, receiver).pos, "anon.class.impl.intf.no.qual.for.new", "an anonymous implementation cannot have an enclosing instance")
+                return ERROR
+            } else if enclosing_type(symbols.nests, binary).is_none() {
+                log.error(expr.pos, "qualified.new.of.static.class", "qualified new of static class")
+            }
+            let member = Type { base: .BoundClass(binary), form: ty.form }
+            site = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, member, expr.pos,
+                .None, .Some(offset), .Some(qualifier))?
+            let enclosing = enclosing_argument(symbols.types, site)
+            if trees.anonymous.contains(id) && non_denotable(symbols.types, enclosing) {
+                let text = type_text(symbols, enclosing)
+                log.error(expression(trees, receiver).pos, "enclosing.class.type.non.denotable", "enclosing class type is not denotable", move text)
+            }
+            binary
+        }
+        .New(ty, .None, offset) => {
+            let resolved = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, ty, expr.pos, .None, .Some(offset))?
+            let .Class(name) = resolved.base else { return ERROR }
+            site = resolved
+            name
+        }
+        .EnumConstant => {
+            site = Type { base: .Class(env.owner) }
+            env.owner
+        }
+        .This => {
+            site = self_type(mut symbols, env.owner)
+            env.owner
+        }
+        .Super(_) => {
+            site = self_type(mut symbols, env.owner)
+            let .Some(class) = symbols.classes.get_view(env.owner) else { return ERROR }
+            let .Some(parent) = class.parent else { return ERROR }
+            parent
+        }
+    }
+    let anonymous = trees.anonymous.lookup(id)
+    if target is .New(_, _, _) && !check_class_type(mut log, symbols, applied, site, true) {
+        // An anonymous declaration also checks its explicit base type.
+        if anonymous.is_some() && applied != type_pos { let _ = check_class_type(mut log, symbols, type_pos, site, true) }
+        return ERROR
+    }
+    let before = log.errors
+    let implicit: Option<Name> = if target is .New(_, .None, _) | .Super(.None) {
+        let at = if target is .Super(_) { expression_start(expr) } else { expr.pos }
+        resolve_enclosing(mut symbols, mut path, mut log, env, owner, at, target is .Super(_))?
+    } else { .None }
+    let invalid_outer = log.errors != before
+    let implements = anonymous.is_some() && symbols.classes.get_view(owner) is .Some(base) && base.flags & INTERFACE != 0
+    // Check.checkDiamond runs before constructor resolution, even for
+    // anonymous classes and explicit arguments on a non-generic class.
+    let invalid_application = false
+    if diamond_open is .Some(offset) {
+        let params = applied_parameters(symbols, owner)
+        let empty = params.start == params.end
+        if empty || trees.witnesses.contains(id) {
+            let reason = if empty { "diamond.non.generic" } else { "diamond.and.explicit.params" }
+            let ty = self_type(mut symbols, owner)
+            let text = type_text(symbols, ty)
+            log.error(Position { file: expr.pos.file, offset }, "cant.apply.diamond.1", "cannot infer type arguments for $text",
+                "$text, (compiler.misc.$reason: $text)")
+            invalid_application = true
+        }
+    } else if implements && type_arguments(symbols.types, site) is .Some(type_args) {
+        let params = applied_parameters(symbols, owner)
+        invalid_application = (params.end - params.start).to_u64() != type_args.len()
+    }
+    // An erroneous applied type recovers as an anonymous superclass.
+    // TypeEnter checks the original declaration in the extends clause.
+    if invalid_application {
+        if implements { log.error(type_pos, "no.intf.expected.here", "no interface expected here") }
+        if anonymous is .Some(child) && child < env.declarations.len() {
+            if diamond_open.is_some() { let _ = symbols.nests.diamonds.insert(env.declarations[child].binary) }
+            attr_local_class(mut symbols, mut path, mut trees, mut log, mut env, child)?
+        }
+        return ERROR
+    }
+    if target is .New(_, _, _) | .EnumConstant {
+        let valid = instantiable(mut log, symbols, expr.pos, owner, anonymous.is_some(), target is .EnumConstant)
+        if target is .New(_, _, _) && anonymous is .Some(child) {
+            let allowed = extensible(mut log, symbols, type_pos, owner)
+            if !valid && child < env.declarations.len() {
+                log.error(env.declarations[child].pos, "enum.types.not.extensible", "enum types cannot be extended")
+            }
+            if !allowed || !valid { return ERROR }
+        } else if !valid { return ERROR }
+    }
+    if implements { owner = symbols.names.intern("java/lang/Object") }
+    let name = symbols.names.intern("<init>")
+    if target is .Super(.Some(receiver)) {
+        let before = log.errors
+        let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver)?
+        if before == log.errors {
+            if enclosing_type(symbols.nests, owner) is .Some(outer) {
+                assign(mut trees, mut log, mut symbols, mut path, receiver, Type { base: .Class(outer) })?
+            } else {
+                let text = class_text(symbols, owner)
+                log.error(expr.pos, "illegal.qual.not.icls", "qualified super call for a non-inner class", text)
+            }
+        }
+    }
+    let args = if target is .Super(_) && symbols.names.text(owner) == "java/lang/Enum" {
+        if expr.start != std.u32.MAX && symbols.classes.get_view(env.owner) is .Some(class) && class.flags & ENUM != 0 {
+            log.error(expression_start(expr), "call.to.super.not.allowed.in.enum.ctor", "call to super not allowed in enum constructor")
+        }
+        enum_arguments(mut trees, mut symbols.names, expr.pos, source_args, .None)
+    } else { source_args }
+    let params = attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)?
+    if invalid_outer { return ERROR }
+    let call = call_site(mut symbols, mut path, mut log, trees, env, id, expr.pos, site, expected)?
+    place_code_type(mut log, symbols, mut trees.annotations, expression_position(expr), site, call.explicit)
+    if implements {
+        if args.start != args.end {
+            let first = trees.arguments[args.start.to_u64()]
+            log.error(expression(trees, first).pos, "anon.class.impl.intf.no.args", "an anonymous implementation cannot take constructor arguments")
+        }
+        if trees.witnesses.get_view(id) is .Some(types) && !types.is_empty() {
+            let at = Position { file: expr.pos.file, offset: types[0].1.name }
+            log.error(at, "anon.class.impl.intf.no.typeargs", "an anonymous implementation cannot take constructor type arguments")
+        }
+        args.end = args.start
+        params.clear()
+        call.explicit.clear()
+    }
+    call.argument = usage == .Argument
+    call.super_call = anonymous.is_some() || target is .Super(_)
+    let pos = if target is .New(_, _, _) { expr.pos } else { expression_start(expr) }
+    let argument = call.argument
+    if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, pos, params, mut call, false, diamond_open)? is .Some(method) {
+        record_throws(mut env, method.thrown, expr.pos)
+        if target is .Super(_) {
+            env.thrown.push(Thrown { origin: .Initializers(env.owner), pos: expr.pos, ty: ERROR })
+        }
+        let actual = method.args
+        let descriptor = method.descriptor
+        if !(anonymous.is_some() && target is .New(_, .None, _)) && enclosing_type(symbols.nests, owner) is .Some(outer) {
+            let first = if target is .New(_, .Some(receiver), _) | .Super(.Some(receiver)) {
+                if nonnull { receiver } else { null_checked(mut trees, receiver) }
+            } else {
+                enclosing_instance(mut symbols, mut trees, mut log, mut env, implicit ?? outer, expr.pos)
+            }
+            actual = prepend_argument(mut trees, first, actual)
+        }
+        if !(target is .This) && symbols.nests.inner.contains(owner) {
+            if anonymous.is_none() { actual = capture_arguments(mut symbols, mut trees, mut log, mut env, owner, expr.pos, actual) }
+            descriptor = creation_descriptor(mut symbols, trees, owner, method.id.class, descriptor)
+        }
+        expr.kind = .Construct(Member { owner, name, descriptor, flags: method.flags }, actual)
+        let diamond = diamond_owner(symbols, site).is_some()
+        expr.ty = if target is .EnumConstant { site }
+        else if target is .New(_, _, _) {
+            if diamond {
+                if argument && method.partial is .Some(kind) { trees.partial_calls.insert(id, move kind) }
+                method.result
+            } else { site }
+        } else { VOID }
+        if target is .New(_, _, offset) {
+            check_identity(mut log, symbols, Position { file: expr.pos.file, offset }, expr.ty)
+        }
+        check_identity_call(mut log, symbols, trees, method.id, id, call.explicit, args, params)
+        if anonymous is .Some(child) {
+            let body = AnonymousBody { child, selected: method.id, implements, diamond: diamond_open, implicit, qualified: target is .New(_, .Some(_), _) }
+            // ArgumentAttr uses the inferred base for overload selection.
+            // Enter the body once its target has fixed the class arguments.
+            if argument && diamond && trees.partial_calls.contains(id) {
+                save_arm(mut trees, env, id)
+                trees.pending_anonymous.insert(id, body)
+            } else {
+                attr_anonymous(mut symbols, mut path, mut trees, mut log, mut env, mut expr, body)?
+            }
+            if target is .EnumConstant { expr.ty = site }
+        } else if !(target is .This) {
+            if expr.ty == VOID {
+                defer_constructor(mut trees, symbols, env, owner, id)
+            } else {
+                defer_creation(mut trees, symbols, mut env, mut expr)
+            }
+        }
+    }
+    finish_expr(mut symbols, mut path, mut trees, id, expr, usage)?
+}
+
+priv fn attr_apply(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, id: ExprId, usage: Use, target: Option<ExprId>, name: Name, args: Arguments, open: u32, expected: Type, site_type: Option<Type>, move prepared: Vec<Type>) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let expr = expression(trees, id)
+    let params = if site_type.is_some() { move prepared }
+        else { attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)? }
+    let owner = env.owner
+    let static_only = env.is_static
+    if target is .Some(receiver) {
+        let site = site_type ?? attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
+        if site == ERROR { return ERROR }
+        if site.rank != 0 {
+            owner = symbols.names.intern("java/lang/Object")
+            if symbols.names.text(name) == "clone" && args.start == args.end {
+                let array = field_descriptor(mut symbols.names, site)
+                let descriptor = symbols.names.intern("()Ljava/lang/Object;")
+                let clone = Member { owner: array, name, descriptor, flags: PUBLIC }
+                expr.kind = .Invoke(target, clone, args)
+                expr.ty = Type { base: .Class(owner) }
+                expr.pos.offset = open
+                if usage != .Discard { expr = specialized_read(mut trees, expr, site) }
+                trees.expressions[id.index.to_u64()] = expr
+                return site
+            }
+        } else if site.base is .Class(binary) { owner = binary }
+        else {
+            cannot_dereference(mut log, symbols, expr.pos, site)
+            return ERROR
+        }
+        static_only = expression(trees, receiver).kind is .Type(_)
+    }
+    let site = if target is .Some(receiver) { expression(trees, receiver).ty } else { self_type(mut symbols, owner) }
+    let call = call_site(mut symbols, mut path, mut log, trees, env, id, expr.pos, site, expected)?
+    place_code_type(mut log, symbols, mut trees.annotations, expression_position(expr), site, call.explicit)
+    call.argument = usage == .Argument
+    call.lambda_result = usage == .LambdaResult
+    call.qualifier = target
+    call.super_call = target is .Some(receiver) && expression(trees, receiver).kind is .Super(_)
+    let super_call = call.super_call
+    let implicit = call.explicit.is_empty()
+    if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, expr.pos, params, mut call, target.is_none(), .Some(open))? is .Some(method) {
+        check_identity_call(mut log, symbols, trees, method.id, id, call.explicit, args, params)
+        let receiver = target
+        if super_call {
+            check_super_method(mut symbols, mut path, mut log, env.owner, method.id, expr.pos, Position { file: expr.pos.file, offset: open })?
+        }
+        if target is .Some(value) && method.owner != owner && method.flags & STATIC == 0 {
+            convert_reference(mut symbols, mut path, mut trees, value, Type { base: .Class(method.owner) })?
+        }
+        if target.is_none() && method.owner == env.owner && method.flags & STATIC == 0 { use_this(mut env) }
+        if target.is_none() && method.owner != env.owner && method.flags & STATIC == 0 {
+            receiver = .Some(enclosing_instance(mut symbols, mut trees, mut log, mut env, method.owner, expr.pos))
+        }
+        if receiver.is_none() && env.early && method.flags & STATIC == 0 {
+            let signature = "${symbols.names.text(name)}("
+            if !params.is_empty() { signature.push(type_list(symbols, params)) }
+            signature.push(")")
+            early_reference(mut log, expr.pos, signature)
+        }
+        if static_only && method.flags & STATIC == 0 {
+            let signature = method_text(symbols, method_at(symbols.classes.values_view(), method.id))
+            log.error(expr.pos, "non-static.cant.be.ref", "non-static method $signature referenced from a static context", "kindname.method, $signature")
+        }
+        if method.interface && method.flags & STATIC != 0 && target.is_some() && !static_only {
+            let text = type_text(symbols, site)
+            log.error(Position { file: expr.pos.file, offset: open }, "illegal.static.intf.meth.call",
+                "static interface method must be qualified by $text", move text)
+        }
+        record_throws(mut env, method.thrown, Position { file: expr.pos.file, offset: open })
+        expr.pos.offset = open
+        let invocation = if method.polymorphic {
+            polymorphic_call(mut symbols.names, expr.pos, receiver, name, method, params, usage)
+        } else { method_invocation(mut symbols, mut path, mut trees, mut log, mut env, expr.pos, receiver, method.id, method.args)? }
+        expr.kind = invocation.kind
+        expr.ty = invocation.ty
+        if usage != .Discard && !method.polymorphic {
+            let result = invocation_result(mut symbols, site, method.id, method.result)
+            let declaration = method_at(symbols.classes.values_view(), method.id)
+            if type_variable(symbols.types, declaration.result) is .Some(index) {
+                let params = declaration.type_params
+                expr.poly_operand = index >= params.start && index < params.end
+            }
+            if usage == .Argument && implicit && method.partial is .Some(kind) {
+                trees.partial_calls.insert(id, move kind)
+            }
+            expr = specialized_read(mut trees, expr, result)
+        }
+    }
+    finish_expr(mut symbols, mut path, mut trees, id, expr, usage)?
+}
+
+priv fn validate_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, at: Position)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let .Some(checks) = symbols.bound_checks.remove(at) else { return }
+    validate_applications(mut symbols, mut path, mut log, checks, 0, checks.len())?
+}
+
+priv fn validate_parameters(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, params: Parameters)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    for i in params.start.to_u64()..params.end.to_u64() {
+        for j in 0..symbols.types.variables[i].bound_sites.len() {
+            let variable = symbols.types.variables[i]
+            let at = Position { file: variable.pos.file, offset: variable.bound_sites[j].name }
+            validate_type(mut symbols, mut path, mut log, at)?
+        }
+    }
+}
+
+priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, declarations: [ClassDecl], declaration: u64)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let decl = declarations[declaration]
+    let checks = trees.init_checks.len()
+    let enclosing_lint = log.suppressed
+    let class_lint = enclosing_lint | suppressions(symbols.names, trees.annotations, decl.annotations)
+    log.suppressed = class_lint
+    if symbols.nests.inner.lookup(decl.binary) is .Some(inner) && inner.local {
+        // Attr.visitClassDef checks local members in the declaring block.
+        if trees.annotations.local_signatures.remove(decl.binary) is .Some(sites) {
+            validate_signature(mut log, symbols, mut trees.annotations, decl, sites)
+        }
+        check_parameter_names(mut log, symbols, decl, decl.type_params)
+        for method in decl.methods {
+            if method.receiver is .Some(receiver) { check_receiver(mut symbols, mut path, mut log, decl, method, receiver)? }
+        }
+    }
+    check_intersections(mut symbols, mut path, mut log, decl.type_params)?
+    validate_parameters(mut symbols, mut path, mut log, decl.type_params)?
+    for base in decl.bases { validate_type(mut symbols, mut path, mut log, base.pos)? }
+    check_sealing(symbols, mut log, decl)
+    if decl.flags & ENUM == 0 && symbols.classes.get_view(decl.binary) is .Some(class) && class.parent is .Some(parent) {
+        if symbols.names.text(parent) == "java/lang/Enum" {
+            log.error(decl.pos, "enum.no.subclassing", "classes cannot directly extend java.lang.Enum")
+        } else if symbols.classes.get_view(parent) is .Some(base) && base.flags & ENUM != 0 {
+            log.error(decl.pos, "enum.types.not.extensible", "enum types cannot be extended")
+        }
+    }
+    if decl.flags & ANNOTATION != 0 {
+        if decl.bases.get_view(0) is .Some(base) {
+            log.error(base.pos, "cant.extend.intf.annotation", "annotation interfaces cannot extend other interfaces")
+        }
+        if decl.type_params.start != decl.type_params.end {
+            let pos = symbols.types.variables[decl.type_params.start.to_u64()].pos
+            let text = class_text(symbols, decl.binary)
+            log.error(pos, "intf.annotation.cant.have.type.params", "annotation interface $text cannot have type parameters", move text)
+        }
+        if decl.annotations != 0 { check_repeatable(mut log, symbols, trees.annotations, decl) }
+    }
+    warn_strictfp(mut log, decl.pos, decl.flags)
+    let overrides = check_overrides(mut symbols, mut path, mut log, trees.annotations, decl)?
+    let .Some(class_index) = symbols.classes.index_of_opt(decl.binary) else { return }
+    let bases = symbols.classes.values_view()[class_index].bases
+    for i in 0..decl.bases.len() {
+        if i < bases.len() {
+            check_type_use(mut log, symbols, decl.bases[i].pos, decl.binary, bases[i])
+            check_identity(mut log, symbols, decl.bases[i].pos, bases[i])
+        }
+    }
+    check_identity_bounds(mut log, symbols, decl.type_params)
+    // A member class inside a local class can capture method locals.
+    // Its constructor descriptor is needed even by a field initializer.
+    let captured = !symbols.nests.scopes.is_empty()
+    if captured {
+        for def in decl.definitions {
+            if def is .Member(child) { attribute(mut symbols, mut path, mut trees, mut log, declarations, child)? }
+        }
+    }
+    if !trees.annotations.code.is_empty() {
+        let env = Env { owner: decl.binary, package: decl.package, is_static: false, result: VOID }
+        for field in decl.fields {
+            if field.init is .Some(id) {
+                env.is_static = field.variable.flags & STATIC != 0
+                check_anonymous_bases(mut symbols, mut path, mut trees, mut log, mut env, id)?
+            }
+        }
+    }
+    let initializers: Vec<(bool, Vec<Thrown>)> = []
+    let stopped: Set<Position> = Set.new()
+    let methods: Vec<(MethodId, Vec<Thrown>)> = []
+    for def in decl.definitions {
+        log.suppressed = class_lint
+        let i = match def {
+            .Field(i) => {
+                log.suppressed |= suppressions(symbols.names, trees.annotations, decl.fields[i].variable.annotations)
+                let field = symbols.classes.values_view()[class_index].fields[i]
+                let variable = decl.fields[i].variable
+                check_deprecated_annotation(mut log, variable.pos, field.deprecation)
+                let at = Position { file: variable.pos.file, offset: variable.type_offset }
+                check_type_use(mut log, symbols, at, decl.binary, field.ty)
+                validate_type(mut symbols, mut path, mut log, at)?
+                if decl.fields[i].init is .Some(id) {
+                    if field.value is .Pending(_) {
+                        let _ = field_constant(mut symbols, mut path, mut trees, mut log, field)?
+                    } else if field.value is .Ordinary {
+                        let env = Env { declarations, owner: decl.binary, package: decl.package, initializing: .Some(field.offset), scope_offset: variable.pos.offset, pending_var: .Some(field.name), result: field.ty, is_static: field.flags & STATIC != 0 }
+                        attr_init(mut symbols, mut path, mut trees, mut log, mut env, id, field.ty)?
+                        if !env.thrown.is_empty() { initializers.push((env.is_static, move env.thrown)) }
+                    }
+                    let init = expression(trees, id)
+                    if init.kind is .Literal(value) { check_string_limit(mut log, symbols.names, init.pos, value) }
+                }
+                // The initializer inherits the variable's suppression.
+                // Attr.visitVarDef checks its type in the enclosing lint.
+                log.suppressed = class_lint
+                check_identity(mut log, symbols, at, field.ty)
+                continue
+            }
+            .Initializer(is_static, body) => {
+                let env = Env { declarations, owner: decl.binary, package: decl.package, initializing: .Some(body.open), result: VOID, is_static, slot: if is_static { 0 } else { 1 } }
+                if attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)? == .Dead { let _ = stopped.insert(opening(body)) }
+                if !env.thrown.is_empty() { initializers.push((is_static, move env.thrown)) }
+                continue
+            }
+            .Member(child) => {
+                if !captured { attribute(mut symbols, mut path, mut trees, mut log, declarations, child)? }
+                continue
+            }
+            .Method(index) => index
+        }
+        let method = decl.methods[i]
+        if method.role == .Anonymous { continue }
+        log.suppressed |= suppressions(symbols.names, trees.annotations, method.annotations)
+        warn_strictfp(mut log, method.pos, method.flags)
+        check_deprecated_annotation(mut log, method.pos, symbols.classes.values_view()[class_index].methods[i].deprecation)
+        let method_id = MethodId { site: decl.binary, class: class_index, index: i }
+        check_intersections(mut symbols, mut path, mut log, method.type_params)?
+        check_method_overrides(mut symbols, mut path, mut log, decl, trees.annotations, overrides, method_id)?
+        if decl.flags & ANNOTATION != 0 {
+            let param: Option<Position> = if !method.params.is_empty() { .Some(method.params[0].pos) }
+                else if method.receiver is .Some(receiver) { .Some(receiver.pos) } else { .None }
+            if param is .Some(pos) {
+                log.error(pos, "intf.annotation.members.cant.have.params", "annotation elements cannot have parameters")
+            }
+        }
+        for param in method.params {
+            let at = Position { file: param.pos.file, offset: param.type_offset }
+            validate_type(mut symbols, mut path, mut log, at)?
+        }
+        check_varargs(mut log, symbols, trees.annotations, decl.binary, method, symbols.classes.values_view()[class_index].methods[i])
+        validate_parameters(mut symbols, mut path, mut log, method.type_params)?
+        validate_type(mut symbols, mut path, mut log, Position { file: method.pos.file, offset: method.result_offset })?
+        if method.receiver is .Some(receiver) { validate_type(mut symbols, mut path, mut log, receiver.type_pos)? }
+        let signature = symbols.classes.values_view()[class_index].methods[i]
+        // RecordPhase binds explicit accessors and constructors. Attr
+        // validates them in declaration order, along with other methods.
+        if decl.components is .Some(count) {
+            let fields = symbols.classes.values_view()[class_index].fields
+            if method.role is .ExplicitAccessor(component) {
+                check_accessor(mut log, symbols, decl, method, signature, fields[component])
+            } else if method.role != .Implicit && symbols.names.text(method.name) == "<init>" {
+                check_record_constructor(mut log, symbols, trees, decl, method, signature, fields[0..count])
+            }
+        }
+        if decl.flags & ANNOTATION != 0 {
+            check_annotation_method(mut log, symbols, method, symbols.classes.values_view()[class_index], i)
+        }
+        if method.role is .Ordinary | .ExplicitAccessor(_) | .Canonical {
+            check_type_use(mut log, symbols, Position { file: method.pos.file, offset: method.result_offset }, decl.binary, signature.result)
+            for j in 0..method.params.len() {
+                let param = method.params[j]
+                let at = Position { file: param.pos.file, offset: param.type_offset }
+                check_type_use(mut log, symbols, at, decl.binary, signature.params[j])
+                check_identity(mut log, symbols, at, signature.params[j])
+            }
+            check_identity_bounds(mut log, symbols, method.type_params)
+            check_identity(mut log, symbols, Position { file: method.pos.file, offset: method.result_offset }, signature.result)
+            for exception in method.exceptions {
+                check_type_use(mut log, symbols, exception.pos, decl.binary, exception.ty)
+            }
+        }
+        for exception in method.exceptions {
+            validate_type(mut symbols, mut path, mut log, exception.pos)?
+            if exception.ty != ERROR && !subclass_of(mut symbols, mut path, exception.ty, "java/lang/Throwable")? {
+                let text = type_text(symbols, exception.ty)
+                log.error(exception.pos, "prob.found.req", "$text cannot be converted to java.lang.Throwable",
+                    "(compiler.misc.inconvertible.types: $text, java.lang.Throwable)")
+            }
+        }
+        let signature = symbols.classes.values_view()[class_index].methods[i]
+        check_body(mut log, decl, method, signature.flags)
+        let is_static = signature.flags & STATIC != 0
+        let env = Env {
+            declarations
+            owner: decl.binary
+            package: decl.package
+            method: i
+            compact: if method.role == .Compact { .Some(method.pos) } else { .None }
+            result: signature.result
+            is_static
+            early: symbols.names.text(method.name) == "<init>"
+            constructor: symbols.names.text(method.name) == "<init>"
+        }
+        let slot: u16 = if is_static { 0 } else if env.constructor && decl.flags & ENUM != 0 { 3 }
+            else if env.constructor && enclosing_type(symbols.nests, decl.binary).is_some() { 2 } else { 1 }
+        for j in 0..method.params.len() {
+            let p = method.params[j]
+            let ty = signature.params[j]
+            env.locals.insert(p.name, Local { pos: p.pos, ty, index: slot, finality: finality(p, .Parameter) })
+            slot += slots(ty)
+            if slot > 255 { log.error(method.pos, "limit.parameters", "too many parameters"); break }
+        }
+        let .Some(body) = method.body else { continue }
+        env.slot = slot
+        let end = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body, false, .None, env.constructor)?
+        if env.early_return is .Some(at) { trees.init_checks.push((at, .EarlyReturn)) }
+        let id = MethodId { site: decl.binary, class: class_index, index: i }
+        if !env.thrown.is_empty() { methods.push((id, move env.thrown)) }
+        if end == .Alive && env.result != VOID { trees.liveness.error(body.end, "missing.ret.stmt", "missing return statement") }
+    }
+    if !stopped.is_empty() { check_initializers(mut trees.liveness, decl, stopped) }
+    // A delegating constructor runs no initializers of its own. Keep
+    // their exception sites at the actual super call in every other
+    // constructor, including calls after a constructor prologue.
+    let bodies = InitializerSites {}
+    let anonymous = !decl.methods.is_empty() && decl.methods[0].role == .Anonymous
+    for (shared, sites) in move initializers {
+        if !shared { bodies.instance.push(move sites) }
+        else if anonymous { bodies.shared.push(move sites) }
+        else { trees.exceptions.push(ExceptionCheck { sites: move sites }) }
+    }
+    let initialized = !bodies.instance.is_empty() || !bodies.shared.is_empty()
+    if initialized { trees.initializer_sites.insert(decl.binary, move bodies) }
+    for (id, thrown) in move methods {
+        if !initialized && thrown.len() == 1 && thrown[0].origin is .Initializers(owner) && owner == decl.binary { continue }
+        let implicit: Option<Position> = if decl.methods[id.index].pos == decl.pos { .Some(decl.pos) } else { .None }
+        trees.exceptions.push(ExceptionCheck { sites: move thrown, method: .Some(id), implicit })
+    }
+    check_constructors(mut log, symbols, trees, decl)
+    check_init_calls(mut log, mut trees, checks)
+    if decl.flags & ANNOTATION != 0 { check_annotation_cycle(mut symbols, mut log, decl) }
+    log.suppressed = class_lint
+    check_deprecated_annotation(mut log, decl.pos, symbols.classes.values_view()[class_index].deprecation)
+    if decl.flags & (INTERFACE | ANNOTATION) == INTERFACE {
+        check_functional_annotation(mut symbols, mut path, mut log, trees.annotations, decl)?
+    }
+    if symbols.implicit.contains(decl.binary) {
+        check_has_main(mut log, symbols.names, symbols.classes.values_view()[class_index], decl.pos)
+    }
+    log.suppressed = enclosing_lint
+}
+
+priv fn attr_condition(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, id: ExprId)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)?
+    assign(mut trees, mut log, mut symbols, mut path, id, BOOLEAN)?
+}
+
+priv fn attr_if(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, first: ExprId, then_body: Block, else_body: Block, nested: bool, labels: Option<u64>) -> Liveness
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let start = env.patterns.len()
+    let saved = env.slot
+    let frames: Vec<(ExprId, u64, bool, Liveness)> = []
+    let outer = env.binding_base
+    let cond = first
+    let yes = then_body
+    let no = else_body
+    env.collecting = true
+    let end = loop {
+        let locals = env.locals.len()
+        attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
+        let discarded = env.discarded
+        let truth = prunable_condition(trees, cond)
+        env.discarded = discarded || truth == .Some(false)
+        env.binding_base = locals
+        expose_patterns(mut env, trees, cond, true)
+        let exits = attr_block(mut symbols, mut path, mut trees, mut log, mut env, yes)?
+        leave_locals(mut env, locals)
+        frames.push((cond, locals, discarded, exits))
+        env.discarded = discarded || truth == .Some(true)
+        expose_patterns(mut env, trees, cond, false)
+        let .Some((next, left, right)) = else_if(trees, no) else {
+            break attr_block(mut symbols, mut path, mut trees, mut log, mut env, no)?
+        }
+        cond = next
+        yes = left
+        no = right
+    }
+    while (try frames.pop()).ok() is .Some((condition, locals, discarded, exits)) {
+        leave_locals(mut env, locals)
+        env.discarded = discarded
+        if prunable_condition(trees, condition).is_some() { record_pruned(mut symbols, env, trees.constant_refs.lookup(condition)) }
+        if (exits == .Dead) != (end == .Dead) && (condition != first || !crossed_label(env, labels)) {
+            preserve_patterns(mut env, mut trees, condition, end == .Dead)
+        }
+        end = join_liveness(exits, end)
+    }
+    env.binding_base = outer
+    if !nested { finish_patterns(mut env, mut trees, start, saved, first, true) }
+    end
+}
+
+// Attr.visitVarDef enters a local before attributing its initializer.
+// A resource declaration has the same scope and inference rules.
+priv fn attr_local(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, var: VarDecl) -> Local needs { std.sys.Fs } fails { classpath.Error } {
+    let v = var.variable
+    check_local_annotations(mut symbols, mut path, mut trees, mut log, mut env, v)?
+    if duplicate_local(symbols.nests, env, v.name) {
+        duplicate_variable(mut log, symbols, env, v)
+        return Local { pos: v.pos, ty: ERROR, index: env.slot }
+    }
+    let ty = if v.inferred { ERROR } else {
+        resolve_variable_type(mut symbols, mut path, mut log, env.owner, env.package, v)?
+    }
+    place_variable(mut log, symbols, mut trees.annotations, v, ty, ON_LOCAL | ON_TYPE_USE)
+    let local = Local {
+        pos: v.pos
+        ty
+        index: env.slot
+        finality: if var.resource { .Resource } else { finality(v, if var.init.is_some() { .Initialized } else { .Blank }) }
+        inferring: v.inferred
+    }
+    enter_local(mut env, symbols.names, v.name, local)
+    let lint = log.suppressed
+    log.suppressed |= suppressions(symbols.names, trees.annotations, v.annotations)
+    let pending = env.pending_var
+    let scope = env.scope_offset
+    env.scope_offset = v.pos.offset
+    env.pending_var = .Some(v.name)
+    if v.inferred {
+        ty = infer_local(mut symbols, mut path, mut trees, mut log, mut env, var)?
+        local.inferring = false
+        local.ty = ty
+    } else if var.init is .Some(init) {
+        // The declared variable is already in scope. Bindings inside the
+        // initializer need distinct slots even before the first store.
+        if env.slot <= std.u16.MAX - slots(ty) { env.slot += slots(ty) }
+        attr_init(mut symbols, mut path, mut trees, mut log, mut env, init, ty)?
+        env.slot = local.index
+    }
+    env.pending_var = pending
+    env.scope_offset = scope
+    log.suppressed = lint
+    check_identity(mut log, symbols, Position { file: v.pos.file, offset: v.type_offset }, ty)
+    if local.finality is .Initialized && constant_type(symbols.names, ty) && var.init is .Some(init) &&
+        expression(trees, init).kind is .Literal(value) {
+        check_string_limit(mut log, symbols.names, expression(trees, init).pos, value)
+        local.value = .Some(value)
+    }
+    enter_local(mut env, symbols.names, v.name, local)
+    local
+}
+
+// A lexical block owns the tail of the local scope and its JVM slots.
+priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, body: Block, shared: bool = false, labels: Option<u64> = .None, constructor: bool = false) -> Liveness
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let types = symbols.nests.shadowed.len()
+    let outer = env.collecting
+    let scope = env.scope_offset
+    if body.open != body.end.offset { env.scope_offset = body.open }
+    let nested = outer && else_if(trees, body).is_some()
+    env.collecting = nested
+    let base = env.locals.len()
+    let bindings = env.binding_base
+    if body.open != body.end.offset { env.binding_base = base }
+    let slot = env.slot
+    let live: Liveness = .Alive
+    for i in body.start.to_u64()..body.limit.to_u64() {
+        let stmt = trees.statements[i]
+        if live == .Dead {
+            // Flow.scanStat recovers at the first nonempty statement.
+            // Attribution still visits every statement in the block.
+            trees.liveness.error(stmt.pos, "unreachable.stmt", "unreachable statement")
+            if !(stmt.kind is .Empty) { live = .Recovery }
+        }
+        match stmt.kind {
+            .Block(block) | .Initializer(block) => live = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
+            .LocalClass(child) => {
+                attr_local_class(mut symbols, mut path, mut trees, mut log, mut env, child)?
+            }
+            .Declare(var, _) => {
+                let local = attr_local(mut symbols, mut path, mut trees, mut log, mut env, var)?
+                let ty = local.ty
+                if ty == ERROR { continue }
+                if local.value.is_some() {
+                    // All reads are substituted, so this declaration has no JVM slot.
+                    trees.statements[i].kind = .Empty
+                    continue
+                }
+                if env.slot > std.u16.MAX - slots(ty) {
+                    log.error(local.pos, "limit.locals", "too many local variables")
+                    break
+                }
+                let decl = var
+                decl.variable.ty = ty
+                trees.statements[i].kind = .Declare(decl, env.slot)
+                env.slot += slots(ty)
+            }
+            .Assert(cond, message) => {
+                attr_assert(mut symbols, mut path, mut trees, mut log, mut env, i, cond, message)?
+            }
+            .If(cond, yes, no) => live = attr_if(mut symbols, mut path, mut trees, mut log, mut env, cond, yes, no, nested, labels)?
+            .Switch(index) => live = attr_switch(mut symbols, mut path, mut trees, mut log, mut env, index, false)?
+            .Try(index) => live = attr_try(mut symbols, mut path, mut trees, mut log, mut env, index, stmt.pos)?
+            .Throw(id) => {
+                let source = expression(trees, id)
+                let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)?
+                let origin: ThrowOrigin = if source.kind is .Ident(name) && env.locals.lookup(name) is .Some(local) {
+                    .Variable(local.pos)
+                } else if trees.flow_reads.lookup(source.pos) is .Some(pos) { .Variable(pos) }
+                else { .Expression }
+                if ty != ERROR && ty.base != .Null {
+                    let throwable = Type { base: .Class(symbols.names.intern("java/lang/Throwable")) }
+                    if convertible(mut symbols, mut path, ty, throwable)? {
+                        env.thrown.push(Thrown { pos: stmt.pos, ty, origin })
+                    } else { report_conversion(mut log, symbols, ConversionFailure { pos: stmt.pos, source: ty, target: throwable }) }
+                }
+                live = .Dead
+            }
+            .Label(name, inner, loop_label) => {
+                let at = env.targets.len()
+                if env.targets.any({ entry => entry.label == .Some(name) }) {
+                    let text = symbols.names.text(name)
+                    log.error(stmt.pos, "label.already.in.use", "label $text already in use", text.to_owned())
+                }
+                env.targets.push(JumpTarget { label: .Some(name), loop_target: loop_label, start: env.jumps.len() })
+                let stopped = attr_block(mut symbols, mut path, mut trees, mut log, mut env, inner, true, .Some(labels ?? at))?
+                if loop_label { label_loop(mut trees, inner, name) }
+                live = if resolve_jumps(mut env).breaks { .Alive } else { stopped }
+            }
+            .Jump(name, step) => {
+                check_jump(mut env, mut log, symbols.names, stmt.pos, .Some(name), step, live == .Alive)
+                live = .Dead
+            }
+            .Break | .Continue => {
+                check_jump(mut env, mut log, symbols.names, stmt.pos, .None, stmt.kind is .Continue, live == .Alive)
+                live = .Dead
+            }
+            .Yield(id) => {
+                if !env.yielding {
+                    let key = if trees.parenthesized.contains(id) { "no.switch.expression.qualify" } else { "no.switch.expression" }
+                    log.error(stmt.pos, key, "yield outside switch expression")
+                }
+                let expected = env.yield_target
+                let usage = env.yield_use
+                let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, usage, expected)?
+                live = .Dead
+            }
+            .ForEach(index) => {
+                let loop_tree = trees.for_loops[index.to_u64()]
+                let scope = attr_foreach(mut symbols, mut path, mut trees, mut log, mut env, loop_tree, stmt.pos)?
+                trees.statements[i].kind = .Block(scope)
+            }
+            .Loop(condition, block, update, kind) => {
+                let outer_bindings = env.binding_base
+                let post = kind is .Do(_)
+                let start = env.patterns.len()
+                let saved = env.slot
+                let locals = env.locals.len()
+                // A basic for owns its initializer declarations. Bindings
+                // proved by a false condition belong to the outer scope.
+                if kind is .For(init) {
+                    let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, init, true)?
+                }
+                let infinite = false
+                let exits = if post {
+                    let exits = attr_loop_body(mut symbols, mut path, mut trees, mut log, mut env, block)?
+                    infinite = attr_loop_test(mut symbols, mut path, mut trees, mut log, mut env, condition, true, stmt.pos)?
+                    exits
+                } else {
+                    infinite = attr_loop_test(mut symbols, mut path, mut trees, mut log, mut env, condition, false, opening(block))?
+                    if kind is .For(_) { let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, update)? }
+                    attr_loop_body(mut symbols, mut path, mut trees, mut log, mut env, block)?
+                }
+                live = if exits.breaks { .Alive } else if infinite { .Dead }
+                    else if post { exits.condition } else { .Alive }
+                env.binding_base = outer_bindings
+                end_scope(mut env, saved, locals)
+                if condition is .Some(cond) {
+                    if !exits.crossed && !crossed_label(env, labels) { preserve_patterns(mut env, mut trees, cond, false) }
+                    finish_patterns(mut env, mut trees, start, saved, cond, true)
+                }
+            }
+            .Exec(id) => {
+                let init = constructor && init_call(trees, id)
+                let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, if init { .Init } else { .Discard })?
+                if init { env.early = false }
+            }
+            .Return(value) => {
+                if env.initializing.is_some() && !env.lambda {
+                    log.error(stmt.pos, "ret.outside.meth", "return outside method")
+                } else if env.yielding {
+                    log.error(stmt.pos, "return.outside.switch.expression", "cannot return out of a switch expression")
+                    if value is .Some(id) {
+                        let target = env.yield_target
+                        attr_init(mut symbols, mut path, mut trees, mut log, mut env, id, target)?
+                    }
+                } else if env.compact is .Some(pos) {
+                    log.error(pos, "invalid.canonical.constructor.in.record", "a compact constructor cannot return",
+                        "(compiler.misc.compact), <init>, (compiler.misc.canonical.cant.have.return.statement)")
+                } else {
+                    if env.constructor && env.early && env.early_return.is_none() { env.early_return = .Some(stmt.pos) }
+                    if value is .Some(id) {
+                        if env.result == VOID {
+                            let at = diagnostic_position(trees, id)
+                            return_mismatch(mut env, mut log, symbols, at)
+                        }
+                        attr_return(mut symbols, mut path, mut trees, mut log, mut env, id)?
+                    } else if env.result != VOID && env.result != ERROR {
+                        return_mismatch(mut env, mut log, symbols, stmt.pos)
+                    }
+                }
+                live = .Dead
+            }
+            .Empty => {}
+        }
+    }
+    leave_types(mut symbols.nests, types)
+    env.collecting = outer
+    env.scope_offset = scope
+    env.binding_base = bindings
+    if nested { leave_locals(mut env, base) }
+    else if !shared { end_scope(mut env, slot, base) }
+    live
+}
+
+// A for condition introduces bindings in both the update and body.
+// A do condition follows its body, so only its false bindings escape.
+priv fn attr_loop_test(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, condition: Option<ExprId>, post: bool, pos: Position) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    let .Some(cond) = condition else { return true }
+    env.collecting = true
+    attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
+    if !post {
+        env.binding_base = env.locals.len()
+        expose_patterns(mut env, trees, cond, true)
+    }
+    let .Literal(.Integer(n)) = expression(trees, cond).kind else { return false }
+    if n == 0 && !post { trees.liveness.error(pos, "unreachable.stmt", "unreachable statement") }
+    n != 0
+}
+
+@derive(Copy)
+priv struct LoopExits {
+    priv breaks: bool
+    priv crossed: bool
+    priv condition: Liveness
+}
+
+priv fn attr_loop_body(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, block: Block) -> LoopExits
+    needs { std.sys.Fs } fails { classpath.Error } {
+    env.targets.push(JumpTarget { loop_target: true, start: env.jumps.len() })
+    let end = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
+    let exits = resolve_jumps(mut env)
+    LoopExits { breaks: exits.breaks, crossed: exits.crossed, condition: if exits.continues { .Alive } else { end } }
+}
+
+priv fn end_scope(mut env: Env, slot: u16, base: u64) {
+    env.slot = slot
+    leave_locals(mut env, base)
+}
+
+priv fn leave_locals(mut env: Env, base: u64) {
+    while env.locals.len() > base {
+        let last = env.locals.keys_view()[env.locals.len() - 1]
+        let _ = env.locals.remove(last)
+    }
+}
+
+priv fn duplicate_variable(mut log: Diagnostics, symbols: Symbols, env: Env, variable: Parameter) {
+    duplicate_in_body(mut log, symbols, env, variable.pos, variable.name, "variable")
+}
+
+// Check.duplicateError distinguishes an initializer block from a
+// method. It has no method symbol in the source class's member list.
+priv fn duplicate_in_body(mut log: Diagnostics, symbols: Symbols, env: Env, pos: Position, simple: Name, kind: str) {
+    let name = symbols.names.text(simple)
+    if env.initializing.is_some() {
+        let owner = class_text(symbols, env.owner)
+        let tag = class_kind(symbols, env.owner)
+        let init = if env.is_static { "static.init" } else { "instance.init" }
+        log.error(pos, "already.defined.in.clinit", "$kind $name is already defined in an initializer of $tag $owner",
+            "kindname.$kind, $name, kindname.$init, kindname.$tag, $owner")
+        return
+    }
+    let .Some(class) = symbols.classes.get_view(env.owner) else { return }
+    let method = class.methods[env.method]
+    let constructor = symbols.names.text(method.name) == "<init>"
+    let tag = if constructor { "constructor" } else { "method" }
+    let signature = method_text(symbols, method)
+    if constructor { signature = signature.replace("<init>", class_text(symbols, env.owner)) }
+    log.error(pos, "already.defined", "$kind $name is already defined in $tag $signature",
+        "kindname.$kind, $name, kindname.$tag, $signature")
+}
+
+priv fn attr_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, args: Arguments) -> Vec<Type>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let params: Vec<Type> = []
+    let base = env.argument_base
+    env.argument_base = env.locals.len()
+    for i in args.start..args.end {
+        let arg = trees.arguments[i.to_u64()]
+        params.push(attr_expr(mut symbols, mut path, mut trees, mut log, mut env, arg, .Argument)?)
+    }
+    env.argument_base = base
+    params
+}
+
+priv fn attr_init(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, id: ExprId, ty: Type)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, .Value, ty)?
+    // An intersection-targeted factory returns the descriptor owner.
+    // The bootstrap implements the other interfaces as markers.
+    if expression(trees, id).kind is .Closure(_, _) && ty.form != 0 && generic(symbols.types, ty) is .Intersection(_) { return }
+    assign(mut trees, mut log, mut symbols, mut path, id, ty)?
+}
+
+priv fn constant_type(names: Names, ty: Type) -> bool {
+    numeric(ty) || ty == BOOLEAN || is_string(names, ty)
+}
+
+priv fn inference_error(mut log: Diagnostics, names: Names, pos: Position, name: Name, reason: str) {
+    let text = names.text(name)
+    log.error(pos, "cant.infer.local.var.type", "cannot infer type for local variable $text",
+        "$text, (compiler.misc.local.$reason)")
+}
+
+priv fn infer_local(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, var: VarDecl) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let v = var.variable
+    let .Some(init) = var.init else {
+        inference_error(mut log, symbols.names, v.pos, v.name, "missing.init")
+        return ERROR
+    }
+    if var.missing_target is .Some(target) {
+        let reason = match target {
+            .Lambda => "lambda.missing.target"
+            .Reference => "mref.missing.target"
+            .Array => "array.missing.target"
+        }
+        inference_error(mut log, symbols.names, v.pos, v.name, reason)
+        // Continue checking independent expressions and declarations
+        // in the initializer without reporting the missing target twice.
+        if target != .Array {
+            let previous = env.invalid_initializer
+            env.invalid_initializer = true
+            let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, init)?
+            env.invalid_initializer = previous
+        }
+        return ERROR
+    }
+    let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, init)?
+    if ty != VOID && ty.base != .Null { return project_type(mut symbols, mut path, ty)? }
+    inference_error(mut log, symbols.names, v.pos, v.name, if ty == VOID { "cant.infer.void" } else { "cant.infer.null" })
+    ERROR
+}
+
+// Attr.visitSelect requires a type for the qualifier of .class, .this
+// and .super. Even the element of an array cannot be a type variable.
+priv fn resolve_select_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, env: Env, expr: Expr, ty: Type) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let before = log.errors
+    let target = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, ty, expression_start(expr))?
+    if target == ERROR || log.errors != before { return ERROR }
+    if type_variable(symbols.types, target).is_some() {
+        log.error(expr.pos, "type.var.cant.be.deref", "cannot select from a type variable")
+        return ERROR
+    }
+    target
+}
+
+// JLS 15.8.2. The expression type uses the boxed argument, while the
+// class constant (including an annotation value) names the original type.
+priv fn class_literal_type(mut symbols: Symbols, target: Type) -> (Type, Type) {
+    let class = symbols.names.intern("java/lang/Class")
+    let arg = if reference(target) { target }
+        else if target == VOID { Type { base: .Class(symbols.names.intern("java/lang/Void")) } }
+        else { wrapper(mut symbols.names, target) }
+    let form = intern_form(mut symbols.types, .Applied(ERROR, [arg]))
+    (Type { base: .Class(class), form }, arg)
+}
+
+// Attr.adjustMethodReturnType (JLS 15.12.2.6, 15.13.2). An exact
+// reference contributes this result to inference before target typing.
+priv fn invocation_result(mut symbols: Symbols, site: Type, id: MethodId, declared: Type) -> Type {
+    let owner = symbols.classes.values_view()[id.class]
+    let method = owner.methods[id.index]
+    if !method.params.is_empty() || symbols.names.text(method.name) != "getClass" ||
+        (owner.flags & INTERFACE == 0 && symbols.names.text(owner.name) != "java/lang/Object") { return declared }
+    let object = symbols.names.intern("java/lang/Object")
+    let bound = Type { base: site.base, rank: site.rank }
+    let wildcard = intern_form(mut symbols.types, .Wildcard(.Extends, bound))
+    let form = intern_form(mut symbols.types, .Applied(ERROR, [Type { base: .Class(object), form: wildcard }]))
+    Type { base: declared.base, form }
+}
+
+priv fn field_access_error(mut log: Diagnostics, symbols: Symbols, field: FieldSymbol, pos: Position) {
+    let what = symbols.names.text(field.name)
+    let where = class_text(symbols, field.owner)
+    if field.flags & ACCESS == 0 {
+        log.error(pos, "not.def.public.cant.access", "$what is not public in $where", "$what, $where")
+    } else {
+        let modifier = modifiers_text(field.flags & ACCESS)
+        log.error(pos, "report.access", "$what has $modifier access in $where", "$what, $modifier, $where")
+    }
+}
+
+// Attr.checkInit (JLS 8.3.3, 8.9.2). A simple assignment is not a
+// read. Qualification permits forward references except to static
+// enum fields that are not constant variables.
+priv fn check_field_init(mut log: Diagnostics, symbols: Symbols, env: Env, field: FieldSymbol,
+    expr: Expr, qualified: bool, store: bool) {
+    if env.initializing.is_none() && !env.constructor && !env.outer_parameter { return }
+    let is_static = field.flags & STATIC != 0
+    let enum_static = is_static && !(expr.kind is .Literal(_) | .QualifiedConstant(_, _, _)) &&
+        symbols.classes.get_view(field.owner) is .Some(owner) && owner.flags & ENUM != 0
+    if !store && (!qualified || enum_static) && is_static == env.is_static && field.owner == env.owner &&
+        env.initializing is .Some(here) {
+        if here == field.offset { log.error(expr.pos, "illegal.self.ref", "self-reference in initializer") }
+        else if expr.pos.offset < field.offset { log.error(expr.pos, "illegal.forward.ref", "illegal forward reference") }
+    }
+    // A lambda preserves its enclosing initialization context. An enum
+    // constant with a class body is a direct subclass of the enum.
+    if enum_static && !env.is_static && (env.owner == field.owner ||
+        symbols.classes.get_view(env.owner) is .Some(class) && class.parent == .Some(field.owner)) {
+        log.error(expr.pos, "illegal.enum.static.ref", "illegal reference to static field from enum initializer")
+    }
+}
+
+// The expression retains the declared storage type for writes. The
+// caller checks the assigned value against the type viewed at the site.
+priv fn attr_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, id: ExprId, usage: Use, lookup: FieldLookup, site: Type, receiver: Option<ExprId>, explicit_this: bool = false) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let .Class(owner) = site.base else { return ERROR }
+    let expr = expression(trees, id)
+    let pos = expr.pos
+    let writing = usage is .Store | .Update
+    let access: Option<AccessSite> = .None
+    let field = lookup.field
+    if receiver is .Some(value) && expression(trees, value).kind is .Super(.Some(outer)) {
+        access = .Some(access_site(mut symbols.nests, outer, true))
+    }
+    if lookup.scope is .Some(scope) {
+        if scope != env.owner { access = .Some(access_site(mut symbols.nests, scope, false)) }
+    } else {
+        field_access_error(mut log, symbols, field, pos)
+    }
+    // AssignAnalyzer checks an identifier or this.field. A qualified
+    // outer receiver and a type name can both be lost during lowering.
+    if usage != .Store && field.flags & FINAL != 0 && !field.initialized && field.owner == owner &&
+        (expr.kind is .Ident(_) || explicit_this) {
+        trees.flow_reads.insert(pos, Position { file: pos.file, offset: field.offset })
+    }
+    if writing && field.flags & FINAL != 0 {
+        check_final_store(mut log, symbols.names, env, field, pos, receiver.is_none() || explicit_this)
+    }
+    check_deprecated(mut log, symbols, pos, .Some(env.owner), field.owner, field.deprecation, .Field(field.name))
+    // TransTypes.visitSelect uses the declaring class for a compound
+    // receiver. Its first bound need not provide the selected field.
+    let static_bridge = field.flags & STATIC != 0 && access is .Some(plan) && plan.special
+    let binary = if static_bridge || compound_bounds(symbols.types, site).is_some() { field.owner } else { owner }
+    if binary != owner && field.flags & STATIC == 0 && receiver is .Some(value) {
+        convert_reference(mut symbols, mut path, mut trees, value, Type { base: .Class(binary) })?
+    }
+    expr.kind = field_access(mut symbols, mut path, mut trees, mut log, env, id, binary, field, receiver, writing)?
+    check_field_init(mut log, symbols, env, field, expr, receiver.is_some(), usage == .Store)
+    expr.ty = field.ty
+    if access is .Some(plan) && expr.kind is .Field(_, _) {
+        if writing { trees.field_accesses.insert(id, plan) }
+        else { expr = field_accessor(mut symbols, mut trees, mut log, mut env, pos, expr, plan, .Read, .None) }
+    }
+    let ty = field.ty
+    if field.ty.form != 0 {
+        if field.flags & STATIC == 0 {
+            let bindings = member_bindings(mut symbols, mut path, site, field.owner)?
+            ty = substitute(mut symbols.types, bindings, field.ty)
+            if type_size(symbols.types, ty) > TYPE_LIMIT {
+                log.report(Diagnostic { severity: .Unsupported, position: .Some(pos), key: "jolt.unsupported",
+                    message: "field type expansion exceeds supported limit" })
+                return ERROR
+            }
+            if writing && bindings.raw && ty != field.ty { note_unchecked(mut log, pos) }
+        }
+        if !writing {
+            ty = capture_type(mut symbols, mut path, ty)?
+            expr = specialized_read(mut trees, expr, ty)
+        }
+    }
+    trees.expressions[id.index.to_u64()] = expr
+    ty
+}

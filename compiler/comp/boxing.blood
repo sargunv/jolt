@@ -1,0 +1,139 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2003, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Lower.java, code/Types.java
+
+namespace jolt_compiler
+
+priv fn wrapper(mut names: Names, primitive: Type) -> Type {
+    if primitive.rank != 0 { return ERROR }
+    let spelling = match primitive.base {
+        .Boolean => "java/lang/Boolean"
+        .Byte => "java/lang/Byte"
+        .Short => "java/lang/Short"
+        .Char => "java/lang/Character"
+        .Int => "java/lang/Integer"
+        .Long => "java/lang/Long"
+        .Float => "java/lang/Float"
+        .Double => "java/lang/Double"
+        _ => return ERROR
+    }
+    Type { base: .Class(names.intern(spelling)) }
+}
+
+priv fn unboxed(names: Names, ty: Type) -> Type {
+    if ty.rank != 0 { return ty }
+    let .Class(name) = ty.base else { return ty }
+    let base: Base = match names.text(name) {
+        "java/lang/Boolean" => .Boolean
+        "java/lang/Byte" => .Byte
+        "java/lang/Short" => .Short
+        "java/lang/Character" => .Char
+        "java/lang/Integer" => .Int
+        "java/lang/Long" => .Long
+        "java/lang/Float" => .Float
+        "java/lang/Double" => .Double
+        _ => return ty
+    }
+    Type { base }
+}
+
+// Loose invocation allows boxing followed by reference widening, or
+// unboxing followed by primitive widening. It never widens before boxing.
+priv fn boxing_conversion(mut symbols: Symbols, mut path: classpath.ClassPath, from_ty: Type, to: Type) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if reference(from_ty) {
+        let primitive = unboxed(symbols.names, from_ty)
+        return primitive != from_ty && widens(primitive, to)
+    }
+    if !reference(to) { return false }
+    let boxed = wrapper(mut symbols.names, from_ty)
+    boxed != ERROR && convertible(mut symbols, mut path, boxed, to)?
+}
+
+priv fn unbox(mut trees: Trees, mut names: Names, id: ExprId) -> Type {
+    let expr = expression(trees, id)
+    let ty = unboxed(names, expr.ty)
+    if ty == expr.ty { return ty }
+    let .Class(owner) = expr.ty.base else { return expr.ty }
+    let spelling = match ty.base {
+        .Boolean => "booleanValue"
+        .Byte => "byteValue"
+        .Short => "shortValue"
+        .Char => "charValue"
+        .Int => "intValue"
+        .Long => "longValue"
+        .Float => "floatValue"
+        .Double => "doubleValue"
+        _ => return expr.ty
+    }
+    let method = Member { owner, name: names.intern(spelling), descriptor: method_descriptor(mut names, [], ty), flags: PUBLIC }
+    let receiver = add_expr(mut trees, expr)
+    let args = Arguments { start: 0, end: 0 }
+    trees.expressions[id.index.to_u64()] = Expr { pos: expression_start(expr), ty, kind: .Invoke(.Some(receiver), method, args) }
+    ty
+}
+
+priv fn box_value(mut trees: Trees, mut names: Names, id: ExprId) {
+    let expr = expression(trees, id)
+    let ty = wrapper(mut names, expr.ty)
+    let .Class(owner) = ty.base else { return }
+    let method = Member { owner, name: names.intern("valueOf"), descriptor: method_descriptor(mut names, [expr.ty], ty), flags: PUBLIC | STATIC }
+    let value = add_expr(mut trees, expr)
+    let start = trees.arguments.len().to_u32()
+    trees.arguments.push(value)
+    let args = Arguments { start, end: start + 1 }
+    trees.expressions[id.index.to_u64()] = Expr { pos: expression_start(expr), ty, kind: .Invoke(.None, method, args) }
+}
+
+priv fn adapt(mut trees: Trees, mut names: Names, id: ExprId, to: Type) {
+    let from_ty = expression(trees, id).ty
+    if reference(from_ty) && !reference(to) { let _ = unbox(mut trees, mut names, id) }
+    if !reference(from_ty) && reference(to) { box_value(mut trees, mut names, id) }
+    convert(mut trees, id, to, true)
+}

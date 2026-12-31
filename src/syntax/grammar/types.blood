@@ -44,9 +44,11 @@ priv fn parse_class_type(mut p: Parser) {
     p.reduce(start, .Bogus)
 }
 
-priv fn parse_reference_type(mut p: Parser) {
+// The compiler checks primitive patterns at attribution, where it
+// also knows the operand type and the types of record components.
+priv fn parse_test_type(mut p: Parser) {
     let ty = parse_type(mut p)
-    if ty.kind == .PrimitiveType {
+    if ty.kind == .PrimitiveType && p.mode != .Compiler {
         p.error_expected("expected reference type")
         p.reduce(ty.first, .Bogus)
     }
@@ -80,13 +82,18 @@ priv fn parse_compound_type(mut p: Parser, context: TypeContext) {
     }
 }
 
-priv fn parse_class_type_tail(mut p: Parser, start: u64) {
+@derive(Copy, Eq)
+priv enum ClassTypeUse { Type, Creation, InnerCreation }
+
+priv fn parse_class_type_tail(mut p: Parser, start: u64, usage: ClassTypeUse = .Type) {
     let segment = start
     loop {
-        parse_class_type_name_run(mut p)
+        parse_class_type_name_run(mut p, usage)
+        let diamond = usage != .Type && p.at(.Lt) && p.nth(1) == .Gt
         parse_optional_type_argument_list(mut p)
         p.reduce(segment, .ClassTypeSegmentNode)
-        if !dot_is_followed_by_annotated_name(p) { break }
+        if usage == .InnerCreation || !dot_is_followed_by_annotated_name(p) { break }
+        if diamond { p.error_unexpected("diamond must appear on the final type segment") }
         p.bump()
         segment = p.pending
         parse_annotations(mut p)
@@ -94,11 +101,11 @@ priv fn parse_class_type_tail(mut p: Parser, start: u64) {
     p.reduce(start, .ClassTypeSegmentList)
 }
 
-priv fn parse_class_type_name_run(mut p: Parser) {
+priv fn parse_class_type_name_run(mut p: Parser, usage: ClassTypeUse) {
     let name = p.pending
     let lookahead = p.lookahead()
     lookahead.bump()
-    let qualified = if lookahead.at(.Dot) {
+    let qualified = if usage != .Type { usage == .Creation && lookahead.at(.Dot) } else if lookahead.at(.Dot) {
         lookahead.bump()
         let _ = lookahead.skip_annotations()
         lookahead.at_name_segment()
@@ -121,7 +128,8 @@ priv fn parse_class_type_name_run(mut p: Parser) {
     loop {
         let segment = p.pending
         parse_annotations(mut p)
-        p.bump()
+        if usage != .Type { expect_type_identifier(mut p, "expected class type segment") }
+        else { p.bump() }
         p.reduce(segment, .QualifiedNameSegmentNode)
         if p.at(.Lt) || !dot_is_followed_by_annotated_name(p) {
             break
@@ -148,7 +156,7 @@ priv fn parse_optional_type_argument_list(mut p: Parser) {
     )
     p.reduce(arguments, .TypeArgumentSeparatedList)
     if !eat_type_argument_close(mut p) {
-        p.error_expected("expected `>` after type arguments")
+        p.error_expected("expected `>` after type arguments", .TypeArgumentSeparator)
     }
     p.generic_depth -= 1
     p.reduce(list, .TypeArgumentList)
@@ -279,6 +287,7 @@ priv fn parse_annotation_element_value_contents(mut p: Parser, stop: Kind) {
         let initializer = p.pending
         p.bump()
         let values = p.pending
+        if p.mode == .Compiler && p.at(.Comma) && p.nth(1) == .RBrace { p.bump() }
         let guard = std.u64.MAX
         while !at_expression_list_close(p, .RBrace) && p.advance_loop(mut guard) {
             parse_annotation_element_value(mut p, .RBrace)

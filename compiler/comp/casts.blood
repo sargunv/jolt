@@ -1,0 +1,462 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2003, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Check.java, comp/Attr.java, code/Types.java, comp/TransTypes.java, jvm/Gen.java
+
+namespace jolt_compiler
+
+// Types.skipTypeVars stops at arrays and intersections. In particular,
+// the bound of T can permit an unboxing cast that T[] cannot make.
+priv fn skip_type_vars(mut types: Types, source: Type) -> Type {
+    let ty = source
+    for _ in 0..types.variables.len() + types.capture_bounds.len() {
+        if ty.rank != 0 || ty.form == 0 { break }
+        match generic(types, ty) {
+            .Variable(index) => ty = declared_bound(mut types, index)
+            .Capture(id, _) => ty = types.capture_bounds[id.to_u64()]
+            _ => break
+        }
+    }
+    ty
+}
+
+// JLS 5.5. Both a cast and a pattern use the same conversion test.
+// A cast from Object to int checks for Integer before unboxing.
+@derive(Copy)
+priv enum CastConversion { Direct, Reference, BoxOrUnbox, NarrowAndUnbox(Type), Invalid }
+
+priv fn cast_conversion(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, target: Type) -> CastConversion
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if source == target || numeric(source) && numeric(target) { return .Direct }
+    if reference(source) && reference(target) {
+        return if possible_cast(mut symbols, mut path, source, target)? { .Reference } else { .Invalid }
+    }
+    if primitive(source) == primitive(target) { return .Invalid }
+    let bound = skip_type_vars(mut symbols.types, source)
+    if boxing_conversion(mut symbols, mut path, bound, target)? { return .BoxOrUnbox }
+    if primitive(target) {
+        let boxed = wrapper(mut symbols.names, target)
+        if convertible(mut symbols, mut path, boxed, bound)? { return .NarrowAndUnbox(boxed) }
+    }
+    .Invalid
+}
+
+// Types.isCastable and disjointType depend on each other through
+// wildcard bounds. Reaching a pair already under consideration is not
+// evidence of disjointness. Process each pair only once per cast.
+priv fn possible_cast(mut symbols: Symbols, mut path: classpath.ClassPath, from_ty: Type, to: Type) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if from_ty == to || from_ty.base == .Null || to.base == .Null { return true }
+    let pending: Vec<(Type, Type)> = [(from_ty, to)]
+    let seen: Set<(Type, Type)> = Set.new()
+    while (try pending.pop()).ok() is .Some((a, b)) {
+        if a == b || !seen.insert((a, b)) { continue }
+        let rank = std.num.min(a.rank, b.rank)
+        let left = Type { base: a.base, rank: a.rank - rank, form: a.form }
+        let right = Type { base: b.base, rank: b.rank - rank, form: b.form }
+        if !reference(left) || !reference(right) { return false }
+        if expand_bound(mut symbols.types, left, right, mut pending) ||
+            expand_bound(mut symbols.types, right, left, mut pending) { continue }
+        let x = Type { base: left.base, rank: left.rank }
+        let y = Type { base: right.base, rank: right.rank }
+        if convertible(mut symbols, mut path, x, y)? {
+            if !related_cast(mut symbols, mut path, left, right, mut pending)? { return false }
+        } else if convertible(mut symbols, mut path, y, x)? {
+            if !related_cast(mut symbols, mut path, right, left, mut pending)? { return false }
+        } else {
+            if left.rank != 0 || right.rank != 0 { return false }
+            let .Class(first) = left.base else { return false }
+            let .Class(second) = right.base else { return false }
+            if !common_subclass(mut symbols, mut path, first, second)? ||
+                !side_cast(mut symbols, mut path, left, right, mut pending)? { return false }
+        }
+    }
+    true
+}
+
+priv fn expand_bound(mut types: Types, ty: Type, other: Type, mut pending: Vec<(Type, Type)>) -> bool {
+    if ty.rank != 0 || ty.form == 0 { return false }
+    match generic(types, ty) {
+        .Intersection(bounds) => { for part in bounds { pending.push((part, other)) } }
+        .Variable(index) => pending.push((declared_bound(mut types, index), other))
+        .Capture(_, _) => pending.push((upper_bound(types, ty), other))
+        .Wildcard(.Extends, bound) => pending.push((bound, other))
+        .Wildcard(_, _) | .Applied(_, _) => return false
+    }
+    true
+}
+
+priv fn related_cast(mut symbols: Symbols, mut path: classpath.ClassPath, child: Type, parent: Type, mut pending: Vec<(Type, Type)>) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if parent.form == 0 || child.rank != 0 { return true }
+    let .Class(name) = child.base else { return false }
+    if child.form == 0 {
+        let params = applied_parameters(symbols, name)
+        if params.start != params.end { return true }
+    }
+    // Types.isCastable compares both extremes of each captured type
+    // after expressing the supertype as an instance of the subtype.
+    // If adaptation fails, try again with type variables projected too.
+    for variables in [false, true] {
+        let low = Quantifiers { high: false, variables }
+        let high = Quantifiers { high: true, variables }
+        let lower = low.rewrite(mut symbols, parent)
+        let lo = as_sub(mut symbols, mut path, lower, name)?
+        if lo == ERROR { continue }
+        let upper = high.rewrite(mut symbols, parent)
+        let hi = if upper == lower { lo } else { as_sub(mut symbols, mut path, upper, name)? }
+        if hi == ERROR { continue }
+        let a = high.rewrite(mut symbols, child)
+        let b = low.rewrite(mut symbols, child)
+        if !overlap(mut symbols, mut path, a, hi, mut pending)? ||
+            lo != hi && !overlap(mut symbols, mut path, a, lo, mut pending)? { return false }
+        return a == b || overlap(mut symbols, mut path, b, hi, mut pending)? &&
+            (lo == hi || overlap(mut symbols, mut path, b, lo, mut pending)?)
+    }
+    convertible(mut symbols, mut path, child, parent)?
+}
+
+// Two unrelated interfaces can still require contradictory arguments
+// of a common generic superinterface. Visit each declaration once on
+// each side, preserving its arguments as seen from the original type.
+priv fn side_cast(mut symbols: Symbols, mut path: classpath.ClassPath, left: Type, right: Type, mut pending: Vec<(Type, Type)>) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    for (a, b) in common_parameterizations(mut symbols, mut path, left, right)? {
+        if !overlap(mut symbols, mut path, a, b, mut pending)? { return false }
+    }
+    true
+}
+
+priv fn overlap(mut symbols: Symbols, mut path: classpath.ClassPath, first: Type, second: Type, mut pending: Vec<(Type, Type)>) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let left = first
+    let right = second
+    while left != right && left.form != 0 && right.form != 0 {
+        let .Some(args) = type_arguments(symbols.types, left) else { break }
+        let count = args.len()
+        if !(type_arguments(symbols.types, right) is .Some(other) && other.len() == count) { break }
+        for i in 0..count {
+            let .Some(xs) = type_arguments(symbols.types, left) else { break }
+            let .Some(ys) = type_arguments(symbols.types, right) else { break }
+            let x = xs[i]
+            let y = ys[i]
+            if x != y && disjoint(mut symbols, mut path, x, y, mut pending)? { return false }
+        }
+        left = enclosing_argument(symbols.types, left)
+        right = enclosing_argument(symbols.types, right)
+    }
+    true
+}
+
+// A captured argument has the same range as its original wildcard.
+priv fn argument_range(types: Types, arg: Type) -> (Option<Variance>, Type) {
+    let value = if arg.form != 0 && generic(types, arg) is .Capture(_, wildcard) { wildcard } else { arg }
+    if value.form == 0 { return (.None, value) }
+    let .Wildcard(variance, bound) = generic(types, value) else { return (.None, value) }
+    // Substitution can nest wildcards. Follow upper or lower bounds
+    // until a change of variance leaves that end of the range open.
+    while bound.form != 0 && generic(types, bound) is .Wildcard(inner, next) {
+        if inner != variance { return (.Some(.Any), ERROR) }
+        bound = next
+    }
+    (.Some(variance), bound)
+}
+
+priv fn disjoint(mut symbols: Symbols, mut path: classpath.ClassPath, left: Type, right: Type, mut pending: Vec<(Type, Type)>) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let (a, x) = argument_range(symbols.types, left)
+    let (b, y) = argument_range(symbols.types, right)
+    if a == .Some(.Any) || b == .Some(.Any) || x == y { return false }
+    if a == .Some(.Extends) && b == .Some(.Extends) { pending.push((x, y)); return false }
+    if a == .Some(.Super) && b == .Some(.Super) { return false }
+    if a == .Some(.Extends) || b == .Some(.Super) { return !soft_subtype(mut symbols, mut path, y, x, mut pending)? }
+    if b == .Some(.Extends) || a == .Some(.Super) { return !soft_subtype(mut symbols, mut path, x, y, mut pending)? }
+    !soft_subtype(mut symbols, mut path, x, y, mut pending)? || !soft_subtype(mut symbols, mut path, y, x, mut pending)?
+}
+
+// An exact argument must satisfy the bound. A variable may denote
+// any subtype of its upper bound, so only disjoint bounds rule it out.
+priv fn soft_subtype(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, target: Type, mut pending: Vec<(Type, Type)>) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let limit = if type_variable(symbols.types, target) is .Some(index) {
+        let bound = declared_bound(mut symbols.types, index)
+        for _ in 0..symbols.types.variables.len() {
+            let .Some(next) = type_variable(symbols.types, bound) else { break }
+            bound = declared_bound(mut symbols.types, next)
+        }
+        let high = Quantifiers { high: true, variables: true }
+        high.rewrite(mut symbols, bound)
+    } else { target }
+    if type_variable(symbols.types, source) is .Some(index) {
+        pending.push((declared_bound(mut symbols.types, index), limit))
+        return true
+    }
+    convertible(mut symbols, mut path, source, limit)?
+}
+
+// Types.Rewriter. Captures become wildcards even inside other type
+// arguments. Cache shared arguments such as T in Outer<T>.Inner<T>.
+// A recursive occurrence sees the erasure of the enclosing bound.
+priv struct Quantifiers {
+    priv high: bool
+    priv variables: bool
+    priv cache: Map<Type, Type> = Map.new()
+}
+
+priv fn Quantifiers.rewrite(mut q: Quantifiers, mut symbols: Symbols, ty: Type) -> Type {
+    if ty.form == 0 || ty.rank != 0 { return ty }
+    if q.cache.lookup(ty) is .Some(bound) { return bound }
+    q.cache.insert(ty, Type { base: ty.base })
+    let result = ty
+    match generic(symbols.types, ty) {
+        .Variable(index) => {
+            if q.variables {
+                let bound = declared_bound(mut symbols.types, index)
+                let projected = q.rewrite(mut symbols, bound)
+                result = projected_wildcard(mut symbols, q.high, .Extends, projected)
+            }
+        }
+        .Wildcard(variance, bound) => {
+            let projected = q.rewrite(mut symbols, bound)
+            if projected != bound { result = projected_wildcard(mut symbols, q.high, variance, projected) }
+        }
+        .Capture(_, wildcard) => {
+            if generic(symbols.types, wildcard) is .Wildcard(variance, bound) {
+                let projected = q.rewrite(mut symbols, bound)
+                result = projected_wildcard(mut symbols, q.high, variance, projected)
+            }
+        }
+        .Applied(outer, args) => {
+            let values = args.clone()
+            let parent = q.rewrite(mut symbols, outer)
+            for i in 0..values.len() { values[i] = q.rewrite(mut symbols, values[i]) }
+            result.form = intern_form(mut symbols.types, .Applied(parent, move values))
+        }
+        .Intersection(_) => {}
+    }
+    q.cache.insert(ty, result)
+    result
+}
+
+priv fn projected_wildcard(mut symbols: Symbols, high: bool, variance: Variance, bound: Type) -> Type {
+    let object = Type { base: .Class(symbols.names.intern("java/lang/Object")) }
+    let kind = if high { Variance.Extends } else { Variance.Super }
+    let limit = bound
+    if variance != kind { kind = .Any }
+    while kind != .Any && limit.form != 0 && generic(symbols.types, limit) is .Wildcard(inner, value) {
+        if inner != kind { kind = .Any; break }
+        limit = value
+    }
+    if high && limit == object { kind = .Any }
+    if kind == .Any { limit = object }
+    Type { base: object.base, form: intern_form(mut symbols.types, .Wildcard(kind, limit)) }
+}
+
+priv fn common_subclass(mut symbols: Symbols, mut path: classpath.ClassPath, left: Name, right: Name) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    // JLS 5.1.6.1. For unrelated types a common subtype would have
+    // to descend from one permitted child of each sealed operand. A
+    // diamond can reach the same pair repeatedly; expand it only once.
+    let pending: Vec<(Name, Name)> = [(left, right)]
+    let seen: Set<(Name, Name)> = Set.new()
+    while (try pending.pop()).ok() is .Some((x, y)) {
+        if !seen.insert((x, y)) { continue }
+        if x != left || y != right {
+            let a = Type { base: .Class(x) }
+            let b = Type { base: .Class(y) }
+            if convertible(mut symbols, mut path, a, b)? || convertible(mut symbols, mut path, b, a)? { return true }
+        }
+        if !complete(mut symbols, mut path, x)? || !complete(mut symbols, mut path, y)? { return true }
+        let .Some(a) = symbols.classes.get_view(x) else { continue }
+        let .Some(b) = symbols.classes.get_view(y) else { continue }
+        if (a.flags | b.flags) & (FINAL | INTERFACE) != INTERFACE { continue }
+        if a.sealed {
+            for child in a.permitted.items_view() { pending.push((child, y)) }
+        } else if b.sealed {
+            for child in b.permitted.items_view() { pending.push((x, child)) }
+        } else { return true }
+    }
+    false
+}
+
+priv fn reifiable(symbols: Symbols, ty: Type) -> bool {
+    let site = ty
+    while site.form != 0 {
+        let .Applied(outer, args) = generic(symbols.types, site) else { return false }
+        if !args.all({ arg => unbounded_argument(symbols, arg) }) { return false }
+        site = outer
+    }
+    true
+}
+
+// Types.asSub. Match the declaration's view of the supertype against
+// the operand. A member can use variables of several enclosing classes,
+// including variables shadowed by a nearer declaration of the same name.
+priv fn as_sub(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, child: Name) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let .Class(parent) = source.base else { return ERROR }
+    if parent == child { return source }
+    let declared = self_type(mut symbols, child)
+    let base = as_super(mut symbols, mut path, declared, parent)?
+    if base == ERROR { return ERROR }
+    let bindings = Bindings {}
+    let all = Parameters { end: symbols.types.variables.len().to_u32() }
+    let a = base
+    let b = source
+    while a != ERROR && b != ERROR {
+        infer_arguments(symbols.types, all, a, b, mut bindings)
+        a = enclosing_argument(symbols.types, a)
+        b = enclosing_argument(symbols.types, b)
+    }
+    // Variables absent from the supertype are unconstrained. A cast
+    // testing a concrete argument for one of them would be unchecked.
+    let scope = declared
+    while scope.base is .Class(name) {
+        let params = applied_parameters(symbols, name)
+        for index in params.start..params.end {
+            if bindings.values.contains(index) { continue }
+            let object = Type { base: .Class(symbols.names.intern("java/lang/Object")) }
+            let form = intern_form(mut symbols.types, .Wildcard(.Any, object))
+            bindings.values.insert(index, Type { base: object.base, form })
+        }
+        scope = enclosing_argument(symbols.types, scope)
+    }
+    let inferred = substitute(mut symbols.types, bindings, declared)
+    if convertible(mut symbols, mut path, inferred, source)? { inferred } else { ERROR }
+}
+
+// For a non-reifiable downcast all target arguments must be determined
+// by the static type of the operand, e.g. List<String> to ArrayList<String>.
+priv fn checked_test(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, target: Type) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if reifiable(symbols, target) { return true }
+    if convertible(mut symbols, mut path, source, target)? {
+        return !unchecked_conversion(mut symbols, mut path, source, target)?
+    }
+    if type_variable(symbols.types, target).is_some() || source.rank != target.rank || source.form == 0 { return false }
+    let .Class(child) = target.base else { return false }
+    // The type variable itself has no arguments. Its upper bound
+    // determines which parameters of the subtype are known.
+    let bound = skip_type_vars(mut symbols.types, Type { base: source.base, form: source.form })
+    // visitCompoundType checks castability against every bound, clearing
+    // its warning state before each. Only the last contributes unchecked.
+    if compound_bounds(symbols.types, bound) is .Some(parts) && !parts.is_empty() {
+        bound = parts[parts.len() - 1]
+    }
+    let inferred = as_sub(mut symbols, mut path, bound, child)?
+    inferred != ERROR && convertible(mut symbols, mut path, inferred, Type { base: target.base, form: target.form })?
+}
+
+// Attr.visitTypeTest checks the operand and the pattern independently.
+// A nested record component needs no preview feature for an exact match.
+priv fn check_instanceof(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    pos: Position, pattern: Position, source: Type, target: Type) needs { std.sys.Fs } fails { classpath.Error } {
+    if source == VOID {
+        log.error(pos, "illegal.start.of.type", "illegal start of type")
+        return
+    }
+    if primitive(source) { primitive_pattern(mut log, pos) }
+    if primitive(target) { primitive_pattern(mut log, pattern) }
+    check_pattern_cast(mut symbols, mut path, mut log, pos, source, target, true)?
+}
+
+priv fn check_pattern_cast(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, pos: Position, source: Type, target: Type, type_test: bool = false)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if source == ERROR || target == ERROR || source == target { return }
+    if cast_conversion(mut symbols, mut path, source, target)? is .Invalid {
+        report_conversion(mut log, symbols, ConversionFailure { pos, source, target })
+    } else if primitive(source) || primitive(target) {
+        if !type_test { primitive_pattern(mut log, pos) }
+    } else if !checked_test(mut symbols, mut path, source, target)? {
+        let a = type_text(symbols, source)
+        let b = type_text(symbols, target)
+        log.error(pos, "instanceof.reifiable.not.safe", "$a cannot be safely cast to $b", "$a, $b")
+    }
+}
+
+// Gen.visitTypeCast uses the erased operand. Types.asSuper recognizes
+// Object as a supertype even for the null type. A different array
+// descriptor still needs its own checkcast.
+priv fn erased_cast(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Trees, operand: ExprId, target: Type)
+    -> ExprKind needs { std.sys.Fs } fails { classpath.Error } {
+    let raw = expression(trees, operand).ty
+    let from_ty = Type { base: raw.base, rank: raw.rank }
+    let to_ty = Type { base: target.base, rank: target.rank }
+    if from_ty == to_ty { return .Convert(operand) }
+    if target.rank != 0 { return .CheckCast(operand, field_descriptor(mut symbols.names, target)) }
+    let .Class(name) = target.base else { return .Error }
+    if symbols.names.text(name) == "java/lang/Object" ||
+        raw.base != .Null && convertible(mut symbols, mut path, from_ty, to_ty)? { return .Convert(operand) }
+    .CheckCast(operand, name)
+}
+
+// TransTypes.visitTypeCast checks every explicit component before
+// yielding the erasure of the first. The surrounding conversion can
+// supply the check for its own target.
+priv fn intersection_cast(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    operand: ExprId, target: Type, expected: Type, pos: Position) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
+    if !reference(expression(trees, operand).ty) { box_value(mut trees, mut symbols.names, operand) }
+    let source = expression(trees, operand).ty
+    let error = Expr { pos, kind: .Error }
+    let .Intersection(bounds) = generic(symbols.types, target) else { return error }
+    let n = bounds.len()
+    let value = erased_operand(trees, operand)
+    for i in 0..n {
+        let .Intersection(parts) = generic(symbols.types, target) else { return error }
+        let bound = parts[(i + 1) % n]
+        if source.base != .Null && !convertible(mut symbols, mut path, source, bound)? &&
+            !checked_test(mut symbols, mut path, source, bound)? { note_unchecked(mut log, pos) }
+        let primary = i + 1 == n
+        if !primary && bound.base == expected.base && expected.rank == 0 { continue }
+        if !primary && expression(trees, value).ty.base == .Null { continue }
+        let kind = erased_cast(mut symbols, mut path, trees, value, bound)?
+        if primary { return Expr { pos, ty: target, kind } }
+        if kind is .CheckCast(_, _) { value = add_expr(mut trees, Expr { pos, ty: bound, kind }) }
+    }
+    error
+}

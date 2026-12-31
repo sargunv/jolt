@@ -1,0 +1,310 @@
+// /*
+//  * Copyright (c) 2005, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: code/Lint.java, comp/Check.java, util/MandatoryWarningHandler.java, comp/Attr.java
+
+namespace jolt_compiler
+
+priv const LINT_UNCHECKED: u16 = 1
+priv const LINT_STRICTFP: u16 = 2
+priv const LINT_DEPRECATION: u16 = 4
+priv const LINT_REMOVAL: u16 = 8
+priv const LINT_DEP_ANN: u16 = 16
+priv const LINT_MODULE: u16 = 32
+priv const LINT_OPENS: u16 = 64
+priv const LINT_TRANSITIVE_AUTO: u16 = 128
+priv const LINT_IDENTITY: u16 = 256
+
+// Suppression applies to the declaration and every declaration inside
+// it. The annotation checker has already normalized single values to arrays.
+priv fn suppressions(names: Names, store: Annotations, list: u32) -> u16 {
+    if list == 0 { return 0 }
+    let flags: u16 = if store.deprecated.contains(list) { LINT_DEPRECATION } else { 0 }
+    for id in store.lists[list.to_u64() - 1] {
+        let annotation = store.entries[id.to_u64()]
+        if names.text(annotation.name) != "java/lang/SuppressWarnings" { continue }
+        for pair in annotation.pairs {
+            let .Array(_, values) = store.values[pair.value.to_u64()] else { continue }
+            for value in values {
+                let .Literal(_, .Utf8(name)) = store.values[value.to_u64()] else { continue }
+                flags |= match names.text(name) {
+                    "unchecked" => LINT_UNCHECKED
+                    "strictfp" => LINT_STRICTFP
+                    "identity" | "synchronization" => LINT_IDENTITY
+                    "deprecation" => LINT_DEPRECATION
+                    "removal" => LINT_REMOVAL
+                    "dep-ann" => LINT_DEP_ANN
+                    "module" => LINT_MODULE
+                    "opens" => LINT_OPENS
+                    "requires-transitive-automatic" => LINT_TRANSITIVE_AUTO
+                    _ => 0
+                }
+            }
+        }
+    }
+    flags
+}
+
+priv fn check_deprecated_annotation(mut log: Diagnostics, pos: Position, status: classpath.Deprecation) {
+    if status == .Tag && log.suppressed & LINT_DEP_ANN == 0 {
+        log.report(Diagnostic { severity: .Warning, position: .Some(pos), key: "compiler.warn.missing.deprecated.annotation",
+            message: "deprecated item is not annotated with @Deprecated" })
+    }
+}
+
+priv fn note_unchecked(mut log: Diagnostics, pos: Position) {
+    if log.suppressed & LINT_UNCHECKED == 0 { let _ = log.unchecked_files.insert(pos.file) }
+}
+
+// javac groups mandatory warnings by category, including those reported
+// in files that failed to compile. A second source switches to the plural.
+priv fn mandatory_notes(mut log: Diagnostics, sources: [Source]) {
+    for deprecated in [true, false] {
+        let files = if deprecated { log.deprecated_files.items_view() } else { log.unchecked_files.items_view() }
+        if files.is_empty() { continue }
+        let key = if deprecated { "deprecated" } else { "unchecked" }
+        let category = if deprecated { "deprecation" } else { "unchecked" }
+        let text = if deprecated { "uses or overrides a deprecated API" } else { "uses unchecked or unsafe operations" }
+        if files.len() == 1 {
+            let path = sources[files[0].to_u64()].path
+            let file = std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
+            log.report(Diagnostic { severity: .Note, key: "compiler.note.$key.filename", arguments: file.clone(), message: "$file $text." })
+        } else {
+            let message = if deprecated { "Some input files use or override a deprecated API." } else { "Some input files use unchecked or unsafe operations." }
+            log.report(Diagnostic { severity: .Note, key: "compiler.note.$key.plural", message })
+        }
+        log.report(Diagnostic { severity: .Note, key: "compiler.note.$key.recompile", message: "Recompile with -Xlint:$category for details." })
+    }
+}
+
+priv fn check_varargs(mut log: Diagnostics, symbols: Symbols, store: Annotations, owner: Name, decl: MethodDecl, method: MethodSymbol) {
+    let varargs = variable_arity(method)
+    if decl.annotations != 0 {
+        for id in store.lists[decl.annotations.to_u64() - 1] {
+            if symbols.names.text(store.entries[id.to_u64()].name) != "java/lang/SafeVarargs" { continue }
+            let ctor = symbols.names.text(method.name) == "<init>"
+            if varargs && (ctor || method.flags & (STATIC | FINAL | PRIVATE) != 0) { return }
+            let reason = if varargs { "virtual.varargs" } else { "non.varargs.meth" }
+            let text = method_text(symbols, method)
+            if ctor { text = text.replace("<init>", class_text(symbols, owner)) }
+            log.error(decl.pos, "varargs.invalid.trustme.anno", "invalid SafeVarargs annotation on $text",
+                "java.lang.SafeVarargs, (compiler.misc.varargs.trustme.on.$reason: $text)")
+            return
+        }
+    }
+    if varargs && !reifiable(symbols, method.params[method.params.len() - 1]) { note_unchecked(mut log, decl.pos) }
+}
+
+priv fn value_based(symbols: Symbols, ty: Type) -> bool {
+    let .Class(name) = ty.base else { return false }
+    if ty.rank != 0 { return false }
+    if ty.form != 0 && !(generic(symbols.types, ty) is .Applied(_, _)) { return false }
+    symbols.classes.get_view(name) is .Some(class) && class.value_based
+}
+
+// Check.RequiresIdentityVisitor. A bound may refer back to its own
+// variable. Visit each shared type once and warn once per written type.
+priv fn identity_mismatch(symbols: Symbols, ty: Type) -> bool {
+    if symbols.types.identity.is_empty() { return false }
+    let pending: Vec<Type> = [ty]
+    let seen: Set<Type> = Set.new()
+    while (try pending.pop()).ok() is .Some(current) {
+        if current.form == 0 || !seen.insert(current) { continue }
+        match generic(symbols.types, current) {
+            .Applied(outer, args) => {
+                if current.base is .Class(name) && symbols.types.identity.get_view(.Class(name)) is .Some(parameters) {
+                    for parameter in parameters {
+                        if parameter is .Type(i) && i.to_u64() < args.len() && value_based(symbols, args[i.to_u64()]) { return true }
+                    }
+                }
+                if outer.form != 0 { pending.push(outer) }
+                for arg in args { if arg.form != 0 { pending.push(arg) } }
+            }
+            .Variable(i) => {
+                for bound in symbols.types.variables[i.to_u64()].bounds { pending.push(bound) }
+            }
+            .Capture(i, wildcard) => {
+                pending.push(symbols.types.capture_bounds[i.to_u64()])
+                pending.push(wildcard)
+            }
+            .Wildcard(_, bound) => pending.push(bound)
+            .Intersection(bounds) => { for bound in bounds { pending.push(bound) } }
+        }
+    }
+    false
+}
+
+priv fn warn_identity(mut log: Diagnostics, pos: Position) {
+    log.report(Diagnostic { severity: .Warning, position: .Some(pos),
+        key: "compiler.warn.attempt.to.use.value.based.where.identity.expected",
+        message: "attempt to use a value-based class where an identity class is expected" })
+}
+
+priv fn check_identity(mut log: Diagnostics, symbols: Symbols, pos: Position, ty: Type) {
+    if ty.form == 0 || log.suppressed & LINT_IDENTITY != 0 || !identity_mismatch(symbols, ty) { return }
+    let offset = symbols.types.tree_offsets.lookup(pos) ?? pos.offset
+    warn_identity(mut log, Position { file: pos.file, offset })
+}
+
+priv fn check_identity_bounds(mut log: Diagnostics, symbols: Symbols, params: Parameters) {
+    if log.suppressed & LINT_IDENTITY != 0 { return }
+    for i in params.start..params.end {
+        let variable = symbols.types.variables[i.to_u64()]
+        if variable.bounds.any({ bound => bound.form != 0 && identity_mismatch(symbols, bound) }) {
+            warn_identity(mut log, variable.pos)
+        }
+    }
+}
+
+priv fn check_identity_call(mut log: Diagnostics, symbols: Symbols, trees: Trees, method: MethodId, id: ExprId,
+    explicit: [Type], args: Arguments = Arguments { start: 0, end: 0 }, actual: [Type] = []) {
+    if log.suppressed & LINT_IDENTITY != 0 || symbols.types.identity.is_empty() { return }
+    let name = symbols.classes.keys_view()[method.class]
+    let parameters = symbols.types.identity.get_view(.Method(name, method.index))
+    if parameters is .Some(items) && !actual.is_empty() {
+        for parameter in items {
+            let .Argument(index) = parameter else { continue }
+            let start = index.to_u64()
+            if start >= actual.len() { continue }
+            let symbol = method_at(symbols.classes.values_view(), method)
+            let end = if variable_arity(symbol) && start + 1 == symbol.params.len() { actual.len() } else { start + 1 }
+            for i in start..end {
+                if value_based(symbols, actual[i]) {
+                    warn_identity(mut log, diagnostic_position(trees, trees.arguments[args.start.to_u64() + i]))
+                }
+            }
+        }
+    }
+    if explicit.is_empty() { return }
+    let .Some(witnesses) = trees.witnesses.get_view(id) else { return }
+    let pos = expression(trees, id).pos
+    for i in 0..explicit.len() {
+        let at = Position { file: pos.file, offset: witnesses[i].1.tree }
+        check_identity(mut log, symbols, at, explicit[i])
+    }
+    if parameters is .Some(items) {
+        for parameter in items {
+            if parameter is .Type(i) && i.to_u64() < explicit.len() && value_based(symbols, explicit[i.to_u64()]) {
+                warn_identity(mut log, Position { file: pos.file, offset: witnesses[i.to_u64()].1.tree })
+            }
+        }
+    }
+}
+
+// Check.checkMethod compares erasures after target inference but
+// before converting the last argument to the declared array type.
+priv fn check_inexact_varargs(mut log: Diagnostics, mut symbols: Symbols, mut path: classpath.ClassPath,
+    trees: Trees, arg: ExprId, array: Type) needs { std.sys.Fs } fails { classpath.Error } {
+    if array.rank == 0 { return }
+    let expr = expression(trees, arg)
+    let last = expr.ty
+    if last == ERROR { return }
+    if last.base == array.base && last.rank == array.rank { return }
+    let element = component_type(array)
+    if !convertible(mut symbols, mut path, last, element)? { return }
+    let at = if trees.parenthesized.contains(arg) { expression_start(expr) } else { expr.pos }
+    let a = type_text(symbols, element)
+    let b = type_text(symbols, array)
+    log.report(Diagnostic { severity: .Warning, position: .Some(at), key: "compiler.warn.inexact.non-varargs.call",
+        message: "non-varargs call of varargs method with inexact argument type for last parameter", arguments: "$a, $b" })
+}
+
+@derive(Copy)
+priv enum UseSite { Class, Field(Name), Method(MethodId) }
+
+// Check.checkDeprecated. Ordinary deprecation is summarized by file.
+// Removal is a separate warning, even in a deprecated declaration.
+priv fn warn_removal(mut log: Diagnostics, pos: Position, status: classpath.Deprecation, suppressed: u16) -> bool {
+    let lint = log.suppressed | suppressed
+    if status == .Removal { return lint & LINT_REMOVAL == 0 }
+    if status != .None && lint & LINT_DEPRECATION == 0 { let _ = log.deprecated_files.insert(pos.file) }
+    false
+}
+
+priv fn check_deprecated(mut log: Diagnostics, symbols: Symbols, pos: Position, caller: Option<Name>, owner: Name,
+    status: classpath.Deprecation, target: UseSite, suppressed: u16 = 0) {
+    if status == .None || (caller is .Some(site) && nest_host(symbols.nests, site) == nest_host(symbols.nests, owner)) { return }
+    if !warn_removal(mut log, pos, status, suppressed) { return }
+    let location = class_text(symbols, owner)
+    let label = match target {
+        .Field(name) => symbols.names.text(name).to_owned()
+        .Method(id) => {
+            let method = method_at(symbols.classes.values_view(), id)
+            let text = method_text(symbols, method)
+            if symbols.names.text(method.name) == "<init>" { text.replace("<init>", location) } else { text }
+        }
+        .Class => {
+            let name = location.clone()
+            location = class_container(symbols, owner)
+            name
+        }
+    }
+    log.report(Diagnostic { severity: .Warning, position: .Some(pos), key: "compiler.warn.has.been.deprecated.for.removal",
+        arguments: "$label, $location", message: "$label in $location has been deprecated and marked for removal" })
+}
+
+priv fn check_method_use(mut log: Diagnostics, symbols: Symbols, pos: Position, caller: Name, id: MethodId, suppressed: u16 = 0) {
+    let owner = symbols.classes.values_view()[id.class]
+    check_deprecated(mut log, symbols, pos, .Some(caller), owner.name, owner.methods[id.index].deprecation, .Method(id), suppressed)
+}
+
+priv fn check_type_use(mut log: Diagnostics, symbols: Symbols, pos: Position, caller: Name, ty: Type) {
+    let .Class(name) = ty.base else { return }
+    if type_variable(symbols.types, ty).is_some() { return }
+    check_class_use(mut log, symbols, pos, .Some(caller), name, true)
+}
+
+priv fn check_class_use(mut log: Diagnostics, symbols: Symbols, pos: Position, caller: Option<Name>, name: Name, deprecation: bool) {
+    let .Some(class) = symbols.classes.get_view(name) else { return }
+    if deprecation { check_deprecated(mut log, symbols, pos, caller, name, class.deprecation, .Class) }
+    if class.proprietary {
+        let label = class_text(symbols, name)
+        log.report(Diagnostic { severity: .Warning, position: .Some(pos), key: "compiler.warn.sun.proprietary",
+            message: "$label is internal proprietary API and may be removed in a future release", arguments: label })
+    }
+}

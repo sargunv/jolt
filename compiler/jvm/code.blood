@@ -1,0 +1,357 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: jvm/Code.java
+
+namespace jolt_compiler
+
+@derive(Copy)
+priv struct Line {
+    priv pc: u16
+    priv number: u16
+}
+
+@derive(Copy)
+priv struct Handler {
+    priv start: u16
+    priv end: u16
+    priv target: u16
+    priv exception: u16
+}
+
+@derive(Copy)
+priv enum Cleanup { Catch, Finally(Block), Monitor(u16) }
+
+priv struct AccessorCalls {
+    priv try_body: Option<u32> = .None
+    priv ranges: Vec<(u16, u16)> = []
+    priv line: u64 = 0
+}
+
+priv struct Region {
+    priv cleanup: Cleanup
+    priv gaps: Vec<(u64, u64)> = []
+}
+
+priv struct Spill {
+    priv stack: Vec<(Type, u16)> = []
+    priv result: Option<u16> = .None
+}
+
+// Inlined finally code can introduce a catch parameter at the same
+// lexical index as a still-live resource of the protected region.
+priv struct Slots {
+    priv physical: Vec<u16> = []
+    priv changes: Vec<(u16, u16)> = []
+}
+
+// All transfers to one destination share a verifier frame. A break
+// may be the only way out of a loop that initializes a blank local.
+priv struct Branches {
+    priv jumps: Vec<u64> = []
+    priv locals: Vec<Type> = []
+}
+
+priv fn add_branches(mut target: Branches, locals: [Type], move jumps: Vec<u64>) {
+    if jumps.is_empty() { return }
+    if target.jumps.is_empty() { target.locals = locals.to_vec() }
+    else { merge_types(mut target.locals, locals) }
+    target.jumps.append_move(move jumps)
+}
+
+priv fn join_branches(mut code: Code, branches: Branches, falls: bool) {
+    if falls { merge_locals(mut code, branches.locals) }
+    else {
+        for i in 0..std.num.min(code.locals.len(), branches.locals.len()) { code.locals[i] = branches.locals[i] }
+    }
+}
+
+priv struct LabelTarget {
+    priv name: Name
+    priv level: u64
+    priv breaks: Branches = Branches {}
+    priv continues: Branches = Branches {}
+}
+
+priv fn label_target(code: Code, name: Name) -> u64 fails { Limit } {
+    for i in 0..code.labels.len() {
+        let index = code.labels.len() - 1 - i
+        if code.labels[index].name == name { return index }
+    }
+    fail .Code
+}
+
+// A switch used as a condition has two destinations. A value switch
+// always joins at the following instruction with its result on the stack.
+priv struct YieldTargets {
+    priv on_true: Option<bool> = .None
+    priv fall: Branches = Branches {}
+    priv taken: Branches = Branches {}
+}
+
+// All type annotations of a local share its ranges. A blank local
+// can be initialized separately on distinct paths (Code.setDefined).
+priv struct LocalRanges {
+    priv slot: u16
+    priv resource: bool
+    priv start: Option<u16> = .None
+    priv spans: Vec<(u16, u16)> = []
+}
+
+priv fn update_range(mut local: LocalRanges, pc: u16, defined: bool) {
+    if local.start is .Some(start) {
+        if defined { return }
+        if start < pc { local.spans.push((start, pc - start)) }
+        local.start = .None
+    } else if defined { local.start = .Some(pc) }
+}
+
+@derive(Copy, Eq)
+priv enum JumpWidth { Short, Retry, Wide }
+
+priv struct Code {
+    priv jumps: JumpWidth = .Short
+    priv accessors: AccessorCalls = AccessorCalls {}
+    priv pattern_entry: Vec<Type> = []
+    priv labels: Vec<LabelTarget> = []
+    priv regions: Vec<Region> = []
+    priv break_level: u64 = 0
+    priv continue_level: u64 = 0
+    priv yield_level: u64 = 0
+    priv handlers: Vec<Handler> = []
+    priv breaks: Branches = Branches {}
+    priv continues: Branches = Branches {}
+    priv yields: YieldTargets = YieldTargets {}
+    priv instructions: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv max_locals: u16
+    priv max_stack: u16 = 0
+    priv lines: Vec<Line> = []
+    priv type_annotations: Vec<TypeAnnotation> = []
+    priv annotation_offsets: Map<Position, u16> = Map.new()
+    priv local_ranges: Vec<LocalRanges> = []
+    priv annotated_locals: Map<u16, u64> = Map.new()
+    priv locals: Vec<Type> = []
+    priv stack: Vec<Type> = []
+    priv depth: u16 = 0
+    priv temp_base: u16 = 0
+    priv capture_base: u16 = 0
+    priv mapping: Slots = Slots {}
+    priv spill: Spill = Spill {}
+    priv has_blank: bool = false
+    priv pending: Vec<u64> = []
+    priv pending_frame: bool = false
+    priv falls: bool = true
+    priv fixed: u64 = 0
+    priv frames: Vec<Frame> = []
+    priv initial_locals: Vec<Type> = []
+}
+
+/// Keep the last line assigned to a given instruction, suppressing
+/// consecutive entries that point to the same source line.
+priv fn mark_line(mut code: Code, number: u64) {
+    let pc = code.instructions.len()
+    if pc > 65535 || number == 0 || number > 65535 { return }
+    let n = code.lines.len()
+    if n != 0 && code.lines[n - 1].pc.to_u64() == pc { code.lines.truncate(n - 1) }
+    let count = code.lines.len()
+    if count != 0 && code.lines[count - 1].number.to_u64() == number { return }
+    code.lines.push(Line { pc: pc.to_u16(), number: number.to_u16() })
+}
+
+priv struct Frame {
+    priv pc: u16
+    priv locals: Vec<Type>
+    priv stack: Vec<Type>
+}
+
+priv fn pop(mut code: Code, width: u16) fails { Limit } {
+    if code.depth < width { fail .Stack }
+    let target = code.depth - width
+    while code.depth > target {
+        let t = code.stack.pop() catch { NotFound {} => fail .Stack }
+        code.depth -= slots(t)
+    }
+    if code.depth != target { fail .Stack }
+}
+
+priv fn push_type(mut code: Code, produced: Type) fails { Limit } {
+    if produced != VOID {
+        if slots(produced) > std.u16.MAX - code.depth { fail .Stack }
+        code.depth += slots(produced)
+        code.stack.push(produced)
+        code.max_stack = std.num.max(code.max_stack, code.depth)
+    }
+}
+
+priv fn emit(mut code: Code, opcode: u8, consumed: u16, produced: Type) fails { Limit } {
+    let pc = code.instructions.len()
+    if pc >= 65535 { fail .Code }
+    if !code.pending.is_empty() {
+        resolve_pending(mut code, pc)?
+        code.pending_frame = true
+    }
+    // Consecutive labels share the state at the next actual instruction.
+    if code.pending_frame {
+        for i in code.annotated_locals.values_view() {
+            let slot = code.local_ranges[i].slot.to_u64()
+            update_range(mut code.local_ranges[i], pc.to_u16(), slot < code.locals.len() && code.locals[slot] != ERROR)
+        }
+        code.frames.push(Frame { pc: pc.to_u16(), locals: frame_locals(code), stack: code.stack.clone() })
+        code.pending_frame = false
+    }
+    pop(mut code, consumed)?
+    push_type(mut code, produced)?
+    code.instructions.push_byte(opcode)
+    code.falls = !(opcode is 0xa7 | 0xc8 | 0xaa | 0xab | 0xac | 0xad | 0xae | 0xaf | 0xb0 | 0xb1 | 0xbf)
+}
+
+priv fn jump(mut code: Code, opcode: u8, consumed: u16) -> u64 fails { Limit } {
+    if code.jumps != .Wide {
+        let pc = code.instructions.len()
+        emit(mut code, opcode, consumed, VOID)?
+        code.instructions.push_u16_be(0)
+        return pc
+    }
+    // The JVM has no wide conditional branch. Invert the predicate
+    // and skip the five-byte goto_w on the fall-through path.
+    if opcode != 0xa7 {
+        let inverse = if opcode >= 0xc6 { opcode ^ 1 } else { ((opcode - 0x99) ^ 1) + 0x99 }
+        emit(mut code, inverse, consumed, VOID)?
+        code.instructions.push_u16_be(8)
+    }
+    let pc = code.instructions.len()
+    emit(mut code, 0xc8, 0, VOID)?
+    code.instructions.push_u32_be(0)
+    if opcode != 0xa7 {
+        code.falls = true
+        code.pending_frame = true
+    }
+    pc
+}
+
+priv fn patch(mut code: Code, pc: u64, target: u64) fails { Limit } {
+    if target > 65535 { fail .Code }
+    let delta = target.to_i64() - pc.to_i64()
+    if code.jumps == .Wide {
+        code.instructions.put_u32_be(pc + 1, (delta & 0xffffffff).to_u32())
+    } else if delta < -32768 || delta > 32767 {
+        code.jumps = .Retry
+    } else {
+        code.instructions.put_u16_be(pc + 1, (delta & 65535).to_u16())
+    }
+}
+
+// A label immediately followed by a back edge can branch directly to
+// the loop head. Fix its target when the following instruction is known.
+priv fn bind(mut code: Code, exits: [u64]) {
+    for pc in exits { code.pending.push(pc) }
+}
+
+priv fn resolve_pending(mut code: Code, target: u64) fails { Limit } {
+    for i in 0..code.pending.len() {
+        let pc = code.pending[i]
+        patch(mut code, pc, target)?
+    }
+    code.pending.clear()
+}
+
+// An exception range or the end of a local lifetime pins this byte
+// offset. A later branch may neither bypass it nor shrink the code.
+priv fn fix_position(mut code: Code) fails { Limit } {
+    code.fixed = code.instructions.len()
+    if !code.pending.is_empty() {
+        resolve_pending(mut code, code.fixed)?
+        code.pending_frame = true
+    }
+}
+
+// Locals are indexed by physical slot. An unassigned long or double takes
+// two top slots. Once assigned, its second slot has no verification entry.
+priv fn reserve_local(mut code: Code, ty: Type, assigned: bool) {
+    code.locals.push(if assigned { ty } else { ERROR })
+    if slots(ty) == 2 { code.locals.push(if assigned { VOID } else { ERROR }) }
+    if !assigned { code.has_blank = true }
+}
+
+priv fn frame_locals(code: Code) -> Vec<Type> {
+    let n = code.locals.len()
+    while n != 0 && code.locals[n - 1] == ERROR { n -= 1 }
+    let entries = Vec.with_capacity<Type>(n)
+    for i in 0..n {
+        let ty = code.locals[i]
+        if ty != VOID { entries.push(ty) }
+    }
+    entries
+}
+
+priv fn save_locals(code: Code) -> Vec<Type> {
+    if code.has_blank { code.locals.clone() } else { [] }
+}
+
+priv fn merge_locals(mut code: Code, other: [Type]) {
+    merge_types(mut code.locals, other)
+}
+
+priv fn merge_types(mut locals: Vec<Type>, other: [Type]) {
+    for i in 0..std.num.min(locals.len(), other.len()) {
+        if locals[i] != other[i] { locals[i] = ERROR }
+    }
+}
+
+priv fn reachable(code: Code) -> bool {
+    code.falls || code.pending_frame || !code.pending.is_empty()
+}
+
+// All jumps to an unconditional forward branch share its destination.
+priv fn forward(mut code: Code) -> Vec<u64> fails { Limit } {
+    let exits = std.mem.replace(mut code.pending, [])
+    if code.falls || code.pending_frame { exits.push(jump(mut code, 0xa7, 0)?) }
+    exits
+}
+
+priv fn join_here(mut code: Code, exits: [u64]) {
+    // The last exit can fall through to the join unless another label
+    // already identifies the current position.
+    if !code.pending_frame && code.fixed < code.instructions.len() {
+        // Incoming conditional branches may be interleaved with the
+        // outgoing gotos. Only the latter are eligible for elimination.
+        let i = exits.len()
+        while i > 0 {
+            i -= 1
+            let branch = exits[i]
+            if branch + 3 != code.instructions.len() || code.instructions.byte(branch) != 0xa7 { continue }
+            if !code.frames.is_empty() && code.frames[code.frames.len() - 1].pc.to_u64() == branch {
+                code.frames.truncate(code.frames.len() - 1)
+                code.pending_frame = true
+            }
+            code.instructions.truncate(branch)
+            code.falls = true
+            if !code.lines.is_empty() && code.lines[code.lines.len() - 1].pc.to_u64() == branch { code.lines.truncate(code.lines.len() - 1) }
+            if code.pending_frame { break }
+        }
+    }
+    for branch in exits {
+        if branch < code.instructions.len() { code.pending.push(branch) }
+    }
+}

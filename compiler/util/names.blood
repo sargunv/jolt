@@ -1,0 +1,88 @@
+// /*
+//  * Copyright (c) 1999, 2021, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: util/Name.java, util/Names.java
+
+namespace jolt_compiler
+
+/// A symbol's spelling has one stable index for the compilation. The map
+/// owns each spelling once and entries are never removed or reordered.
+@derive(Copy, Eq, Hash)
+pub struct Name {
+    priv index: u32
+}
+
+pub struct Names {
+    priv table: Map<str, ()> = Map.new()
+    priv isolated: Map<Vec<u16>, ()> = Map.new()
+}
+
+pub fn Names.intern(mut names: Names, spelling: view str) -> Name from {} {
+    if names.table.index_of_str_opt(spelling) is .Some(i) {
+        return Name { index: i.to_u32() }
+    }
+    let index = names.table.len().to_u32()
+    names.table.insert_str_view(spelling, ())
+    Name { index }
+}
+
+pub fn Names.text(names: Names, name: Name) -> view str from { names } {
+    names.table.keys_view()[name.index.to_u64()]
+}
+
+// Java permits isolated UTF-16 surrogates in a string. Ordinary values
+// share interned text with names and descriptors in the constant pool.
+priv fn string_constant(mut names: Names, move units: Vec<u16>) -> Constant {
+    if (try std.utf16.utf16_to_utf8_strict(units)).ok() is .Some(text) {
+        return .String(names.intern(text))
+    }
+    if names.isolated.index_of_opt(units) is .Some(index) { return .StringUnits(index.to_u32()) }
+    let index = names.isolated.len().to_u32()
+    names.isolated.insert(move units, ())
+    .StringUnits(index)
+}

@@ -1,0 +1,19 @@
+namespace classpath
+
+test "JVM strings preserve NUL, supplementary characters and isolated surrogate halves" {
+    let encoded = std.bytes.Bytes.new()
+    put_text(mut encoded, "a\0λ𝄞")
+    let bytes: Vec<u8> = [97, 0xc0, 0x80, 0xce, 0xbb, 0xed, 0xa0, 0xb4, 0xed, 0xb4, 0x9e]
+    assert encoded.view_of() == bytes.view_of()
+    assert decode_text(bytes)? == "a\0λ𝄞"
+    let units: Vec<u16> = [0xd800, 65, 0xdc00]
+    encoded.clear()
+    put_units(mut encoded, units)
+    assert decode_units(encoded)? == units
+    assert (try decode_text(encoded)).is_err()
+}
+
+test "modified UTF-8 rejects raw NUL, overlong forms, bad continuations and four-byte leads" {
+    let invalid: Vec<Vec<u8>> = [[0], [0xc0, 0x81], [0xe0, 0x81, 0x81], [0xc2, 65], [0xe1, 0x80], [0xf0, 0x90, 0x80, 0x80]]
+    for bytes in invalid { assert (try decode_units(bytes)).is_err() }
+}

@@ -263,3 +263,11 @@ priv fn Scanner.take(mut s: Scanner, c: u8) -> bool {
     s.pos += 1
     true
 }
+
+/// Test one decoded JLS 3.8 identifier, including contextual keywords.
+/// Names from module paths have already been decoded by the file system.
+pub fn is_identifier(name: str) -> bool {
+    if name.is_empty() { return false }
+    let scanner = Scanner { source: name, output: Lexed {} }
+    scanner.token() == .Identifier && scanner.pos == name.len()
+}

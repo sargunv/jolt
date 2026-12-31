@@ -1,0 +1,435 @@
+// /*
+//  * Copyright (c) 2009, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Modules.java, comp/Check.java, comp/Attr.java, jvm/ClassReader.java
+
+namespace jolt_compiler
+
+// JVMS 4.7.25. Source declarations retain directive positions until
+// the service types and implementations have been resolved.
+priv const REQUIRES_TRANSITIVE: u16 = 0x0020
+priv const REQUIRES_STATIC: u16 = 0x0040
+priv const MODULE: u16 = 0x8000
+
+priv struct SourceModule {
+    priv name: Name
+    priv pos: Position
+    priv open: bool
+    priv name_sites: Vec<Position> = []
+    priv directives: Vec<Directive> = []
+}
+
+priv struct ModuleScope {
+    priv name: Name
+    priv readable: Set<str> = Set.new()
+}
+
+@derive(Copy, Eq, Hash)
+priv enum DirectiveKind { Requires(u16, Option<Name>), Exports, Opens, Uses, Provides }
+
+priv struct Directive {
+    priv kind: DirectiveKind
+    priv keyword: Position
+    priv name: Name
+    priv pos: Position
+    priv targets: Vec<(Name, Position)> = []
+}
+
+priv fn init_module(mut symbols: Symbols, mut trees: Trees, mut path: classpath.ClassPath, mut log: Diagnostics)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let .Some(module) = trees.module.take() else { return }
+    let base = symbols.names.intern("java.base")
+    // Resolve the mandated edge like an explicit requires, including
+    // its compiled version. It always comes first in the descriptor.
+    if module.name != base && !module.directives.any({ d => d.kind is .Requires(_, _) && d.name == base }) {
+        let explicit = std.mem.take(mut module.directives)
+        module.directives.push(Directive { kind: .Requires(MANDATED, .None), name: base, keyword: module.pos, pos: module.pos })
+        module.directives.append_move(move explicit)
+    }
+    // RequiresExportsVisitor. Missing modules do not enter the requires set.
+    let required: Map<Name, Position> = Map.new()
+    let packages: Set<(DirectiveKind, Name)> = Set.new()
+    let targets: Set<(DirectiveKind, Name, Name)> = Set.new()
+    for d in mut module.directives {
+        if d.kind is .Requires(flags, _) {
+            let text = symbols.names.text(d.name).to_owned()
+            let version: Option<Name> = .None
+            if d.name != module.name {
+                let .Some(target) = path.module(text)? else {
+                    log.error(d.pos, "module.not.found", "module not found: $text", move text)
+                    continue
+                }
+                if target.version is .Some(value) { version = .Some(symbols.names.intern(value)) }
+            }
+            if required.contains(d.name) {
+                log.error(d.pos, "duplicate.requires", "duplicate requires: $text", move text)
+                continue
+            }
+            if d.name == base && flags & REQUIRES_STATIC != 0 {
+                log.error(d.keyword, "mod.not.allowed.here", "modifier static not allowed here", "static")
+            }
+            required.insert(d.name, d.pos)
+            d.kind = .Requires(flags, version)
+            continue
+        }
+        if !(d.kind is .Exports | .Opens) { continue }
+        let kind = if d.kind == .Opens { "opens" } else { "exports" }
+        if d.kind == .Opens && module.open {
+            log.error(d.keyword, "no.opens.unless.strong", "an open module cannot declare an opens directive")
+        }
+        if !packages.insert((d.kind, d.name)) {
+            let text = symbols.names.text(d.name).to_owned().replace("/", ".")
+            log.error(d.pos, "conflicting.$kind", "duplicate $kind of $text", move text)
+        }
+        for (name, pos) in d.targets {
+            if targets.insert((d.kind, d.name, name)) { continue }
+            let text = symbols.names.text(name)
+            log.error(pos, "conflicting.$kind.to.module", "duplicate $kind to module $text", text.to_owned())
+        }
+    }
+    let scope = ModuleScope { name: module.name }
+    module_graph(mut symbols.names, mut path, mut log, module.pos, required, mut scope)?
+    symbols.module = .Some(move scope)
+    trees.module = .Some(move module)
+}
+
+// Modules.completeModule. Drain readable dependencies first, then the
+// remaining dependencies needed for linking signatures. Each module is
+// completed once even if it is reached by both kinds of edge.
+priv fn module_graph(mut names: Names, mut path: classpath.ClassPath, mut log: Diagnostics, pos: Position, required: Map<Name, Position>, mut scope: ModuleScope)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let root = names.text(scope.name).to_owned()
+    let owners: Map<str, str> = Map.new()
+    let seen: Set<Name> = Set.new()
+    let resolved: Vec<str> = []
+    let incubating = ""
+    let visible = required.keys_view().to_vec()
+    let linkage: Vec<Name> = []
+    let dependents: Map<Name, Vec<Name>> = Map.new()
+    let automatic = false
+    let i = 0u64
+    let j = 0u64
+    while i < visible.len() || j < linkage.len() {
+        let readable = i < visible.len()
+        let id = if readable { i += 1; visible[i - 1] } else { j += 1; linkage[j - 1] }
+        if id == scope.name || !seen.insert(id) { continue }
+        let text = names.text(id).to_owned()
+        let .Some(dep) = path.module(text)? else {
+            if readable {
+                log.report(Diagnostic { severity: .Error, key: "compiler.err.module.not.found",
+                    message: "module not found: $text", arguments: move text })
+            }
+            continue
+        }
+        // ClassReader checks the descriptor against the module name
+        // inferred from an exploded module's directory.
+        if dep.name != text {
+            let mismatch = "(compiler.misc.module.name.mismatch: ${dep.name}, $text)"
+            log.report(Diagnostic { severity: .Error, key: "compiler.err.cant.access",
+                message: "module-info.class declares ${dep.name} instead of $text",
+                arguments: "$text.module-info, (compiler.misc.bad.class.file.header: module-info.class, $mismatch)" })
+            log.error(pos, "module.not.found", "module not found: $text", move text)
+            continue
+        }
+        if dep.incubating {
+            if !incubating.is_empty() { incubating.push(",") }
+            incubating.push(text)
+        }
+        if readable {
+            let _ = scope.readable.insert(text.clone())
+            for package in dep.exports.keys_view() {
+                if !dep.exports_to(package, root) { continue }
+                if owners.get_view(package) is .Some(other) {
+                    let label = package.clone().replace("/", ".")
+                    log.error(pos, "package.clash.from.requires", "module $root reads package $label from both $other and $text",
+                        "$root, $label, $other, $text")
+                } else { owners.insert(package.clone(), text.clone()) }
+            }
+        }
+        for edge in dep.dependencies {
+            let next = names.intern(edge.name)
+            if dependents.index_of_opt(next) is .Some(index) {
+                let lists = dependents.values_view_mut()
+                lists[index].push(id)
+            } else { dependents.insert(next, [id]) }
+            if readable && edge.transitive { visible.push(next) }
+            else { linkage.push(next) }
+        }
+        if dep.automatic && !automatic {
+            automatic = true
+            for name in path.automatic_modules() {
+                let item = names.intern(name)
+                if readable { visible.push(item) } else { linkage.push(item) }
+            }
+        }
+        resolved.push(move text)
+    }
+    // checkCyclicDependencies. Walk real requires edges backwards
+    // once to find every direct dependency that leads back to us.
+    let cyclic: Set<Name> = Set.new()
+    let pending: Vec<Name> = [scope.name]
+    while (try pending.pop()).ok() is .Some(name) {
+        if !cyclic.insert(name) { continue }
+        if dependents.get_view(name) is .Some(list) {
+            for id in list { pending.push(id) }
+        }
+    }
+    if !incubating.is_empty() {
+        log.report(Diagnostic { severity: .Warning, key: "compiler.warn.incubating.modules",
+            message: "using incubating modules: $incubating", arguments: move incubating })
+    }
+    for i in 0..required.len() {
+        let name = required.keys_view()[i]
+        if cyclic.contains(name) {
+            let text = names.text(name)
+            log.error(required.values_view()[i], "cyclic.requires", "cyclic dependence involving $text", text.to_owned())
+        }
+    }
+    if log.errors == 0 { path.named(resolved, move owners)? }
+}
+
+// TypeEnter and Resolve diagnose module access at the last package
+// selector. Binary completion may still need an inaccessible superclass.
+priv fn package_access(symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, package: view str, pos: Position)
+    -> bool from {} needs { std.sys.Fs } fails { classpath.Error } {
+    if package.is_empty() || path.visible_package(package)? { return true }
+    let .Some(owner) = path.package_owner(package)? else { return true }
+    let text = package.to_owned().replace("/", ".")
+    let reason = if symbols.module is .Some(module) {
+        let current = symbols.names.text(module.name)
+        if owner.is_empty() { "does.not.read.unnamed: $current, $text" }
+        else if module.readable.contains(owner) {
+            "not.exported.to.module: $text, $owner, $current"
+        } else { "does.not.read: $current, $text, $owner" }
+    } else if path.default_module(owner)?.is_some() {
+        "not.exported.to.module.from.unnamed: $text, $owner"
+    } else { "does.not.read.from.unnamed: $text, $owner" }
+    log.error(pos, "package.not.visible", "package $text is not visible", "$text, (compiler.misc.not.def.access.$reason)")
+    false
+}
+
+// Modules.UsesProvidesVisitor runs after the source classes have members.
+// A provider can supply a factory in place of a constructor.
+priv fn check_source_module(mut ctx: Context, mut path: classpath.ClassPath) needs { std.sys.Fs } fails { classpath.Error } {
+    let .Some(module) = ctx.trees.module.take() else { return }
+    let packages: Set<Name> = Set.new()
+    let lint = 0u16
+    for decl in ctx.classes {
+        if decl.target == ON_MODULE {
+            lint = suppressions(ctx.symbols.names, ctx.trees.annotations, decl.annotations)
+        } else if ctx.symbols.names.text(decl.package).is_empty() {
+            ctx.log.error(decl.pos, "unnamed.pkg.not.allowed.named.modules", "unnamed package is not allowed in named modules")
+        } else if decl.target & ON_TYPE != 0 { let _ = packages.insert(decl.package) }
+    }
+    if lint & LINT_MODULE == 0 {
+        for d in module.directives {
+            if !(d.kind is .Exports | .Opens) { continue }
+            for (target, pos) in d.targets {
+                let name = ctx.symbols.names.text(target).to_owned()
+                if target != module.name && path.module(name)?.is_none() {
+                    ctx.log.report(Diagnostic { severity: .Warning, position: .Some(pos), key: "compiler.warn.module.not.found",
+                        message: "module not found: $name", arguments: move name })
+                }
+            }
+        }
+    }
+    let services = Services {}
+    for d in mut module.directives {
+        match d.kind {
+            .Exports => {
+                let _ = services.exports.insert(d.name)
+                if !packages.contains(d.name) {
+                    let label = ctx.symbols.names.text(d.name).to_owned().replace("/", ".")
+                    ctx.log.error(d.pos, "package.empty.or.not.found", "package is empty or does not exist: $label", move label)
+                }
+            }
+            .Uses | .Provides => check_service(mut ctx.symbols, mut path, mut ctx.log, mut d, mut services)?
+            .Requires(_, _) | .Opens => {}
+        }
+    }
+    check_providers(mut ctx.log, ctx.symbols, ctx.classes, mut path, services)?
+    check_module_lint(mut ctx.log, ctx.symbols.names, mut path, module, packages, lint)?
+    ctx.trees.module = .Some(move module)
+}
+
+// Attr.visitModuleDef checks the name from right to left before
+// flushing lint deferred while resolving the directives.
+priv fn check_module_lint(mut log: Diagnostics, names: Names, mut path: classpath.ClassPath,
+    module: SourceModule, packages: Set<Name>, lint: u16) needs { std.sys.Fs } fails { classpath.Error } {
+    if lint & LINT_MODULE == 0 {
+        let parts = names.text(module.name).to_owned().split(".")
+        for i in 0..parts.len() {
+            let index = parts.len() - i - 1
+            let part = parts[index]
+            let last = std.text.Char(0)
+            for c in part.chars() { last = c }
+            // Of the numeric characters legal in identifiers, letter
+            // numbers are alphabetic. javac tests the final UTF-16 unit.
+            if last <= 0xffff && std.text.is_alphanumeric(last) && !std.text.is_alphabetic(last) {
+                log.report(Diagnostic { severity: .Warning, position: .Some(module.name_sites[index]),
+                    key: "compiler.warn.poor.choice.for.module.name", arguments: part.clone(),
+                    message: "module name component $part should avoid terminal digits" })
+            }
+        }
+    }
+    for d in module.directives {
+        if d.kind == .Opens && lint & LINT_OPENS == 0 && !packages.contains(d.name) {
+            let label = names.text(d.name).to_owned().replace("/", ".")
+            log.report(Diagnostic { severity: .Warning, position: .Some(d.pos), key: "compiler.warn.package.empty.or.not.found",
+                message: "package is empty or does not exist: $label", arguments: move label })
+        }
+        if d.kind is .Requires(flags, _) && flags & MANDATED == 0 &&
+            path.module(names.text(d.name).to_owned())? is .Some(dep) {
+            if warn_removal(mut log, d.pos, dep.deprecation, lint) {
+                log.report(Diagnostic { severity: .Warning, position: .Some(d.pos), key: "compiler.warn.has.been.deprecated.for.removal.module",
+                    message: "module ${dep.name} has been deprecated and marked for removal", arguments: dep.name.clone() })
+            }
+            if flags & REQUIRES_TRANSITIVE != 0 && lint & LINT_TRANSITIVE_AUTO == 0 && dep.automatic {
+                log.report(Diagnostic { severity: .Warning, position: .Some(d.pos), key: "compiler.warn.requires.transitive.automatic",
+                    message: "requires transitive directive for an automatic module" })
+            }
+        }
+    }
+}
+
+priv struct Services {
+    priv exports: Set<Name> = Set.new()
+    priv seen: Set<(DirectiveKind, Name)> = Set.new()
+    priv providers: Map<(Name, Name), Position> = Map.new()
+}
+
+// UsesProvidesVisitor.checkForCorrectness needs all the uses and exports,
+// including those declared after the provider.
+priv fn check_providers(mut log: Diagnostics, symbols: Symbols, classes: [ClassDecl], mut path: classpath.ClassPath,
+    services: Services) needs { std.sys.Fs } fails { classpath.Error } {
+    for i in 0..services.providers.len() {
+        let (service, binary) = services.providers.keys_view()[i]
+        let pos = services.providers.values_view()[i]
+        if symbols.classes.get_view(binary) is .Some(impl) && impl.source_decl.is_none() {
+            let full = symbols.names.text(binary)
+            let owner = path.package_owner(full[0..full.rfind("/") ?? 0])? ?? ""
+            log.error(pos, "service.implementation.not.in.right.module", "service provider is defined in another module: $owner", move owner)
+        }
+        if symbols.classes.get_view(service) is .Some(class) && class.source_decl is .Some(index) &&
+            !services.exports.contains(classes[index].package) && !services.seen.contains((.Uses, service)) {
+            let text = class_text(symbols, service)
+            log.report(Diagnostic { severity: .Warning, position: .Some(pos), key: "compiler.warn.service.provided.but.not.exported.or.used",
+                message: "service $text is provided but not exported or used", arguments: move text })
+        }
+    }
+}
+
+priv fn check_service(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    mut d: Directive, mut services: Services) needs { std.sys.Fs } fails { classpath.Error } {
+    let empty = symbols.names.intern("")
+    let provides = d.kind == .Provides
+    let service = resolve_type(mut symbols, mut path, mut log, empty, empty, Type { base: .Class(d.name) }, d.pos)?
+    if service.base is .Class(resolved) { d.name = resolved }
+    let name = d.name
+    if !provides && symbols.classes.get_view(name) is .Some(class) && class.flags & ENUM != 0 {
+        let text = class_text(symbols, name)
+        log.error(d.pos, "service.definition.is.enum", "service definition is an enum: $text", move text)
+    } else if services.seen.contains((d.kind, name)) {
+        let text = class_text(symbols, name)
+        if provides { log.error(d.pos, "repeated.provides.for.service", "multiple provides directives for $text", move text) }
+        else { log.error(d.keyword, "duplicate.uses", "duplicate uses: $text", move text) }
+    }
+    if !provides {
+        let _ = services.seen.insert((.Uses, name))
+        return
+    }
+    for i in 0..d.targets.len() {
+        let (target, pos) = d.targets[i]
+        let ty = resolve_type(mut symbols, mut path, mut log, empty, empty, Type { base: .Class(target) }, pos)?
+        let .Class(binary) = ty.base else { continue }
+        d.targets[i] = (binary, pos)
+        if service == ERROR { continue }
+        check_provider(mut symbols, mut path, mut log, service, binary, pos)?
+        let _ = services.seen.insert((.Provides, name))
+        if services.providers.contains((name, binary)) {
+            let text = class_text(symbols, name)
+            let impl = class_text(symbols, binary)
+            log.error(pos, "duplicate.provides", "duplicate provider $impl for $text", "$text, $impl")
+        } else { services.providers.insert((name, binary), d.keyword) }
+    }
+}
+
+priv fn check_provider(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    service: Type, binary: Name, pos: Position) needs { std.sys.Fs } fails { classpath.Error } {
+    let .Some(class) = symbols.classes.get_view(binary) else { return }
+    let flags = class.flags
+    let text = class_text(symbols, binary)
+    if flags & PUBLIC == 0 {
+        let owner = class_container(symbols, binary)
+        log.error(pos, "not.def.public", "$text is not public", "$text, $owner")
+    }
+    let constructor: Option<u16> = .None
+    let factory: Option<Type> = .None
+    for method in class.methods {
+        if !method.params.is_empty() { continue }
+        let name = symbols.names.text(method.name)
+        if name == "<init>" { constructor = .Some(method.flags) }
+        if name == "provider" && method.flags & (PUBLIC | STATIC) == (PUBLIC | STATIC) { factory = .Some(method.result) }
+    }
+    if factory is .Some(result) {
+        if !convertible(mut symbols, mut path, result, service)? {
+            log.error(pos, "service.implementation.provider.return.must.be.subtype.of.service.interface",
+                "provider() must return a subtype of the service")
+        }
+    } else if !convertible(mut symbols, mut path, Type { base: .Class(binary) }, service)? {
+        log.error(pos, "service.implementation.must.be.subtype.of.service.interface", "the provider must implement the service or declare a public static provider() method")
+    } else if flags & ABSTRACT != 0 {
+        log.error(pos, "service.implementation.is.abstract", "the service implementation is abstract: $text", move text)
+    } else if enclosing_type(symbols.nests, binary).is_some() {
+        log.error(pos, "service.implementation.is.inner", "the service implementation is an inner class: $text", move text)
+    } else if constructor.is_none() {
+        log.error(pos, "service.implementation.doesnt.have.a.no.args.constructor", "$text has no zero-argument constructor", move text)
+    } else if constructor is .Some(access) && access & PUBLIC == 0 {
+        log.error(pos, "service.implementation.no.args.constructor.not.public", "the zero-argument constructor of $text is not public", move text)
+    }
+}

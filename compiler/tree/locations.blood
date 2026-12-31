@@ -1,0 +1,368 @@
+// /*
+//  * Copyright (c) 2009, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2003, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: code/TypeAnnotations.java, code/TypeAnnotationPosition.java, comp/Attr.java
+
+namespace jolt_compiler
+
+// JVMS 4.7.20.2. A path belongs to a use of a type, never to the
+// interned type. Class selectors keep the number of names to their
+// right until entry can distinguish packages, static and inner classes.
+priv const ARRAY_STEP: u16 = 0
+priv const INNER_STEP: u16 = 0x100
+priv const WILDCARD_STEP: u16 = 0x200
+priv const ARGUMENT_STEP: u16 = 0x300
+
+@derive(Copy)
+priv enum TypeStep {
+    Array
+    Wildcard
+    Argument(u16)
+    Class(u32, u32)
+}
+
+priv struct LocatedList {
+    priv list: u32
+    priv selector: Option<u32> = .None
+    priv path: Vec<TypeStep>
+}
+
+priv struct TypeLocations {
+    priv rank: u64 = 0
+    priv uses: Vec<LocatedList> = []
+}
+
+priv fn locate_list(p: Parser, mut ctx: Context, mut loc: TypeLocations, path: [TypeStep], annotations: jolt.Element, qualifier: jolt.Element = .Empty) {
+    let (a, b) = p.tree.bounds(annotations)
+    if a == b { return }
+    let ids: Vec<u32> = []
+    for i in a..b {
+        let item = p.tree.slots[i].child
+        if p.tree.kind(item) == .Annotation { ids.push(parse_annotation(p, mut ctx, item)) }
+    }
+    if ids.is_empty() { return }
+    ctx.trees.annotations.lists.push(move ids)
+    let selector: Option<u32> = if qualifier != .Empty && p.tree.first(qualifier) is .Some(token) {
+        .Some(p.tree.token(token).span.start.to_u32())
+    } else { .None }
+    loc.uses.push(LocatedList { selector, list: ctx.trees.annotations.lists.len().to_u32(), path: path.to_vec() })
+}
+
+priv fn locate_dimensions(p: Parser, mut ctx: Context, mut loc: TypeLocations, mut path: Vec<TypeStep>, item: jolt.Element) {
+    let t = p.tree
+    let (start, end) = t.bounds(t.child(item, .Dimensions))
+    for i in start..end {
+        locate_list(p, mut ctx, mut loc, path, t.child(t.slots[i].child, .Annotations))
+        path.push(.Array)
+    }
+}
+
+// TypeAnnotations.visitAnnotatedType. An argument's leading annotation
+// applies to the array element. A dimension has its own annotation list.
+priv fn locate(p: Parser, mut ctx: Context, mut loc: TypeLocations, mut path: Vec<TypeStep>,
+    item: jolt.Element, prefix: jolt.Element = .Empty, ellipsis: jolt.Element = .Empty) {
+    let t = p.tree
+    let base = path.len()
+    let node = item
+    if t.kind(item) == .ArrayType {
+        locate_dimensions(p, mut ctx, mut loc, mut path, item)
+        node = t.child(item, .ElementType)
+    }
+    if ellipsis != .Empty {
+        locate_list(p, mut ctx, mut loc, path, ellipsis)
+        path.push(.Array)
+    }
+    if prefix != .Empty && t.kind(node) != .ClassType { locate_list(p, mut ctx, mut loc, path, prefix) }
+    match t.kind(node) {
+        .WildcardType => {
+            let bound = t.child(node, .Bound)
+            if bound != .Empty {
+                path.push(.Wildcard)
+                locate(p, mut ctx, mut loc, mut path, bound)
+            }
+        }
+        .PrimitiveType | .TypeParameter | .NameExpression => locate_list(p, mut ctx, mut loc, path, t.child(node, .Annotations))
+        .ClassType => {
+            let parts = type_segments(p, node)
+            // An annotated selection is visited before its qualifier.
+            // Type arguments follow the selected class in source order.
+            for remaining in 0..parts.len() {
+                let i = parts.len() - 1 - remaining
+                path.push(.Class(remaining.to_u32(), 0))
+                let selector = if remaining == 0 { jolt.Element.Empty } else if i == 0 { parts[i].name } else { parts[i].dot }
+                if i == 0 && prefix != .Empty { locate_list(p, mut ctx, mut loc, path, prefix, selector) }
+                locate_list(p, mut ctx, mut loc, path, parts[i].annotations, selector)
+                path.truncate(path.len() - 1)
+            }
+            for i in 0..parts.len() {
+                if parts[i].arguments == .Empty { continue }
+                path.push(.Class((parts.len() - 1 - i).to_u32(), 0))
+                locate_arguments(p, mut ctx, mut loc, mut path, parts[i].arguments)
+                path.truncate(path.len() - 1)
+            }
+        }
+        .FieldAccessExpression => {
+            let first = node
+            while t.kind(first) == .FieldAccessExpression { first = t.child(first, .Receiver) }
+            path.push(.Class(0, 0))
+            locate_list(p, mut ctx, mut loc, path, t.child(first, .Annotations))
+            locate_arguments(p, mut ctx, mut loc, mut path, t.child(node, .TypeArguments))
+        }
+        _ => {}
+    }
+    path.truncate(base)
+}
+
+priv fn type_locations(p: Parser, mut ctx: Context, pos: Position, item: jolt.Element, suffix: jolt.Element = .Empty) {
+    let loc = TypeLocations {}
+    let path: Vec<TypeStep> = []
+    let t = p.tree
+    let ellipsis = jolt.Element.Empty
+    if suffix != .Empty {
+        locate_dimensions(p, mut ctx, mut loc, mut path, suffix)
+        if t.child(suffix, .Ellipsis) != .Empty { ellipsis = t.child(suffix, .VarargsAnnotations) }
+    }
+    let (a, b) = t.bounds(t.child(item, .Dimensions))
+    loc.rank = path.len() + (b - a) + (if ellipsis == .Empty { 0 } else { 1 })
+    locate(p, mut ctx, mut loc, mut path, item, .Empty, ellipsis)
+    if !loc.uses.is_empty() { ctx.trees.annotations.locations.insert(pos, move loc) }
+}
+
+priv fn locate_arguments(p: Parser, mut ctx: Context, mut loc: TypeLocations, mut path: Vec<TypeStep>, list: jolt.Element) {
+    let t = p.tree
+    let (first, limit) = t.bounds(t.child(list, .Arguments))
+    for j in first..limit {
+        let arg = t.slots[j].child
+        if t.kind(arg) != .TypeArgument { continue }
+        path.push(.Argument(((j - first) / 2).to_u16()))
+        locate(p, mut ctx, mut loc, mut path, t.child(arg, .Type), t.child(arg, .Annotations))
+        path.truncate(path.len() - 1)
+    }
+}
+
+// TypeAnnotations.resolveFrame. Keep the source position of the expression
+// until Gen knows which instruction implements it.
+priv fn code_location(p: Parser, mut ctx: Context, pos: Position, target: CodeTarget, item: jolt.Element,
+    prefix: jolt.Element = .Empty, creation: jolt.Element = .Empty, arguments: jolt.Element = .Empty) {
+    let t = p.tree
+    let loc = TypeLocations {}
+    let path: Vec<TypeStep> = []
+    if creation != .Empty {
+        let (a, b) = t.bounds(t.child(creation, .DimensionExpressions))
+        for i in a..b {
+            locate_list(p, mut ctx, mut loc, path, t.child(t.slots[i].child, .Annotations))
+            path.push(.Array)
+        }
+        locate_dimensions(p, mut ctx, mut loc, mut path, creation)
+    }
+    locate(p, mut ctx, mut loc, mut path, item, prefix)
+    if arguments != .Empty {
+        path.push(.Class(0, 0))
+        locate_arguments(p, mut ctx, mut loc, mut path, arguments)
+    }
+    if loc.uses.is_empty() { return }
+    let entry = CodeLocation { target, uses: std.mem.take(mut loc.uses) }
+    if ctx.trees.annotations.code.index_of_opt(pos) is .Some(index) {
+        let entries = ctx.trees.annotations.code.values_view_mut()
+        entries[index].sites.push(move entry)
+    } else { ctx.trees.annotations.code.insert(pos, CodeLocations { sites: [move entry] }) }
+}
+
+// TypeAnnotations.locateNestedTypes counts enclosing instances. A
+// static class starts a new chain, even in a parameterized qualifier.
+priv fn inner_depth(nests: Nests, name: Name) -> u32 {
+    let depth = 0u32
+    let current = name
+    while enclosing_type(nests, current) is .Some(parent) {
+        depth += 1
+        current = parent
+    }
+    depth
+}
+
+priv fn locate_classes(mut validation: Vec<Diagnostic>, symbols: Symbols, lists: [Vec<u32>], entries: [Annotation],
+    values: [ElementValue], mut uses: Vec<LocatedList>, root: Type) {
+    for item in mut uses {
+        let ty = root
+        for i in 0..item.path.len() {
+            let step = item.path[i]
+            match step {
+                .Array => { if ty.rank != 0 { ty.rank -= 1 } }
+                .Wildcard => {
+                    if ty.form != 0 && generic(symbols.types, ty) is .Wildcard(_, bound) { ty = bound }
+                }
+                .Argument(index) => {
+                    if type_arguments(symbols.types, ty) is .Some(args) && index.to_u64() < args.len() {
+                        ty = args[index.to_u64()]
+                    } else { break }
+                }
+                .Class(remaining, _) => {
+                    if type_variable(symbols.types, ty).is_some() { break }
+                    let .Class(name) = ty.base else { break }
+                    let depth = inner_depth(symbols.nests, name)
+                    // Attr.validateAnnotatedType walks the selected type
+                    // and its syntax together, including in arguments.
+                    if remaining > depth {
+                        if i + 1 == item.path.len() && item.selector is .Some(offset) {
+                            let ids = lists[item.list.to_u64() - 1]
+                            let pos = Position { file: entries[ids[0].to_u64()].pos.file, offset }
+                            if inadmissible_annotations(symbols, entries, values, ids, 0, pos, ty) is .Some(d) { validation.push(move d) }
+                        }
+                        break
+                    }
+                    item.path[i] = .Class(remaining, depth - remaining)
+                    for _ in 0..remaining { ty = enclosing_argument(symbols.types, ty) }
+                }
+            }
+        }
+    }
+}
+
+priv fn place_locations(symbols: Symbols, mut store: Annotations, pos: Position, ty: Type) {
+    if store.locations.index_of_opt(pos) is .Some(index) {
+        let sites = store.locations.values_view_mut()
+        locate_classes(mut store.validation, symbols, store.lists, store.entries, store.values, mut sites[index].uses, ty)
+    }
+}
+
+// A modifier decorates the leftmost written type. Each explicit
+// selection walks out one enclosing instance. Any further selection
+// designates a scoping construct (JLS 9.7.4).
+priv fn place_modifiers(mut log: Diagnostics, symbols: Symbols, mut store: Annotations, list: u32,
+    targets: u16, pos: Position, written: Type, ty: Type) {
+    if list == 0 || type_variable(symbols.types, ty).is_some() { return }
+    let .Class(binary) = ty.base else { return }
+    let depth = inner_depth(symbols.nests, binary)
+    let selections = 0u32
+    if written.base is .Class(name) {
+        let text = symbols.names.text(name)
+        for i in 0..text.len() { if text.byte(i) == '/' { selections += 1 } }
+    }
+    let ids = store.lists[list.to_u64() - 1]
+    if selections > depth {
+        let at = if symbols.types.uses.lookup(pos) is .Some(site) { site.application ?? pos } else { pos }
+        if inadmissible_annotations(symbols, store.entries, store.values, ids, targets, at, ty) is .Some(d) { log.report(move d) }
+        return
+    }
+    for id in ids {
+        store.entries[id.to_u64()].inner_depth = depth - selections
+    }
+}
+
+// TypeAnnotations.typeWithAnnotations leaves dual-purpose annotations
+// on the declaration when the qualifier cannot carry a type annotation.
+priv fn inadmissible_annotations(symbols: Symbols, entries: [Annotation], values: [ElementValue], ids: [u32],
+    targets: u16, pos: Position, ty: Type) -> Option<Diagnostic> {
+    let .Class(binary) = ty.base else { return .None }
+    let labels: Vec<str> = []
+    for id in ids {
+        let ann = entries[id.to_u64()]
+        if ann.targets & ON_TYPE_USE != 0 && ann.targets & targets & ON_DECLARATION == 0 {
+            let label = ""
+            print_annotation(mut label, symbols, entries, values, ann)
+            labels.push(move label)
+        }
+    }
+    if labels.is_empty() { return .None }
+    let key = if labels.len() == 1 { "type.annotation.1" } else { "type.annotation" }
+    let scope = class_container(symbols, binary)
+    let text = type_text(symbols, Type { base: ty.base, form: ty.form })
+    .Some(Diagnostic {
+        severity: .Error
+        position: .Some(pos)
+        key: "compiler.err.type.annotation.inadmissible"
+        message: "cannot annotate the qualifier of $text"
+        arguments: "(compiler.misc.$key: ${std.text.join(labels, ",")}), $scope, ${std.text.join(labels, " ")} $text"
+    })
+}
+
+priv fn place_code_type(mut log: Diagnostics, symbols: Symbols, mut store: Annotations, pos: Position, ty: Type,
+    explicit: [Type] = []) {
+    let .Some(i) = store.code.index_of_opt(pos) else { return }
+    let entries = store.code.values_view_mut()
+    for site in mut entries[i].sites {
+        let target = match site.target {
+            .InvocationArgument(_, index) | .ReferenceArgument(_, index) => {
+                if index.to_u64() >= explicit.len() { continue }
+                explicit[index.to_u64()]
+            }
+            .Cast(index) => {
+                if ty.form != 0 && generic(symbols.types, ty) is .Intersection(bounds) && index.to_u64() < bounds.len() {
+                    bounds[index.to_u64()]
+                } else { ty }
+            }
+            _ => ty
+        }
+        locate_classes(mut store.validation, symbols, store.lists, store.entries, store.values, mut site.uses, target)
+    }
+    finish_validation(mut log, mut store)
+}

@@ -1,0 +1,512 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2019, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Enter.java, comp/Lower.java, comp/Resolve.java, comp/Check.java, code/Symbol.java, jvm/PoolWriter.java, jvm/ClassWriter.java
+
+namespace jolt_compiler
+
+// Lower omits the receiver null check for bare this and new expressions.
+// A parenthesized receiver is a distinct tree in javac.
+priv fn direct_receiver(expr: Expr) -> bool {
+    expr.start == expr.pos.offset && expr.kind is .This | .Constructor(.New(_, _, _), _) | .Construct(_, _)
+}
+
+priv fn nest_host(nests: Nests, name: Name) -> Name {
+    if nests.inner.lookup(name) is .Some(inner) { inner.host } else { name }
+}
+
+priv fn numbered_class(mut symbols: Symbols, owner: Name, simple: Name) -> Name {
+    let number = symbols.nests.numbering.lookup((owner, simple)) ?? 0
+    loop {
+        number += 1
+        let text = "${symbols.names.text(owner)}\u{24}$number${symbols.names.text(simple)}"
+        let name = symbols.names.intern(text)
+        if symbols.classes.contains(name) || symbols.nests.reserved.contains(name) || symbols.nests.inner.contains(name) { continue }
+        symbols.nests.numbering.insert((owner, simple), number)
+        return name
+    }
+}
+
+priv fn register_inner(mut nests: Nests, name: Name, inner: Inner) {
+    nests.inner.insert(name, inner)
+    if !inner.local {
+        let _ = nests.member_names.insert(inner.simple)
+        nests.members.insert((inner.owner, inner.simple), name)
+    }
+    if !nests.children.contains(inner.owner) { nests.children.insert(inner.owner, []) }
+    if nests.children.index_of_opt(inner.owner) is .Some(index) {
+        let children = nests.children.values_view_mut()
+        children[index].push(name)
+    }
+}
+
+// A class boundary permits shadowing. A nested block or lambda
+// still has the same owner. Restore the previous binding on exit.
+priv fn bind_local_type(mut nests: Nests, simple: Name, binary: Name) {
+    nests.shadowed.push((simple, nests.local_types.lookup(simple)))
+    nests.local_types.insert(simple, binary)
+}
+
+priv fn leave_types(mut nests: Nests, start: u64) {
+    while nests.shadowed.len() > start {
+        let (simple, previous) = nests.shadowed[nests.shadowed.len() - 1]
+        if previous is .Some(binary) { nests.local_types.insert(simple, binary) }
+        else { let _ = nests.local_types.remove(simple) }
+        nests.shadowed.truncate(nests.shadowed.len() - 1)
+    }
+}
+
+priv fn enclosing_type(nests: Nests, name: Name) -> Option<Name> {
+    // A class declared before the constructor invocation has no
+    // enclosing instance of the class under construction (JLS 8.1.3).
+    let current = name
+    while nests.inner.lookup(current) is .Some(inner) {
+        if inner.static_context || inner.flags & STATIC != 0 { return .None }
+        if !inner.early { return .Some(inner.owner) }
+        current = inner.owner
+    }
+    .None
+}
+
+// Resolve.findVar looks for locals before fields at each enclosing
+// class. A lambda shares its class's local scopes. A local class gets
+// to look up its own members before consulting the enclosing locals.
+priv fn lexical_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    owner: Name, name: Name, pos: Position) -> Option<(Name, FieldLookup)> needs { std.sys.Fs } fails { classpath.Error } {
+    let scope = owner
+    let depth = symbols.nests.scopes.len()
+    let hidden: Option<(Name, FieldLookup)> = .None
+    loop {
+        while depth > 0 && symbols.nests.scopes[depth - 1].owner == scope {
+            depth -= 1
+            if symbols.nests.scopes[depth].locals.contains(name) { return .None }
+        }
+        if find_field(mut symbols, mut path, mut log, scope, name, pos, .Some(owner))? is .Some(lookup) {
+            if lookup.scope.is_some() { return .Some((scope, lookup)) }
+            if hidden.is_none() { hidden = .Some((scope, lookup)) }
+        }
+        let .Some(inner) = symbols.nests.inner.lookup(scope) else { return hidden }
+        scope = inner.owner
+    }
+}
+
+// Resolve.resolveSelf searches all lexical owners. Passing through a
+// static context rules out the instance, but not the enclosing class.
+priv fn resolve_self(mut log: Diagnostics, symbols: Symbols, pos: Position, owner: Name, target: Name, is_static: bool, name: str) -> bool {
+    let current = owner
+    let blocked = is_static
+    while current != target {
+        let .Some(inner) = symbols.nests.inner.lookup(current) else {
+            let enclosing = class_text(symbols, target)
+            log.error(pos, "not.encl.class", "$enclosing is not an enclosing class", move enclosing)
+            return false
+        }
+        blocked = blocked || inner.static_context || inner.flags & STATIC != 0
+        current = inner.owner
+    }
+    if blocked {
+        log.error(pos, "non-static.cant.be.ref", "non-static variable $name cannot be referenced from a static context", "kindname.variable, $name")
+    }
+    !blocked
+}
+
+// Lower.outerThisName. The erased enclosing class determines the
+// nesting level. Synthetic fields must avoid every declared member.
+priv fn enclosing_field(mut symbols: Symbols, owner: Name, outer: Name) -> Member {
+    if symbols.nests.outer_fields.lookup(owner) is .Some(field) { return field }
+    let depth = 0u64
+    let parent = outer
+    while symbols.nests.inner.lookup(parent) is .Some(inner) && inner.flags & STATIC == 0 && !inner.static_context {
+        parent = inner.owner
+        depth += 1
+    }
+    let text = "this\u{24}$depth"
+    let name = symbols.names.intern(text)
+    if symbols.classes.get_view(owner) is .Some(class) &&
+        (class.fields.any({ f => f.name == name }) || class.methods.any({ m => m.name == name }) ||
+        symbols.nests.members.contains((owner, name))) {
+        let taken: Set<Name> = Set.new()
+        for f in class.fields { let _ = taken.insert(f.name) }
+        for m in class.methods { let _ = taken.insert(m.name) }
+        while taken.contains(name) || symbols.nests.members.contains((owner, name)) {
+            text.push("\u{24}")
+            name = symbols.names.intern(text)
+        }
+    }
+    let descriptor = field_descriptor(mut symbols.names, Type { base: .Class(outer) })
+    let field = Member { owner, name, descriptor, flags: FINAL | SYNTHETIC }
+    symbols.nests.outer_fields.insert(owner, field)
+    field
+}
+
+priv fn use_this(mut env: Env) {
+    if !env.discarded { env.uses_this = true }
+}
+
+priv fn enclosing_instance(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env, target: Name, pos: Position, variable: Option<Name> = .None) -> ExprId {
+    let capture = env.outer_parameter && env.lambda && env.owner != target
+    if !capture { use_this(mut env) }
+    let scope = env.owner
+    if env.early && scope == target { early_reference(mut log, pos, "this") }
+    let receiver = add_expr(mut trees, Expr { pos, kind: .Local(0), ty: Type { base: .Class(scope) } })
+    while scope != target && !env.is_static {
+        if symbols.nests.inner.lookup(scope) is .Some(inner) && inner.early && inner.owner == target {
+            early_reference(mut log, pos, "this")
+            return receiver
+        }
+        let .Some(outer) = enclosing_type(symbols.nests, scope) else { break }
+        let ty = Type { base: .Class(outer) }
+        if env.discarded {
+            receiver = add_expr(mut trees, Expr { pos, kind: .Pruned, ty })
+        } else if capture && scope == env.owner {
+            let value = lambda_capture(mut trees, mut env, .Enclosing(outer), pos, ty)
+            receiver = add_expr(mut trees, value)
+        } else if env.constructor && scope == env.owner {
+            receiver = add_expr(mut trees, Expr { pos, kind: .Local(1), ty })
+        } else {
+            let field = enclosing_field(mut symbols, scope, outer)
+            receiver = add_expr(mut trees, Expr { pos, kind: .Field(.Some(receiver), field), ty })
+        }
+        scope = outer
+    }
+    if env.is_static || scope != target {
+        let name = symbols.names.text(target).to_owned().replace("/", ".")
+        let what: view str = if variable is .Some(field) { symbols.names.text(field) } else { "this" }
+        log.error(pos, "non-static.cant.be.ref", "no enclosing instance of $name is available", "kindname.variable, $what")
+    }
+    receiver
+}
+
+priv fn constructor_descriptor(mut names: Names, outer: Option<Name>, captures: [Capture], desc: Name) -> Name {
+    if outer.is_none() && captures.is_empty() { return desc }
+    let signature = "("
+    if outer is .Some(name) { descriptor(mut signature, names, Type { base: .Class(name) }) }
+    let text = names.text(desc)
+    signature.push(text[1..text.len() - 2])
+    for capture in captures { descriptor(mut signature, names, capture.ty) }
+    signature.push(")V")
+    names.intern(signature)
+}
+
+// PoolWriter.descriptorType uses the same external constructor
+// descriptor for EnclosingMethod as the declaring class does. Capture
+// parameters are only known after attribution of the whole nest.
+priv fn external_constructor(mut names: Names, owner: ClassSymbol, outer: Option<Name>, desc: Name) -> Name {
+    if owner.flags & ENUM != 0 { return enum_descriptor(mut names, desc) }
+    constructor_descriptor(mut names, outer, owner.captures, desc)
+}
+
+priv fn prepend_argument(mut trees: Trees, first: ExprId, args: Arguments) -> Arguments {
+    let start = trees.arguments.len().to_u32()
+    trees.arguments.push(first)
+    for i in args.start..args.end { trees.arguments.push(trees.arguments[i.to_u64()]) }
+    Arguments { start, end: trees.arguments.len().to_u32() }
+}
+
+// Lower.shouldEmitOuterThis. Every inner constructor accepts an
+// enclosing instance. Its field is part of the serialized form even
+// when no code needs to read the instance after construction.
+priv fn lower_enclosing(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut decl: ClassDecl)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if symbols.nests.inner.lookup(decl.binary) is .Some(inner) && inner.method is .Some((name, desc)) &&
+        symbols.names.text(name) == "<init>" && symbols.classes.get_view(inner.owner) is .Some(owner) {
+        let enclosing = enclosing_type(symbols.nests, inner.owner)
+        let descriptor = external_constructor(mut symbols.names, owner, enclosing, desc)
+        let info = inner
+        info.method = .Some((name, descriptor))
+        symbols.nests.inner.insert(decl.binary, info)
+    }
+    let outer = enclosing_type(symbols.nests, decl.binary)
+    if outer is .Some(name) && !symbols.nests.outer_fields.contains(decl.binary) &&
+        subclass_of(mut symbols, mut path, Type { base: .Class(decl.binary) }, "java/io/Serializable")? {
+        let _ = enclosing_field(mut symbols, decl.binary, name)
+    }
+    let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
+    let captures = class.captures
+    if outer.is_none() && captures.is_empty() { return }
+    for i in 0..decl.methods.len() {
+        let method = decl.methods[i]
+        if symbols.names.text(method.name) != "<init>" { continue }
+        let .Some(body) = method.body else { continue }
+        let items: Vec<Statement> = []
+        for j in body.start.to_u64()..body.limit.to_u64() {
+            let stmt = trees.statements[j]
+            if stmt.kind is .Exec(id) && expression(trees, id).kind is .Construct(ctor, args) &&
+                expression(trees, id).ty == VOID {
+                let pos = method.pos
+                if ctor.owner == decl.binary {
+                    let delegated = ctor
+                    delegated.descriptor = constructor_descriptor(mut symbols.names, outer, captures, ctor.descriptor)
+                    let actual = forward_captures(mut trees, pos, captures, args)
+                    trees.expressions[id.index.to_u64()].kind = .Construct(delegated, actual)
+                    items.push(stmt)
+                    continue
+                }
+                for capture in captures {
+                    let ty = capture.ty
+                    let arg = add_expr(mut trees, Expr { pos, kind: .CaptureParam(capture.slot), ty })
+                    let lhs = add_expr(mut trees, Expr { pos, kind: .Field(.None, capture.field), ty })
+                    let init = add_expr(mut trees, Expr { pos, kind: .Assign(.Assign, lhs, arg), ty })
+                    items.push(Statement { pos, kind: .Exec(init) })
+                }
+                let .Some(name) = outer else { items.push(stmt); continue }
+                let ty = Type { base: .Class(name) }
+                let arg = add_expr(mut trees, Expr { pos, kind: .Local(1), ty })
+                let checked = null_checked(mut trees, arg)
+                let init = if symbols.nests.outer_fields.lookup(decl.binary) is .Some(field) {
+                    let lhs = add_expr(mut trees, Expr { pos, kind: .Field(.None, field), ty })
+                    add_expr(mut trees, Expr { pos, kind: .Assign(.Assign, lhs, checked), ty })
+                } else { checked }
+                items.push(Statement { pos, kind: .Exec(init) })
+            }
+            items.push(stmt)
+        }
+        let end = if method.pos == decl.pos { method.pos } else { body.end }
+        decl.methods[i].body = .Some(finish_block(mut trees, move items, opening(body), end))
+    }
+}
+
+// Lower.checkConflicts checks generated fields before source fields.
+// A JVM field is identified by its name and erased descriptor together.
+priv fn check_synthetic_fields(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl) {
+    let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
+    if class.fields.is_empty() && class.captures.is_empty() && !symbols.nests.outer_fields.contains(decl.binary) { return }
+    let generated: Map<(Name, Name), u32> = Map.new()
+    let declared: Map<(Name, Name), Name> = Map.new()
+    let own = 0u64
+    let seen: Set<Name> = Set.new()
+    let current = decl.binary
+    while seen.insert(current) && symbols.classes.get_view(current) is .Some(base) {
+        if symbols.nests.outer_fields.lookup(current) is .Some(field) {
+            let key = (field.name, field.descriptor)
+            if !generated.contains(key) { generated.insert(key, decl.pos.offset) }
+        }
+        // Lower prepends the enclosing field and each capture.
+        for i in 0..base.captures.len() {
+            let field = base.captures[base.captures.len() - 1 - i].field
+            let key = (field.name, field.descriptor)
+            if !generated.contains(key) { generated.insert(key, decl.pos.offset) }
+        }
+        for field in base.fields {
+            let key = (field.name, field.descriptor)
+            if field.flags & SYNTHETIC != 0 && !generated.contains(key) { generated.insert(key, field.offset) }
+        }
+        if current == decl.binary { own = generated.len() }
+        if own != 0 {
+            for field in base.fields {
+                if field.flags & SYNTHETIC != 0 { continue }
+                let key = (field.name, field.descriptor)
+                if generated.contains(key) && !declared.contains(key) { declared.insert(key, current) }
+            }
+        }
+        let .Some(parent) = base.parent else { break }
+        current = parent
+    }
+    if generated.is_empty() { return }
+    for i in 0..own {
+        let key = generated.keys_view()[i]
+        if declared.lookup(key) is .Some(owner) {
+            let pos = Position { file: decl.pos.file, offset: generated.values_view()[i] }
+            synthetic_conflict(mut log, symbols, pos, owner, key.0)
+        }
+    }
+    for field in class.fields {
+        if field.flags & SYNTHETIC == 0 && generated.contains((field.name, field.descriptor)) {
+            let pos = Position { file: decl.pos.file, offset: field.offset }
+            synthetic_conflict(mut log, symbols, pos, decl.binary, field.name)
+        }
+    }
+}
+
+priv fn synthetic_conflict(mut log: Diagnostics, symbols: Symbols, pos: Position, owner: Name, name: Name) {
+    let text = class_text(symbols, owner)
+    let field = symbols.names.text(name)
+    log.error(pos, "cannot.generate.class", "synthetic field $field conflicts with a declared field in $text",
+        "$text, (compiler.misc.synthetic.name.conflict: $field, $text)")
+}
+
+@derive(Copy)
+priv enum MemberLookup { Missing, Inaccessible(Name), Found(Name), Ambiguous(Name, Name) }
+
+priv fn merge_members(best: MemberLookup, branch: MemberLookup) -> MemberLookup {
+    if best is .Found(a) && branch is .Found(b) && a != b { return .Ambiguous(a, b) }
+    if best is .Missing || best is .Inaccessible(_) && !(branch is .Missing) { return branch }
+    best
+}
+
+// Each direct base contributes one lookup result. An ambiguity within
+// an interface is a resolution error, so a concrete result from an earlier
+// branch wins. Cache the result per base to avoid revisiting diamonds.
+priv fn lookup_member(symbols: Symbols, owner: Name, name: Name) -> MemberLookup {
+    if !symbols.nests.member_names.contains(name) { return .Missing }
+    if symbols.nests.members.lookup((owner, name)) is .Some(member) { return .Found(member) }
+    let pending: Vec<(Name, bool)> = [(owner, false)]
+    let results: Map<Name, MemberLookup> = Map.new()
+    while (try pending.pop()).ok() is .Some((current, visited)) {
+        let .Some(class) = symbols.classes.get_view(current) else { continue }
+        if visited {
+            let best = MemberLookup.Missing
+            if class.parent is .Some(parent) { best = results.lookup(parent) ?? .Missing }
+            for base in class.interfaces {
+                if best is .Ambiguous(_, _) { break }
+                best = merge_members(best, results.lookup(base) ?? .Missing)
+            }
+            results.insert(current, best)
+            continue
+        }
+        if results.contains(current) { continue }
+        results.insert(current, .Missing)
+        if symbols.nests.members.lookup((current, name)) is .Some(member) {
+            if symbols.nests.inner.lookup(member) is .Some(inner) {
+                let hidden = inner.flags & PRIVATE != 0 ||
+                    inner.flags & ACCESS == 0 && !inherits_package_member(symbols, owner, current)
+                results.insert(current, if hidden { .Inaccessible(member) } else { .Found(member) })
+            }
+            continue
+        }
+        pending.push((current, true))
+        for base in class.interfaces { pending.push((base, false)) }
+        if class.parent is .Some(parent) { pending.push((parent, false)) }
+    }
+    results.lookup(owner) ?? .Missing
+}
+
+priv fn member_type(symbols: Symbols, mut log: Diagnostics, owner: Name, name: Name, pos: Position,
+    site: Type = ERROR) -> Option<Name> {
+    if !symbols.nests.member_names.contains(name) { return .None }
+    let found = lookup_member(symbols, owner, name)
+    if member_bounds(symbols.types, site) is .Some(bounds) {
+        for base in bounds {
+            if base != owner {
+                found = merge_members(found, lookup_member(symbols, base, name))
+            }
+        }
+    }
+    if type_variable(symbols.types, site).is_some() && found is .Found(member) &&
+        symbols.nests.inner.lookup(member) is .Some(inner) && inner.flags & PRIVATE != 0 {
+        found = .Inaccessible(member)
+    }
+    selected_member(symbols, mut log, name, pos, found)
+}
+
+priv fn selected_member(symbols: Symbols, mut log: Diagnostics, name: Name, pos: Position, found: MemberLookup) -> Option<Name> {
+    match found {
+        .Missing => .None
+        .Inaccessible(member) => {
+            if symbols.nests.inner.lookup(member) is .Some(inner) { class_access_error(mut log, symbols, member, pos, inner.flags) }
+            .None
+        }
+        .Found(member) => .Some(member)
+        .Ambiguous(first, second) => {
+            let label = symbols.names.text(name)
+            log.error(pos, "ref.ambiguous", "reference to $label is ambiguous",
+                "$label, ${class_location(symbols, first)}, ${class_location(symbols, second)}")
+            .Some(first)
+        }
+    }
+}
+
+// Attr.checkNewInnerClass and Resolve.findSelfContaining. Check the
+// lexical environment at the creation site, before an anonymous class
+// gets its own constructor. A super call starts outside the current class.
+priv fn resolve_enclosing(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    env: Env, owner: Name, pos: Position, super_call: bool = false) -> Option<Name>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let .Some(inner) = symbols.nests.inner.lookup(owner) else { return .None }
+    if inner.flags & STATIC != 0 { return .None }
+    if inner.local {
+        if !local_accessible(symbols.nests, env, inner.owner) {
+            let text = class_text(symbols, owner)
+            log.error(pos, "local.cant.be.inst.static", "local class $text cannot be instantiated from a static context", "kindname.class, $text")
+        }
+        return enclosing_type(symbols.nests, owner)
+    }
+    let scope = env.owner
+    let blocked = env.is_static
+    let early = env.early
+    loop {
+        if (!super_call || scope != env.owner) && (scope == inner.owner ||
+            convertible(mut symbols, mut path, Type { base: .Class(scope) }, Type { base: .Class(inner.owner) })?) {
+            if blocked {
+                log.error(pos, "non-static.cant.be.ref", "cannot reference this from a static context", "kindname.variable, this")
+            } else if early { early_reference(mut log, pos, "this") }
+            return .Some(scope)
+        }
+        let .Some(parent) = symbols.nests.inner.lookup(scope) else { break }
+        blocked = blocked || parent.static_context || parent.flags & STATIC != 0
+        early = parent.early
+        scope = parent.owner
+    }
+    let text = class_text(symbols, owner)
+    log.error(pos, "encl.class.required", "an enclosing instance is required for $text", move text)
+    .None
+}

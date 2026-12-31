@@ -1,0 +1,99 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Lower.java, jvm/Gen.java
+
+namespace jolt_compiler
+
+// Lower.visitBinary. Attribution records each operator after its
+// operands. Wait for flow to check both sides before pruning a branch.
+priv fn lower_logical(mut trees: Trees) {
+    for id in trees.logical {
+        let .Binary(op, left, right) = expression(trees, id).kind else { continue }
+        let .Some(value) = constant_condition(trees, left) else { continue }
+        let chosen = if value == (op == .OrOr) { left } else { right }
+        trees.expressions[id.index.to_u64()] = expression(trees, chosen)
+        if trees.constant_refs.lookup(chosen) is .Some(refs) { trees.constant_refs.insert(id, refs) }
+    }
+    trees.logical.clear()
+}
+
+// Keep the source order of fields and blocks. A constructor delegating to
+// another constructor must not run the instance initializers a second time.
+priv fn lower_initializers(mut symbols: Symbols, mut trees: Trees, mut decl: ClassDecl) {
+    let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
+    if decl.components is .Some(n) { lower_record(mut trees, mut decl, symbols.classes.values_view()[index], n) }
+    let instance: Vec<Statement> = []
+    let shared: Vec<Statement> = []
+    for def in decl.definitions {
+        let (is_static, stmt) = match def {
+            .Initializer(is_static, block) => (is_static, Statement { pos: opening(block), kind: .Block(block) })
+            .Field(i) => {
+                let .Some(right) = decl.fields[i].init else { continue }
+                let field = symbols.classes.values_view()[index].fields[i]
+                let is_static = field.flags & STATIC != 0
+                if is_static && field.value is .Constant(_) { continue }
+                let member = Member { owner: decl.binary, name: field.name, descriptor: field.descriptor, flags: field.flags }
+                let pos = if is_static && field.flags & ENUM == 0 { decl.fields[i].variable.pos } else { decl.fields[i].start }
+                trees.maker_pos = pos
+                let left = add_expr(mut trees, Expr { pos, kind: .Field(.None, member), ty: field.ty })
+                let id = add_expr(mut trees, Expr { pos, kind: .Assign(.Assign, left, right), ty: field.ty })
+                (is_static, Statement { pos, kind: .Exec(id) })
+            }
+            .Member(_) | .Method(_) => continue
+        }
+        if is_static { shared.push(stmt) } else { instance.push(stmt) }
+    }
+    if !instance.is_empty() {
+        let last = instance[instance.len() - 1].pos
+        let block = finish_block(mut trees, move instance, decl.pos, last)
+        for i in 0..decl.methods.len() {
+            let method = decl.methods[i]
+            if symbols.names.text(method.name) != "<init>" { continue }
+            let .Some(body) = method.body else { continue }
+            let items: Vec<Statement> = []
+            for j in body.start.to_u64()..body.limit.to_u64() {
+                let stmt = trees.statements[j]
+                items.push(stmt)
+                if stmt.kind is .Exec(id) && expression(trees, id).kind is .Construct(ctor, _) &&
+                    expression(trees, id).ty == VOID && ctor.owner != decl.binary {
+                    items.push(Statement { pos: opening(block), kind: .Initializer(block) })
+                }
+            }
+            let end = if method.pos == decl.pos { trees.maker_pos } else { body.end }
+            decl.methods[i].body = .Some(finish_block(mut trees, move items, opening(body), end))
+        }
+    }
+    if !shared.is_empty() {
+        trees.maker_pos = shared[0].pos
+        let last = shared[shared.len() - 1]
+        let end = if last.kind is .Block(block) { block.end } else { last.pos }
+        let body = finish_block(mut trees, move shared, decl.pos, end)
+        let name = symbols.names.intern("<clinit>")
+        let descriptor = symbols.names.intern("()V")
+        decl.methods.push(MethodDecl { name, flags: STATIC, result: VOID, pos: decl.pos, body: .Some(body) })
+        let classes = symbols.classes.values_view_mut()
+        classes[index].methods.push(MethodSymbol { parameter_key: descriptor, name, flags: STATIC, descriptor, params: [], result: VOID })
+    }
+}
