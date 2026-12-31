@@ -39,16 +39,19 @@ priv fn manifest(bytes: [u8]) -> Manifest fails { Malformed } {
             pos += 1
             continue
         }
-        let text = line.to_str()?
-        line.clear()
-        let .Some(split) = (try text.find(": ")).ok() else { continue }
-        let name: view str = text[0..split]
-        let value: view str = text[split + 2..text.len()]
-        if std.text.eq_ignore_ascii_case(name, "Multi-Release") {
-            result.multi_release = std.text.eq_ignore_ascii_case(value, "true")
-        } else if std.text.eq_ignore_ascii_case(name, "Automatic-Module-Name") {
-            result.name = .Some(value.to_owned())
+        // Legacy archives can use other encodings in vendor headers.
+        // Decode only values that affect class or module lookup.
+        let split = std.bytes.find_byte(line, 0, line.len(), ':')
+        if split + 2 <= line.len() && line.byte(split + 1) == ' ' {
+            let name = std.bytes.to_str_ascii(line.view_range(0, split)) ?? ""
+            let value = line.view_range(split + 2, line.len())
+            if std.text.eq_ignore_ascii_case(name, "Multi-Release") {
+                result.multi_release = std.text.eq_ignore_ascii_case(std.bytes.to_str(value)?, "true")
+            } else if std.text.eq_ignore_ascii_case(name, "Automatic-Module-Name") {
+                result.name = .Some(std.bytes.to_str(value)?)
+            }
         }
+        line.clear()
     }
     result
 }
