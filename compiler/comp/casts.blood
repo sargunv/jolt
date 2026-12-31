@@ -376,6 +376,11 @@ priv fn checked_test(mut symbols: Symbols, mut path: classpath.ClassPath, source
     // The type variable itself has no arguments. Its upper bound
     // determines which parameters of the subtype are known.
     let bound = skip_type_vars(mut symbols.types, Type { base: source.base, form: source.form })
+    // visitCompoundType checks castability against every bound, clearing
+    // its warning state before each. Only the last contributes unchecked.
+    if compound_bounds(symbols.types, bound) is .Some(parts) && !parts.is_empty() {
+        bound = parts[parts.len() - 1]
+    }
     let inferred = as_sub(mut symbols, mut path, bound, child)?
     inferred != ERROR && convertible(mut symbols, mut path, inferred, Type { base: target.base, form: target.form })?
 }

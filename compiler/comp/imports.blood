@@ -70,7 +70,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/TypeEnter.java, comp/Resolve.java, comp/Check.java, code/Scope.java, comp/Attr.java
+// OpenJDK 25.0.3: comp/TypeEnter.java, comp/Resolve.java, comp/Check.java, code/Scope.java, comp/Attr.java, code/Symbol.java
 
 namespace jolt_compiler
 
@@ -293,25 +293,31 @@ priv fn static_member_type(symbols: Symbols, owner: Name, name: Name, file: u32)
 priv fn static_import_exists(symbols: Symbols, item: StaticImport, name: Name) -> bool {
     if static_member_type(symbols, item.owner, name, item.pos.file).is_some() { return true }
     let file = item.pos.file.to_u64()
-    let pending: Vec<Name> = [item.owner]
-    let seen: Set<Name> = Set.new()
-    while (try pending.pop()).ok() is .Some(owner) {
-        if !seen.insert(owner) { continue }
+    // A field declaration hides inherited fields on that path, even
+    // when it is not importable. Keep searching for methods independently.
+    let pending: Vec<(Name, bool)> = [(item.owner, true)]
+    let seen: Set<(Name, bool)> = Set.new()
+    while (try pending.pop()).ok() is .Some((owner, search)) {
+        if !seen.insert((owner, search)) { continue }
+        let fields = search
         let .Some(class) = symbols.classes.get_view(owner) else { continue }
-        if class.field_indices.lookup(name) is .Some(index) {
+        if fields && class.field_indices.lookup(name) is .Some(index) {
             let flags = class.fields[index].flags
-            if flags & STATIC != 0 && import_accessible(symbols, file, owner, flags) { return true }
+            if flags & STATIC != 0 && import_accessible(symbols, file, owner, flags) &&
+                (flags & ACCESS != 0 || inherits_package_member(symbols, item.owner, owner)) { return true }
+            fields = false
         }
         if owner == item.owner || class.flags & INTERFACE == 0 {
             let next = class.method_indices.lookup(name)
             while next is .Some(index) {
                 let flags = class.methods[index].flags
                 next = class.methods[index].next_overload
-                if flags & STATIC != 0 && import_accessible(symbols, file, owner, flags) { return true }
+                if flags & STATIC != 0 && import_accessible(symbols, file, owner, flags) &&
+                    (flags & ACCESS != 0 || inherits_package_member(symbols, item.owner, owner)) { return true }
             }
         }
-        if class.parent is .Some(parent) { pending.push(parent) }
-        for base in class.interfaces { pending.push(base) }
+        if class.parent is .Some(parent) { pending.push((parent, fields)) }
+        for base in class.interfaces { pending.push((base, fields)) }
     }
     false
 }
