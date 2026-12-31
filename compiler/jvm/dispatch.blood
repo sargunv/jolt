@@ -222,7 +222,7 @@ priv fn emit_guard(mut code: Code, mut pool: Pool, mut names: Names, trees: Tree
     if condition is .Some(guard) {
         if reserve && trees.pattern_scopes.get_view(guard) is .Some(scope) { let _ = reserve_patterns(mut code, trees, scope)? }
         matched = branch_if(mut code, mut pool, mut names, trees, guard, true, mut success)?
-        if !code.falls && code.pending.is_empty() {
+        if !reachable(code) {
             if !matched.is_empty() { code.locals = move matched }
             join_here(mut code, success)
             return false
