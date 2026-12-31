@@ -710,7 +710,7 @@ priv fn close_locals(mut code: Code, base: u64) fails { Limit } {
 // Gen.visitIf. Enter each else branch before resolving the exits of
 // its predecessors. The nearest branch completes first at the join.
 priv fn emit_if(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, result: Type,
-    first: ExprId, then_body: Block, else_body: Block) -> bool fails { Limit, Abrupt } {
+    first: ExprId, then_body: Block, else_body: Block) -> bool fails { Limit } {
     let frames: Vec<(Vec<u64>, Vec<Type>, bool)> = []
     let cond = first
     let yes = then_body
@@ -1138,7 +1138,7 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
 
 // Gen.visitIf and genLoop emit the body only on a reachable true edge.
 priv fn guarded_body(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, result: Type, body: Block,
-    condition: Option<ExprId>, mut exits: Vec<u64>) -> (Vec<Type>, bool) fails { Limit, Abrupt } {
+    condition: Option<ExprId>, mut exits: Vec<u64>) -> (Vec<Type>, bool) fails { Limit } {
     let entry = if condition is .Some(id) {
         branch_if(mut code, mut pool, mut names, trees, id, false, mut exits)?
     } else { save_locals(code) }
@@ -1281,7 +1281,7 @@ priv fn join_condition(mut code: Code, jumps: [u64], move locals: Vec<Type>) {
 }
 
 priv fn branch_pair(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, left: ExprId, right: ExprId, disjunction: bool, on_true: bool, mut exits: Vec<u64>) -> Vec<Type>
-    fails { Limit, Abrupt } {
+    fails { Limit } {
     let operands = short_circuit_prefix(trees, left, disjunction)
     let skip: Vec<u64> = []
     let short: Vec<Type> = []

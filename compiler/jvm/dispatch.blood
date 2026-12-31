@@ -216,7 +216,7 @@ priv fn retry_case(mut code: Code, mut pool: Pool, names: Names, retry: Retry) f
 }
 
 priv fn emit_guard(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, condition: Option<ExprId>,
-    retry: Retry, reserve: bool) -> bool fails { Limit, Abrupt } {
+    retry: Retry, reserve: bool) -> bool fails { Limit } {
     let matched: Vec<Type> = []
     let success: Vec<u64> = []
     if condition is .Some(guard) {
