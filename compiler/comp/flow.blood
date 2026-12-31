@@ -169,6 +169,12 @@ priv fn Flow.read(mut f: Flow, mut log: Diagnostics, pos: Position, i: u64) {
 
 priv fn Flow.write(mut f: Flow, mut log: Diagnostics, pos: Position, i: u64) {
     let v = f.variables[i]
+    // A final parameter is never assignable, even on a path where
+    // definite assignment and definite unassignment hold vacuously.
+    if v.finality is .Parameter | .MultiCatch {
+        final_assignment(mut log, pos, f.names.text(v.name), v.finality)
+        return
+    }
     if f.state[i] == .Dead { f.state[i] = .Assigned; return }
     if i < f.loop_base && f.state[i].unassigned() && (!(v.finality is .Mutable) || !f.trees.captures.is_empty()) {
         f.loop_writes.push((i, pos, f.loop_depth))
@@ -177,7 +183,7 @@ priv fn Flow.write(mut f: Flow, mut log: Diagnostics, pos: Position, i: u64) {
         if !f.state[i].unassigned() && (!f.trees.captures.is_empty() || !f.trees.exception_regions.is_empty()) {
             let _ = f.facts.reassigned.insert(v.pos)
         }
-    } else if !f.state[i].unassigned() || v.finality is .Parameter | .MultiCatch {
+    } else if !f.state[i].unassigned() {
         final_assignment(mut log, pos, f.names.text(v.name), v.finality)
     }
     f.writes += 1

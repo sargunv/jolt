@@ -233,6 +233,7 @@ priv fn parse_cast_expression(mut p: Parser) -> Completed {
 }
 
 priv fn parse_postfix_expression(mut p: Parser) -> Completed {
+    let annotated = p.mode == .Compiler && p.at(.At)
     let expression = parse_primary_expression(mut p)
     let type_name_like = expression.kind == .NameExpression
 
@@ -283,6 +284,11 @@ priv fn parse_postfix_expression(mut p: Parser) -> Completed {
         }
     }
 
+    // JavacParser.term3 allows an annotated reference qualifier.
+    // Class literal annotations have a separate diagnostic.
+    if annotated && !(expression.kind is .MethodReferenceExpression | .ClassLiteralExpression | .Bogus) {
+        p.error_expected("expected expression")
+    }
     expression
 }
 
@@ -299,7 +305,7 @@ priv fn parse_dot_suffix(mut p: Parser, expression: Completed, type_name_like: b
 
     if p.at(.NewKw) {
         let suffix = expression.first
-        parse_object_creation_after_new(mut p)
+        parse_object_creation_after_new(mut p, true)
         return p.complete(suffix, .ObjectCreationExpression)
     }
 
@@ -618,28 +624,29 @@ priv fn parse_object_creation_expression(mut p: Parser) -> Completed {
     p.complete(creation, .ObjectCreationExpression)
 }
 
-priv fn parse_object_creation_after_new(mut p: Parser) {
+priv fn parse_object_creation_after_new(mut p: Parser, qualified: bool = false) {
     p.bump()
     parse_optional_type_argument_list(mut p)
-    parse_object_creation_type(mut p)
+    parse_object_creation_type(mut p, qualified)
     if p.at(.LParen) {
         parse_argument_list(mut p)
     } else {
-        p.error_expected("expected constructor arguments")
+        p.error_expected("expected constructor arguments", .Token(.LParen))
     }
     if p.at(.LBrace) {
         parse_type_body(mut p, .ClassBody, .None)
     }
 }
 
-priv fn parse_object_creation_type(mut p: Parser) {
+priv fn parse_object_creation_type(mut p: Parser, qualified: bool) {
     let ty = p.pending
     let lookahead = p.lookahead()
     let _ = lookahead.skip_annotations()
 
     if lookahead.at_name_segment() {
         parse_annotations(mut p)
-        parse_class_type_tail(mut p, ty, true)
+        // JLS 15.9 permits a single identifier after expr.new.
+        parse_class_type_tail(mut p, ty, if qualified && p.mode == .Compiler { .InnerCreation } else { .Creation })
         return p.reduce(ty, .ClassType)
     }
 

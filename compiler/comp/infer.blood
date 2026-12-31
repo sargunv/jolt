@@ -233,10 +233,12 @@ priv fn contains_type(mut symbols: Symbols, mut path: classpath.ClassPath, targe
 }
 
 priv fn wild_upper(types: Types, arg: Type, object: Type) -> Type {
-    if arg.form != 0 && generic(types, arg) is .Wildcard(variance, bound) {
-        return if variance == .Extends { bound } else { object }
+    let ty = arg
+    while ty.form != 0 && generic(types, ty) is .Wildcard(variance, bound) {
+        if variance != .Extends { return object }
+        ty = bound
     }
-    arg
+    ty
 }
 
 // Types.merge. For A implements I<A> and B implements I<B>, merging
@@ -300,7 +302,7 @@ priv struct PartialCall {
 priv fn infer_inputs(mut symbols: Symbols, mut path: classpath.ClassPath, mut entry: Candidate, actual: [Type],
     kinds: [ArgumentKind], target: Type, call: CallSite, expanded: bool) needs { std.sys.Fs } fails { classpath.Error } {
     let params = entry.variables
-    let context = inference_context(params)
+    let context = inference_context(mut symbols.types, params)
     let result = entry.ty.result
     entry.failure = constrain_inputs(mut context, mut symbols, mut path, entry.ty.params, actual, kinds, expanded, call.functions)?
     if !(entry.failure is .Applicable) { return }
@@ -482,6 +484,7 @@ priv fn constrain_inputs(mut context: InferenceContext, mut symbols: Symbols, mu
         let formal = invocation_parameter(params, i, expanded)
         if formal.form == 0 { continue }
         if actual[i] == ERROR && !functions.is_empty() {
+            if functions[i].stuck && !functions[i].branches.is_empty() { continue }
             constrain_function(mut context, mut symbols, mut path, formal, functions[i])?
         }
         if kinds.is_empty() { constrain_argument(mut context, mut symbols, mut path, formal, actual[i])? }

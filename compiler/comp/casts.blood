@@ -196,8 +196,15 @@ priv fn overlap(mut symbols: Symbols, mut path: classpath.ClassPath, first: Type
 // A captured argument has the same range as its original wildcard.
 priv fn argument_range(types: Types, arg: Type) -> (Option<Variance>, Type) {
     let value = if arg.form != 0 && generic(types, arg) is .Capture(_, wildcard) { wildcard } else { arg }
-    if value.form != 0 && generic(types, value) is .Wildcard(variance, bound) { return (.Some(variance), bound) }
-    (.None, value)
+    if value.form == 0 { return (.None, value) }
+    let .Wildcard(variance, bound) = generic(types, value) else { return (.None, value) }
+    // Substitution can nest wildcards. Follow upper or lower bounds
+    // until a change of variance leaves that end of the range open.
+    while bound.form != 0 && generic(types, bound) is .Wildcard(inner, next) {
+        if inner != variance { return (.Some(.Any), ERROR) }
+        bound = next
+    }
+    (.Some(variance), bound)
 }
 
 priv fn disjoint(mut symbols: Symbols, mut path: classpath.ClassPath, left: Type, right: Type, mut pending: Vec<(Type, Type)>) -> bool

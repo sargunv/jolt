@@ -57,6 +57,7 @@ priv struct FunctionArgument {
     priv branches: Vec<FunctionArgument> = []
     priv nested: Vec<FunctionArgument> = []
     priv selection: bool = false
+    priv stuck: bool = false
     priv exact: bool = false
     priv reference: ReferenceForm = .None
     priv inputs: Vec<Type> = []
@@ -106,6 +107,7 @@ priv fn function_argument(mut symbols: Symbols, mut path: classpath.ClassPath, m
         for id in [yes, no] {
             info.branches.push(function_argument(mut symbols, mut path, mut trees, mut log, mut env, id, nested)?)
         }
+        info.stuck = info.branches.any({ arm => arm.stuck })
         return info
     }
     if expr.kind is .Switch(index) {
@@ -116,6 +118,7 @@ priv fn function_argument(mut symbols: Symbols, mut path: classpath.ClassPath, m
             let id = trees.switches[index.to_u64()].yields[j]
             info.branches.push(function_argument(mut symbols, mut path, mut trees, mut log, mut env, id, true)?)
         }
+        info.stuck = info.branches.any({ arm => arm.stuck })
         return info
     }
     if expr.kind is .MethodReference(receiver, name) {
@@ -129,7 +132,9 @@ priv fn function_argument(mut symbols: Symbols, mut path: classpath.ClassPath, m
                 unbound = true
             }
         }
-        return exact_reference(mut symbols, mut path, trees, env.owner, site, name, unbound, expression(trees, receiver).kind is .Super(_))?
+        info = exact_reference(mut symbols, mut path, trees, env.owner, site, name, unbound, expression(trees, receiver).kind is .Super(_))?
+        info.stuck = !exact_method(info)
+        return info
     }
     let .Lambda(index) = expr.kind else { return info }
     let lambda = trees.lambdas[index.to_u64()]
@@ -146,7 +151,7 @@ priv fn function_argument(mut symbols: Symbols, mut path: classpath.ClassPath, m
         }
     }
     info.inputs = explicit_inputs(mut symbols, mut path, mut log, env, lambda)?
-    if info.inputs.len() != lambda.params.len() { return info }
+    if info.inputs.len() != lambda.params.len() { info.stuck = true; return info }
     info.exact = true
     if info.results.any({ id => functional_argument(trees, id) }) {
         for id in info.results {

@@ -248,6 +248,6 @@ priv fn non_denotable(types: Types, ty: Type) -> bool {
         .Capture(_, _) | .Intersection(_) => true
         .Applied(outer, args) => non_denotable(types, outer) || args.any({ arg => non_denotable(types, arg) })
         .Wildcard(_, bound) => non_denotable(types, bound)
-        .Variable(_) => false
+        .Variable(index) => types.variables[index.to_u64()].synthetic
     }
 }

@@ -99,9 +99,20 @@ priv struct InferenceContext {
     priv processed: u64 = 0
 }
 
-priv fn inference_context(params: Parameters) -> InferenceContext {
+priv fn inference_context(mut types: Types, params: Parameters) -> InferenceContext {
     let context = InferenceContext {}
     for index in params.start..params.end { context.variables.insert(index, []) }
+    // Infer.PropagateBounds. For A extends B, B also has a lower bound
+    // A. An enclosing invocation that sees only B must retain A and its
+    // constraints when it takes the reachable part of this context.
+    for index in params.start..params.end {
+        for j in 0..types.variables[index.to_u64()].bounds.len() {
+            let bound = types.variables[index.to_u64()].bounds[j]
+            if type_variable(types, bound) is .Some(other) && context.variables.contains(other) {
+                add_bound(mut context, other, .Lower, variable_type(mut types, index))
+            }
+        }
+    }
     move context
 }
 

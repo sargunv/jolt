@@ -130,9 +130,8 @@ priv fn check_lambda_body(mut symbols: Symbols, mut path: classpath.ClassPath, m
         let allowed = if param.inferred { ON_PARAMETER } else { ON_PARAMETER | ON_TYPE_USE }
         attribute_annotations(mut symbols, mut path, mut trees, mut log, mut env, param.annotations, allowed, .Variable(param.name))?
         check_locations(mut symbols, mut path, mut trees, mut log, mut env, param.pos)?
-        let ty = inputs[i]
-        if !param.inferred && resolve_type(mut symbols, mut path, mut log, owner, env.package, param.ty, param.pos)? != ty {
-            env.rejected.push(FunctionFailure { pos, kind: .Parameters })
+        let ty = if param.inferred { inputs[i] } else {
+            resolve_type(mut symbols, mut path, mut log, owner, env.package, param.ty, param.pos)?
         }
         place_variable(mut log, symbols, mut trees.annotations, param, ty, allowed)
         param.ty = ty
@@ -227,6 +226,17 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             return error
         }
     }
+    // Attr.TargetInfo rejects generic descriptors only for lambdas.
+    // A method reference can implement a generic method.
+    let variables = method_at(symbols.classes.values_view(), sam.id).type_params
+    if variables.start != variables.end && !member_bindings(mut symbols, mut path, sam.target, sam.id.site)?.raw {
+        let args = if sam.ty.params.is_empty() { "" } else { type_list(symbols, sam.ty.params) }
+        let result = type_text(symbols, sam.ty.result)
+        let name = type_text(symbols, target)
+        log.error(pos, "prob.found.req", "lambda cannot implement a generic method in $name",
+            "(compiler.misc.invalid.generic.lambda.target: ($args)$result, kindname.interface, $name)")
+        return error
+    }
     if target.base is .Class(owner) && type_arguments(symbols.types, target).is_some() {
         let bindings = Bindings {}
         bind_site(symbols, mut bindings, target)
@@ -247,6 +257,14 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     }
     let checked = if trees.checked_lambdas.remove(index) is .Some(saved) { move saved } else {
         check_lambda_body(mut symbols, mut path, mut trees, mut log, mut enclosing, index, pos, method.params, result)?
+    }
+    // Attr.checkLambdaCompatible. An explicitly typed body can be
+    // checked before inference has selected the descriptor inputs.
+    for i in 0..checked.params.len() {
+        if !checked.params[i].inferred && checked.params[i].ty != method.params[i] {
+            problems.push(FunctionFailure { pos, kind: .Parameters })
+            return error
+        }
     }
     commit_returns(mut symbols, mut path, mut trees, mut log, mut enclosing, mut checked, pos, result)?
     problems = std.mem.take(mut checked.problems)

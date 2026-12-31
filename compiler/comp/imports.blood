@@ -136,11 +136,13 @@ priv fn package_class(mut symbols: Symbols, mut path: classpath.ClassPath, name:
 // lookup, but private members cannot be selected through the variable.
 priv fn select_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
     site: Type, name: Name, pos: Position) -> Option<Name> needs { std.sys.Fs } fails { classpath.Error } {
-    let .Class(outer) = site.base else { return .None }
-    let .Some(binary) = member_type(symbols, mut log, outer, name, pos, site) else {
-        let target = if type_variable(symbols.types, site) is .Some(index) { declared_bound(mut symbols.types, index) } else { site }
+    let member: Option<Name> = if site.rank == 0 && site.base is .Class(outer) {
+        member_type(symbols, mut log, outer, name, pos, site)
+    } else { .None }
+    let .Some(binary) = member else {
+        let target = if site.rank == 0 && type_variable(symbols.types, site) is .Some(index) { declared_bound(mut symbols.types, index) } else { site }
         let container = type_text(symbols, target)
-        let kind = class_kind(symbols, outer)
+        let kind = if site.rank == 0 && site.base is .Class(outer) { class_kind(symbols, outer) } else { "class" }
         let part = symbols.names.text(name)
         log.error(pos, "cant.resolve.location", "cannot find class $part in $container",
             "kindname.class, $part, , , (compiler.misc.location: kindname.$kind, $container, null)")
@@ -163,7 +165,7 @@ priv fn qualified_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let prefix = ""
     let budget: u64 = 64 << 20
     let part_index = 0u64
-    let previous = name
+    let previous = pos
     for part in text.split("/") {
         let at = if use_site is .Some(loc) && part_index < (loc.end - loc.first).to_u64() {
             let offset = symbols.types.selections[loc.first.to_u64() + part_index]
@@ -172,7 +174,10 @@ priv fn qualified_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         part_index += 1
         let segment = symbols.names.intern(part)
         if site.base is .Class(outer) {
-            site = project_member_type(mut symbols, mut path, mut log, owner, previous, site, qualifier, pos)?
+            // Accessibility applies to each written qualifier. A public
+            // inherited member need not name its declaring class.
+            if !check_class_access(mut symbols, mut path, mut log, owner, outer, previous)? { return .None }
+            site = project_member_type(mut symbols, mut path, owner, site, qualifier)?
             qualifier = .Some(site)
             if symbols.classes.get_view(outer) is .Some(symbol) && symbol.source_decl is .Some(index) {
                 qualifiers.push(index)
@@ -184,8 +189,9 @@ priv fn qualified_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
                 symbols.types.variables[index.to_u64()].name == segment && variable_visible(symbols, owner, index) {
                 check_variable_access(mut log, symbols, pos, index)
                 site = variable_type(mut symbols.types, index)
-            } else if find_class(mut symbols, mut path, mut log, owner, package, segment, pos)? is .Some((binary, _)) {
+            } else if find_class(mut symbols, mut path, mut log, owner, package, segment, pos, .None, true)? is .Some((binary, scope)) {
                 site = Type { base: .Class(binary) }
+                qualifier = scope
             } else if package_class(mut symbols, mut path, name)? {
                 if symbols.classes.get_view(name) is .Some(class) && class.hidden {
                     let end = text.rfind("/") ?? 0
@@ -205,7 +211,7 @@ priv fn qualified_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
             let full = symbols.names.intern(prefix)
             if package_class(mut symbols, mut path, full)? { site = Type { base: .Class(full) } }
         }
-        previous = segment
+        previous = at
     }
     if site.base is .Class(binary) { .Some((binary, qualifier)) } else { .None }
 }
@@ -495,7 +501,7 @@ priv fn class_location(symbols: Symbols, name: Name) -> str {
 }
 
 priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, package: Name, name: Name,
-    pos: Position, binding: Option<Name> = .None) -> Option<(Name, Option<Type>)>
+    pos: Position, binding: Option<Name> = .None, package_allowed: bool = false) -> Option<(Name, Option<Type>)>
     needs { std.sys.Fs } fails { classpath.Error } {
     // Resolve.findType consults each class's lexical scope before its
     // members. A local in an outer method competes only at that owner.
@@ -522,7 +528,13 @@ priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
                 log.error(at, "non-static.cant.be.ref", "non-static class $text cannot be referenced from a static context",
                     "kindname.class, $text")
             }
-            return .Some((binary, .None))
+            // Preserve the lexical lookup site across static boundaries.
+            // It can supply a fixed enclosing type through inheritance
+            // even when there is no enclosing instance.
+            let site: Option<Type> = if scope != owner && enclosing_type(symbols.nests, binary).is_some() {
+                .Some(self_type(mut symbols, scope))
+            } else { .None }
+            return .Some((binary, site))
         }
         let .Some(inner) = symbols.nests.inner.lookup(scope) else { break }
         if inner.simple == name { return .Some((scope, .None)) }
@@ -588,7 +600,9 @@ priv fn find_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
         found = .Some(binary)
     }
     if found is .Some(binary) { return .Some((binary, .None)) }
-    let _ = selected_member(symbols, mut log, name, pos, failure)
+    // Resolve.findIdent can still resolve a package when an inherited
+    // private member is inaccessible as the first segment of a name.
+    if !package_allowed { let _ = selected_member(symbols, mut log, name, pos, failure) }
     .None
 }
 

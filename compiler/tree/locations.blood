@@ -242,9 +242,9 @@ priv fn code_location(p: Parser, mut ctx: Context, pos: Position, target: CodeTa
 priv fn inner_depth(nests: Nests, name: Name) -> u32 {
     let depth = 0u32
     let current = name
-    while nests.inner.lookup(current) is .Some(inner) && !inner.local && inner.flags & STATIC == 0 {
+    while enclosing_type(nests, current) is .Some(parent) {
         depth += 1
-        current = inner.owner
+        current = parent
     }
     depth
 }

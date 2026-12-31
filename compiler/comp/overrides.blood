@@ -241,14 +241,22 @@ priv fn override_result(mut symbols: Symbols, mut path: classpath.ClassPath,
     let expected = substitute(mut symbols.types, rename, result)
     let a = method.type_params
     let b = other.type_params
-    let erased = a.start == a.end && b.start != b.end
-    let required = if erased { member_erasure(symbols.types, b, parent, other.result) } else { expected }
     if actual == expected { return .Compatible }
-    if !reference(actual) || !reference(required) { return .Incompatible(actual, expected) }
+    if !reference(actual) || !reference(expected) { return .Incompatible(actual, expected) }
     let captured = capture_type(mut symbols, mut path, actual)?
-    if !convertible(mut symbols, mut path, captured, required)? { return .Incompatible(actual, expected) }
-    if erased && !convertible(mut symbols, mut path, captured, expected)? ||
-        unchecked_conversion(mut symbols, mut path, actual, expected)? { return .Unchecked }
+    if !convertible(mut symbols, mut path, captured, expected)? {
+        // JLS 8.4.5. An erased subsignature can override a parameterized
+        // method even if neither method declares its own type parameters.
+        let method = method_at(symbols.classes.values_view(), id)
+        let other = method_at(symbols.classes.values_view(), base)
+        let erased = a.start == a.end && (b.start != b.end || for i in 0..method.params.len() {
+            if substitute(mut symbols.types, site, method.params[i]) != substitute(mut symbols.types, parent, other.params[i]) { break true }
+        } else { false })
+        let required = member_erasure(symbols.types, b, parent, other.result)
+        if erased && convertible(mut symbols, mut path, captured, required)? { return .Unchecked }
+        return .Incompatible(actual, expected)
+    }
+    if unchecked_conversion(mut symbols, mut path, actual, expected)? { return .Unchecked }
     .Compatible
 }
 
@@ -457,7 +465,6 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
                 if implementations.lookup(key) is .Some(prior) {
                     let previous = method_at(classes, prior)
                     if prior.class != order[0] && previous.parameter_key != method.parameter_key &&
-                        (previous.flags & method.flags & ABSTRACT) == 0 &&
                         (prior.class == index || (previous.flags | method.flags) & ABSTRACT == 0) {
                         let first = SuperMethod { id: prior, level: levels.lookup(prior.class) ?? j, params: key.1 }
                         collapsed.push((first, SuperMethod { id, level: j, params: key.1 }))
@@ -475,6 +482,11 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
         }
     }
     for (nearer, farther) in collapsed {
+        let classes = symbols.classes.values_view()
+        if method_at(classes, nearer.id).flags & method_at(classes, farther.id).flags & ABSTRACT != 0 {
+            if !compatible_contracts(mut symbols, mut path, mut log, decl.pos, substitutions, bases, nearer, farther)? { break }
+            continue
+        }
         if concrete_conflict(mut symbols, mut path, mut log, decl, bases, substitutions, nearer, farther)? { break }
     }
     let defaults = interface_defaults(mut symbols, mut path, mut log, Type { base: .Class(decl.binary) }, decl.pos, substitutions, bases, inherited_methods, implementations)?
@@ -511,15 +523,15 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
                 }
             }
         }
-        if method.flags & ABSTRACT != 0 {
-            if selected is .Some(impl_id) && impl_id.class != order[0] &&
-                method_at(classes, impl_id).flags & ABSTRACT == 0 &&
-                owner.flags & INTERFACE == 0 && class.flags & INTERFACE != 0 {
-                abstract_methods.push((impl_id, member))
-            }
-            if concrete && !(selected.is_none() && defaults.contains(key)) {
-                obligations.push((member, selected))
-            }
+        // A class implementation must also be compatible with a default
+        // method, even though the default creates no abstract obligation.
+        if selected is .Some(impl_id) && impl_id.class != order[0] &&
+            method_at(classes, impl_id).flags & ABSTRACT == 0 &&
+            owner.flags & INTERFACE == 0 && class.flags & INTERFACE != 0 {
+            abstract_methods.push((impl_id, member))
+        }
+        if method.flags & ABSTRACT != 0 && concrete && !(selected.is_none() && defaults.contains(key)) {
+            obligations.push((member, selected))
         }
         let .Some(id) = selected else { continue }
         let target = method_at(classes, id)

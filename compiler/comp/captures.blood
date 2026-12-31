@@ -208,7 +208,10 @@ priv fn captured_local(mut symbols: Symbols, mut trees: Trees, mut log: Diagnost
                 return .Some(Expr { pos, ty, kind: .CapturedTarget(local.pos) })
             }
         }
-        if local.value is .Some(value) { return .Some(Expr { pos, ty, kind: .Literal(value) }) }
+        if local.value is .Some(value) {
+            check_constant_read(mut trees.liveness, symbols.names, local, name, pos, env.discarded)
+            return .Some(Expr { pos, ty, kind: .Literal(value) })
+        }
         if env.lambda {
             // Lower prunes constant branches before LambdaToMethod
             // scans its body. The source use still participates in the

@@ -125,6 +125,64 @@ def invocation_targets():
 
 
 def nested_inference():
+    yield invalid(
+        "infer-conditional-explicit-sibling",
+        "prob.found.req",
+        """
+        interface Action<T> { int run(T input); }
+        <T> void submit(Action<T> task) {}
+        void bad(boolean flag) {
+            submit(flag ? (String s) -> s.length() : input -> 0);
+        }
+        """,
+    )
+    yield program(
+        "infer-switch-lambda-input",
+        """
+        System.out.println(apply("text", switch (args.length) {
+            case 0 -> text -> text.length();
+            default -> (String s) -> 0;
+        }));
+        """,
+        """
+        interface Action<T> { int run(T input); }
+        static <T> int apply(T value, Action<T> task) { return task.run(value); }
+        """,
+    )
+    yield invalid(
+        "infer-implicit-conditional-input",
+        "prob.found.req",
+        """
+        interface Task<T, R> { R run(T input); }
+        <T, R> void submit(Task<T, R> task) {}
+        void bad(boolean flag, Task<String, Integer> task) {
+            submit(flag ? task : input -> 0);
+        }
+        """,
+    )
+    yield program(
+        "infer-nested-anonymous-signature",
+        """
+        Box<String> box = new Box<>(new Box<>(new Box<>() {}) {}) {};
+        System.out.println(box.child.child.getClass().getGenericSuperclass());
+        """,
+        """
+        static class Box<T> {
+            Box<T> child;
+            Box() {}
+            Box(Box<T> child) { this.child = child; }
+        }
+        """,
+    )
+    yield invalid(
+        "infer-dependent-result-bound",
+        "prob.found.req",
+        """
+        <U extends T, T> T read(java.util.Set<? super U> values) { return null; }
+        <V> V pass(V value) { return value; }
+        String bad(java.util.Set<Integer> values) { return pass(read(values)); }
+        """,
+    )
     yield program(
         "infer-context-boxed-target",
         "show(number()); widen(identity(17));",
@@ -2021,6 +2079,32 @@ def capture_cases():
 
 
 def inheritance_cases():
+    yield invalid(
+        "inherited-abstract-class-clash",
+        "name.clash.same.erasure.no.override",
+        """
+        interface Writer<T> { void write(java.util.List<T> data); }
+        abstract class Base { public abstract void write(java.util.List<String> data); }
+        abstract class Child extends Base implements Writer<Integer> {}
+        """,
+    )
+    yield program(
+        "lambda-erased-generic-descriptor",
+        """
+        Action raw = x -> x;
+        System.out.println(raw.apply("erased"));
+        """,
+        "interface Action<T> { <U> U apply(U x); }",
+    )
+    yield invalid(
+        "lambda-inherited-generic-descriptor",
+        "prob.found.req",
+        """
+        interface Action { <U> U apply(U x); }
+        interface Child<T> extends Action {}
+        Child raw = x -> x;
+        """,
+    )
     yield program(
         "inherited-default-super-call",
         """

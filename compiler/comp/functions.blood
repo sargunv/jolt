@@ -200,6 +200,7 @@ priv fn function_descriptor(mut symbols: Symbols, mut path: classpath.ClassPath,
         }
         Type { base: target.base, form: intern_form(mut symbols.types, .Intersection(move bounds)) }
     } else if target.base is .Class(owner) { self_type(mut symbols, owner) } else { return .Failed(.Descriptor(target, .Invalid)) }
+    let raw = target.form == 0 && declaration.form != 0
     let abstracts: Vec<MethodId> = []
     let derived: Map<(Name, Name), bool> = Map.new()
     for group in members.values_view() {
@@ -214,7 +215,12 @@ priv fn function_descriptor(mut symbols: Symbols, mut path: classpath.ClassPath,
                 let parent = member_bindings(mut symbols, mut path, declaration, id.site)?
                 let classes = symbols.classes.values_view()
                 let rename = Bindings {}
-                if subsignature(mut symbols.types, method_at(classes, other), site, method_at(classes, id), parent, mut rename) { break true }
+                if !subsignature(mut symbols.types, method_at(classes, other), site, method_at(classes, id), parent, mut rename) { continue }
+                // Attr.setFunctionalInfo rechecks the implementation at
+                // the target. Erasing a raw interface can change which
+                // inherited methods a declaration overrides.
+                if raw && method_at(classes, other).parameter_key != method_at(classes, id).parameter_key { continue }
+                break true
             } else { false }
             if overridden { continue }
             abstracts.push(id)
@@ -225,7 +231,11 @@ priv fn function_descriptor(mut symbols: Symbols, mut path: classpath.ClassPath,
     let contracts: Vec<MethodId> = []
     let thrown: Vec<Type> = []
     if abstracts.len() > 1 {
-        let .Some((index, merged)) = merge_abstracts(mut symbols, mut path, declaration, abstracts, false)? else { return .Failed(.Descriptor(target, .Incompatible)) }
+        let site = if raw { target } else { declaration }
+        let .Some((index, merged)) = merge_abstracts(mut symbols, mut path, site, abstracts, false)? else {
+            if raw { return .Failed(.NoGround(target)) }
+            return .Failed(.Descriptor(target, .Incompatible))
+        }
         id = abstracts[index]
         contracts = move abstracts
         thrown = move merged
@@ -255,7 +265,7 @@ priv fn merge_abstracts(mut symbols: Symbols, mut path: classpath.ClassPath, sit
     let generic = false
     for id in ids {
         let method = method_at(symbols.classes.values_view(), id)
-        if method.flags & ABSTRACT == 0 || method.name != first.name ||
+        if concrete_candidate(symbols.classes.values_view(), id) || method.name != first.name ||
             invocation && method.parameter_key != first.parameter_key { return .None }
         if method.type_params.start != method.type_params.end { generic = true }
     }
@@ -276,14 +286,15 @@ priv fn merge_abstracts(mut symbols: Symbols, mut path: classpath.ClassPath, sit
                 let a = method_at(symbols.classes.values_view(), ids[i])
                 let b = method_at(symbols.classes.values_view(), ids[j])
                 let rename = Bindings {}
-                if !subsignature(mut symbols.types, a, members[i].site, b, members[j].site, mut rename) { break false }
                 let erase = generic && a.type_params.start == a.type_params.end
-                let required = substitute(mut symbols.types, rename, members[j].ty.result)
-                if result != required {
-                    if !reference(result) || !reference(required) { break false }
-                    if !convertible(mut symbols, mut path, result, required)? {
-                        if !relaxed || !erase || result != (Type { base: required.base, rank: required.rank }) { break false }
-                    } else if !relaxed && unchecked_conversion(mut symbols, mut path, result, required)? { break false }
+                if relaxed {
+                    let status = override_result(mut symbols, mut path, ids[i], members[i].site, ids[j], members[j].site, mut rename)?
+                    if !(status is .Compatible | .Unchecked) { break false }
+                } else {
+                    if !subsignature(mut symbols.types, a, members[i].site, b, members[j].site, mut rename) { break false }
+                    let required = substitute(mut symbols.types, rename, members[j].ty.result)
+                    if result != required && (!reference(result) || !reference(required) ||
+                        !convertible(mut symbols, mut path, result, required, false)?) { break false }
                 }
                 if thrown.is_empty() { continue }
                 let allowed: Vec<Type> = []

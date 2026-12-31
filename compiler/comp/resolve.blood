@@ -558,7 +558,7 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, trees: T
                 }
                 return .Function(kind, variable)
             }
-            if kinds.is_empty() || !(kinds[i] is .Branches(_)) { continue }
+            if kinds.is_empty() || !(kinds[i] is .Branches(_)) || !call.functions.is_empty() && call.functions[i].stuck { continue }
         }
         if !unchecked && unchecked_conversion(mut symbols, mut path, actual[i], formal)? { unchecked = true }
         if !kinds.is_empty() {
@@ -603,7 +603,7 @@ priv fn more_specific(mut symbols: Symbols, mut path: classpath.ClassPath, trees
     let m = b.ty.params.len()
     if !expanded && n != m { return false }
     let count = std.num.max(std.num.max(n, m), functions.len())
-    let check = Specificity { context: inference_context(b.variables) }
+    let check = Specificity { context: inference_context(mut symbols.types, b.variables) }
     for i in 0..count {
         let left = signature_parameter(a, i, expanded)
         let right = signature_parameter(b, i, expanded)
@@ -662,6 +662,13 @@ priv fn overrides_at_owner(mut symbols: Symbols, mut path: classpath.ClassPath, 
     subsignature(mut symbols.types, method_at(methods, a), Bindings {}, method_at(methods, b), parent, mut rename)
 }
 
+// JLS 15.12.2.5. javac sets ABSTRACT on defaults internally. In
+// class files and our symbol table a default is an interface instance method.
+priv fn concrete_candidate(classes: [ClassSymbol], id: MethodId) -> bool {
+    let flags = method_at(classes, id).flags
+    flags & ABSTRACT == 0 && (classes[id.class].flags & INTERFACE == 0 || flags & (STATIC | PRIVATE) != 0)
+}
+
 // Resolve.mostSpecific. Mutual specificity is a tie only an overriding
 // declaration or a concrete implementation can break. Inherited abstract
 // contracts are merged only if the ambiguity survives selection.
@@ -679,8 +686,8 @@ priv fn preferred(mut symbols: Symbols, mut path: classpath.ClassPath, trees: Tr
         if overrides_at_owner(mut symbols, mut path, b.id, a.id)? { return .Right }
     }
     let classes = symbols.classes.values_view()
-    let concrete_x = method_at(classes, a.id).flags & ABSTRACT == 0
-    let concrete_y = method_at(classes, b.id).flags & ABSTRACT == 0
+    let concrete_x = concrete_candidate(classes, a.id)
+    let concrete_y = concrete_candidate(classes, b.id)
     if concrete_x != concrete_y { return if concrete_x { .Left } else { .Right } }
     .Neither
 }
@@ -872,13 +879,13 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         log.error(pos, "ref.ambiguous", "reference to $what is ambiguous", move details)
     }
     let chosen = candidates[winner].id
-    let nested = !trees.deferred_calls.is_empty() && for i in 0..kinds.len() {
+    let nested = (!trees.deferred_calls.is_empty() || !trees.pending_anonymous.is_empty()) && for i in 0..kinds.len() {
         let arg = trees.arguments[args.start.to_u64() + i]
         if nested_call(trees, arg, kinds[i]) { break true }
     } else { false }
     let suspend = call.argument && !recovery && call.explicit.is_empty() &&
         !candidates[winner].unchecked && candidates[winner].partial.is_some() &&
-        (expanded || nested || functional && stuck_invocation(symbols.types, trees, candidates[winner], args, actual, call.functions, expanded))
+        (expanded || nested || functional && stuck_invocation(symbols.types, candidates[winner], actual, call.functions, expanded))
     if (call.explicit.is_empty() || candidates[winner].merged.is_some()) && !candidates[winner].raw {
         let params = method_at(symbols.classes.values_view(), chosen).type_params
         // Resolve.selectBest tests applicability with no result target.

@@ -198,8 +198,8 @@ priv fn resolve_variable_type(mut symbols: Symbols, mut path: classpath.ClassPat
 // Attr.checkIdInternal and visitTypeApply. The enclosing type of
 // Derived.Inner is the declaring base as inherited by Derived. Each
 // segment of a longer name becomes the site for the next selection.
-priv fn project_member_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
-    owner: Name, name: Name, ty: Type, qualifier: Option<Type>, pos: Position) -> Type
+priv fn project_member_type(mut symbols: Symbols, mut path: classpath.ClassPath,
+    owner: Name, ty: Type, qualifier: Option<Type>) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     if type_variable(symbols.types, ty).is_some() { return ty }
     let .Class(binary) = ty.base else { return ty }
@@ -222,15 +222,7 @@ priv fn project_member_type(mut symbols: Symbols, mut path: classpath.ClassPath,
             else { as_super(mut symbols, mut path, declared, parent)? }
         if enclosing != ERROR { return with_enclosing(mut symbols.types, ty, enclosing) }
         if qualifier.is_some() { return ty }
-        let .Some(next) = enclosing_type(symbols.nests, scope) else {
-            let params = applied_parameters(symbols, parent)
-            if params.start != params.end && inner.simple == name && symbols.nests.inner.contains(scope) {
-                let text = class_text(symbols, binary)
-                log.error(pos, "non-static.cant.be.ref", "non-static class $text cannot be referenced from a static context",
-                    "kindname.class, $text")
-            }
-            return ty
-        }
+        let .Some(next) = enclosing_type(symbols.nests, scope) else { return ty }
         scope = next
     }
 }
@@ -322,7 +314,7 @@ priv fn resolve_type_tree(mut symbols: Symbols, mut path: classpath.ClassPath, m
         if log.errors != before { return result }
         let at = Position { file: pos.file, offset: type_offset ?? pos.offset }
         if !check_class_access(mut symbols, mut path, mut log, owner, binary, at)? { return ERROR }
-        result = project_member_type(mut symbols, mut path, mut log, owner, name, result, qualifier, pos)?
+        result = project_member_type(mut symbols, mut path, owner, result, qualifier)?
         if defer_to is .Some(declaration) && binary != declaration &&
             symbols.classes.get_view(binary) is .Some(class) && class.source_decl.is_some() {
             if !symbols.references.contains(declaration) { symbols.references.insert(declaration, Set.new()) }

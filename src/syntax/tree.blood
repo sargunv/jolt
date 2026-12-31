@@ -91,6 +91,9 @@ pub fn parse(source: str, mode: ParseMode = .Syntax) -> Tree from { source } {
     if !b.unexpected.is_empty() { report_mismatches(mut b.input.diagnostics, move b.unexpected) }
     let diagnostics = move translation.diagnostics
     diagnostics.append_move(move b.input.diagnostics)
+    // Translation, lexing and parsing fill separate error streams.
+    // The compiler reports the first source error across all three.
+    if mode == .Compiler && diagnostics.len() > 1 { diagnostics.sort_by_key { d => d.span.start } }
     Tree {
         source
         nodes: move b.nodes

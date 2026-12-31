@@ -82,14 +82,17 @@ priv fn parse_compound_type(mut p: Parser, context: TypeContext) {
     }
 }
 
-priv fn parse_class_type_tail(mut p: Parser, start: u64, creation: bool = false) {
+@derive(Copy, Eq)
+priv enum ClassTypeUse { Type, Creation, InnerCreation }
+
+priv fn parse_class_type_tail(mut p: Parser, start: u64, usage: ClassTypeUse = .Type) {
     let segment = start
     loop {
-        parse_class_type_name_run(mut p, creation)
-        let diamond = creation && p.at(.Lt) && p.nth(1) == .Gt
+        parse_class_type_name_run(mut p, usage)
+        let diamond = usage != .Type && p.at(.Lt) && p.nth(1) == .Gt
         parse_optional_type_argument_list(mut p)
         p.reduce(segment, .ClassTypeSegmentNode)
-        if !dot_is_followed_by_annotated_name(p) { break }
+        if usage == .InnerCreation || !dot_is_followed_by_annotated_name(p) { break }
         if diamond { p.error_unexpected("diamond must appear on the final type segment") }
         p.bump()
         segment = p.pending
@@ -98,11 +101,11 @@ priv fn parse_class_type_tail(mut p: Parser, start: u64, creation: bool = false)
     p.reduce(start, .ClassTypeSegmentList)
 }
 
-priv fn parse_class_type_name_run(mut p: Parser, creation: bool) {
+priv fn parse_class_type_name_run(mut p: Parser, usage: ClassTypeUse) {
     let name = p.pending
     let lookahead = p.lookahead()
     lookahead.bump()
-    let qualified = if creation { lookahead.at(.Dot) } else if lookahead.at(.Dot) {
+    let qualified = if usage != .Type { usage == .Creation && lookahead.at(.Dot) } else if lookahead.at(.Dot) {
         lookahead.bump()
         let _ = lookahead.skip_annotations()
         lookahead.at_name_segment()
@@ -125,7 +128,7 @@ priv fn parse_class_type_name_run(mut p: Parser, creation: bool) {
     loop {
         let segment = p.pending
         parse_annotations(mut p)
-        if creation { expect_type_identifier(mut p, "expected class type segment") }
+        if usage != .Type { expect_type_identifier(mut p, "expected class type segment") }
         else { p.bump() }
         p.reduce(segment, .QualifiedNameSegmentNode)
         if p.at(.Lt) || !dot_is_followed_by_annotated_name(p) {

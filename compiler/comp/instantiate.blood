@@ -113,7 +113,14 @@ priv fn substitute(mut types: Types, bindings: Bindings, ty: Type) -> Type {
         }
         .Wildcard(variance, bound) => {
             let value = substitute(mut types, bindings, bound)
-            if value != bound { result.form = intern_form(mut types, .Wildcard(variance, value)) }
+            if value != bound {
+                // Types.Subst.visitWildcardType. Repeated substitution in
+                // F-bounds must not grow a new extends layer on each visit.
+                if variance == .Extends && value.form != 0 && generic(types, value) is .Wildcard(.Extends, inner) {
+                    value = inner
+                }
+                result.form = intern_form(mut types, .Wildcard(variance, value))
+            }
         }
         .Applied(outer, args) => {
             let values = args.clone()

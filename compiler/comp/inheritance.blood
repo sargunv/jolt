@@ -84,8 +84,28 @@ priv fn compatible_contracts(mut symbols: Symbols, mut path: classpath.ClassPath
     let name = symbols.names.text(method.name)
     let args = instantiate(mut symbols.types, method, y)
     let params = if args.params.is_empty() { "" } else { display_types(symbols, args.params, mut captures) }
+    if left.id.site == right.id.site {
+        log.error(pos, "incompatible.diff.ret.same.type", "$l inherits incompatible return types for $name", "$l, $name, $params")
+        return false
+    }
     log.error(pos, "types.incompatible", "$l and $r define $name with incompatible return types",
         "$l, $r, (compiler.misc.incompatible.diff.ret: $name, $params)")
+    false
+}
+
+// Check.checkCommonOverriderIn. Test each candidate against the group
+// once, avoiding a search for a third declaration for every pair.
+priv fn common_overrider(mut symbols: Symbols, mut path: classpath.ClassPath, sites: [Bindings],
+    group: [SuperMethod]) -> bool needs { std.sys.Fs } fails { classpath.Error } {
+    for candidate in group {
+        let valid = for base in group {
+            if candidate.id == base.id { continue }
+            let rename = Bindings {}
+            let result = override_result(mut symbols, mut path, candidate.id, sites[candidate.level], base.id, sites[base.level], mut rename)?
+            if !(result is .Compatible | .Unchecked) { break false }
+        } else { true }
+        if valid { return true }
+    }
     false
 }
 
@@ -150,9 +170,13 @@ priv fn interface_defaults(mut symbols: Symbols, mut path: classpath.ClassPath, 
     let cache: Map<(Name, Name), bool> = Map.new()
     for member in members {
         let classes = symbols.classes.values_view()
-        if classes[member.id.class].flags & INTERFACE == 0 { continue }
         let key = (method_at(classes, member.id).name, member.params)
-        if implementations.contains(key) { continue }
+        // An inherited abstract class method suppresses defaults, but
+        // its signature must still agree with the interface contracts.
+        if implementations.lookup(key) is .Some(id) {
+            if owner.base == .Class(id.site) || method_at(classes, id).flags & ABSTRACT == 0 { continue }
+            if classes[member.id.class].flags & INTERFACE == 0 && member.id != id { continue }
+        } else if classes[member.id.class].flags & INTERFACE == 0 { continue }
         if groups.index_of_opt(key) is .Some(slot) {
             let lists = groups.values_view_mut()
             add_interface_candidate(symbols, mut cache, mut lists[slot], member)
@@ -162,12 +186,18 @@ priv fn interface_defaults(mut symbols: Symbols, mut path: classpath.ClassPath, 
     for i in 0..groups.len() {
         let key = groups.keys_view()[i]
         let group = groups.values_view()[i]
-        let provider: Option<SuperMethod> = .None
-        for j in 0..group.len() {
-            let member = group[j]
-            if j != 0 && !compatible_contracts(mut symbols, mut path, mut log, pos, sites, bases, member, group[0])? {
-                return move defaults
+        if group.len() == 2 || group.len() > 2 && !common_overrider(mut symbols, mut path, sites, group)? {
+            for j in 1..group.len() {
+                for k in 0..j {
+                    if !compatible_contracts(mut symbols, mut path, mut log, pos, sites, bases, group[j], group[k])? {
+                        return move defaults
+                    }
+                }
             }
+        }
+        if implementations.contains(key) { continue }
+        let provider: Option<SuperMethod> = .None
+        for member in group {
             if method_at(symbols.classes.values_view(), member.id).flags & ABSTRACT == 0 {
                 if provider is .Some(first) {
                     default_conflict(mut symbols, mut log, owner, pos, sites, first, member)

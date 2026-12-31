@@ -1886,6 +1886,23 @@ def exception_flow():
 
 
 def definite_assignment():
+    yield invalid(
+        "flow-final-parameter-dead-branch",
+        "final.parameter.may.not.be.assigned",
+        "void update(final int n) { if (false) n++; }",
+    )
+    yield invalid(
+        "flow-switch-captured-constant",
+        "var.might.not.have.been.initialized",
+        """
+        Runnable read(int n) {
+            switch (n) {
+                case 0: final int value = 42;
+                default: return () -> System.out.println(value);
+            }
+        }
+        """,
+    )
     yield program(
         "flow-constant-edges",
         """

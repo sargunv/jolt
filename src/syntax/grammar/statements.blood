@@ -47,7 +47,7 @@ priv fn parse_block_statement(mut p: Parser) {
 
     if starts_type_declaration(p) {
         parse_local_class_or_interface_declaration(mut p)
-    } else if starts_local_variable_declaration(p) {
+    } else if p.mode == .Compiler && p.current() is .At | .FinalKw || starts_local_variable_declaration(p) {
         parse_local_variable_declaration_statement(mut p)
     } else {
         parse_statement(mut p)

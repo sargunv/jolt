@@ -46,7 +46,7 @@
 //  * or visit www.oracle.com if you need additional information or have any
 //  * questions.
 //  */
-// OpenJDK 25.0.3: comp/Attr.java, comp/Check.java, comp/Flow.java, comp/Lower.java, comp/TransTypes.java, comp/Resolve.java, comp/ArgumentAttr.java
+// OpenJDK 25.0.3: comp/Attr.java, comp/Check.java, comp/Flow.java, comp/Lower.java, comp/TransTypes.java, comp/Resolve.java, comp/ArgumentAttr.java, jvm/Gen.java
 
 namespace jolt_compiler
 
@@ -64,8 +64,19 @@ priv struct Local {
     priv index: u16
     priv finality: Finality = .Mutable
     priv value: Option<Constant> = .None
+    priv bypassed: bool = false
     priv inferring: bool = false
     priv binding: bool = false
+}
+
+// Constant locals have no JVM slot and are folded before Flow. Only
+// a later switch label can bypass their initializer while keeping the
+// name in scope. Impossible edges satisfy DA vacuously (JLS 16.2.9).
+priv fn check_constant_read(mut log: Diagnostics, names: Names, local: Local, name: Name, pos: Position, discarded: bool) {
+    if local.bypassed && !discarded {
+        let text = names.text(name)
+        log.error(pos, "var.might.not.have.been.initialized", "variable $text might not have been initialized", text.to_owned())
+    }
 }
 
 priv struct Env {
@@ -663,7 +674,10 @@ priv fn attr_ident(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
             let site: CaptureSite = if usage == .Resource { .Resource } else { .Guard }
             trees.captures.push(CaptureUse { access: .Read(local.pos), pos: expr.pos, site, name })
         }
-        expr.kind = if !write && local.value is .Some(value) { .Literal(value) } else { .Local(local.index) }
+        expr.kind = if !write && local.value is .Some(value) {
+            check_constant_read(mut trees.liveness, symbols.names, local, name, expr.pos, env.discarded)
+            .Literal(value)
+        } else { .Local(local.index) }
         expr.ty = local.ty
     } else if member is .Some((owner, lookup)) && lookup.scope.is_some() {
         let field = lookup.field
@@ -804,12 +818,15 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let owner = match target {
         .New(ty, .Some(receiver), offset) => {
             let qualifier = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver)?
-            let .Class(outer) = qualifier.base else { return ERROR }
-            let .Class(simple) = ty.base else { return ERROR }
-            let .Some(binary) = member_type(symbols, mut log, outer, simple, expr.pos) else {
-                missing_member(mut log, symbols, trees, env, expr.pos, "class", simple, qualifier, .Some(receiver))
+            if qualifier == ERROR { return ERROR }
+            if !reference(qualifier) || qualifier.base == .Null {
+                let text = type_text(symbols, qualifier)
+                log.error(expression(trees, receiver).pos, "type.found.req", "enclosing expression must have reference type",
+                    "$text, (compiler.misc.type.req.ref)")
                 return ERROR
             }
+            let .Class(simple) = ty.base else { return ERROR }
+            let .Some(binary) = select_type(mut symbols, mut path, mut log, qualifier, simple, type_pos)? else { return ERROR }
             if trees.anonymous.contains(id) && symbols.classes.get_view(binary) is .Some(base) && base.flags & INTERFACE != 0 {
                 log.error(expression(trees, receiver).pos, "anon.class.impl.intf.no.qual.for.new", "an anonymous implementation cannot have an enclosing instance")
                 return ERROR
@@ -1175,6 +1192,8 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                         attr_init(mut symbols, mut path, mut trees, mut log, mut env, id, field.ty)?
                         if !env.thrown.is_empty() { initializers.push((env.is_static, move env.thrown)) }
                     }
+                    let init = expression(trees, id)
+                    if init.kind is .Literal(value) { check_string_limit(mut log, symbols.names, init.pos, value) }
                 }
                 // The initializer inherits the variable's suppression.
                 // Attr.visitVarDef checks its type in the enclosing lint.
