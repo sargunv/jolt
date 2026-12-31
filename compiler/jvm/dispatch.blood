@@ -169,7 +169,7 @@ priv fn match_error(mut code: Code, mut pool: Pool, mut names: Names, cause: Opt
 // The bootstrap chooses a matching type. If a guard fails, restart at
 // the next label without evaluating the selector again.
 priv fn emit_case_test(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, arm: Case,
-    ty: Type, input: u16, restart: u64, ordinal: u32) -> bool fails { Limit, Abrupt } {
+    ty: Type, input: u16, restart: u64, ordinal: u32) -> bool fails { Limit } {
     if arm.test_input is .Some(slot) {
         map_slot(mut code, slot, input)
     } else {
