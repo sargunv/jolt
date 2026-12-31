@@ -112,6 +112,7 @@ class Switches {
   static int guarded(Object value, Object prefix) {
     return switch (value) {
       case null -> -1;
+      case String s when s.isEmpty() && false -> 99;
       case String s when prefix instanceof String p && s.startsWith(p) -> p.length();
       case String _, Integer _ when prefix == null -> 5;
       case Number n -> n.intValue();

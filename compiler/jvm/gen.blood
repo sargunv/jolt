@@ -254,12 +254,17 @@ priv fn discard_operands(mut code: Code, depth: u16) fails { Limit } {
     pop(mut code, code.depth - depth)?
 }
 
+priv fn end_let(mut code: Code, base: u64, previous: u16) {
+    code.temp_base = previous
+    code.locals.truncate(base)
+}
+
 priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId) fails { Limit, Abrupt } {
     if trees.pattern_scopes.get_view(id) is .Some(scope) && !scope.statement {
         let end = reserve_patterns(mut code, trees, scope)?
+        defer release_patterns(mut code, end)
         mark_line(mut code, line_number(trees, expression(trees, id).pos))
         emit_tree(mut code, mut pool, mut names, trees, id)?
-        release_patterns(mut code, end)
     } else { emit_tree(mut code, mut pool, mut names, trees, id)? }
 }
 
@@ -383,6 +388,7 @@ priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
         .Let(defs, exec, value) => {
             let base = code.locals.len()
             let previous = code.temp_base
+            defer end_let(mut code, base, previous)
             code.temp_base = base.to_u16()
             for init in arguments(trees, defs) {
                 emit_expr(mut code, mut pool, mut names, trees, init)?
@@ -390,8 +396,6 @@ priv fn emit_tree(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
             }
             if exec is .Some(store) { emit_discard(mut code, mut pool, mut names, trees, store)? }
             emit_expr(mut code, mut pool, mut names, trees, value)?
-            code.temp_base = previous
-            code.locals.truncate(base)
         }
         .Temp(offset) => {
             let slot = code.temp_base + offset
@@ -760,7 +764,9 @@ priv fn allocate_local(mut code: Code, ty: Type) -> u16 fails { Limit } {
 priv fn emit_block(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, result: Type, body: Block, scope: LocalScope = .Block) -> bool fails { Limit } {
     let base = code.locals.len()
     let mapping = code.mapping.changes.len()
-    let abrupt = false
+    // A guard can have only a retry path. A fallthrough from the
+    // preceding colon group may still reach its statements directly.
+    let abrupt = !reachable(code)
     for i in body.start.to_u64()..body.limit.to_u64() {
         let stmt = trees.statements[i]
         if abrupt {
