@@ -555,17 +555,15 @@ priv fn header_scope(nests: Nests, decl: ClassDecl) -> Name {
 }
 
 @derive(Copy)
-priv enum Completion { Imports(u64), Hierarchy(u64), Finish(u64) }
+priv enum Completion { Imports(u64), Hierarchy(u64, u64) }
 
 // TypeEnter.HierarchyPhase strips type arguments. Check.CycleChecker
 // visits every qualifier of a selected type, including inherited types.
-priv fn hierarchy_target(mut symbols: Symbols, mut path: classpath.ClassPath, decl: ClassDecl, base: Supertype, mut qualifiers: Vec<u64>)
+priv fn hierarchy_target(mut symbols: Symbols, mut path: classpath.ClassPath, mut pending: Diagnostics, decl: ClassDecl, base: Supertype, mut qualifiers: Vec<u64>)
     -> Option<Name> needs { std.sys.Fs } fails { classpath.Error } {
     let name = match base.ty.base { .Class(n) | .BoundClass(n) => n, _ => return .None }
     if type_variable(symbols.types, base.ty).is_some() { return .None }
     let scope = header_scope(symbols.nests, decl)
-    // Header attribution below issues diagnostics with the full types.
-    let pending = Diagnostics {}
     let target = if base.ty.base is .BoundClass(_) {
         let .Some(inner) = symbols.nests.inner.lookup(name) else { return .Some(name) }
         if !inner.local { return .Some(name) }
@@ -586,6 +584,7 @@ priv fn enter_hierarchy(mut ctx: Context, mut path: classpath.ClassPath) -> Vec<
     let order: Vec<u64> = []
     let pending: Vec<Completion> = []
     let visited = Vec.filled<bool>(ctx.classes.len(), false)
+    let failures: Map<u64, Vec<Diagnostic>> = Map.new()
     for root in ctx.order {
         pending.push(.Imports(root))
         while (try pending.pop()).ok() is .Some(step) {
@@ -593,7 +592,7 @@ priv fn enter_hierarchy(mut ctx: Context, mut path: classpath.ClassPath) -> Vec<
                 .Imports(i) => {
                     if visited[i] { continue }
                     visited[i] = true
-                    pending.push(.Hierarchy(i))
+                    pending.push(.Hierarchy(i, 0))
                     let file = ctx.classes[i].pos.file.to_u64()
                     if !ctx.symbols.imports[file].on_demand.is_empty() { continue }
                     enter_imports(mut ctx.symbols, mut path, mut ctx.log, ctx.trees.module, file, mut named)?
@@ -605,32 +604,42 @@ priv fn enter_hierarchy(mut ctx: Context, mut path: classpath.ClassPath) -> Vec<
                         }
                     }
                 }
-                .Hierarchy(i) => {
+                .Hierarchy(i, n) => {
                     let decl = ctx.classes[i]
-                    let .Some(index) = ctx.symbols.classes.index_of_opt(decl.binary) else { continue }
-                    pending.push(.Finish(i))
-                    let prerequisites: Vec<u64> = []
-                    let edges: Vec<u64> = []
-                    for base in decl.bases {
-                        let start = edges.len()
-                        let .Some(name) = hierarchy_target(mut ctx.symbols, mut path, decl, base, mut edges)? else {
-                            // An inherited type may require completing its
-                            // qualifier before the header can resolve it.
-                            if edges.len() > start { prerequisites.push(edges[edges.len() - 1]) }
+                    if n == decl.bases.len() { order.push(i); continue }
+                    let base = decl.bases[n]
+                    let qualifiers: Vec<u64> = []
+                    let probe = Diagnostics {}
+                    let target = hierarchy_target(mut ctx.symbols, mut path, mut probe, decl, base, mut qualifiers)?
+                    // Resolve each clause against the hierarchy completed so
+                    // far. A missing inherited member may need its qualifier
+                    // completed first. Each suspension visits a new class.
+                    if target.is_none() && !qualifiers.is_empty() {
+                        let owner = qualifiers[qualifiers.len() - 1]
+                        if !visited[owner] {
+                            pending.push(.Hierarchy(i, n))
+                            pending.push(.Imports(owner))
                             continue
                         }
-                        if ctx.symbols.classes.get_view(name) is .Some(symbol) && symbol.source_decl is .Some(parent) {
-                            edges.push(parent)
-                            prerequisites.push(parent)
-                        }
-                        let classes = ctx.symbols.classes.values_view_mut()
-                        if base.interface { classes[index].interfaces.push(name) }
-                        else { classes[index].parent = .Some(name) }
+                        // A cyclic header will never reach full attribution.
+                        // Retain failed selections until we know which
+                        // headers must be discarded.
+                        let messages: Vec<Diagnostic> = failures.remove(i) ?? []
+                        messages.append_move(move probe.messages)
+                        failures.insert(i, move messages)
                     }
-                    dependencies[i] = move edges
-                    for j in 0..prerequisites.len() { pending.push(.Imports(prerequisites[prerequisites.len() - 1 - j])) }
+                    dependencies[i].append_move(move qualifiers)
+                    pending.push(.Hierarchy(i, n + 1))
+                    let .Some(name) = target else { continue }
+                    if ctx.symbols.classes.get_view(name) is .Some(symbol) && symbol.source_decl is .Some(parent) {
+                        dependencies[i].push(parent)
+                        pending.push(.Imports(parent))
+                    }
+                    let .Some(index) = ctx.symbols.classes.index_of_opt(decl.binary) else { continue }
+                    let classes = ctx.symbols.classes.values_view_mut()
+                    if base.interface { classes[index].interfaces.push(name) }
+                    else { classes[index].parent = .Some(name) }
                 }
-                .Finish(i) => order.push(i)
             }
         }
     }
@@ -649,7 +658,7 @@ priv fn enter_hierarchy(mut ctx: Context, mut path: classpath.ClassPath) -> Vec<
             dependencies[i].push(parent)
         }
     }
-    let headers = check_cycles(mut ctx.log, ctx.symbols, ctx.classes, order, dependencies)
+    let headers = check_cycles(mut ctx.log, ctx.symbols, ctx.classes, order, dependencies, mut failures)
     // Break cycles before following any links. Keep the remaining raw
     // supertypes visible to other headers until each is attributed.
     let object = ctx.symbols.names.intern("java/lang/Object")
@@ -657,13 +666,29 @@ priv fn enter_hierarchy(mut ctx: Context, mut path: classpath.ClassPath) -> Vec<
         if !(headers[i] is .Done) { reset_bases(mut ctx.symbols, ctx.classes[i].binary, object) }
     }
     for i in order {
-        if !(headers[i] is .Done) { continue }
-        reset_bases(mut ctx.symbols, ctx.classes[i].binary, object)
-        let decl = ctx.classes[i]
-        if decl.creation is .Some(id) {
-            enter_anonymous_base(mut ctx.symbols, mut path, decl, expression(ctx.trees, id))?
+        if headers[i] is .Done {
+            let decl = ctx.classes[i]
+            reset_bases(mut ctx.symbols, decl.binary, object)
+            if decl.creation is .Some(id) {
+                enter_anonymous_base(mut ctx.symbols, mut path, decl, expression(ctx.trees, id))?
+            }
+            enter_bases(mut ctx.symbols, mut path, mut ctx.log, mut ctx.trees.annotations, decl)?
+            // A nested header can select a member through an enclosing
+            // type parameter, as in Scope<X extends Parent>.Child
+            // with Child extends X.Inner. Its lexical scope needs bounds.
+            if ctx.symbols.nests.children.contains(decl.binary) {
+                complete_header(mut ctx.symbols, mut path, mut ctx.log, decl)?
+            }
         }
-        enter_bases(mut ctx.symbols, mut path, mut ctx.log, mut ctx.trees.annotations, ctx.classes[i])?
+    }
+    // A member signature can project an inherited type through any
+    // source class. Install all parameterized bases before completing
+    // each class's type parameters and member scope.
+    for i in order {
+        if headers[i] is .Done && !ctx.symbols.nests.children.contains(ctx.classes[i].binary) {
+            complete_header(mut ctx.symbols, mut path, mut ctx.log, ctx.classes[i])?
+        }
+        member_enter(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut ctx.classes[i])?
     }
     move named
 }
@@ -678,7 +703,8 @@ priv fn enter_anonymous_base(mut symbols: Symbols, mut path: classpath.ClassPath
     let pos = Position { file: creation.pos.file, offset }
     let qualifiers: Vec<u64> = []
     let base = Supertype { pos, ty, interface: false }
-    let .Some(name) = hierarchy_target(mut symbols, mut path, decl, base, mut qualifiers)? else { return }
+    let pending = Diagnostics {}
+    let .Some(name) = hierarchy_target(mut symbols, mut path, mut pending, decl, base, mut qualifiers)? else { return }
     let .Some(parent) = symbols.classes.get_view(name) else { return }
     let interface = parent.flags & INTERFACE != 0
     let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
@@ -696,9 +722,6 @@ priv fn reset_bases(mut symbols: Symbols, name: Name, object: Name) {
 
 priv fn enter_bases(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, mut annotations: Annotations, decl: ClassDecl)
     needs { std.sys.Fs } fails { classpath.Error } {
-    if !(symbols.nests.inner.lookup(decl.binary) is .Some(inner) && inner.local) {
-        check_parameter_names(mut log, symbols, decl, decl.type_params)
-    }
     let scope = header_scope(symbols.nests, decl)
     let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
     let seen: Set<Name> = Set.new()
@@ -715,6 +738,9 @@ priv fn enter_bases(mut symbols: Symbols, mut path: classpath.ClassPath, mut log
         if decl.components.is_none() && symbols.names.text(name) == "java/lang/Record" {
             log.error(decl.pos, "invalid.supertype.record", "classes cannot directly extend java.lang.Record", "java.lang.Record")
         }
+        // TypeEnter resolves written bases for diagnostics. An annotation
+        // interface has only java.lang.annotation.Annotation as its base.
+        if decl.flags & ANNOTATION != 0 { continue }
         let _ = extensible(mut log, symbols, base.pos, name)
         if !seen.insert(name) {
             log.error(base.pos, "repeated.interface", "repeated interface")
@@ -725,11 +751,23 @@ priv fn enter_bases(mut symbols: Symbols, mut path: classpath.ClassPath, mut log
         if base.interface { entries[index].interfaces.push(name) }
         else { entries[index].parent = .Some(name) }
     }
+    if decl.flags & ANNOTATION != 0 {
+        let base = symbols.names.intern("java/lang/annotation/Annotation")
+        let _ = complete(mut symbols, mut path, base)?
+        let classes = symbols.classes.values_view_mut()
+        classes[index].interfaces.push(base)
+        classes[index].bases.push(Type { base: .Class(base) })
+    }
     if decl.annotations != 0 {
         for id in annotations.lists[decl.annotations.to_u64() - 1] {
             resolve_annotation(mut symbols, mut path, mut log, scope, decl.package, mut annotations.entries[id.to_u64()])?
         }
     }
+}
+
+priv fn complete_header(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, decl: ClassDecl)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
     resolve_parameters(mut symbols, mut path, mut log, decl)?
     let sig = class_signature(symbols, symbols.classes.values_view()[index])
     if !sig.is_empty() {

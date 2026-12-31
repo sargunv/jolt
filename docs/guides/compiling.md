@@ -51,6 +51,12 @@ means the compiler reported errors and 2 indicates an invocation or I/O error.
 The compiler targets Java 25 class files (major version 69). It does not run
 annotation processors or offer javac's release selection and preview flags. Some
 programs still differ from javac in acceptance, diagnostics or emitted metadata.
+
+Jolt rejects an unlabeled `break` that exits a switch expression to reach an
+enclosing switch statement.
+[JLS §14.15](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.15)
+forbids this jump. javac 25.0.3 accepts it.
+
 A generic member can repeat the same type argument many times. Jolt limits the
 expanded field type or method parameter and result types to 1,024 type
 occurrences, counting each array dimension separately. Larger expansions produce

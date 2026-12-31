@@ -32,3 +32,7 @@ class MemberBounds {
   GenericOwner.Inner<BoxedNumber<Character>> third;
   GenericOwner<String>.Inner raw;
 }
+
+class UnresolvedBound {
+  BoxedNumber<? extends Missing> field;
+}

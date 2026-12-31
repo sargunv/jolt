@@ -196,15 +196,26 @@ priv fn enter_annotations(mut ctx: Context, mut path: classpath.ClassPath) needs
     // after MemberEnter has queued the class's declaration checks.
     let start = 0u64
     for (j, end) in ranges {
-        for declarations in [true, false] {
-            for i in start..end {
-                let site = pending[i]
-                if (site.allowed & ON_DECLARATION != 0) != declarations { continue }
-                check_targets(mut ctx.log, ctx.symbols, ctx.trees.annotations, site.list, site.allowed, site.owner is .Receiver)
-            }
-            if declarations { place_declaration_annotations(mut ctx.log, ctx.symbols, mut ctx.trees.annotations, ctx.classes[j]) }
+        let decl = ctx.classes[j]
+        // Local and anonymous classes enter scope during attribution,
+        // after the enclosing expression's type annotations.
+        if ctx.symbols.nests.inner.lookup(decl.binary) is .Some(inner) && inner.local {
+            ctx.trees.annotations.local_signatures.insert(decl.binary, pending[start..end].to_vec())
+        } else {
+            validate_signature(mut ctx.log, ctx.symbols, mut ctx.trees.annotations, decl, pending[start..end])
         }
         start = end
+    }
+}
+
+priv fn validate_signature(mut log: Diagnostics, symbols: Symbols, mut store: Annotations, decl: ClassDecl, sites: [AnnotationSite]) {
+    for declarations in [true, false] {
+        for site in sites {
+            if (site.allowed & ON_DECLARATION != 0) == declarations {
+                check_targets(mut log, symbols, store, site.list, site.allowed, site.owner is .Receiver)
+            }
+        }
+        if declarations { place_declaration_annotations(mut log, symbols, mut store, decl) }
     }
 }
 
@@ -423,7 +434,12 @@ priv fn check_annotation(mut symbols: Symbols, mut path: classpath.ClassPath, mu
     }
     let elements: Map<Name, Type> = Map.new()
     for method in symbols.classes.values_view()[owner].methods {
-        if method.params.is_empty() && method.flags & SYNTHETIC == 0 { elements.insert(method.name, method.result) }
+        // Annotate resolves a zero-argument invocation. Prefer a fixed
+        // arity declaration, then allow an empty varargs invocation.
+        if method.flags & SYNTHETIC != 0 { continue }
+        if method.params.is_empty() || variable_arity(method) && method.params.len() == 1 && !elements.contains(method.name) {
+            elements.insert(method.name, method.result)
+        }
     }
     let seen: Set<Name> = Set.new()
     for i in 0..trees.annotations.entries[index].pairs.len() {

@@ -115,6 +115,7 @@ priv struct Env {
     priv invalid_initializer: bool = false
     priv initializing: Option<u32> = .None
     priv early: bool = false
+    priv early_return: Option<Position> = .None
     priv outer_parameter: bool = false
     priv constructor: bool = false
     priv method: u64 = 0
@@ -130,7 +131,7 @@ priv fn enter_local(mut env: Env, names: Names, name: Name, local: Local) {
 }
 
 @derive(Copy, Eq)
-priv enum Use { Value, Cast(Type), Resource, Argument, Store, Update, Receiver, Qualifier, Discard }
+priv enum Use { Value, LambdaResult, Init, Cast(Type), Resource, Argument, Store, Update, Receiver, Qualifier, Discard }
 
 // Attr.visitSelect allows a package only when the selection itself
 // can denote a type. The qualifier of a field or call must eventually
@@ -236,7 +237,11 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let problems: Vec<FunctionFailure> = []
             expr = attr_lambda(mut symbols, mut path, mut trees, mut log, mut env, index, expr.pos, expected, mut problems)?
             for failure in problems {
-                log.error(failure.pos, "prob.found.req", "incompatible lambda expression", function_reason(symbols, failure.kind))
+                if usage == .LambdaResult {
+                    env.rejected.push(FunctionFailure { pos: failure.pos, kind: failure.kind, enclosing: failure.enclosing + 1 })
+                } else {
+                    log.error(failure.pos, "prob.found.req", "incompatible lambda expression", lambda_reason(symbols, failure))
+                }
             }
         }
         .Array(_, _, _) | .Closure(_, _) | .ReadTarget(_) | .Let(_, _, _) | .Temp(_) => return expr.ty
@@ -733,7 +738,7 @@ priv fn attr_select(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let write = usage == .Store
     let qualifier = expression(trees, receiver).kind
     let qualified_this = qualifier is .QualifiedThis(_)
-    let self_write = write && (qualifier is .This | .Super(_) | .QualifiedSuper(_) || qualified_this)
+    let self_write = write && !env.lambda && (qualifier is .This | .Super(_) | .QualifiedSuper(_) || qualified_this)
     let site = site_type ?? attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, if self_write { .Store } else { receiver_use(expr.kind, usage) })?
     if expression(trees, receiver).kind is .Package(prefix) {
         let full = qualified(mut symbols.names, prefix, name)
@@ -802,6 +807,11 @@ priv fn attr_new_class(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     mut env: Env, id: ExprId, usage: Use, target: ConstructorTarget, source_args: Arguments, expected: Type) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     let expr = expression(trees, id)
+    if target is .Super(_) | .This {
+        if !env.constructor { trees.init_checks.push((expr.pos, .Outside)) }
+        else if usage != .Init { trees.init_checks.push((expr.pos, .Nested)) }
+        else if !env.early { trees.init_checks.push((expr.pos, .Duplicate)) }
+    }
     let nonnull = target is .New(_, .Some(qualifier), _) | .Super(.Some(qualifier)) && direct_receiver(expression(trees, qualifier))
     let site = ERROR
     let type_pos = expr.pos
@@ -1045,6 +1055,7 @@ priv fn attr_apply(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
     let call = call_site(mut symbols, mut path, mut log, trees, env, id, expr.pos, site, expected)?
     place_code_type(mut log, symbols, mut trees.annotations, expression_position(expr), site, call.explicit)
     call.argument = usage == .Argument
+    call.lambda_result = usage == .LambdaResult
     call.qualifier = target
     call.super_call = target is .Some(receiver) && expression(trees, receiver).kind is .Super(_)
     let super_call = call.super_call
@@ -1120,11 +1131,15 @@ priv fn validate_parameters(mut symbols: Symbols, mut path: classpath.ClassPath,
 priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, declarations: [ClassDecl], declaration: u64)
     needs { std.sys.Fs } fails { classpath.Error } {
     let decl = declarations[declaration]
+    let checks = trees.init_checks.len()
     let enclosing_lint = log.suppressed
     let class_lint = enclosing_lint | suppressions(symbols.names, trees.annotations, decl.annotations)
     log.suppressed = class_lint
     if symbols.nests.inner.lookup(decl.binary) is .Some(inner) && inner.local {
         // Attr.visitClassDef checks local members in the declaring block.
+        if trees.annotations.local_signatures.remove(decl.binary) is .Some(sites) {
+            validate_signature(mut log, symbols, mut trees.annotations, decl, sites)
+        }
         check_parameter_names(mut log, symbols, decl, decl.type_params)
         for method in decl.methods {
             if method.receiver is .Some(receiver) { check_receiver(mut symbols, mut path, mut log, decl, method, receiver)? }
@@ -1141,7 +1156,17 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             log.error(decl.pos, "enum.types.not.extensible", "enum types cannot be extended")
         }
     }
-    if decl.flags & ANNOTATION != 0 && decl.annotations != 0 { check_repeatable(mut log, symbols, trees.annotations, decl) }
+    if decl.flags & ANNOTATION != 0 {
+        if decl.bases.get_view(0) is .Some(base) {
+            log.error(base.pos, "cant.extend.intf.annotation", "annotation interfaces cannot extend other interfaces")
+        }
+        if decl.type_params.start != decl.type_params.end {
+            let pos = symbols.types.variables[decl.type_params.start.to_u64()].pos
+            let text = class_text(symbols, decl.binary)
+            log.error(pos, "intf.annotation.cant.have.type.params", "annotation interface $text cannot have type parameters", move text)
+        }
+        if decl.annotations != 0 { check_repeatable(mut log, symbols, trees.annotations, decl) }
+    }
     warn_strictfp(mut log, decl.pos, decl.flags)
     let overrides = check_overrides(mut symbols, mut path, mut log, trees.annotations, decl)?
     let .Some(class_index) = symbols.classes.index_of_opt(decl.binary) else { return }
@@ -1297,7 +1322,8 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         let .Some(body) = method.body else { continue }
         env.slot = slot
-        let end = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
+        let end = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body, false, .None, env.constructor)?
+        if env.early_return is .Some(at) { trees.init_checks.push((at, .EarlyReturn)) }
         let id = MethodId { site: decl.binary, class: class_index, index: i }
         if !env.thrown.is_empty() { methods.push((id, move env.thrown)) }
         if end == .Alive && env.result != VOID { trees.liveness.error(body.end, "missing.ret.stmt", "missing return statement") }
@@ -1321,6 +1347,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         trees.exceptions.push(ExceptionCheck { sites: move thrown, method: .Some(id), implicit })
     }
     check_constructors(mut log, symbols, trees, decl)
+    check_init_calls(mut log, mut trees, checks)
     if decl.flags & ANNOTATION != 0 { check_annotation_cycle(mut symbols, mut log, decl) }
     log.suppressed = class_lint
     check_deprecated_annotation(mut log, decl.pos, symbols.classes.values_view()[class_index].deprecation)
@@ -1437,7 +1464,7 @@ priv fn attr_local(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
 }
 
 // A lexical block owns the tail of the local scope and its JVM slots.
-priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, body: Block, shared: bool = false, labels: Option<u64> = .None) -> Liveness
+priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, body: Block, shared: bool = false, labels: Option<u64> = .None, constructor: bool = false) -> Liveness
     needs { std.sys.Fs } fails { classpath.Error } {
     let types = symbols.nests.shadowed.len()
     let outer = env.collecting
@@ -1567,8 +1594,9 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 }
             }
             .Exec(id) => {
-                let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, .Discard)?
-                if ty == VOID && expression(trees, id).kind is .Construct(_, _) { env.early = false }
+                let init = constructor && init_call(trees, id)
+                let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, if init { .Init } else { .Discard })?
+                if init { env.early = false }
             }
             .Return(value) => {
                 if env.initializing.is_some() && !env.lambda {
@@ -1583,9 +1611,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                     log.error(pos, "invalid.canonical.constructor.in.record", "a compact constructor cannot return",
                         "(compiler.misc.compact), <init>, (compiler.misc.canonical.cant.have.return.statement)")
                 } else {
-                    if env.constructor && env.early {
-                        log.error(stmt.pos, "return.before.superclass.initialized", "cannot return before superclass is initialized")
-                    }
+                    if env.constructor && env.early && env.early_return.is_none() { env.early_return = .Some(stmt.pos) }
                     if value is .Some(id) {
                         if env.result == VOID {
                             let at = diagnostic_position(trees, id)

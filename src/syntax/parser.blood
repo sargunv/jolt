@@ -19,6 +19,7 @@ priv struct Completed {
 
 pub struct Parser {
     priv mode: ParseMode = .Syntax
+    priv no_lambda: bool = false
     priv source: view str
     priv input: Lexed
     priv table: Vec<Ends>

@@ -246,13 +246,26 @@ test "package-private members are not inherited across package boundaries" {
 
 test "invalid programs match javac diagnostics in order and location" {
     provide { std.sys.Host } {
-        for fixture in ["Assignment", "RawResult", "Attribution", "LocalInference", "VarDimensions", "EnumInitialization", "BlankCapture", "WriteTargets", "Boxed", "Inference", "Invocation", "Exceptions", "ProtectedScopes", "PreciseRethrow", "InitializerFailure", "Capture", "CaptureFlow", "Ambiguous", "Erasure", "Wildcards", "References", "Deferred", "Annotations", "AnnotationMembers", "ElementValues", "Containers", "RepeatTargets", "TypeQualifiers", "AnnotatedLiterals", "LiteralSpelling", "IntegerLimits", "Separators", "Unfinished", "Functional", "Records", "Conditional", "Component", "Header", "Unrelated", "EnumClashes", "RestrictedBases", "Iteration", "Bounds", "IntersectionBounds", "BoundArguments", "MemberTypes", "NameLookup", "QualifiedMissing", "TypeScopes", "TypeAsValue", "NestedNames", "HiddenTypes", "Hierarchy", "Contracts", "Recursive", "UnsafeTest", "Overlapping", "CaseLabels", "PatternScope", "PreviewPatterns", "SwitchCompletion", "Transfers", "Reachability", "AbruptInitializer", "ArrayCreation", "ArrayDimensions", "OperatorTypes", "CastTargets", "Dominated", "Disjoint", "Receivers", "CodeTargets", "SyntheticFields", "BridgeClash", "OverrideRules", "OverrideIdentity", "EntryOrder", "MethodEntry", "Modifiers", "Results", "ResultTypes", "Inherited"] { check_diagnostics(["tests/compiler/errors/$fixture.java"], false)? }
+        for fixture in ["Assignment", "RawResult", "Attribution", "ConstructorCalls", "DefaultClause", "LocalInference", "VarDimensions", "EnumInitialization", "BlankCapture", "WriteTargets", "Boxed", "Inference", "Invocation", "Exceptions", "ProtectedScopes", "PreciseRethrow", "InitializerFailure", "Capture", "CaptureFlow", "Ambiguous", "Erasure", "Wildcards", "References", "Deferred", "Annotations", "AnnotationMembers", "ElementValues", "Containers", "RepeatTargets", "TypeQualifiers", "AnnotatedLiterals", "LiteralSpelling", "IntegerLimits", "Separators", "Unfinished", "Functional", "Records", "Conditional", "Component", "Header", "Unrelated", "EnumClashes", "RestrictedBases", "Iteration", "Bounds", "IntersectionBounds", "BoundArguments", "MemberTypes", "NameLookup", "QualifiedMissing", "TypeScopes", "TypeAsValue", "NestedNames", "HiddenTypes", "Hierarchy", "Contracts", "Recursive", "UnsafeTest", "Overlapping", "CaseLabels", "PatternScope", "PreviewPatterns", "SwitchCompletion", "Transfers", "Reachability", "AbruptInitializer", "ArrayCreation", "ArrayDimensions", "OperatorTypes", "CastTargets", "Dominated", "Disjoint", "Receivers", "CodeTargets", "SyntheticFields", "BridgeClash", "OverrideRules", "OverrideIdentity", "EntryOrder", "MethodEntry", "Modifiers", "Results", "ResultTypes", "Inherited"] { check_diagnostics(["tests/compiler/errors/$fixture.java"], false)? }
     }
 }
 
 test "warnings, mandatory notes and suppression match javac" {
     provide { std.sys.Host } {
         for fixture in ["Unchecked", "RawArguments", "Monitors", "Identity", "Quiet", "Deprecation"] { check_diagnostics(["tests/compiler/warnings/$fixture.java"], true)? }
+    }
+}
+
+// JLS 14.15 forbids a break whose target contains a switch expression
+// enclosing the break. javac 25.0.3 misses this case for an outer switch.
+test "an unlabeled break cannot cross a switch expression to a switch statement" {
+    provide { std.sys.Host } {
+        let path = classpath.ClassPath.open(std.os.env("JAVA_HOME")?, [], [])?
+        defer classpath.ClassPath.close(move path)
+        let text = "class Jump { int f(int x) { switch (x) { case 1: return switch (x) { case 1: break; default: yield 2; }; } return 3; } }"
+        let result = compile([Source { path: "Jump.java", text }], mut path)?
+        assert result.files.is_empty() && result.diagnostics.errors == 1
+        assert result.diagnostics.messages[0].key == "compiler.err.break.outside.switch.expression"
     }
 }
 

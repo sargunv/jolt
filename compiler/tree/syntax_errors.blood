@@ -102,7 +102,7 @@ priv fn syntax_error(tree: jolt.Tree, file: u32, mut log: Diagnostics, d: jolt.D
         let end = if prev == 0 { pos } else { Position { file, offset: tree.tokens[prev - 1].span.end.to_u32() } }
         if d.span.start == tree.source.len() {
             let at = if message == "expected expression" || message == "expected statement" ||
-                d.expected is .TypeArgumentSeparator { pos } else { end }
+                d.expected is .TypeArgumentSeparator | .MethodParameters { pos } else { end }
             log.error(at, "premature.eof", "reached end of file while parsing")
             return
         }
@@ -113,6 +113,7 @@ priv fn syntax_error(tree: jolt.Tree, file: u32, mut log: Diagnostics, d: jolt.D
             .ParameterSeparator => { log.error(end, "expected3", "',', ')', or '[' expected", "',', ')', '['"); return }
             .TypeArgumentSeparator => { log.error(pos, "expected2", "> or ',' expected", ">, ','"); return }
             .SwitchSeparator => { log.error(end, "expected2", ": or -> expected", ":, ->"); return }
+            .MethodParameters => { log.error(pos, "expected", "'(' expected", "'('"); return }
             .MethodBody => { log.error(end, "expected2", "'{' or ';' expected", "'{', ';'"); return }
             .Token(kind) => {
                 let token = expected_token(kind)

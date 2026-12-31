@@ -454,6 +454,9 @@ pub fn Builder.fixed(mut b: Builder, kind: Kind) {
             b.require(.At, b.current() == .At)
             b.require(.InterfaceKeyword, b.current() == .InterfaceKw)
             b.require(.Name, b.current() == .Identifier)
+            // Compiler mode keeps illegal headers for attribution.
+            if b.current() == .TypeParameterList { b.require(.TypeParameters, true) }
+            if b.current() == .ExtendsClause { b.require(.Extends, true) }
             b.require(.Body, b.current() == .AnnotationInterfaceBody)
             b.optional(.MissingBodySemicolon, b.current() == .Semicolon)
         }
@@ -543,6 +546,7 @@ pub fn Builder.fixed(mut b: Builder, kind: Kind) {
             b.require(.CloseParen, b.current() == .RParen)
             b.optional(.Dimensions, b.current() == .ArrayDimensions)
             b.optional(.Throws, b.current() == .ThrowsClause)
+            if b.current() == .DefaultValue { b.require(.Default, true) }
             b.require(.Body, b.current() == .Block || b.current() == .Semicolon)
         }
         .ConstructorDeclaration => {
@@ -1059,12 +1063,12 @@ pub fn Builder.fixed(mut b: Builder, kind: Kind) {
             b.require(.Receiver, is_expression(b.current()))
             b.require(.Dot, b.current() == .Dot)
             b.optional(.TypeArguments, b.current() == .TypeArgumentList)
-            b.require(.Name, b.current() == .NameExpression || b.current() == .Identifier)
+            b.require(.Name, b.current() is .NameExpression | .Identifier | .SuperKw)
             b.require(.Arguments, b.current() == .ArgumentList)
         }
         .UnqualifiedMethodInvocation => {
             b.optional(.TypeArguments, b.current() == .TypeArgumentList)
-            b.require(.Name, b.current() == .NameExpression || b.current() == .Identifier)
+            b.require(.Name, b.current() is .NameExpression | .Identifier | .ThisKw | .SuperKw)
             b.require(.Arguments, b.current() == .ArgumentList)
         }
         _ => {}

@@ -41,7 +41,8 @@ priv fn starts_method_declaration(p: Parser) -> bool {
     }
 
     if lookahead.at(.VoidKw) {
-        return lookahead.nth(1) == .LParen ||
+        // A void result commits a member declaration to method syntax.
+        return p.mode == .Compiler || lookahead.nth(1) == .LParen ||
             (lookahead.nth(1) == .Identifier && lookahead.nth(2) == .LParen)
     }
 

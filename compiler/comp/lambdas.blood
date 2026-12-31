@@ -184,9 +184,10 @@ priv fn commit_returns(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     for pending in move nested {
         env.locals = move pending.locals
         env.slot = pending.slot
-        let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, pending.id, .Value, result)?
+        let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, pending.id, .LambdaResult, result)?
         checked.returns.push(pending.id)
     }
+    checked.problems.append_move(std.mem.take(mut env.rejected))
     for id in checked.returns {
         let .Some(kind) = trees.partial_calls.remove(id) else { continue }
         if commit_argument(mut symbols, mut path, mut trees, mut log, mut env, id, kind, result)? is .Some((value, _)) {
@@ -513,10 +514,18 @@ priv enum FunctionFailureKind {
     Result(ResultContext, ConversionFailure)
 }
 
-@derive(Copy)
 priv struct FunctionFailure {
     priv pos: Position
     priv kind: FunctionFailureKind
+    priv enclosing: u8 = 0
+}
+
+// Attr.FunctionalReturnContext reports a returned lambda's failure
+// through each enclosing descriptor. Lambda nesting is parser-bounded.
+priv fn lambda_reason(symbols: Symbols, failure: FunctionFailure) -> str {
+    let reason = function_reason(symbols, failure.kind)
+    for _ in 0..failure.enclosing.to_u64() { reason = "(compiler.misc.incompatible.ret.type.in.lambda: $reason)" }
+    move reason
 }
 
 priv fn return_mismatch(mut env: Env, mut log: Diagnostics, symbols: Symbols, pos: Position) {

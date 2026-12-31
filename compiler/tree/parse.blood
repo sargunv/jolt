@@ -218,10 +218,6 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
     decl.target |= ON_TYPE_USE
     if annotation { decl.target |= ON_ANNOTATION }
     if t.kind(item) is .ClassDeclaration | .InterfaceDeclaration { p.sealing(mut ctx, mut decl, item) }
-    if annotation {
-        let base = ctx.symbols.names.intern("java/lang/annotation/Annotation")
-        decl.bases.push(Supertype { pos, ty: Type { base: .Class(base) }, interface: true })
-    }
     if enumeration { p.enum_header(mut ctx, mut decl, t.child(item, .Body)) }
     if record {
         let base = ctx.symbols.names.intern("java/lang/Record")
@@ -1034,10 +1030,17 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
 
 priv fn Parser.call(p: Parser, mut ctx: Context, form: jolt.Element, pos: Position, target: Option<ExprId>) -> ExprId {
     let t = p.tree
-    let name = p.identifier(t.child(form, .Name), mut ctx.symbols.names)
-    let at = if target.is_none() { pos } else { p.position(t.child(form, .Dot)) }
     let args = p.args(mut ctx, form)
     let open = p.position(t.child(t.child(form, .Arguments), .OpenParen))
+    let selector = t.child(form, .Name)
+    if t.kind(selector) is .ThisKw | .SuperKw {
+        let ctor: ConstructorTarget = if t.kind(selector) == .ThisKw { .This } else { .Super(target) }
+        let id = add_expr(mut ctx.trees, Expr { pos: open, start: pos.offset, kind: .Constructor(ctor, args) })
+        p.witnesses(mut ctx, id, t.child(form, .TypeArguments), open, true)
+        return id
+    }
+    let name = p.identifier(selector, mut ctx.symbols.names)
+    let at = if target.is_none() { pos } else { p.position(t.child(form, .Dot)) }
     let id = add_expr(mut ctx.trees, Expr { pos: at, start: pos.offset, kind: .Call(target, name, args, open.offset) })
     p.witnesses(mut ctx, id, t.child(form, .TypeArguments), open, false)
     id
@@ -1367,7 +1370,7 @@ priv fn Parser.method(parser: Parser, mut ctx: Context, item: jolt.Element) -> M
         method.params.push(p.parameter(mut ctx, param, i + 1 == end))
         method.varargs = t.child(param, .Ellipsis) != .Empty
     }
-    if element && t.child(item, .Default) != .Empty {
+    if t.child(item, .Default) != .Empty {
         method.default_value = .Some(p.annotation_value(mut ctx, t.child(t.child(item, .Default), .Value)))
     }
     let body = t.child(item, .Body)
@@ -1522,6 +1525,10 @@ priv fn Parser.expr_list(p: Parser, mut ctx: Context, args: jolt.Element) -> Arg
     add_arguments(mut ctx.trees, move ids)
 }
 
+priv fn init_call(trees: Trees, id: ExprId) -> bool {
+    expression(trees, id).kind is .Constructor(target, _) && target is .This | .Super(_)
+}
+
 priv fn implicit_super(mut trees: Trees, pos: Position) -> Statement {
     let args = Arguments { start: 0, end: 0 }
     let call = add_expr(mut trees, Expr { pos, kind: .Constructor(.Super(.None), args) })
@@ -1538,25 +1545,11 @@ priv fn Parser.constructor_body(p: Parser, mut ctx: Context, item: jolt.Element,
     let (start, end) = t.bounds(t.child(item, .Entries))
     // Attr.visitMethodDef places the implicit super() at the opening brace.
     let pos = if item == .Empty { declaration } else { p.position(item) }
-    if !p.has_entry(start, end, .ConstructorInvocation) {
-        items.push(implicit_super(mut ctx.trees, pos))
-    }
-    let invoked = false
-    for i in start..end {
-        let entry = t.slots[i].child
-        if t.kind(entry) == .ConstructorInvocation {
-            let at = p.position(t.child(t.child(entry, .Arguments), .OpenParen))
-            if invoked { p.unsupported(mut ctx.log, entry) }
-            invoked = true
-            let qualifier = t.child(entry, .Qualifier)
-            let target: ConstructorTarget = if t.kind(t.child(entry, .Target)) == .ThisKw { .This }
-                else if qualifier == .Empty { .Super(.None) }
-                else { .Super(.Some(p.expr(mut ctx, qualifier))) }
-            let args = p.args(mut ctx, entry)
-            let call = add_expr(mut ctx.trees, Expr { start: p.position(entry).offset, pos: at, kind: .Constructor(target, args) })
-            p.witnesses(mut ctx, call, t.child(entry, .TypeArguments), at, true)
-            items.push(Statement { pos: p.position(entry), kind: .Exec(call) })
-        } else { p.statement(mut ctx, mut items, t.child(entry, .Item)) }
+    for i in start..end { p.statement(mut ctx, mut items, t.child(t.slots[i].child, .Item)) }
+    if !items.any({ stmt => stmt.kind is .Exec(id) && init_call(ctx.trees, id) }) {
+        let body: Vec<Statement> = [implicit_super(mut ctx.trees, pos)]
+        body.append_move(move items)
+        items = move body
     }
     let close = if item == .Empty { pos } else { p.position(t.child(item, .CloseBrace)) }
     finish_block(mut ctx.trees, move items, pos, close)

@@ -338,7 +338,7 @@ priv fn attr_return(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     // each candidate descriptor. Keep the invocation's argument bounds
     // until the enclosing lambda has a result target.
     let poly = env.lambda && result == ERROR && expression(trees, id).kind is .Call(_, _, _, _) | .Constructor(_, _)
-    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, if poly { .Argument } else { .Value }, result)?
+    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, if poly { .Argument } else if env.lambda { .LambdaResult } else { .Value }, result)?
     assign_result(mut trees, mut log, mut symbols, mut path, mut env, id, result, .Return)?
 }
 
@@ -375,7 +375,7 @@ priv fn complete_returns(mut symbols: Symbols, mut path: classpath.ClassPath, mu
             continue
         }
         let required = if target == ERROR && functional_argument(trees, pending.id) { provisional } else { target }
-        let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, pending.id, .Value, required)?
+        let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, pending.id, .LambdaResult, required)?
         env.returns.push(pending.id)
     }
 }
@@ -780,9 +780,9 @@ priv fn check_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut
                 let value = attr_lambda(mut symbols, mut path, mut trees, mut log, mut env, index, expr.pos, formal, mut problems, recovery)?
                 if !problems.is_empty() {
                     let kind = problems[0].kind
-                    let deferred = kind is .Inconvertible(_, _) || kind is .Result(_, _) | .StatementExpected &&
+                    let deferred = kind is .Inconvertible(_, _) || (problems[0].enclosing != 0 || kind is .Result(_, _) | .StatementExpected) &&
                         trees.lambdas[index.to_u64()].params.get_view(0) is .Some(param) && param.inferred
-                    problem = .Some(ArgumentFailure { reason: function_reason(symbols, kind), deferred })
+                    problem = .Some(ArgumentFailure { reason: lambda_reason(symbols, problems[0]), deferred })
                 }
                 value
             }
@@ -808,6 +808,7 @@ priv fn check_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut
         let vars = if infer { type_parameter_list(symbols, params) } else { "" }
         let reason = assignment_reason(vars, failure.reason, expanded && i + 1 >= candidate.ty.params.len())
         if infer && deferred {
+            if call.lambda_result { reason = "(compiler.misc.incompatible.ret.type.in.lambda: $reason)" }
             log.error(at, "prob.found.req", "cannot infer method type arguments for lambda", move reason)
             return
         }

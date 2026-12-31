@@ -333,6 +333,7 @@ priv struct CallSite {
     priv qualifier: Option<ExprId> = .None
     priv functions: Vec<FunctionArgument> = []
     priv argument: bool = false
+    priv lambda_result: bool = false
     priv super_call: bool = false
     priv receiver: Type = ERROR
     priv expected: Type = ERROR
@@ -416,6 +417,17 @@ priv fn check_extends(mut symbols: Symbols, mut path: classpath.ClassPath, value
     convertible(mut symbols, mut path, actual, limit)?
 }
 
+// Check.isTypeArgErroneous. A missing wildcard bound or type variable
+// bound already has a diagnostic. Capture cannot establish a conflict
+// unless both the written argument and its declared bound resolved.
+priv fn erroneous_argument(mut types: Types, value: Type) -> bool {
+    let ty = if value.form != 0 && generic(types, value) is .Wildcard(variance, bound) {
+        if variance == .Any { return false }
+        bound
+    } else { value }
+    skip_type_vars(mut types, ty).base == .Error
+}
+
 // Check.firstIncompatibleTypeArg checks the written arguments first.
 // Capture may then reveal two unrelated class bounds, as in
 // Pair<T, U extends T> instantiated with <?, ? extends String>.
@@ -426,18 +438,23 @@ priv fn incompatible_argument(mut symbols: Symbols, mut path: classpath.ClassPat
     let capture = false
     for index in params.start..params.end {
         let .Some(value) = bindings.values.lookup(index) else { continue }
+        if erroneous_argument(mut symbols.types, value) { continue }
         if violated_bound(mut symbols, mut path, bindings, index, value)?.is_some() { return .Some((index, value)) }
         if value.form != 0 && generic(symbols.types, value) is .Wildcard(.Extends, _) { capture = true }
     }
     if !capture { return .None }
     let site = Type { base: ty.base, form: ty.form }
     let captured = capture_type(mut symbols, mut path, site)?
-    let .Some(args) = type_arguments(symbols.types, captured) else { return .None }
-    for i in 0..args.len() {
+    for index in params.start..params.end {
+        let .Some(args) = type_arguments(symbols.types, captured) else { return .None }
+        let i = (index - params.start).to_u64()
+        if i >= args.len() { break }
         let arg = args[i]
         if captured_argument(symbols.types, arg) && upper_bound(symbols.types, arg) == ERROR {
-            let index = params.start + i.to_u32()
-            if bindings.values.lookup(index) is .Some(value) { return .Some((index, value)) }
+            let .Some(value) = bindings.values.lookup(index) else { continue }
+            if erroneous_argument(mut symbols.types, value) { continue }
+            let bound = declared_bound(mut symbols.types, index)
+            if substitute(mut symbols.types, bindings, bound).base != .Error { return .Some((index, value)) }
         }
     }
     .None

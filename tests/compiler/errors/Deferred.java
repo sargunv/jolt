@@ -51,3 +51,11 @@ class VoidBody {
     pick(() -> new int[2]);
   }
 }
+
+class NestedReturn {
+  static <U> U map(Function<String, java.util.List<U>> fn) { return null; }
+
+  Supplier<Integer> bad = () -> map(value -> {
+    return () -> value;
+  });
+}

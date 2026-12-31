@@ -294,6 +294,8 @@ priv fn check_body(mut log: Diagnostics, decl: ClassDecl, method: MethodDecl, fl
         } else if flags & NATIVE != 0 {
             log.error(method.pos, "native.meth.cant.have.body", "native methods cannot have a body")
         }
+    } else if method.default_value.is_some() && decl.flags & ANNOTATION == 0 {
+        log.error(method.pos, "default.allowed.in.intf.annotation.member", "default value only allowed in an annotation interface element")
     } else if flags & (NATIVE | ABSTRACT) == 0 {
         log.error(method.pos, "missing.meth.body.or.decl.abstract", "missing method body, or declare abstract")
     }
@@ -399,6 +401,24 @@ priv fn check_field_access(mut log: Diagnostics, names: Names, env: Env, field: 
     }
 }
 
+@derive(Copy)
+priv enum InitError { Outside, Nested, Duplicate, EarlyReturn }
+
+// Check.SuperThisChecker. Attribution resolves the calls and records
+// their lexical context. Each class owns its checks, including lambdas.
+priv fn check_init_calls(mut log: Diagnostics, mut trees: Trees, start: u64) {
+    for i in start..trees.init_checks.len() {
+        let (pos, kind) = trees.init_checks[i]
+        match kind {
+            .Outside => log.error(pos, "call.must.only.appear.in.ctor", "constructor invocation is only allowed in a constructor")
+            .Nested => log.error(pos, "ctor.calls.not.allowed.here", "constructor invocation must be a top-level statement")
+            .Duplicate => log.error(pos, "redundant.superclass.init", "redundant constructor invocation")
+            .EarlyReturn => log.error(pos, "return.before.superclass.initialized", "cannot return before superclass is initialized")
+        }
+    }
+    trees.init_checks.truncate(start)
+}
+
 // Each constructor can delegate to at most one other constructor. Walk
 // each edge once and report the first call to the repeated target.
 priv fn check_constructors(mut log: Diagnostics, symbols: Symbols, trees: Trees, decl: ClassDecl) {
@@ -441,7 +461,8 @@ priv enum HeaderState { Unseen, Active, Done, Cycle, Erroneous }
 // The last completed declaration closes a cycle. Check its dependencies
 // first, then publish errors in completion order. As in Check.handleCyclic,
 // invalidate every active header so it cannot cause further lookup errors.
-priv fn check_cycles(mut log: Diagnostics, symbols: Symbols, classes: [ClassDecl], order: [u64], edges: [Vec<u64>]) -> Vec<HeaderState> {
+priv fn check_cycles(mut log: Diagnostics, symbols: Symbols, classes: [ClassDecl], order: [u64], edges: [Vec<u64>],
+    mut failures: Map<u64, Vec<Diagnostic>>) -> Vec<HeaderState> {
     let states = Vec.filled<HeaderState>(classes.len(), .Unseen)
     let pending: Vec<(u64, bool)> = []
     for n in 0..order.len() {
@@ -466,6 +487,9 @@ priv fn check_cycles(mut log: Diagnostics, symbols: Symbols, classes: [ClassDecl
         }
     }
     for i in order {
+        if !(states[i] is .Done) && failures.remove(i) is .Some(messages) {
+            for message in move messages { log.report(move message) }
+        }
         if !(states[i] is .Cycle) { continue }
         let text = class_text(symbols, classes[i].binary)
         log.error(classes[i].pos, "cyclic.inheritance", "cyclic inheritance involving $text", move text)

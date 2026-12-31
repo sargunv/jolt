@@ -94,10 +94,10 @@ priv fn parse_expression(mut p: Parser) -> Completed {
 }
 
 priv fn parse_expression_inner(mut p: Parser) -> Completed {
-    if starts_lambda_expression(p) {
-        return parse_lambda_expression(mut p)
-    }
-
+    if p.mode != .Compiler && starts_lambda_expression(p) { return parse_lambda_expression(mut p) }
+    let previous = p.no_lambda
+    p.no_lambda = false
+    defer p.no_lambda = previous
     parse_assignment(mut p)
 }
 
@@ -139,7 +139,6 @@ priv fn parse_conditional_expression(mut p: Parser) -> Completed {
 }
 
 priv fn parse_conditional_arm(mut p: Parser) -> Completed {
-    if starts_lambda_expression(p) { return parse_lambda_expression(mut p) }
     parse_conditional_expression(mut p)
 }
 
@@ -181,6 +180,9 @@ priv fn parse_binary_expression(mut p: Parser, minimum_precedence: u8) -> Comple
 }
 
 priv fn parse_unary_expression(mut p: Parser) -> Completed {
+    // JavacParser.term3 leaves block lambdas available as operands.
+    // The body already enters a nested expression or block.
+    if p.mode == .Compiler && !p.no_lambda && starts_lambda_expression(p) { return parse_lambda_expression(mut p) }
     if p.nested(parse_unary_expression_inner) is .Some(expression) {
         return expression
     }
@@ -223,7 +225,7 @@ priv fn parse_cast_expression(mut p: Parser) -> Completed {
     parse_compound_type(mut p, .Cast)
     p.expect(.RParen, "expected `)` after cast type")
 
-    if !is_primitive_cast && starts_lambda_expression(p) {
+    if p.mode != .Compiler && !is_primitive_cast && starts_lambda_expression(p) {
         let _ = parse_lambda_expression(mut p)
     } else {
         let _ = parse_unary_expression(mut p)
@@ -314,14 +316,16 @@ priv fn parse_dot_suffix(mut p: Parser, expression: Completed, type_name_like: b
         return p.complete(suffix, .ThisExpression)
     }
 
-    if p.eat(.SuperKw) {
+    if p.at(.SuperKw) && !(p.mode == .Compiler && p.nth(1) == .LParen) {
+        p.bump()
         let suffix = expression.first
         return p.complete(suffix, .SuperExpression)
     }
 
     let suffix = expression.first
     parse_optional_type_argument_list(mut p)
-    p.expect(.Identifier, "expected member name")
+    if p.mode == .Compiler && p.at(.SuperKw) && p.nth(1) == .LParen { p.bump() }
+    else { p.expect(.Identifier, "expected member name") }
     if p.at(.Lt) && type_arguments_followed_by(p, .DoubleColon) {
         parse_optional_type_argument_list(mut p)
     }
@@ -348,6 +352,16 @@ priv fn parse_primary_expression(mut p: Parser) -> Completed {
 
     if p.lookahead().starts_literal_expression() {
         return parse_literal_expression(mut p)
+    }
+
+    if p.mode == .Compiler && (p.at(.Lt) || p.current() is .ThisKw | .SuperKw && p.nth(1) == .LParen) {
+        let call = p.pending
+        parse_optional_type_argument_list(mut p)
+        if p.current() is .ThisKw | .SuperKw { p.bump() }
+        else { p.error_expected("expected `this` or `super` in constructor invocation") }
+        parse_argument_list(mut p)
+        p.reduce(call, .UnqualifiedMethodInvocation)
+        return p.complete(call, .MethodInvocationExpression)
     }
 
     if p.at(.ThisKw) {

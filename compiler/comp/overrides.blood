@@ -563,7 +563,8 @@ priv fn check_overrides(mut symbols: Symbols, mut path: classpath.ClassPath, mut
                 else { !inherited.contains(key) || owner.interfaces.contains(class.name) }
             let check = member
             check.warn = direct && method.deprecation != .None
-            if method.flags & ABSTRACT != 0 { abstract_methods.push((id, check)) }
+            // javac includes interface defaults in checkImplementations.
+            if !concrete_candidate(classes, member.id) { abstract_methods.push((id, check)) }
             else { deferred.defer_override(id.index, check) }
         }
         // MethodSymbol.overrides accepts an abstract method if it

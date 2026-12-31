@@ -172,6 +172,12 @@ priv fn parse_type_declaration_header(mut p: Parser, kind: Kind) {
             parse_optional_extends_clause(mut p)
             parse_optional_permits_clause(mut p)
         }
+        .AnnotationInterfaceDeclaration => {
+            if p.mode == .Compiler {
+                parse_optional_type_parameter_list(mut p)
+                parse_optional_extends_clause(mut p)
+            }
+        }
         .EnumDeclaration => {
             parse_optional_implements_clause(mut p)
         }
@@ -504,10 +510,18 @@ priv fn parse_method_declaration(mut p: Parser) {
     parse_annotations(mut p, true)
     parse_result_type(mut p)
     p.expect(.Identifier, "expected method name")
+    if p.mode == .Compiler && !p.at(.LParen) {
+        p.error_expected("expected method parameter list", .MethodParameters)
+        p.reduce(method, .Bogus)
+        return
+    }
     parse_formal_parameter_section(mut p)
     parse_array_dimensions(mut p)
     parse_optional_throws_clause(mut p)
-    parse_method_body(mut p)
+    if p.mode == .Compiler && p.at(.DefaultKw) {
+        parse_default_value(mut p)
+        p.expect(.Semicolon, "expected `;` after default value")
+    } else { parse_method_body(mut p) }
     p.reduce(method, .MethodDeclaration)
 }
 
@@ -723,7 +737,11 @@ priv fn parse_constructor_block(mut p: Parser) {
     let saw_constructor_invocation = false
     let guard = std.u64.MAX
     while !p.at(.RBrace) && p.advance_loop(mut guard) {
-        if starts_constructor_invocation_statement(p) && !saw_constructor_invocation {
+        // The compiler checks constructor invocation placement after
+        // attributing the class, including calls inside nested statements.
+        if p.mode == .Compiler {
+            parse_block_statement(mut p)
+        } else if starts_constructor_invocation_statement(p) && !saw_constructor_invocation {
             parse_constructor_invocation(mut p)
             saw_constructor_invocation = true
         } else if starts_constructor_invocation_statement(p) {

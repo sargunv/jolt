@@ -106,6 +106,7 @@ priv fn enter(mut ctx: Context) -> bool {
             if !local && decl.target & ON_TYPE != 0 {
                 check_enclosing_name(mut ctx.log, ctx.symbols, ctx.classes, decl)
                 check_class_flags(mut ctx.log, ctx.symbols.nests, decl)
+                check_parameter_names(mut ctx.log, ctx.symbols, decl, decl.type_params)
             }
             let parent = ctx.symbols.names.intern("java/lang/Object")
             let components: Option<Vec<u64>> = .None
@@ -151,21 +152,12 @@ pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation 
         if !complete(mut ctx.symbols, mut path, object)? { fail classpath.Error { message: "missing java.lang.Object" } }
         let named = enter_hierarchy(mut ctx, mut path)?
         enter_permits(mut ctx.symbols, mut path, mut ctx.log, ctx.classes)?
-        for i in ctx.order {
-            member_enter(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut ctx.classes[i])?
-        }
         finish_imports(mut ctx.log, ctx.symbols, ctx.classes, named)
         if !ctx.trees.annotations.lists.is_empty() || !ctx.trees.annotations.values.is_empty() { enter_annotations(mut ctx, mut path)? }
         for decl in ctx.classes {
             if decl.flags & ENUM != 0 && decl.sealing == .Sealed {
                 enter_enum_flags(mut ctx.symbols, mut path, ctx.trees.annotations, decl)?
             }
-        }
-        // End the temporary hierarchy used for member entry. Attr installs
-        // the inferred base only when creation succeeds (including diamond).
-        for child in ctx.trees.anonymous.values_view() {
-            let decl = ctx.classes[child]
-            if decl.creation.is_some() { reset_bases(mut ctx.symbols, decl.binary, object) }
         }
         if ctx.symbols.module.is_some() { check_source_module(mut ctx, mut path)? }
         compile_queue(mut ctx, mut path, mut files)?
@@ -235,6 +227,7 @@ priv fn compile_queue(mut ctx: Context, mut path: classpath.ClassPath, mut files
         roots.insert(name, Nest { start, root: i })
         start = i + 1
     }
+    let object = ctx.symbols.names.intern("java/lang/Object")
     let queue = compilation_order(ctx.symbols, ctx.classes, roots)
     check_imports(mut ctx.log, ctx.symbols, ctx.classes, queue)
     let visited: Set<u64> = Set.new()
@@ -246,18 +239,24 @@ priv fn compile_queue(mut ctx: Context, mut path: classpath.ClassPath, mut files
         while (try pending.pop()).ok() is .Some((nest, ready)) {
             if ready {
                 analyze(mut ctx, mut path, nest, mut helpers)?
-                // JavaCompiler.ScanNested. Attribution determines the
-                // actual superclass of each anonymous or local class.
-                for i in nest.start..nest.root {
-                    let .Some(child) = ctx.symbols.classes.get_view(ctx.classes[i].binary) else { continue }
-                    let .Some(base) = child.parent else { continue }
+            } else {
+                if !visited.insert(nest.root) { continue }
+                pending.push((nest, true))
+            }
+            // Attr.attribClass visits known superclasses before the body.
+            // JavaCompiler.ScanNested revisits anonymous creations after
+            // attribution has determined their actual superclass.
+            for offset in 0..nest.root - nest.start {
+                let decl = ctx.classes[nest.root - 1 - offset]
+                if ready && decl.creation.is_none() { continue }
+                if ctx.symbols.classes.get_view(decl.binary) is .Some(child) && child.parent is .Some(base) {
                     let host = nest_host(ctx.symbols.nests, base)
                     if roots.lookup(host) is .Some(parent) && parent.root != nest.root { pending.push((parent, false)) }
                 }
-                continue
+                // Attr installs the inferred base only if creation succeeds.
+                if !ready && decl.creation.is_some() { reset_bases(mut ctx.symbols, decl.binary, object) }
             }
-            if !visited.insert(nest.root) { continue }
-            pending.push((nest, true))
+            if ready { continue }
             let .Some(class) = ctx.symbols.classes.get_view(ctx.classes[nest.root].binary) else { continue }
             for i in 0..class.bases.len() {
                 let .Class(base) = class.bases[class.bases.len() - 1 - i].base else { continue }

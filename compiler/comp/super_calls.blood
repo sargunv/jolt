@@ -88,7 +88,10 @@ priv fn super_site(mut symbols: Symbols, mut path: classpath.ClassPath, mut log:
             scope = owner
         }
     }
-    if env.early && scope == env.owner && !write { early_reference(mut log, pos, "super") }
+    if env.early && scope == env.owner && !write {
+        early_reference(mut log, pos, "super")
+        return error
+    }
     if env.is_static {
         log.error(pos, "non-static.cant.be.ref", "super cannot be referenced from a static context", "kindname.variable, super")
     }
