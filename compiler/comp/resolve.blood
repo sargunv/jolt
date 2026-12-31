@@ -903,11 +903,13 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             report_call_failure(mut log, mut symbols, mut path, trees, pos, call, candidates[winner], args, actual, failure)?
             return .None
         }
-        if (params.start != params.end || candidates[winner].diamond) && oversized_invocation(symbols.types, candidates[winner].ty) {
-            log.report(Diagnostic { severity: .Unsupported, position: .Some(pos), key: "jolt.unsupported",
-                message: "nested invocation type expansion exceeds supported limit" })
-            return .None
-        }
+    }
+    // Substitution on a generic receiver can expand a result even
+    // when the selected method declares no type parameters of its own.
+    if oversized_invocation(symbols.types, candidates[winner].ty) {
+        log.report(Diagnostic { severity: .Unsupported, position: .Some(pos), key: "jolt.unsupported",
+            message: "nested invocation type expansion exceeds supported limit" })
+        return .None
     }
     // Resolve checks accessibility of the varargs element after selecting
     // the most specific overload and solving inference variables.

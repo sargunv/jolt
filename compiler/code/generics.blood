@@ -137,13 +137,42 @@ priv struct Types {
     // the interned forms so completing a capture never changes a key.
     priv capture_bounds: Vec<Type> = []
     priv sites: Map<(Position, u32), ArgumentSite> = Map.new()
-    priv forms: Map<Generic, ()> = Map.new()
+    // Store the expanded size alongside each interned form.
+    priv forms: Map<Generic, u32> = Map.new()
     priv variables: Vec<TypeVariable> = []
+}
+
+// A chain of members returning Pair<T,T> can double the number of
+// occurrences at each selection. Count once per form, saturating just
+// above the limit. Variable and capture bounds are separate graphs.
+priv const TYPE_LIMIT: u32 = 1024
+
+priv fn type_size(types: Types, ty: Type) -> u32 {
+    let size = if ty.form == 0 { 1u32 } else { types.forms.values_view()[ty.form.to_u64() - 1] }
+    size + ty.rank.to_u32()
 }
 
 priv fn intern_form(mut types: Types, move entry: Generic) -> u32 {
     if types.forms.index_of_opt(entry) is .Some(i) { return i.to_u32() + 1 }
-    types.forms.insert(move entry, ())
+    let size = 1u32
+    match entry {
+        .Applied(outer, args) => {
+            if outer != ERROR { size += type_size(types, outer) }
+            for arg in args {
+                if size > TYPE_LIMIT { break }
+                size += type_size(types, arg)
+            }
+        }
+        .Wildcard(_, bound) => size += type_size(types, bound)
+        .Intersection(bounds) => {
+            for bound in bounds {
+                if size > TYPE_LIMIT { break }
+                size += type_size(types, bound)
+            }
+        }
+        .Variable(_) | .Capture(_, _) => {}
+    }
+    types.forms.insert(move entry, std.num.min(size, TYPE_LIMIT + 1))
     types.forms.len().to_u32()
 }
 

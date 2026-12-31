@@ -51,6 +51,11 @@ means the compiler reported errors and 2 indicates an invocation or I/O error.
 The compiler targets Java 25 class files (major version 69). It does not run
 annotation processors or offer javac's release selection and preview flags. Some
 programs still differ from javac in acceptance, diagnostics or emitted metadata.
+A generic member can repeat the same type argument many times. Jolt limits the
+expanded field type or method parameter and result types to 1,024 type
+occurrences, counting each array dimension separately. Larger expansions produce
+a `jolt.unsupported` diagnostic.
+
 Check your build and tests with the JDK compiler before relying on the output.
 See [compiler verification](/maintainers/testing#java-compiler) for how to
 compare the two compilers.

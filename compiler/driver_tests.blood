@@ -294,6 +294,17 @@ test "nested invocations distinguish repeated bounds from expanding results" {
         assert expanded.diagnostics.errors == 1
         assert expanded.diagnostics.messages[0].severity == .Unsupported
         assert expanded.diagnostics.messages[0].message.contains("nested invocation type expansion")
+
+        // Substituting a generic receiver doubles T even on a field
+        // or method that declares no type parameters of its own.
+        let members = "Box<Pair<T,T>> next; Box<Pair<T,T>> step(){return next;}"
+        for suffix in [".next", ".step()"] {
+            let reads = suffix.repeat(18)
+            let text = "class Box<T> {static class Pair<A,B> {} $members void f(){var x=this$reads;} }"
+            let selected = compile([Source { path: "Box.java", text }], mut path)?
+            assert selected.diagnostics.errors == 1
+            assert selected.diagnostics.messages[0].severity == .Unsupported
+        }
     }
 }
 

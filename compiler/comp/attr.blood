@@ -1842,6 +1842,11 @@ priv fn attr_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
         if field.flags & STATIC == 0 {
             let bindings = member_bindings(mut symbols, mut path, site, field.owner)?
             ty = substitute(mut symbols.types, bindings, field.ty)
+            if type_size(symbols.types, ty) > TYPE_LIMIT {
+                log.report(Diagnostic { severity: .Unsupported, position: .Some(pos), key: "jolt.unsupported",
+                    message: "field type expansion exceeds supported limit" })
+                return ERROR
+            }
             if writing && bindings.raw && ty != field.ty { note_unchecked(mut log, pos) }
         }
         if !writing {

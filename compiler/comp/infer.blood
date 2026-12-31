@@ -274,30 +274,13 @@ priv fn merge_parameterized(mut symbols: Symbols, mut path: classpath.ClassPath,
     Type { base: left.base, form: intern_form(mut symbols.types, .Applied(parent, move args)) }
 }
 
-// An inferred type is interned, but later visitors may need every
-// occurrence. Count occurrences, including repeated uses of the same
-// argument in e.g. Pair<T, T>, before passing a result to another call.
 priv fn oversized_invocation(types: Types, method: MethodType) -> bool {
-    let pending = method.params.clone()
-    pending.push(method.result)
-    let remaining = 1024u64
-    while (try pending.pop()).ok() is .Some(ty) {
-        let cost = 1 + ty.rank.to_u64()
-        if remaining < cost { return true }
-        remaining -= cost
-        if ty.form == 0 { continue }
-        match generic(types, ty) {
-            .Applied(outer, args) => {
-                if outer != ERROR { pending.push(outer) }
-                for arg in args { pending.push(arg) }
-            }
-            .Wildcard(_, bound) => pending.push(bound)
-            .Intersection(bounds) => { for bound in bounds { pending.push(bound) } }
-            .Variable(_) | .Capture(_, _) => {}
-        }
-        if pending.len() > remaining { return true }
+    let size = type_size(types, method.result)
+    for param in method.params {
+        if size > TYPE_LIMIT { return true }
+        size += type_size(types, param)
     }
-    false
+    size > TYPE_LIMIT
 }
 
 // Infer.PartiallyInferredMethodType. A nested call carries the bounds
