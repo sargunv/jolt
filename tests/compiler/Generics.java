@@ -244,6 +244,10 @@ class Diamonds {
     return List.of(identity(value), identity(identity(value)));
   }
 
+  static <T extends Box<String>> int length(T box) {
+    return box instanceof Item(var value) ? value.length() : 0;
+  }
+
   static <T> T get(Box<T> box, T fallback) {
     return fallback;
   }
@@ -253,6 +257,7 @@ class Diamonds {
   static String kind(Object value) { return "object"; }
 
   static String run() {
+    assert length(new Item<>("abc")) == 3;
     java.util.Set<String> words = java.util.stream.Stream.of("a", "a", "b")
         .collect(java.util.stream.Collectors.toCollection(java.util.LinkedHashSet::new));
     return kind(get(new Empty<>(), null)) + kind(get(new Item<>(42), "text"))

@@ -91,9 +91,15 @@ priv fn pattern_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
     let site = as_super(mut symbols, mut path, source, owner)?
     if site != ERROR { return site }
     let decl = self_type(mut symbols, owner)
-    let expected = capture_type(mut symbols, mut path, source)?
+    // Each parameterized bound of the selector constrains the same
+    // record parameters, including bounds inherited through a variable.
+    let selector = skip_type_vars(mut symbols.types, source)
+    let bounds: Vec<Type> = if compound_bounds(symbols.types, selector) is .Some(parts) { parts.to_vec() } else { [selector] }
     let bindings = Bindings {}
-    constrain_result(mut symbols, mut path, params, decl, expected, mut bindings)?
+    for bound in bounds {
+        let expected = capture_type(mut symbols, mut path, bound)?
+        constrain_result(mut symbols, mut path, params, decl, expected, mut bindings)?
+    }
     let object = Type { base: .Class(symbols.names.intern("java/lang/Object")) }
     for index in params.start..params.end {
         if bindings.values.contains(index) { continue }
