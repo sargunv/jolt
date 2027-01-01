@@ -56,11 +56,12 @@ pub fn clear(size: u32) -> u32 needs { Instance } {
 
 @export("get_plugin_info")
 pub fn info() -> u32 needs { Instance } {
-    let url = "https://github.com/sargunv/jolt"
+    let help = "https://github.com/sargunv/jolt"
+    let plugin_url = "https://plugins.dprint.dev/sargunv/jolt"
     let version = jolt.VERSION
     send("""
-        {"name":"jolt_fmt_dprint","version":"$version","configKey":"jolt","helpUrl":"$url",
-         "configSchemaUrl":"$url/releases/download/$version/dprint-schema.json","updateUrl":null}
+        {"name":"jolt_fmt_dprint","version":"$version","configKey":"jolt","helpUrl":"$help",
+         "configSchemaUrl":"$plugin_url/$version/schema.json","updateUrl":"$plugin_url/latest.json"}
         """)
 }
 
