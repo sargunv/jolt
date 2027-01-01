@@ -1,5 +1,5 @@
 // Exercise both dprint hosts with the same built Wasm module.
-import { createContext } from "@dprint/formatter";
+import { createContext, createFromWasmModule } from "@dprint/formatter";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -90,4 +90,72 @@ test("one Wasm instance keeps registered projects separate across replacements a
   api.release_config(1);
   assert.deepEqual(resolved(1), {});
   assert.equal(resolved(2).indentWidth, 4);
+});
+
+test("plugin metadata and dprint schema match the Wasm module", () => {
+  const plugin = createFromWasmModule(wasm);
+  const info = plugin.getPluginInfo();
+  assert.equal(
+    info.configSchemaUrl,
+    `https://plugins.dprint.dev/sargunv/jolt/${info.version}/schema.json`,
+  );
+  assert.equal(info.updateUrl, "https://plugins.dprint.dev/sargunv/jolt/latest.json");
+
+  const result = spawnSync(
+    "blood",
+    ["run", "--dev", "jolt_cli.main", "--", "config", "schema", "--dprint"],
+    { encoding: "utf8" },
+  );
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, result.stderr);
+  const schema = JSON.parse(result.stdout);
+
+  assert.equal(schema.$id, info.configSchemaUrl);
+  assert.equal("locked" in schema.properties, false);
+  assert.equal("associations" in schema.properties, false);
+
+  const defaults = Object.fromEntries(
+    Object.entries(schema.properties)
+      .filter(([, property]) => property.default !== undefined)
+      .map(([name, property]) => [name, property.default]),
+  );
+  plugin.setConfig({}, defaults);
+  assert.deepEqual(plugin.getConfigDiagnostics(), []);
+
+  const playground = schema["x-playground"];
+  const playgroundInput = playground.input.join("\n") + "\n";
+  plugin.setConfig({}, {});
+  const playgroundOutput = plugin.formatText({
+    filePath: `playground.${playground.extension}`,
+    fileText: playgroundInput,
+  });
+  assert.notEqual(playgroundOutput, playgroundInput);
+  assert.equal(
+    plugin.formatText({
+      filePath: `playground.${playground.extension}`,
+      fileText: playgroundOutput,
+    }),
+    playgroundOutput,
+  );
+
+  let checkedExamples = 0;
+  for (const [name, property] of Object.entries(schema.properties)) {
+    const example = property["x-example"];
+    if (!example) continue;
+    checkedExamples++;
+    const values = property.oneOf ? property.oneOf.map((option) => option.const) : [true, false];
+    const keys = values.map((value) => (typeof value === "string" ? value : JSON.stringify(value)));
+    assert.deepEqual(Object.keys(example.outputs), keys);
+    const input = example.input.join("\n") + "\n";
+    for (let i = 0; i < values.length; i++) {
+      plugin.setConfig({}, { ...example.config, [name]: values[i] });
+      assert.deepEqual(plugin.getConfigDiagnostics(), []);
+      const actual = plugin.formatText({
+        filePath: `example.${example.extension}`,
+        fileText: input,
+      });
+      assert.equal(actual, example.outputs[keys[i]]);
+    }
+  }
+  assert.ok(checkedExamples > 0);
 });
